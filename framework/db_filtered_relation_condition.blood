@@ -1,0 +1,154 @@
+namespace briar
+
+priv struct FrColumn { sql: str, field: Field }
+
+priv fn fr_alias(q: FilteredQuery, parent: Option<u64>) -> str {
+    if parent is .Some(i) { return q.steps[i].alias.clone() }
+    "src"
+}
+
+priv fn fr_bound_name(name: str, path: str, alias: str) -> str {
+    if path.is_empty() { return name.clone() }
+    if name == path { return alias.clone() }
+    if name.starts_with("${path}__") { return "$alias${name[path.len()..name.len()]}" }
+    name.clone()
+}
+
+priv fn fr_column(mut q: FilteredQuery, lookup: str, mut refs: Vec<u64>) -> FrColumn
+    fails { bsqlite.Error, JoinError } {
+    let (path,name) = eager_parts(lookup)?
+    let parent: Option<u64> = .None
+    if !path.is_empty() { parent = .Some(fr_path(mut q,path)?) }
+    let field = if name == "pk" { "id" } else { name.clone() }
+    let owner = fr_model(q,parent)
+    if owner.field(field).is_none() {
+        let direct = fr_edge(q,parent,name)?
+        if direct is .Some(i) && q.catalog[i].edge is .Forward(fk) && q.catalog[i].scope.is_empty() {
+            field = fk.clone()
+        } else {
+            parent = .Some(fr_path(mut q,lookup)?)
+            field = "id"
+        }
+    }
+    if parent is .Some(i) { fr_require(mut refs,i) }
+    let definition = fr_model(q,parent).field(field) ?? fail bsqlite.Error.Usage
+    let alias = fr_alias(q,parent)
+    FrColumn { sql: "$alias.${db_name(field)?}", field: move definition }
+}
+
+priv fn fr_suffix(op: Lookup) -> str {
+    match op {
+        .Eq => "", .Ne => "__ne", .Lt => "__lt", .Lte => "__lte", .Gt => "__gt", .Gte => "__gte",
+        .Contains => "__contains", .StartsWith => "__startswith", .EndsWith => "__endswith",
+        .IsNull => "__isnull", .IExact => "__iexact", .IContains => "__icontains",
+        .IStartsWith => "__istartswith", .IEndsWith => "__iendswith",
+    }
+}
+
+// Implicit equality permits a terminal field on a sibling relation.
+// Explicit lookups validate the full relation prefix.
+priv fn fr_check(name: str, path: str, suffix: str) fails { JoinError } {
+    if path.is_empty() { return }
+    let source = path.split("__")
+    let parts = name.split("__")
+    let shift = if suffix.is_empty() { 2u64 } else { 1u64 }
+    for i in 0..source.len() {
+        if i + shift >= parts.len() { break }
+        if source[i] != parts[i] {
+            fail JoinError.Invalid("FilteredRelation's condition doesn't support relations outside the '$path' (got '$name$suffix').")
+        }
+    }
+    if parts.len() > source.len()+1 {
+        fail JoinError.Invalid("FilteredRelation's condition doesn't support nested relations deeper than the relation_name (got '$name$suffix' for '$path').")
+    }
+}
+
+// Reuse the typed F compiler, substituting only compiler-generated column
+// tokens. Marker strings cannot occur in a validated SQL identifier.
+priv fn fr_expression(mut q: FilteredQuery, value: F, path: str, alias: str,
+    mut refs: Vec<u64>, mut args: Vec<bsqlite.OwnedVal>) -> (str,FieldKind) fails { bsqlite.Error, JoinError } {
+    let model = Model { table: "fr_inputs",fields: [] }
+    let columns: Vec<str> = []
+    let expression = F { code: [] }
+    for token in value.code {
+        if token is .Column(name) {
+            let item = fr_column(mut q,fr_bound_name(name,path,alias),mut refs)?
+            let key = "arg${columns.len()}"
+            model.fields.push(Field { name: key.clone(),kind: item.field.kind.clone() })
+            columns.push(item.sql.clone())
+            expression.code.push(.Column(move key))
+        } else { expression.code.push(token.clone()) }
+    }
+    let (sql,kind) = db_expression(model,expression,mut args)?
+    for i in 0..columns.len() { sql = sql.replace("\"arg$i\"","{$i}") }
+    for i in 0..columns.len() { sql = sql.replace("{$i}",columns[i]) }
+    (move sql,move kind)
+}
+
+priv fn fr_compare_f(left: FrColumn, op: Lookup, right: str, kind: FieldKind) -> str fails { bsqlite.Error } {
+    if left.field.kind != kind { fail bsqlite.Error.Mismatch }
+    if op == .Contains || op == .IContains || op == .StartsWith || op == .IStartsWith ||
+        op == .EndsWith || op == .IEndsWith || op == .IExact {
+        if kind != .Text { fail bsqlite.Error.Mismatch }
+        let escaped = "REPLACE(REPLACE(REPLACE($right, '!', '!!'), '%', '!%'), '_', '!_')"
+        let a = if op == .StartsWith || op == .IStartsWith || op == .IExact { "" } else { "'%' || " }
+        let b = if op == .EndsWith || op == .IEndsWith || op == .IExact { "" } else { " || '%'" }
+        return "(${left.sql} LIKE ($a$escaped$b) ESCAPE '!')"
+    }
+    "(${left.sql} ${db_comparison(op)?} $right)"
+}
+
+priv fn fr_predicate(mut q: FilteredQuery, condition: Q, path: str, alias: str,
+    mut refs: Vec<u64>, mut args: Vec<bsqlite.OwnedVal>) -> str fails { bsqlite.Error, JoinError } {
+    if condition.is_empty() { return "" }
+    let stack: Vec<str> = []
+    for token in condition.code {
+        match token {
+            .All => { stack.push("(1 = 1)") }
+            .Compare(p) => {
+                fr_check(p.column,path,fr_suffix(p.op))?
+                let item = fr_column(mut q,fr_bound_name(p.column,path,alias),mut refs)?
+                let field = Field { name: "val",kind: item.field.kind.clone() }
+                let model = Model { table: "fr",fields: [field] }
+                let cmp = Predicate { column: "val",op: p.op,value: p.value.clone() }
+                let sql = db_predicate(model,cmp,.SQLite,mut args)?
+                stack.push(sql.replace("\"val\"",item.sql))
+            }
+            .CompareF(name,op,expr) => {
+                fr_check(name,path,fr_suffix(op))?
+                let lhs = fr_column(mut q,fr_bound_name(name,path,alias),mut refs)?
+                let (rhs,kind) = fr_expression(mut q,expr,path,alias,mut refs,mut args)?
+                stack.push(fr_compare_f(lhs,op,rhs,kind)?)
+            }
+            .OneOf(name,values) => {
+                fr_check(name,path,"__in")?
+                let item = fr_column(mut q,fr_bound_name(name,path,alias),mut refs)?
+                let field = Field { name: "val",kind: item.field.kind.clone() }
+                let sql = db_in_sql(Model { table: "fr",fields: [field] },"val",values,mut args)?
+                stack.push(sql.replace("\"val\"",item.sql))
+            }
+            .Between(name,low,high) => {
+                fr_check(name,path,"__range")?
+                let item = fr_column(mut q,fr_bound_name(name,path,alias),mut refs)?
+                args.push(db_bound(item.field.kind,low)?)
+                args.push(db_bound(item.field.kind,high)?)
+                stack.push("(${item.sql} BETWEEN ? AND ?)")
+            }
+            .Negate => {
+                let part = stack.pop() ?? fail bsqlite.Error.Usage
+                stack.push("(NOT COALESCE(($part), 0))")
+            }
+            .Join(op) => {
+                let b = stack.pop() ?? fail bsqlite.Error.Usage
+                let a = stack.pop() ?? fail bsqlite.Error.Usage
+                match op {
+                    .And => { stack.push("($a AND $b)") }
+                    .Or => { stack.push("($a OR $b)") }
+                    .Xor => { stack.push("(COALESCE(($a), 0) <> COALESCE(($b), 0))") }
+                }
+            }
+        }
+    }
+    if stack.len() != 1 { fail bsqlite.Error.Usage }
+    stack.pop() ?? fail bsqlite.Error.Usage
+}

@@ -1,0 +1,141 @@
+namespace briar
+
+/// Key related snapshots by row position. Two matching books for the same
+/// author must not overwrite one another in an owner-keyed cache.
+pub struct FilteredRows {
+    pub rows: Vec<FetchedRow> = [],
+    pub statements: Vec<PrefetchStatement> = [],
+    priv paths: Vec<str> = [],
+    priv inverse: Vec<(str,u64)> = [],
+    priv links: Vec<Vec<Option<FetchedRow>>> = [],
+}
+
+pub fn FilteredRows.query_count(rows: FilteredRows) -> u64 { rows.statements.len() }
+
+pub fn FilteredRows.related(rows: FilteredRows, index: u64, path: str) -> Option<FetchedRow>
+    fails { bsqlite.Error } {
+    if index >= rows.links.len() { fail bsqlite.Error.Usage }
+    for i in 0..rows.paths.len() {
+        if rows.paths[i] == path { return rows.links[index][i].clone() }
+    }
+    for (name,i) in rows.inverse {
+        if path != name { continue }
+        if rows.links[index][i].is_none() { return .None }
+        return .Some(rows.rows[index].clone())
+    }
+    fail bsqlite.Error.Usage
+}
+
+pub fn FilteredRows.one(rows: FilteredRows, index: u64, path: str) -> FetchedRow
+    fails { bsqlite.Error, MatchError } {
+    rows.related(index,path)? ?? fail MatchError.NotFound
+}
+
+pub fn FilteredQuery.fetch(query: FilteredQuery, mut db: bsqlite.Database) -> FilteredRows
+    needs { std.sys.Fs } fails { bsqlite.Error, JoinError } {
+    let q = query.clone()
+    let names = prefetch_columns(q.root.model)
+    let result = FilteredRows {}
+    let models: Vec<Model> = []
+    for path in query.select {
+        let prefix = ""
+        for part in path.split("__") {
+            prefix = if prefix.is_empty() { part.clone() } else { "${prefix}__$part" }
+            if result.paths.contains(prefix) { continue }
+            let index = fr_path(mut q,prefix)?
+            let model = fr_model(q,.Some(index))
+            let join = q.steps[index]
+            if join.parent.is_none() && q.catalog[join.edge].edge is .Reverse(back,_) {
+                for edge in q.catalog {
+                    if edge.owner != model || edge.target != q.root.model || !edge.scope.is_empty() { continue }
+                    if edge.edge is .Forward(key) && key == back {
+                        result.inverse.push(("${prefix}__${edge.name}",result.paths.len()))
+                    }
+                }
+            }
+            result.paths.push(prefix.clone())
+            for field in prefetch_columns(model) { names.push("${prefix}__$field") }
+            models.push(move model)
+        }
+    }
+    let projection = q.project(names)?
+    if q.root.max_rows == .Some(0) { return result }
+    let raw = prefetch_execute(mut db,mut result.statements,"",projection.sql,projection.params)?
+    let values = db_strings(raw)?
+    for i in 0..values.len() {
+        result.rows.push(prefetch_row(q.root.model,raw,values[i],i,0)?)
+        let offset = q.root.model.fields.len()+1
+        let links: Vec<Option<FetchedRow>> = []
+        for model in models {
+            if raw.cell(i,offset) is .Some(.Null) { links.push(.None) }
+            else { links.push(.Some(prefetch_row(model,raw,values[i],i,offset)?)) }
+            offset += model.fields.len()+1
+        }
+        result.links.push(move links)
+    }
+    result
+}
+
+priv fn fr_validate_access(q: FilteredQuery, paths: [str], method: str) fails { JoinError } {
+    for path in paths {
+        let root = path.split("__")[0].clone()
+        if fr_step(q,root) is .Some(i) && q.steps[i].named {
+            fail JoinError.Invalid("$method() is not supported with FilteredRelation.")
+        }
+    }
+}
+
+/// A root-only value projection. Alias columns require project() instead.
+pub fn FilteredQuery.only(q: FilteredQuery, names: [str]) -> JoinedValues fails { bsqlite.Error, JoinError } {
+    fr_validate_access(q,names,"only")?
+    let columns: Vec<str> = ["id"]
+    for name in names {
+        if name != "id" && name != "pk" { columns.push(name.clone()) }
+    }
+    q.project(columns)?
+}
+
+/// Prefetch declared unfiltered edges for the distinct root membership.
+pub fn FilteredQuery.prefetch_paths(q: FilteredQuery, paths: [str]) -> PrefetchQuery
+    fails { bsqlite.Error, JoinError } {
+    fr_validate_access(q,paths,"prefetch_related")?
+    let base = q.root.model.objects().filtered_relations(q.catalog).members_of(q)?
+    base.root.prefetch_paths(q.catalog,paths)
+}
+
+/// Load a root and a partially projected related instance per joined row.
+/// Each lazy read rechecks the target's access scope and join membership.
+pub fn FilteredQuery.defer_related(query: FilteredQuery, mut db: bsqlite.Database, path: str, defer_fields: [str])
+    -> Vec<(FetchedRow,Option<DbInstance>)> needs { std.sys.Fs } fails { bsqlite.Error, JoinError } {
+    let q = query.clone()
+    let step = fr_path(mut q,path)?
+    let link = q.catalog[q.steps[step].edge].clone()
+    let omitted = defer_fields.to_vec()
+    for name in omitted {
+        if name == "id" || link.target.field(name).is_none() { fail JoinError.Invalid("Cannot defer '$name'.") }
+    }
+    let columns = prefetch_columns(q.root.model)
+    let offset = columns.len()
+    let fields: Vec<str> = []
+    for field in prefetch_columns(link.target) {
+        if omitted.contains(field) { continue }
+        columns.push("${path}__$field")
+        fields.push(field.clone())
+    }
+    let raw = q.project(columns)?.select(mut db)?
+    let values = db_strings(raw)?
+    let rows: Vec<(FetchedRow,Option<DbInstance>)> = []
+    let ids = q.project(["${path}__id"])?
+    let scope = instance_target(link)
+    scope.subqueries.push(SubqueryPart { sqlite: "id IN (${ids.sql})",postgres: "",args: ids.params.clone() })
+    for i in 0..values.len() {
+        let root = prefetch_row(q.root.model,raw,values[i],i,0)?
+        let related: Option<DbInstance> = .None
+        if !(raw.cell(i,offset) is .Some(.Null)) {
+            let state = instance_from_cells(scope,fields,raw,values[i],i,offset,false)?
+            related = .Some(DbInstance { state: move state,reads: 1 })
+        }
+        rows.push((move root,move related))
+    }
+    rows
+}

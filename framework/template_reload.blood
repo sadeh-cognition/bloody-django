@@ -1,0 +1,165 @@
+namespace briar
+
+/// Watch configuration is resolved once against an explicit absolute working
+/// directory. Configure one separate form backend, or None to share settings.
+pub struct TemplateReloadConfig {
+    pub backends: Vec<TemplateBackendConfig>,
+    pub applications: Vec<str> = [],
+    pub working_directory: str = "/",
+    pub forms: Option<TemplateBackendConfig> = .Some(TemplateBackendConfig { app_dirs: true }),
+    pub framework_directory: str = "",
+}
+
+/// Actual resets in a successful reload. A cached loader wraps all its roots.
+@derive(Copy,std.Eq,std.Show)
+pub struct TemplateReset {
+    pub loaders: u64 = 0,
+    pub cached_loaders: u64 = 0,
+    pub form_loaders: u64 = 0,
+}
+
+pub struct TemplateReloader {
+    pub backends: TemplateBackends,
+    pub form_renderer: Option<FormRenderer> = .None,
+    pub generation: u64 = 0,
+    priv config: TemplateReloadConfig,
+}
+
+priv fn backend_absolute(cwd: str, path: str) -> str fails { TemplateLoadError } {
+    let source = if path.starts_with("/") { path.clone() } else { std.path.join(cwd,path) }
+    let paths = template_candidates(["/"],source)
+    if paths.is_empty() || !cwd.starts_with("/") || !source.starts_with("/") {
+        fail TemplateLoadError { failure: .Configuration,message: "Expected a POSIX template directory." }
+    }
+    paths[0].clone()
+}
+
+priv fn backend_roots(cwd: str, directories: [str]) -> Vec<str> fails { TemplateLoadError } {
+    let paths: Vec<str> = []
+    for path in directories {
+        if path.is_empty() { continue }
+        let name = backend_absolute(cwd,path)?
+        if !paths.contains(name) { paths.push(move name) }
+    }
+    paths
+}
+
+priv fn backend_under(root: str, path: str) -> bool {
+    if root.is_empty() || path == root { return false }
+    if root == "/" { return path.starts_with("/") }
+    path.starts_with("$root/")
+}
+
+priv fn backend_form_renderer(config: TemplateReloadConfig) -> Option<FormRenderer>
+        needs { std.sys.Fs } fails { TemplateLoadError,TemplateError,std.sys.IoError,std.Malformed } {
+    let definition = config.forms ?? return .None
+    if definition.kind != .Django {
+        fail TemplateLoadError { failure: .Configuration,message: "Form templates require the Django backend." }
+    }
+    let backend = definition.build(config.applications)?
+    .Some(FormRenderer { engine: move backend.templates })
+}
+
+pub fn TemplateReloader.new(move config: TemplateReloadConfig) -> TemplateReloader
+        needs { std.sys.Fs } fails { TemplateLoadError,TemplateError,std.sys.IoError,std.Malformed } {
+    let cwd = config.working_directory.clone()
+    if !cwd.starts_with("/") {
+        fail TemplateLoadError { failure: .Configuration,message: "Expected an absolute working directory." }
+    }
+    if !config.framework_directory.is_empty() {
+        config.framework_directory = backend_absolute(cwd,config.framework_directory)?
+    }
+    config.applications = backend_roots(cwd,config.applications)?
+    for i in 0..config.backends.len() {
+        config.backends[i].directories = backend_roots(cwd,config.backends[i].directories)?
+    }
+    if config.forms is .Some(settings) {
+        let local = settings.clone()
+        local.directories = backend_roots(cwd,settings.directories)?
+        config.forms = .Some(move local)
+    }
+    let backends = TemplateBackends.configure(config.backends,config.applications)?
+    let form_renderer = backend_form_renderer(config)?
+    TemplateReloader { backends: move backends,form_renderer: move form_renderer,config: move config }
+}
+
+/// Distinct configured roots include directories that may be created later.
+/// Only Django template engines participate in the framework's reload hook.
+pub fn TemplateReloader.get_template_directories(state: TemplateReloader) -> Vec<str> {
+    let paths: Vec<str> = []
+    for engine in state.config.backends {
+        if engine.kind != .Django { continue }
+        for path in engine.directories {
+            if !paths.contains(path) { paths.push(path.clone()) }
+        }
+    }
+    let framework = state.config.framework_directory.clone()
+    for backend in state.backends.engines {
+        if backend.kind != .Django { continue }
+        for path in backend.templates.get_dirs() {
+            if path == framework || backend_under(framework,path) { continue }
+            if !paths.contains(path) { paths.push(path.clone()) }
+        }
+    }
+    paths.sort()
+    paths
+}
+
+/// Return directory and glob pairs for the application's file-event service.
+pub fn TemplateReloader.watch_for_template_changes(state: TemplateReloader) -> Vec<(str,str)> {
+    let subscriptions: Vec<(str,str)> = []
+    for directory in state.get_template_directories() {
+        subscriptions.push((directory.clone(),"**/*"))
+    }
+    subscriptions
+}
+
+/// Build complete replacements before publishing. Malformed files or failed
+/// directory reads leave both the old registry and form renderer untouched.
+pub fn TemplateReloader.reset_loaders(mut state: TemplateReloader) -> TemplateReset
+        needs { std.sys.Fs } fails { TemplateLoadError,TemplateError,std.sys.IoError,std.Malformed } {
+    let count = TemplateReset {}
+    let engines: Vec<TemplateBackend> = []
+    for i in 0..state.config.backends.len() {
+        let definition = state.config.backends[i]
+        if definition.kind != .Django {
+            let name = backend_alias(definition.kind,definition.alias)
+            let current = for old in state.backends.engines {
+                if old.name == name { break old.clone() }
+            } else { fail TemplateLoadError { failure: .Configuration,message: "Missing template backend '$name'." } }
+            engines.push(move current)
+            continue
+        }
+        let next = definition.build(state.config.applications)?
+        if next.cached { count.cached_loaders += 1 }
+        else { count.loaders += next.templates.loaders.len() }
+        engines.push(move next)
+    }
+    let staged = TemplateBackends.new(move engines)?
+    let renderer = backend_form_renderer(state.config)?
+    if renderer is .Some(forms) && state.config.forms is .Some(settings) {
+        if settings.loaders.is_none() {
+            count.cached_loaders += 1
+            count.form_loaders = 1
+        } else {
+            count.loaders += forms.engine.loaders.len()
+            count.form_loaders = forms.engine.loaders.len()
+        }
+    }
+    state.backends = move staged
+    state.form_renderer = move renderer
+    state.generation += 1
+    count
+}
+
+/// Forward filesystem changes from a watcher. Return None for unrelated
+/// events, including source edits and similarly prefixed sibling directories.
+pub fn TemplateReloader.template_changed(mut state: TemplateReloader, path: str) -> Option<TemplateReset>
+        needs { std.sys.Fs } fails { TemplateLoadError,TemplateError,std.sys.IoError,std.Malformed } {
+    if path.is_empty() || path.ends_with(".py") || path.ends_with(".blood") { return .None }
+    let full = backend_absolute(state.config.working_directory,path)?
+    for root in state.get_template_directories() {
+        if backend_under(root,full) { return .Some(state.reset_loaders()?) }
+    }
+    .None
+}

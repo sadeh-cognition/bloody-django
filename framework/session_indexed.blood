@@ -1,0 +1,109 @@
+namespace briar
+
+/// Optional replacement for session_model in a new migration snapshot.
+pub fn indexed_session_model() -> Model {
+    let model = session_model()
+    model.fields.push(Field { name: "account_id", kind: .Integer, nullable: true })
+    model
+}
+
+pub fn ensure_session_index(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS briar_account_sessions ON briar_session(account_id,expires)")?
+}
+
+/// Administrative projection. The key is a bearer credential and must
+/// stay out of logs, URLs and responses shown to other users.
+pub struct StoredSession {
+    priv key: str,
+    pub expires: i64,
+    pub account_id: Option<i64> = .None,
+}
+
+pub fn StoredSession.display(row: StoredSession) -> str { row.key.clone() }
+
+pub fn stored_session(mut db: bsqlite.Database, key: Option<str>, indexed: bool = false) -> Option<StoredSession>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(id) = key else { return .None }
+    if session_key_candidate(id).is_none() { return .None }
+    let column = if indexed { "account_id" } else { "NULL" }
+    let rows = db_rows(mut db,"SELECT session_key,expires,$column FROM briar_session WHERE session_key=?",[id.clone()])?
+    if rows.is_empty() { return .None }
+    let record = StoredSession { key: rows[0][0].clone(), expires: std.num.parse_i64(rows[0][1]) ?? fail bsqlite.Error.Corrupt }
+    if !rows[0][2].is_empty() { record.account_id = .Some(std.num.parse_i64(rows[0][2]) ?? fail bsqlite.Error.Corrupt) }
+    .Some(move record)
+}
+
+pub struct IndexedSessionStore {
+    pub account_key: str = "_auth_user_id",
+    pub options: SessionOptions = SessionOptions { age: 86400 },
+}
+
+pub fn IndexedSessionStore.fresh(store: IndexedSessionStore) -> Session { Session.new(store.options) }
+
+pub fn IndexedSessionStore.open(store: IndexedSessionStore, mut db: bsqlite.Database, key: Option<str>)
+    -> Session needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    Session.open(mut db,key,store.options)?
+}
+
+pub fn IndexedSessionStore.record(_store: IndexedSessionStore, mut db: bsqlite.Database, key: Option<str>)
+    -> Option<StoredSession> needs { std.sys.Fs } fails { bsqlite.Error } {
+    stored_session(mut db,key,true)?
+}
+
+priv fn session_account_id(s: Session, name: str) -> bsqlite.OwnedVal {
+    let .Some(index) = session_index(s,name) else { return .Null }
+    match s.data.entries[index].value {
+        .Integer(id) => .Int(id),
+        .Text(text) => {
+            let value: Option<i64> = try std.num.parse_i64(text)
+            if value is .Some(n) { return .Int(n) }
+            .Null
+        },
+        _ => .Null,
+    }
+}
+
+priv fn update_session_index(store: IndexedSessionStore, mut db: bsqlite.Database, s: Session)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = s.key() ?? fail bsqlite.Error.NotFound
+    let account = session_account_id(s,store.account_key)
+    if db.exec_params("UPDATE briar_session SET account_id=? WHERE session_key=?",
+            [move account,.Text(std.bytes.of_str(id))])? != 1 { fail bsqlite.Error.NotFound }
+}
+
+/// Publish state and metadata together, including during key rotation.
+priv fn save_indexed_session(store: IndexedSessionStore, mut db: bsqlite.Database, s: Session,
+    rotate: bool, must_create: bool) -> Session
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> Session {
+        let next = s.clone()
+        if rotate { next.cycle_key(mut tx)? } else { next.save(mut tx,must_create)? }
+        update_session_index(store,mut tx,next)?
+        next
+    })?
+}
+
+pub fn IndexedSessionStore.save(store: IndexedSessionStore, mut db: bsqlite.Database,
+    mut s: Session, must_create: bool = false)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    s = save_indexed_session(store,mut db,s,false,must_create)?
+}
+
+pub fn IndexedSessionStore.cycle_key(store: IndexedSessionStore, mut db: bsqlite.Database, mut s: Session)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    s = save_indexed_session(store,mut db,s,true,false)?
+}
+
+/// Account IDs are metadata for maintenance, never proof of identity.
+pub fn IndexedSessionStore.active_count(_store: IndexedSessionStore, mut db: bsqlite.Database,
+    account_id: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = now_seconds()
+    let rows = db_rows(mut db,"SELECT count(*) FROM briar_session WHERE account_id=? AND expires>CAST(? AS INTEGER)",
+        ["$account_id","$now"])?
+    std.num.parse_i64(rows[0][0]) ?? fail bsqlite.Error.Corrupt
+}
+
+pub fn IndexedSessionStore.revoke(_store: IndexedSessionStore, mut db: bsqlite.Database, account_id: i64)
+    -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_exec(mut db,"DELETE FROM briar_session WHERE account_id=?",["$account_id"])?
+}

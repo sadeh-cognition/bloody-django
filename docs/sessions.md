@@ -55,6 +55,6 @@ next.flush_cached(mut store)
 
 For HTTP use `Session.from_cache_request(req,mut store)?` and `session.finish_cached(mut store,move response)?`. A stale write after eviction, logout or rotation fails. A disabled cache cannot persist sessions. Server errors do not save pending changes. Synchronize shared access to the cache. Overlapping transactions that write the same live session still use the last saved value.
 
-The SQLite and cache backends load eagerly. Their persistence envelope is private to the server and has no signature. Never decode client-provided strings as session data. File-based sessions, combined database/cache storage and asynchronous stores remain unsupported.
+The SQLite and cache backends load eagerly. Their persistence envelope is private to the server and has no signature. Never decode client-provided strings as session data. File-based sessions and combined database/cache storage remain unsupported. See [Session tasks, storage and maintenance](session-tasks.md) for deferred loads, scoped worker tasks, custom stores and expiration cleanup.
 
 Run `blood test --frozen --engine native session*_tests.blood` from `framework/`.

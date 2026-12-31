@@ -1,0 +1,139 @@
+namespace briar
+
+priv fn backend_identifier(c: u8, first: bool) -> bool {
+    c == '_' || std.text.is_ascii_alpha(c) || (!first && std.text.is_ascii_digit(c))
+}
+
+/// Match a single ASCII identifier. An unknown placeholder survives with
+/// its original spelling. Inserted values never undergo a second expansion.
+priv fn backend_placeholder(ctx: Context, key: str, request: bool) -> Option<str> fails { TemplateError } {
+    if request && (key == "csrf_token" || key == "csrf_input") {
+        let token = ctx.values.get("csrf_token")
+        if ctx.defer_csrf || token.is_empty() { fail TemplateError.CsrfRequired }
+        let safe = html_escape(token)
+        if key == "csrf_token" { return .Some(move safe) }
+        return .Some("<input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"$safe\">")
+    }
+    if ctx.values.fields.lookup(key) is .Some(text) {
+        return .Some(if ctx.values.trusted.contains(key) { text.clone() } else { html_escape(text) })
+    }
+    let item = ctx.typed.lookup(key) ?? return .None
+    if item.lazy is .Some(value) { return .Some(conditional_escape(value)) }
+    if item.kind == "message" {
+        return .Some(html_escape(ctx.catalog.gettext(ctx.values.get("LANGUAGE_CODE"),item.text)))
+    }
+    if item.list {
+        let kind = if item.tuple { "tuple" } else if item.kind == "set" { "set" } else { "list" }
+        return .Some(html_escape(tpl_sequence_repr(item.items,kind)))
+    }
+    .Some(template_html(item,true))
+}
+
+priv fn backend_substitute(source: str, ctx: Context, request: bool) -> str fails { TemplateError } {
+    if source.len() > 8388608 { fail TemplateError.Limit }
+    let render = TemplateRenderer {}
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < source.len() {
+        if source.byte(i) != 36 { i += 1; continue }
+        if render.remaining == 0 { fail TemplateError.Limit }
+        render.remaining -= 1
+        template_emit(mut render,source[start..i])?
+        start = i
+        i += 1
+        if i >= source.len() { break }
+        if source.byte(i) == 36 {
+            template_emit(mut render,"$$")?
+            i += 1
+            start = i
+            continue
+        }
+        let braced = source.byte(i) == '{'
+        if braced { i += 1 }
+        let from = i
+        if i >= source.len() || !backend_identifier(source.byte(i),true) { continue }
+        while i < source.len() && backend_identifier(source.byte(i),false) { i += 1 }
+        let end = i
+        if braced {
+            if i >= source.len() || source.byte(i) != '}' { continue }
+            i += 1
+        }
+        if backend_placeholder(ctx,source[from..end],request)? is .Some(value) {
+            template_emit(mut render,value)?
+            start = i
+        }
+    }
+    template_emit(mut render,source[start..source.len()])?
+    move render.output
+}
+
+priv fn backend_context(template: BackendTemplate, context: Context, request: Option<WebRequest>)
+        -> Context fails { TemplateLoadError } {
+    let .Some(req) = request else { return context.clone() }
+    if template.kind == .Strings {
+        let result = context.clone()
+        result.set("csrf_token",req.csrf_token)
+        return result
+    }
+    let stack = ContextStack.for_request(req,[],template.processors)
+    stack.bind(context) catch {
+        error => fail TemplateLoadError { failure: .Processor(error),backend: template.backend.clone(),
+            message: "Failed to bind the request context." }
+    }
+}
+
+priv fn backend_render(template: BackendTemplate, context: Context, request: bool) -> str fails { TemplateError } {
+    let key = template.origin.template_name.clone()
+    if template.kind == .Strings {
+        let source = template.engine.sources.get_view(key) ?? fail TemplateError.Missing
+        return backend_substitute(source,context,request)?
+    }
+    template.engine.render(key,context)?
+}
+
+priv fn backend_render_error(template: BackendTemplate, error: TemplateError) -> TemplateLoadError {
+    let diagnostic = TemplateDiagnostic {}
+    template_issue_finish(mut diagnostic,error)
+    TemplateLoadError { failure: .Render(error),backend: template.backend.clone(),message: move diagnostic.message }
+}
+
+pub fn BackendTemplate.render(template: BackendTemplate, context: Context = Context.new(),
+        request: Option<WebRequest> = .None) -> str fails { TemplateLoadError } {
+    let values = backend_context(template,context,request)?
+    backend_render(template,values,request.is_some()) catch {
+        error => fail backend_render_error(template,error)
+    }
+}
+
+/// Process the request context once. A CSRF lookup retries rendering with
+/// one fresh masked token, committing the guard only after success.
+pub fn BackendTemplate.render_with_csrf(template: BackendTemplate, request: WebRequest,
+        mut guard: CsrfGuard, context: Context = Context.new())
+        -> str needs { std.sys.Random } fails { TemplateLoadError,CsrfError } {
+    let values = backend_context(template,context,.Some(request.clone()))?
+    values.defer_csrf = true
+    let output = backend_render(template,values,true) catch {
+        TemplateError.CsrfRequired => {
+            values.defer_csrf = false
+            let candidate = guard.clone()
+            candidate.context(mut values)?
+            let result = backend_render(template,values,true) catch {
+                error => fail backend_render_error(template,error)
+            }
+            guard = move candidate
+            return result
+        },
+        error => fail backend_render_error(template,error),
+    }
+    output
+}
+
+pub fn TemplateBackends.render_to_string(mut registry: TemplateBackends, names: TemplateNames,
+        context: Context = Context.new(), request: Option<WebRequest> = .None, using: str = "")
+        -> str fails { TemplateLoadError } {
+    let template = match names {
+        .Single(name) => registry.get_template(name,using)?,
+        .List(list) => backend_find(mut registry,list,using)?,
+    }
+    template.render(context,request)?
+}

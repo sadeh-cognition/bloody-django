@@ -1,0 +1,88 @@
+namespace briar
+
+/// Implement one service to accept session work on the caller's current
+/// task or on a scoped worker. Requests carry no live SQLite connection.
+pub enum SessionAction {
+    Create(Session), Save(Session,bool), Load(Option<str>,SessionOptions),
+    Exists(Option<str>), Delete(Option<str>), ClearExpired,
+}
+
+pub enum SessionOutcome { State(Session), Flag(bool), Count(i64) }
+pub enum SessionStorageError { NotImplemented(str), Database(bsqlite.Error) }
+
+pub shareable service SessionStorage {
+    fn name() -> str
+    fn run(action: SessionAction) -> Result<SessionOutcome,SessionStorageError>
+}
+
+/// A provider can implement a subset of operations and delegate the rest
+/// down to this layer. Unsupported operations always fail explicitly.
+pub layer SessionBase(move engine: str): SessionStorage {
+    fn name() -> str { engine.clone() }
+    fn run(action: SessionAction) -> Result<SessionOutcome,SessionStorageError> { unsupported_session_action(action) }
+}
+
+pub fn unsupported_session_action(action: SessionAction) -> Result<SessionOutcome,SessionStorageError> {
+    let method = match action {
+        .Create(_) => "a create", .Save(_,_) => "a save", .Load(_,_) => "a load",
+        .Delete(_) => "a delete", .Exists(_) => "an exists", .ClearExpired => "a clear_expired",
+    }
+    .Err(.NotImplemented("subclasses of SessionBase must provide ${method}() method"))
+}
+
+priv fn run_sqlite_session(store: SessionDatabase, action: SessionAction)
+    -> SessionOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    match action {
+        .Create(s) => .State(session_database_job(store,s,.Save(true))?),
+        .Save(s,must_create) => .State(session_database_job(store,s,.Save(must_create))?),
+        .Load(key,options) => .State(session_database_job(store,Session.new(options),.Open(key.clone()))?),
+        .Exists(key) => .Flag(session_database_query(store,.Exists(key.clone()))? == 1),
+        .Delete(key) => .Flag(session_database_query(store,.Delete(key.clone()))? == 1),
+        .ClearExpired => .Count(session_database_query(store,.ClearExpired)?),
+    }
+}
+
+pub layer DatabaseSessions(move store: SessionDatabase): SessionStorage
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn name() -> str { "briar.session.database" }
+    fn run(action: SessionAction) -> Result<SessionOutcome,SessionStorageError> {
+        match (try run_sqlite_session(store,action)) {
+            .Ok(result) => .Ok(move result),
+            .Err(error) => .Err(.Database(error)),
+        }
+    }
+}
+
+pub fn schedule_session(action: SessionAction) -> Result<SessionOutcome,SessionStorageError> needs { std.tasks.Tasks, SessionStorage } {
+    scope {
+        let task = fork { SessionStorage.run(action) }
+        task.join_ok()
+    }
+}
+
+/// Register with an application command registry. A prepared command plan
+/// keeps database effects outside the parser and uses the configured service.
+pub fn session_command_app() -> CommandApp {
+    CommandApp { label: "sessions", name: "briar.sessions", commands: [
+        ManagementCommand { name: "clearsessions", handle: external_command,
+            description: "Remove expired sessions." },
+    ] }
+}
+
+pub fn run_clear_sessions(registry: CommandRegistry, words: [str] = []) -> CommandResult
+    needs { SessionStorage } fails { CommandError, bsqlite.Error } {
+    let plan = registry.prepare("clearsessions",words)?
+    if plan.pending() {
+        let response = match SessionStorage.run(.ClearExpired) {
+            .Ok(.Count(_)) => CommandReply.Done,
+            .Ok(_) => fail CommandError.Configuration("Expected a count of removed sessions."),
+            .Err(.NotImplemented(_)) => {
+                let name = SessionStorage.name()
+                CommandReply.Failed("Session engine '$name' doesn't support clearing expired sessions.",1)
+            },
+            .Err(.Database(err)) => fail err,
+        }
+        plan.reply(response)?
+    }
+    CommandPlan.finish(move plan)?
+}

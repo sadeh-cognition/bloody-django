@@ -1,0 +1,202 @@
+namespace briar
+
+// ON conditions may refer to another declared alias, or to an unfiltered
+// sibling path. Join those sources first and bind values in SQL order.
+priv fn fr_schedule(q: FilteredQuery, requested: [u64]) -> Vec<u64> fails { JoinError } {
+    let refs = requested.to_vec()
+    let pos = 0u64
+    while pos < refs.len() {
+        let i = refs[pos]
+        for dep in q.steps[i].needs_steps { fr_require(mut refs,dep) }
+        pos += 1
+    }
+    let order: Vec<u64> = []
+    let size = 0u64
+    while order.len() < refs.len() {
+        let before = order.len()
+        for i in refs {
+            if order.contains(i) { continue }
+            let waiting = for dep in q.steps[i].needs_steps { if !order.contains(dep) { break true } } else { false }
+            if waiting { continue }
+            order.push(i)
+            size += 1
+            if q.catalog[q.steps[i].edge].edge is .Through(_) { size += 1 }
+        }
+        if before == order.len() { fail JoinError.Invalid("Cyclic filtered relation condition.") }
+    }
+    if size > 63 { fail JoinError.Invalid("SQLite supports at most 63 related joins.") }
+    order
+}
+
+priv fn fr_required(q: FilteredQuery) -> Vec<u64> {
+    let required: Vec<u64> = []
+    for token in q.condition.code {
+        if token is .Negate || token is .Join(.Or) || token is .Join(.Xor) { return [] }
+        if token is .Compare(p) && p.op == .IsNull && p.value == "0" {
+            if fr_step(q,p.column) is .Some(i) { fr_require(mut required,i) }
+        }
+    }
+    required
+}
+
+priv fn fr_source(q: FilteredQuery, refs: [u64], mut args: Vec<bsqlite.OwnedVal>)
+    -> str fails { bsqlite.Error, JoinError } {
+    let source = q.root.clone()
+    source.max_rows = .None
+    source.skip_rows = 0
+    source.ordering = []
+    source.distinct_rows = false
+    let (base,params) = db_select_sql(source,prefetch_columns(source.model),.SQLite)?
+    args.append_move(move params)
+    let from = "($base) AS src"
+    let nullable: Vec<u64> = []
+    let required = fr_required(q)
+    for i in fr_schedule(q,refs)? {
+        let step = q.steps[i]
+        let edge = q.catalog[step.edge]
+        let parent = fr_alias(q,step.parent)
+        let alias = step.alias.clone()
+        let optional = !edge.scope.is_empty()
+        if step.parent is .Some(j) && nullable.contains(j) { optional = true }
+        let bridge = ""
+        let on = match edge.edge {
+            .Forward(key) => {
+                let fk = edge.owner.field(key) ?? fail bsqlite.Error.Usage
+                optional = optional || fk.nullable
+                "$parent.${db_name(key)?} = $alias.id"
+            }
+            .Reverse(key,_) => {
+                optional = true
+                "$parent.id = $alias.${db_name(key)?}"
+            }
+            .Through(link) => {
+                optional = true
+                bridge = "${db_name(link.link.table)?} AS __fr_link$i ON $parent.id = __fr_link$i.${db_name(link.local)?}"
+                "__fr_link$i.${db_name(link.remote)?} = $alias.id"
+            }
+        }
+        optional = optional && !required.contains(i)
+        if optional { nullable.push(i) }
+        let join = if optional { "LEFT OUTER JOIN" } else { "INNER JOIN" }
+        if !bridge.is_empty() { from.push(" $join $bridge") }
+        let table = db_name(edge.target.table)?
+        if !edge.scope.is_empty() {
+            let scoped = edge.target.objects()
+            scoped.where_q(edge.scope)
+            let (sql,values) = db_select_sql(scoped,prefetch_columns(edge.target),.SQLite)?
+            table = "($sql)"
+            args.append_move(move values)
+        }
+        from.push(" $join $table AS $alias ON ($on")
+        if !step.on.is_empty() {
+            from.push(" AND (${step.on})")
+            args.append_cloned(step.args)
+        }
+        from.push(")")
+    }
+    from
+}
+
+priv fn fr_render(query: FilteredQuery, columns: [str]) -> (JoinedValues,Vec<Field>)
+    fails { bsqlite.Error, JoinError } {
+    let q = query.clone()
+    for exclusion in query.exclusions {
+        let matching = query.clone()
+        matching.exclusions = []
+        matching.condition = exclusion.clone()
+        matching.root.max_rows = .None
+        matching.root.skip_rows = 0
+        matching.root.ordering = []
+        let ids = matching.project(["id"])?
+        q.root.subqueries.push(SubqueryPart { sqlite: "id NOT IN (${ids.sql})",postgres: "",args: ids.params.clone() })
+    }
+    let labels = if columns.len == 0 { prefetch_columns(q.root.model) } else { columns.to_vec() }
+    let fields: Vec<Field> = []
+    let refs: Vec<u64> = []
+    let terms: Vec<str> = []
+    let used: Vec<str> = []
+    for label in labels {
+        let key = std.text.ascii_lower_str(label)
+        if used.contains(key) { fail JoinError.Invalid("Duplicate result column '$label'.") }
+        used.push(move key)
+        let item = fr_column(mut q,label,mut refs)?
+        terms.push("${item.sql} AS ${db_name(label)?}")
+        fields.push(Field { name: label.clone(),kind: item.field.kind.clone(),nullable: true })
+    }
+    let condition = q.condition.clone()
+    let bindings: Vec<bsqlite.OwnedVal> = []
+    let predicate = fr_predicate(mut q,condition,"","",mut refs,mut bindings)?
+    let ordering = q.root.ordering.clone()
+    let order: Vec<str> = []
+    for (name,desc) in ordering {
+        let term = fr_column(mut q,name,mut refs)?
+        let direction = if desc { "DESC" } else { "ASC" }
+        order.push("${term.sql} $direction")
+    }
+    let args: Vec<bsqlite.OwnedVal> = []
+    let source = fr_source(q,refs,mut args)?
+    let distinct = if q.root.distinct_rows { "DISTINCT " } else { "" }
+    let select = std.text.join(terms,", ")
+    let sql = "SELECT $distinct$select FROM $source"
+    if !predicate.is_empty() {
+        sql.push(" WHERE $predicate")
+        args.append_move(move bindings)
+    }
+    if !order.is_empty() { sql.push(" ORDER BY ${std.text.join(order,", ")}") }
+    if q.root.max_rows is .Some(n) {
+        if n > 9223372036854775807 { fail bsqlite.Error.Usage }
+        sql.push(" LIMIT $n")
+    } else if q.root.skip_rows > 0 { sql.push(" LIMIT -1") }
+    if q.root.skip_rows > 0 {
+        if q.root.skip_rows > 9223372036854775807 { fail bsqlite.Error.Usage }
+        sql.push(" OFFSET ${q.root.skip_rows}")
+    }
+    (JoinedValues { sql: move sql,params: move args,columns: move labels },move fields)
+}
+
+pub fn FilteredQuery.project(q: FilteredQuery, columns: [str] = []) -> JoinedValues
+    fails { bsqlite.Error, JoinError } {
+    let (projection,_) = fr_render(q,columns)?
+    projection
+}
+
+pub fn FilteredQuery.count(q: FilteredQuery, mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error, JoinError } {
+    let projection = q.project()?
+    let set = db.query_params("SELECT COUNT(*) FROM (${projection.sql}) AS counted",projection.params)?
+    let .Some(.Int(n)) = set.cell(0,0) else { fail bsqlite.Error.Mismatch }
+    n
+}
+
+/// The projection becomes a typed input for grouped and computed aggregates.
+pub fn FilteredQuery.summaries(q: FilteredQuery, columns: [str]) -> SummaryQuery
+    fails { bsqlite.Error, JoinError } {
+    let (projection,fields) = fr_render(q,columns)?
+    let sql = summary_slots(projection.sql,0,projection.params.len())?
+    let summary = SummaryQuery { sql: move sql,args: projection.params.clone() }
+    for field in fields { summary_register(mut summary,field)? }
+    summary
+}
+
+pub fn FilteredQuery.combine(q: FilteredQuery, op: SetOperator, other: FilteredQuery) -> JoinedValues
+    fails { bsqlite.Error, JoinError } {
+    if q.root.model != other.root.model { fail bsqlite.Error.Mismatch }
+    let left = q.project()?
+    let right = other.project()?
+    let link = match op {
+        .Union => "UNION", .UnionAll => "UNION ALL", .Intersection => "INTERSECT", .Difference => "EXCEPT",
+    }
+    left.sql = "SELECT * FROM (${left.sql}) AS a $link SELECT * FROM (${right.sql}) AS b"
+    left.params.append_cloned(right.params)
+    left
+}
+
+/// Restrict an ordinary root model projection using a single SQL subquery.
+pub fn FilteredQuery.members_of(q: FilteredQuery, inner: FilteredQuery) -> FilteredQuery
+    fails { bsqlite.Error, JoinError } {
+    if q.root.model != inner.root.model { fail bsqlite.Error.Mismatch }
+    let ids = inner.project(["id"])?
+    let out = q.clone()
+    out.root.subqueries.push(SubqueryPart { sqlite: "id IN (${ids.sql})",postgres: "",args: ids.params.clone() })
+    out
+}

@@ -1,0 +1,162 @@
+namespace briar
+
+/// A condition on the ON clause of one named relation. A relation is
+/// dormant until its alias is selected, ordered, or used in a predicate.
+@derive(std.Eq)
+pub struct FilteredRelation {
+    priv path: str,
+    priv condition: Q,
+}
+
+pub fn FilteredRelation.new(path: str, condition: Q = Q.empty()) -> FilteredRelation fails { JoinError } {
+    if path.is_empty() { fail JoinError.Invalid("relation_name cannot be empty.") }
+    FilteredRelation { path: path.clone(), condition: condition.clone() }
+}
+
+priv struct FilteredStep {
+    path: str,
+    alias: str,
+    edge: u64,
+    parent: Option<u64>,
+    named: bool,
+    on: str = "",
+    args: Vec<bsqlite.OwnedVal> = [],
+    needs_steps: Vec<u64> = [],
+}
+
+pub struct FilteredQuery {
+    priv root: QuerySet,
+    priv catalog: Vec<DbRelation>,
+    priv steps: Vec<FilteredStep> = [],
+    priv condition: Q = Q.empty(),
+    priv select: Vec<str> = [],
+    priv exclusions: Vec<Q> = [],
+}
+
+pub fn QuerySet.filtered_relations(base: QuerySet, relations: [DbRelation]) -> FilteredQuery {
+    FilteredQuery { root: base.clone(), catalog: relations.to_vec() }
+}
+
+priv fn fr_step(q: FilteredQuery, path: str) -> Option<u64> {
+    for i in 0..q.steps.len() { if q.steps[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn fr_model(q: FilteredQuery, parent: Option<u64>) -> Model {
+    if parent is .Some(i) { return q.catalog[q.steps[i].edge].target.clone() }
+    q.root.model.clone()
+}
+
+priv fn fr_edge(q: FilteredQuery, parent: Option<u64>, name: str) -> Option<u64> fails { JoinError } {
+    let owner = fr_model(q,parent)
+    let found: Option<u64> = .None
+    for i in 0..q.catalog.len() {
+        let edge = q.catalog[i]
+        if edge.owner != owner || edge.name != name { continue }
+        if found.is_some() { fail JoinError.Invalid("Duplicate relation '${owner.table}.$name'.") }
+        found = .Some(i)
+    }
+    found
+}
+
+priv fn fr_require(mut refs: Vec<u64>, key: u64) {
+    if !refs.contains(key) { refs.push(key) }
+}
+
+// One join per ordinary path. The final edge of an annotation always
+// receives its own alias, even for an already traversed relation.
+priv fn fr_path(mut q: FilteredQuery, path: str, alias: str = "") -> u64 fails { JoinError, bsqlite.Error } {
+    let parent: Option<u64> = .None
+    let prefix = ""
+    for name in path.split("__") {
+        if name.is_empty() { fail JoinError.Invalid("Invalid relation '$path'.") }
+        prefix = if prefix.is_empty() { name.clone() } else { "${prefix}__$name" }
+        let named = !alias.is_empty() && prefix == path
+        if !named && fr_step(q,prefix) is .Some(index) {
+            parent = .Some(index)
+            continue
+        }
+        let .Some(edge) = fr_edge(q,parent,name)? else {
+            if !alias.is_empty() { fail JoinError.Invalid("FilteredRelation's relation_name cannot contain lookups (got '$path').") }
+            fail JoinError.Invalid("Unknown relation '$prefix'.")
+        }
+        let index = q.steps.len()
+        if index >= 63 { fail JoinError.Invalid("SQLite supports at most 63 related joins.") }
+        let target = if named { alias.clone() } else { prefix.clone() }
+        let label = if named { db_name(alias)? } else { "__fr_$index" }
+        let step = FilteredStep { path: move target, alias: move label, edge, parent, named }
+        if parent is .Some(previous) { step.needs_steps.push(previous) }
+        q.steps.push(move step)
+        parent = .Some(index)
+    }
+    parent ?? fail JoinError.Invalid("Invalid relation '$path'.")
+}
+
+pub fn FilteredQuery.annotate(q: FilteredQuery, alias: str, relation: FilteredRelation)
+    -> FilteredQuery fails { JoinError, bsqlite.Error } {
+    if alias.contains(".") {
+        fail JoinError.Invalid("FilteredRelation doesn't support aliases with periods (got '$alias').")
+    }
+    let folded = std.text.ascii_lower_str(alias)
+    if (try prefetch_name(alias)).is_err() || folded == "pk" || folded == "src" ||
+        folded.starts_with("__fr") || fr_edge(q,.None,alias)?.is_some() {
+        fail JoinError.Invalid("Invalid filtered alias '$alias'.")
+    }
+    for field in prefetch_columns(q.root.model) {
+        if std.text.eq_ignore_ascii_case(field,alias) { fail JoinError.Invalid("Alias '$alias' conflicts with a field.") }
+    }
+    for step in q.steps {
+        if std.text.eq_ignore_ascii_case(step.path,alias) { fail JoinError.Invalid("Duplicate filtered alias '$alias'.") }
+    }
+    let out = q.clone()
+    let pos = fr_path(mut out,relation.path,alias)?
+    let refs: Vec<u64> = []
+    let args: Vec<bsqlite.OwnedVal> = []
+    let on = fr_predicate(mut out,relation.condition,relation.path,alias,mut refs,mut args)?
+    for item in refs { if item != pos { fr_require(mut out.steps[pos].needs_steps,item) } }
+    out.steps[pos].on = move on
+    out.steps[pos].args = move args
+    out
+}
+
+pub fn FilteredQuery.relation(q: FilteredQuery, alias: str, path: str, condition: Q = Q.empty())
+    -> FilteredQuery fails { JoinError, bsqlite.Error } {
+    q.annotate(alias,FilteredRelation.new(path,condition)?)?
+}
+
+pub fn FilteredQuery.filter(q: FilteredQuery, condition: Q) -> FilteredQuery {
+    let out = q.clone()
+    out.condition.extend(.And,condition)
+    out
+}
+
+/// Negate root membership. A nonmatching sibling must never cause a
+/// parent with a matching child to reappear.
+pub fn FilteredQuery.exclude(q: FilteredQuery, condition: Q) -> FilteredQuery {
+    let out = q.clone()
+    if !condition.is_empty() { out.exclusions.push(condition.clone()) }
+    out
+}
+
+pub fn FilteredQuery.distinct(q: FilteredQuery) -> FilteredQuery {
+    let out = q.clone()
+    out.root.distinct()
+    out
+}
+
+pub fn FilteredQuery.select_related(q: FilteredQuery, paths: [str]) -> FilteredQuery {
+    let out = q.clone()
+    for path in paths { if !out.select.contains(path) { out.select.push(path.clone()) } }
+    out
+}
+
+pub fn FilteredQuery.order_by(q: FilteredQuery, names: [str]) -> FilteredQuery {
+    let out = q.clone()
+    out.root.ordering = []
+    for name in names {
+        let desc = name.starts_with("-")
+        let path = if desc { name[1..name.len()].clone() } else { name.clone() }
+        out.root.order_by(path,desc)
+    }
+    out
+}
