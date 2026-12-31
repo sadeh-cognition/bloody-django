@@ -1,0 +1,166 @@
+namespace briar
+
+/// One complete schema snapshot for an app. Its version is local to the app.
+/// Cross-app dependencies and run_before edges control execution order.
+pub struct NamedMigration {
+    pub key: MigrationKey,
+    pub schema: Migration,
+    pub dependencies: Vec<MigrationKey> = [],
+    pub run_before: Vec<MigrationKey> = [],
+}
+
+pub fn named_graph(history: [NamedMigration]) -> MigrationGraph fails { GraphError } {
+    let graph = MigrationGraph.new()
+    for entry in history { graph.add_node(entry.key)? }
+    for entry in history {
+        for parent in entry.dependencies { graph.add_dependency(entry.key,parent)? }
+        for child in entry.run_before { graph.add_dependency(child,entry.key)? }
+    }
+    graph.ensure_not_cyclic()?
+    graph
+}
+
+priv fn named_definition(step: NamedMigration) -> str {
+    let parts: Vec<str> = [snapshot_text(step.schema),std.json.encode(step.dependencies),std.json.encode(step.run_before)]
+    std.json.encode(parts)
+}
+
+priv fn named_index(history: [NamedMigration], key: MigrationKey) -> u64 fails { bsqlite.Error } {
+    for i in 0..history.len {
+        if history[i].key == key { return i }
+    }
+    fail bsqlite.Error.Mismatch
+}
+
+/// Each app contributes exactly one current snapshot. Reject ambiguous
+/// ownership and changes to other apps' fields, indexes and table names.
+priv fn named_state(history: [NamedMigration], active: [MigrationKey], changed: MigrationKey)
+    -> Migration fails { bsqlite.Error } {
+    let result = Migration { version: 0, models: [] }
+    let chosen: Vec<str> = []
+    for i in 0..active.len {
+        let key = active[active.len-i-1].clone()
+        if chosen.contains(key.app) { continue }
+        chosen.push(key.app.clone())
+        let index = named_index(history,key)?
+        let step = history[index].schema.clone()
+        for model in step.models {
+            if std.text.eq_ignore_ascii_case(model.table,"briar_named_migrations") { fail bsqlite.Error.Usage }
+            result.models.push(model.clone())
+        }
+        for idx in step.indexes {
+            if std.text.eq_ignore_ascii_case(idx.name,"briar_named_migrations") || db_table_index(step.models,idx.table).is_none() {
+                fail bsqlite.Error.Usage
+            }
+            result.indexes.push(idx.clone())
+        }
+        if changed != key { continue }
+        for change in step.renames {
+            if db_table_index(step.models,change.table).is_none() { fail bsqlite.Error.Usage }
+        }
+        for change in step.table_renames {
+            if db_table_index(step.models,change.new).is_none() { fail bsqlite.Error.Usage }
+        }
+        for change in step.fills {
+            if db_table_index(step.models,change.table).is_none() { fail bsqlite.Error.Usage }
+        }
+        result.renames = step.renames.clone()
+        result.table_renames = step.table_renames.clone()
+        result.fills = step.fills.clone()
+    }
+    result
+}
+
+priv fn named_validate(graph: MigrationGraph, history: [NamedMigration]) fails { bsqlite.Error } {
+    // A snapshot represents one whole app. Two competing leaves need a
+    // developer-authored merge before either path can own its tables.
+    for step in history {
+        let previous = 0u64
+        for parent in graph.parents(step.key) ?? fail bsqlite.Error.Usage {
+            if parent.app == step.key.app {
+                if previous != 0 { fail bsqlite.Error.Usage }
+                let index = named_index(history,parent)?
+                previous = history[index].schema.version
+            }
+        }
+        if step.schema.version == 0 || step.schema.version - 1 != previous { fail bsqlite.Error.Usage }
+        for other in history {
+            if other.key.app == step.key.app && step.key != other.key && other.schema.version == step.schema.version {
+                fail bsqlite.Error.Usage
+            }
+        }
+    }
+}
+
+pub struct MigrationStep {
+    pub action: MigrationAction,
+    pub sql: Vec<str>,
+}
+
+/// Materialize the exact SQL without mutating a database. All targets and
+/// every ledger row are checked again under the writer lock during apply.
+pub fn named_plan(mut db: bsqlite.Database, history: [NamedMigration], targets: [MigrationKey])
+    -> Vec<MigrationStep> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let graph = named_graph(history) ?? fail bsqlite.Error.Usage
+    named_validate(graph,history)?
+    let active: Vec<MigrationKey> = []
+    for row in migration_records(mut db)? {
+        let key = migration_key(row[0],row[1])
+        let i = named_index(history,key)?
+        if named_definition(history[i]) != row[2] { fail bsqlite.Error.Mismatch }
+        for parent in graph.parents(key) ?? fail bsqlite.Error.Mismatch {
+            if !active.contains(parent) { fail bsqlite.Error.Mismatch }
+        }
+        active.push(move key)
+    }
+    let actions = graph.migration_plan(targets,active) ?? fail bsqlite.Error.Usage
+    let result: Vec<MigrationStep> = []
+    for action in actions {
+        if action.backwards != actions[0].backwards { fail bsqlite.Error.Usage }
+        let current = named_state(history,active,action.key)?
+        if action.backwards {
+            let remaining: Vec<MigrationKey> = []
+            for key in active {
+                if key != action.key { remaining.push(key.clone()) }
+            }
+            active = move remaining
+        } else { active.push(action.key.clone()) }
+        let next = named_state(history,active,action.key)?
+        let sql = if action.backwards {
+            current.plan_after(next,true,.SQLite)?
+        } else {
+            next.plan_after(current,false,.SQLite)?
+        }
+        result.push(MigrationStep { action: action.clone(), sql })
+    }
+    result
+}
+
+/// Rebuilds need SQLite foreign key actions suspended outside a transaction.
+/// Check integrity after each change and commit the complete plan atomically.
+pub fn migrate_named(mut db: bsqlite.Database, history: [NamedMigration], targets: [MigrationKey])
+    -> Vec<MigrationStep> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db.is_in_transaction() { fail bsqlite.Error.Usage }
+    let enabled = db_rows(mut db,"PRAGMA foreign_keys",[])? == [["1"]]
+    if enabled { let _ = db.exec("PRAGMA foreign_keys = OFF")? }
+    errdefer {
+        if enabled { let _ = try db.exec("PRAGMA foreign_keys = ON") }
+    }
+    if db_rows(mut db,"PRAGMA foreign_keys",[])? != [["0"]] { fail bsqlite.Error.Unsupported }
+    let applied = db.transaction_immediate(|mut tx: bsqlite.Database| -> Vec<MigrationStep> {
+        let plan = named_plan(mut tx,history,targets)?
+        for step in plan {
+            db_run_plan(mut tx,step.sql,true)?
+            let key = step.action.key.clone()
+            if step.action.backwards {
+                MigrationRecorder.record_unapplied(mut tx,key)?
+            } else {
+                let i = named_index(history,key)?
+                MigrationRecorder.record_applied(mut tx,key,named_definition(history[i]))?
+            }
+        }
+        plan
+    })?
+    if enabled { let _ = db.exec("PRAGMA foreign_keys = ON")? }
+    applied
+}

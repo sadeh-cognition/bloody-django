@@ -1,0 +1,45 @@
+# Named SQLite migrations
+
+Use named migrations for new databases with multiple apps that depend on each other. Each app owns a sequence of complete [schema snapshots](database.md). Its version starts at 1. Each later snapshot names the preceding one as a dependency. App names and migration names form the key. Dependencies determine order, even when the input array is unsorted.
+
+## A small catalog
+
+The following code runs inside a function with host capabilities. The [generated project test](../scripts/consumer_tests.blood) exercises the same API through the vendored package.
+
+```blood
+let db = briar.open_database(":memory:")?
+defer bsqlite.Database.close(move db)
+let initial = briar.migration_key("catalog","0001_initial")
+let books = briar.migration_key("books","0001_initial")
+let category = briar.Model { table: "categories", fields: [
+    briar.Field { name: "title", kind: .Text }
+] }
+let book = briar.Model { table: "books", fields: [
+    briar.Field { name: "category", kind: .Foreign("categories") }
+] }
+let history = [
+    briar.NamedMigration {
+        key: books.clone(), dependencies: [initial.clone()],
+        schema: briar.Migration { version: 1, models: [book] }
+    },
+    briar.NamedMigration {
+        key: initial.clone(),
+        schema: briar.Migration { version: 1, models: [category] }
+    }
+]
+let targets = briar.named_graph(history)?.leaf_nodes()
+let preview = briar.named_plan(mut db,history,targets)?
+assert preview.len() == 2 && preview[0].action.key == initial
+let changes = briar.migrate_named(mut db,history,targets)?
+assert changes.len() == 2
+```
+
+Include the full immutable history on every call. Declare a dependency on each referenced app's required version. Alternatively, `run_before` on a parent adds an edge to a child. A target that has already been applied will undo later changes in its own app and any changes that depend on them. A sibling app that only requires the target can stay in place. To roll an app all the way back, target `briar.migration_key("books","")`. **Rollback can drop tables and columns.** Inspect the plan and back up the database first.
+
+## Checks and boundaries
+
+- `named_plan` reads the ledger without creating it. `migrate_named` recalculates the plan under an immediate writer transaction. The schema and ledger commit together. The executor checks foreign keys after each step and restores the connection's foreign key setting. Start outside a transaction.
+- `MigrationRecorder.applied_migrations(mut db)` returns keys in application order. The ledger stores the full serialized definition. An edited or missing applied definition causes a mismatch. A manually recorded key without a definition cannot be used to fake a completed migration.
+- Keep table and index ownership within an app. Use a single migration system for each set of tables. The Polls CLI continues to use the numbered snapshots and ledger described in the database guide. There is no automatic conversion from a numbered ledger or Django's migration table.
+- The standalone graph supports branches, joins, replacement nodes, consistency checks, prefix lookup and iterative forward and backward plans. The SQLite snapshot executor requires a single chain per app and one direction per call. It rejects competing versions. Resolve branch conflicts in the source history before applying it.
+- Schema changes have the same limits as numbered snapshots. This API has no arbitrary Python data migrations, automatic squashing, schema drift repair or PostgreSQL execution.

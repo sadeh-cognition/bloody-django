@@ -2,7 +2,7 @@
 
 Briar is an experimental web framework written in Blood. It comes with a local Polls application, a generator for a second app called Notebook and an executable comparison suite against Django 5.2.20 LTS. The application server runs independently of Python. The test tools use Python to run Django, drive both servers and inspect their databases.
 
-**Briar 0.3.1 is for local test data only.** This is an early development release with selected Django behaviors. See [coverage and limitations](docs/coverage.md) and [operating notes](docs/operations.md) before using it. Existing Python apps and extensions need to be rewritten or integrated separately.
+**Briar 0.4.0 is for local test data only.** This is an early development release with selected Django behaviors. See [coverage and limitations](docs/coverage.md) and [operating notes](docs/operations.md) before using it. Existing Python apps and extensions need to be rewritten or integrated separately.
 
 ## Try Polls on this computer
 
@@ -49,7 +49,7 @@ Visit [Notebook](http://127.0.0.1:8000/). The generator requires a new directory
 | Area | Start here |
 | --- | --- |
 | Requests, ordered URL patterns, middleware and worker threads | [Web guide](docs/web.md) · [Polls source](framework/polls.blood) |
-| Typed model definitions, query building, transactions, SQLite and PostgreSQL | [Database and migrations](docs/database.md) |
+| Typed model definitions, query building, transactions, SQLite and PostgreSQL | [Database and migrations](docs/database.md) · [Named migrations](docs/migrations.md) |
 | Escaping, templates, forms, uploads, static assets, localization and messages | [Rendering guide](docs/templates.md) · [File storage](docs/files.md) · [Private uploads](docs/uploads.md) · [Text and HTML](docs/utilities.md) |
 | Widget validation, pagination and translated formatting | [Form fields](docs/formfields.md) · [Formsets](docs/formsets.md) · [Paginator](docs/pagination.md) · [Humanize](docs/humanize.md) |
 | Anonymous sessions and notifications after redirects | [Sessions](docs/sessions.md) · [Messages](docs/messages.md) · [Signing and cookies](docs/signing.md) |
@@ -79,9 +79,9 @@ After a successful verification including `--edge --load`, measure the executabl
 ```sh
 (cd compatibility && UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference" uv run --locked python benchmark.py --requests 150 --report ../docs/benchmark.json)
 python3 scripts/package.py
-python3 scripts/check_package.py dist/briar-0.3.1-linux-x86_64.tar.gz
+python3 scripts/check_package.py dist/briar-0.4.0-linux-x86_64.tar.gz
 ```
 
-Extract the archive into a fresh directory and run `bash scripts/demo.sh` from its `briar-0.3.1` folder. Data from a running application is excluded.
+Extract the archive into a fresh directory and run `bash scripts/demo.sh` from its `briar-0.4.0` folder. Data from a running application is excluded.
 
 The [original proposal](PROPOSAL.md) records the starting assumptions. The coverage document tracks what shipped. [Django's license](compatibility/LICENSE.Django) accompanies the adapted tests and tutorial. [Blood's notices](notices/blood/THIRD-PARTY-NOTICES.md) accompany the compiler runtime.

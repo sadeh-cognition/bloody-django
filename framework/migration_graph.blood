@@ -1,0 +1,321 @@
+namespace briar
+
+/// App and migration names form one identity. There is deliberately no
+/// implicit ordering dependency between consecutive filenames.
+@derive(std.Eq, std.Show, std.Json)
+pub struct MigrationKey { pub app: str, pub name: str }
+
+pub fn migration_key(app: str, name: str) -> MigrationKey {
+    MigrationKey { app: app.clone(), name: name.clone() }
+}
+
+pub fn MigrationKey.label(key: MigrationKey) -> str { "${key.app}.${key.name}" }
+pub fn MigrationKey.text(key: MigrationKey) -> str { "('${key.app}', '${key.name}')" }
+pub fn MigrationKey.repr(key: MigrationKey, dummy: bool = false) -> str {
+    let kind = if dummy { "DummyNode" } else { "Node" }
+    "<$kind: ${key.text()}>"
+}
+
+priv fn migration_index(key: MigrationKey) -> str { "${key.app.len()}:${key.app}${key.name}" }
+
+@derive(std.Eq, std.Show)
+pub enum GraphError { Missing(str), Duplicate(str), Cycle(str), Invalid(str), Inconsistent(str), Irreversible(str) }
+
+priv struct MigrationVertex {
+    key: MigrationKey,
+    problem: Option<str> = .None,
+    parents: Vec<u64> = [],
+    children: Vec<u64> = [],
+}
+
+pub struct MigrationGraph {
+    priv nodes: Vec<MigrationVertex> = [],
+    priv position: Map<str,u64> = Map.new(),
+    priv edges: u64 = 0,
+    priv unresolved: u64 = 0,
+}
+
+pub fn MigrationGraph.new() -> MigrationGraph { MigrationGraph {} }
+pub fn MigrationGraph.len(g: MigrationGraph) -> u64 { g.nodes.len() }
+pub fn MigrationGraph.text(g: MigrationGraph) -> str { "Graph: ${g.len()} nodes, ${g.edges} edges" }
+pub fn MigrationGraph.repr(g: MigrationGraph) -> str { "<MigrationGraph: nodes=${g.len()}, edges=${g.edges}>" }
+
+priv fn MigrationGraph.find(g: MigrationGraph, key: MigrationKey) -> Option<u64> {
+    g.position.get_cloned(migration_index(key))
+}
+
+pub fn MigrationGraph.contains(g: MigrationGraph, key: MigrationKey) -> bool { g.find(key).is_some() }
+
+priv fn MigrationGraph.vertex(mut g: MigrationGraph, key: MigrationKey, problem: Option<str>) -> u64 {
+    let pos = g.len()
+    g.position.insert(migration_index(key), pos)
+    if problem.is_some() { g.unresolved += 1 }
+    g.nodes.push(MigrationVertex { key: key.clone(), problem: problem.clone() })
+    pos
+}
+
+pub fn MigrationGraph.add_node(mut g: MigrationGraph, key: MigrationKey) fails { GraphError } {
+    if key.app.is_empty() || key.name.is_empty() { fail GraphError.Invalid(key.text()) }
+    if g.find(key) is .Some(i) {
+        if g.nodes[i].problem.is_none() { fail GraphError.Duplicate(key.label()) }
+        g.nodes[i].problem = .None
+        g.unresolved -= 1
+        return
+    }
+    let _ = g.vertex(key,.None)
+}
+
+pub fn MigrationGraph.add_dummy_node(mut g: MigrationGraph, key: MigrationKey, message: str) fails { GraphError } {
+    if g.contains(key) { fail GraphError.Duplicate(key.label()) }
+    let _ = g.vertex(key,.Some(message.clone()))
+}
+
+priv fn MigrationGraph.endpoint(mut g: MigrationGraph, key: MigrationKey, origin: str, side: str) -> u64 {
+    if g.find(key) is .Some(i) { return i }
+    g.vertex(key,.Some("Migration $origin dependencies reference nonexistent $side node ${key.text()}"))
+}
+
+priv fn MigrationGraph.connect(mut g: MigrationGraph, child: u64, parent: u64) {
+    if g.nodes[child].parents.contains(parent) { return }
+    g.nodes[child].parents.push(parent)
+    g.nodes[parent].children.push(child)
+    g.edges += 1
+}
+
+pub fn MigrationGraph.add_dependency(mut g: MigrationGraph, child: MigrationKey, parent: MigrationKey,
+    allow_missing: bool = false, origin: str = "") fails { GraphError } {
+    let source = if origin.is_empty() { child.label() } else { origin.clone() }
+    let c = g.endpoint(child,source,"child")
+    let p = g.endpoint(parent,source,"parent")
+    g.connect(c,p)
+    if !allow_missing { g.validate_consistency()? }
+}
+
+pub fn MigrationGraph.validate_consistency(g: MigrationGraph) fails { GraphError } {
+    if g.unresolved == 0 { return }
+    for node in g.nodes {
+        if node.problem is .Some(message) { fail GraphError.Missing(message.clone()) }
+    }
+}
+
+priv fn graph_order(a: MigrationKey,b: MigrationKey) -> Ordering {
+    if a.app != b.app { std.Ord.cmp(a.app,b.app) } else { std.Ord.cmp(a.name,b.name) }
+}
+
+priv fn MigrationGraph.neighbors(g: MigrationGraph, i: u64, reverse: bool) -> Vec<u64> {
+    let indexes = if reverse { g.nodes[i].children.clone() } else { g.nodes[i].parents.clone() }
+    indexes.sort_by { a,b => graph_order(g.nodes[a].key,g.nodes[b].key) }
+    indexes
+}
+
+pub fn MigrationGraph.parents(g: MigrationGraph, key: MigrationKey) -> Vec<MigrationKey> fails { GraphError } {
+    let i = g.find(key) ?? fail GraphError.Missing("Node ${key.text()} not a valid node")
+    let keys: Vec<MigrationKey> = []
+    for pos in g.neighbors(i,false) { keys.push(g.nodes[pos].key.clone()) }
+    keys
+}
+
+pub fn MigrationGraph.children(g: MigrationGraph, key: MigrationKey) -> Vec<MigrationKey> fails { GraphError } {
+    let i = g.find(key) ?? fail GraphError.Missing("Node ${key.text()} not a valid node")
+    let keys: Vec<MigrationKey> = []
+    for pos in g.neighbors(i,true) { keys.push(g.nodes[pos].key.clone()) }
+    keys
+}
+
+/// Explicit enter/leave frames support long chains and mark gray nodes for cycle
+/// detection. The LIFO stack follows Django's reverse-sorted sibling order.
+priv fn MigrationGraph.traverse(g: MigrationGraph, starts: [u64], reverse: bool) -> Vec<MigrationKey> fails { GraphError } {
+    g.validate_consistency()?
+    let result: Vec<MigrationKey> = []
+    let color: Vec<u8> = []
+    for _ in 0..g.len() { color.push(0) }
+    let stack: Vec<(u64,bool)> = []
+    for start in starts {
+        stack.push((start,false))
+        while !stack.is_empty() {
+            let (i,leaving) = stack.pop() ?? fail GraphError.Invalid("Missing traversal frame")
+            if color[i] == 2 { continue }
+            if leaving {
+                result.push(g.nodes[i].key.clone())
+                color[i] = 2
+                continue
+            }
+            if color[i] == 1 { fail GraphError.Cycle(g.nodes[i].key.label()) }
+            color[i] = 1
+            stack.push((i,true))
+            for neighbor in g.neighbors(i,reverse) {
+                if color[neighbor] != 2 { stack.push((neighbor,false)) }
+            }
+        }
+    }
+    result
+}
+
+pub fn MigrationGraph.forwards_plan(g: MigrationGraph, key: MigrationKey) -> Vec<MigrationKey> fails { GraphError } {
+    let start = g.find(key) ?? fail GraphError.Missing("Node ${key.text()} not a valid node")
+    g.traverse([start],false)?
+}
+
+pub fn MigrationGraph.backwards_plan(g: MigrationGraph, key: MigrationKey) -> Vec<MigrationKey> fails { GraphError } {
+    let start = g.find(key) ?? fail GraphError.Missing("Node ${key.text()} not a valid node")
+    g.traverse([start],true)?
+}
+
+pub fn MigrationGraph.ensure_not_cyclic(g: MigrationGraph) fails { GraphError } {
+    let all: Vec<u64> = []
+    for i in 0..g.len() { all.push(i) }
+    let _ = g.traverse(all,false)?
+}
+
+priv fn MigrationGraph.boundary(g: MigrationGraph, app: str, leaves: bool) -> Vec<MigrationKey> {
+    let result: Vec<MigrationKey> = []
+    for i in 0..g.len() {
+        let key = g.nodes[i].key.clone()
+        if !app.is_empty() && key.app != app { continue }
+        let internal = for other in g.neighbors(i,leaves) {
+            if key.app == g.nodes[other].key.app { break true }
+        } else { false }
+        if !internal { result.push(move key) }
+    }
+    result.sort_by { a,b => graph_order(a,b) }
+    result
+}
+
+pub fn MigrationGraph.root_nodes(g: MigrationGraph, app: str = "") -> Vec<MigrationKey> { g.boundary(app,false) }
+pub fn MigrationGraph.leaf_nodes(g: MigrationGraph, app: str = "") -> Vec<MigrationKey> { g.boundary(app,true) }
+
+/// Replace a group by a squashed node, or expand the squashed node back
+/// into its original migrations. Rebuild both adjacency lists together.
+priv fn MigrationGraph.remap(g: MigrationGraph, replacement: MigrationKey, replaced: [MigrationKey], expand: bool)
+    -> MigrationGraph fails { GraphError } {
+    let .Some(squashed) = g.find(replacement) else {
+        let name = replacement.text()
+        if expand {
+            fail GraphError.Missing("Unable to remove replacement node $name. It was either never added to the migration graph, or has been removed already.")
+        }
+        fail GraphError.Missing("Unable to find replacement node $name. It was either never added to the migration graph, or has been removed.")
+    }
+    let members: Vec<bool> = []
+    let positions: Vec<u64> = []
+    for _ in 0..g.len() { members.push(false); positions.push(0) }
+    for key in replaced {
+        if key == replacement { fail GraphError.Invalid(key.label()) }
+        if g.find(key) is .Some(i) { members[i] = true }
+    }
+    let fresh = MigrationGraph.new()
+    let tails: Vec<u64> = []
+    for i in 0..g.len() {
+        if (expand && i == squashed) || (!expand && members[i]) { continue }
+        positions[i] = fresh.vertex(g.nodes[i].key,g.nodes[i].problem)
+        if expand && members[i] {
+            let replaced_child = for child in g.nodes[i].children {
+                if members[child] { break true }
+            } else { false }
+            if !replaced_child { tails.push(positions[i]) }
+        }
+    }
+    for i in 0..g.len() {
+        for p in g.nodes[i].parents {
+            if expand {
+                if i == squashed { continue }
+                if p == squashed {
+                    for tail in tails {
+                        if positions[i] != tail { fresh.connect(positions[i],tail) }
+                    }
+                } else { fresh.connect(positions[i],positions[p]) }
+            } else {
+                let child = positions[if members[i] { squashed } else { i }]
+                let parent = positions[if members[p] { squashed } else { p }]
+                if child == parent && (members[i] || members[p]) { continue }
+                fresh.connect(child,parent)
+            }
+        }
+    }
+    fresh
+}
+
+pub fn MigrationGraph.remove_replaced_nodes(mut g: MigrationGraph, replacement: MigrationKey, replaced: [MigrationKey])
+    fails { GraphError } {
+    g = g.remap(replacement,replaced,false)?
+}
+
+pub fn MigrationGraph.remove_replacement_node(mut g: MigrationGraph, replacement: MigrationKey, replaced: [MigrationKey])
+    fails { GraphError } {
+    g = g.remap(replacement,replaced,true)?
+}
+
+@derive(std.Eq, std.Show)
+pub struct MigrationAction { pub key: MigrationKey, pub backwards: bool }
+
+/// Reject a missing parent before attempting to compute a rollback or apply
+/// further migrations. Ledger order is not used as a substitute for dependency order.
+pub fn MigrationGraph.check_history(g: MigrationGraph, applied: [MigrationKey]) fails { GraphError } {
+    g.ensure_not_cyclic()?
+    let seen: Vec<bool> = []
+    for _ in 0..g.len() { seen.push(false) }
+    for key in applied {
+        let i = g.find(key) ?? fail GraphError.Missing("Unknown applied migration ${key.label()}")
+        if seen[i] { fail GraphError.Duplicate(key.label()) }
+        seen[i] = true
+    }
+    for key in applied {
+        for parent in g.parents(key)? {
+            let i = g.find(parent) ?? fail GraphError.Missing(parent.label())
+            if !seen[i] {
+                fail GraphError.Inconsistent("Migration ${key.label()} is applied before its dependency ${parent.label()} on database 'default'.")
+            }
+        }
+    }
+}
+
+pub fn MigrationGraph.by_prefix(g: MigrationGraph, app: str, prefix: str) -> MigrationKey fails { GraphError } {
+    let found: Option<MigrationKey> = .None
+    for node in g.nodes {
+        if node.key.app == app && node.key.name.starts_with(prefix) {
+            if found.is_some() { fail GraphError.Invalid("There is more than one migration for '$app' with the prefix '$prefix'") }
+            found = .Some(node.key.clone())
+        }
+    }
+    found ?? fail GraphError.Missing("There is no migration for '$app' with the prefix '$prefix'")
+}
+
+/// Empty target names mean zero for that app. A previously applied target
+/// only undoes its own in-app children, plus their transitive dependents.
+pub fn MigrationGraph.migration_plan(g: MigrationGraph, targets: [MigrationKey], applied: [MigrationKey])
+    -> Vec<MigrationAction> fails { GraphError } {
+    g.check_history(applied)?
+    let active: Vec<bool> = []
+    for _ in 0..g.len() { active.push(false) }
+    for key in applied {
+        let i = g.find(key) ?? fail GraphError.Missing(key.label())
+        active[i] = true
+    }
+    let actions: Vec<MigrationAction> = []
+    for target in targets {
+        let backwards = target.name.is_empty()
+        let starts: Vec<u64> = []
+        if backwards {
+            for root in g.root_nodes(target.app) {
+                if target.app.is_empty() { fail GraphError.Invalid("Missing target app") }
+                starts.push(g.find(root) ?? fail GraphError.Missing(root.label()))
+            }
+            if starts.is_empty() { fail GraphError.Missing(target.app.clone()) }
+        } else {
+            let i = g.find(target) ?? fail GraphError.Missing("Node ${target.text()} not a valid node")
+            backwards = active[i]
+            if backwards {
+                for child in g.neighbors(i,true) {
+                    if g.nodes[child].key.app == target.app { starts.push(child) }
+                }
+            } else { starts.push(i) }
+        }
+        for key in g.traverse(starts,backwards)? {
+            let i = g.find(key) ?? fail GraphError.Missing(key.label())
+            if active[i] == backwards {
+                actions.push(MigrationAction { key: key.clone(), backwards })
+                active[i] = !backwards
+            }
+        }
+    }
+    actions
+}
