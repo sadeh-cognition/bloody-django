@@ -1,0 +1,167 @@
+namespace briar
+
+/// Reverse foreign keys and many-to-many paths must be explicitly exposed
+/// for search. The target model also needs a registered admin and a view
+/// permission check before its fields can affect search results.
+@derive(std.Eq)
+pub struct AdminSearchLink {
+    priv path: str,
+    priv target: str,
+    priv source: str = "",
+    priv local: str = "id",
+    priv remote: str = "id",
+    priv through: str = "",
+}
+
+pub fn AdminSearchLink.children(path: str, child: Model, foreign_key: str) -> AdminSearchLink {
+    AdminSearchLink { path: path.clone(), target: child.table.clone(), remote: foreign_key.clone() }
+}
+
+pub fn AdminSearchLink.many(path: str, relation: ManyToMany) -> AdminSearchLink {
+    AdminSearchLink { path: path.clone(), target: relation.target.table.clone(), source: relation.owner.table.clone(),
+        local: relation.local.clone(), remote: relation.remote.clone(), through: relation.link.table.clone() }
+}
+
+priv struct AdminSearchField {
+    column: str,
+    link: Option<AdminSearchLink>,
+    op: Lookup,
+}
+
+priv fn admin_search_spec(site: AdminSite, entry: AdminRegistration, key: str) -> Option<AdminSearchField> {
+    let op = if key.starts_with("^") { Lookup.IStartsWith } else if key.starts_with("=") { Lookup.IExact } else { Lookup.IContains }
+    let raw = if op == .IContains { key.clone() } else { key[1..key.len()].clone() }
+    let parts = raw.split("__")
+    let width = parts.len()
+    if width == 0 || width > 3 { return .None }
+    if width >= 2 {
+        let explicit: Option<Lookup> = match parts[width-1] {
+            "iexact" => Option.Some(Lookup.IExact),
+            "exact" => .Some(.Eq),
+            "icontains" => .Some(.IContains),
+            "istartswith" => .Some(.IStartsWith),
+            "iendswith" => .Some(.IEndsWith),
+            _ => .None,
+        }
+        if explicit is .Some(mode) { width -= 1; op = mode }
+    }
+    let column = admin_column(parts[width-1])
+    if width == 1 {
+        if entry.model.field(column).is_none() { return .None }
+        return .Some(AdminSearchField { column, link: .None, op })
+    }
+    if width != 2 || parts[0].is_empty() { return .None }
+    let link: Option<AdminSearchLink> = .None
+    if entry.model.field(parts[0]) is .Some(field) && field.kind is .Foreign(table) {
+        link = .Some(AdminSearchLink { path: parts[0].clone(), target: table.clone(), local: parts[0].clone() })
+    }
+    for mapping in entry.options.search_relations {
+        if mapping.path != parts[0] { continue }
+        if link.is_some() { return .None }
+        if !mapping.through.is_empty() && mapping.source != entry.model.table { return .None }
+        if mapping.through.is_empty() {
+            let child = admin_lookup(site,mapping.target) ?? return .None
+            let field = child.model.field(mapping.remote) ?? return .None
+            if field.kind != .Foreign(entry.model.table.clone()) { return .None }
+        }
+        link = .Some(mapping.clone())
+    }
+    let relation = link.clone() ?? return .None
+    let other = admin_lookup(site,relation.target) ?? return .None
+    if other.model.field(column).is_none() { return .None }
+    .Some(AdminSearchField { column, link, op })
+}
+
+pub fn admin_search_terms(text: str) -> Vec<str> {
+    let terms: Vec<str> = []
+    for part in smart_split(HtmlValue { text: text.clone() }) {
+        let value = unescape_string_literal(HtmlValue { text: part.clone() }) ?? part.clone()
+        if !value.is_empty() && !terms.contains(value) { terms.push(move value) }
+    }
+    terms
+}
+
+priv struct AdminSearch {
+    joins: str = "",
+    columns: Vec<(str,Lookup)> = [],
+}
+
+priv fn admin_search_columns(site: AdminSite, entry: AdminRegistration, mut db: bsqlite.Database, user: User)
+    -> AdminSearch needs { std.sys.Fs } fails { bsqlite.Error } {
+    let plan = AdminSearch {}
+    let aliases: Map<str,str> = Map.new()
+    for key in entry.options.search_fields {
+        let spec = admin_search_spec(site,entry,key) ?? fail bsqlite.Error.Usage
+        let alias = "r0"
+        if spec.link is .Some(relation) {
+            if aliases.get_cloned(relation.path) is .Some(previous) {
+                if previous.is_empty() { continue }
+                alias = previous.clone()
+            } else {
+                let target = admin_lookup(site,relation.target) ?? fail bsqlite.Error.Usage
+                if !admin_allowed(mut db,user,target.model,.View)? {
+                    aliases.insert(relation.path.clone(),"")
+                    continue
+                }
+                let index = aliases.len()+1
+                alias = "r$index"
+                aliases.insert(relation.path.clone(),alias.clone())
+                let table = db_name(relation.target)?
+                let lhs = db_name(relation.local)?
+                let rhs = db_name(relation.remote)?
+                if relation.through.is_empty() {
+                    plan.joins.push(" LEFT JOIN $table $alias ON r0.$lhs = $alias.$rhs")
+                } else {
+                    let through = db_name(relation.through)?
+                    plan.joins.push(" LEFT JOIN $through j$index ON r0.id = j$index.$lhs")
+                    plan.joins.push(" LEFT JOIN $table $alias ON j$index.$rhs = $alias.id")
+                }
+            }
+        }
+        let col = db_name(spec.column)?
+        plan.columns.push(("CAST($alias.$col AS TEXT)",spec.op))
+    }
+    plan
+}
+
+// Terms must match the same joined row. The outer membership predicate
+// preserves the caller's row scope, ordering and uniqueness even when a
+// reverse relation has several matching children.
+priv fn admin_search_part(plan: AdminSearch, model: Model, terms: [str]) -> SubqueryPart fails { bsqlite.Error } {
+    if plan.columns.is_empty() { return SubqueryPart { sqlite: "0=1", postgres: "1=0", args: [] } }
+    if terms.len > 128 || plan.columns.len() > 64 || terms.len*plan.columns.len() > 900 { fail bsqlite.Error.ResourceLimit }
+    let params: Vec<bsqlite.OwnedVal> = []
+    let groups: Vec<str> = []
+    for word in terms {
+        let fields: Vec<str> = []
+        let escaped = word.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        for (column,mode) in plan.columns {
+            if mode == .Eq {
+                fields.push("$column = ?")
+                params.push(.Text(std.bytes.of_str(word)))
+                continue
+            }
+            let start = if mode == .IContains || mode == .IEndsWith { "%" } else { "" }
+            let end = if mode == .IContains || mode == .IStartsWith { "%" } else { "" }
+            fields.push("$column LIKE ? ESCAPE '!'")
+            params.push(.Text(std.bytes.of_str("$start$escaped$end")))
+        }
+        let choices = std.text.join(fields," OR ")
+        groups.push("($choices)")
+    }
+    let table = db_name(model.table)?
+    let filter = std.text.join(groups," AND ")
+    let sqlite = "id IN (SELECT r0.id FROM $table r0${plan.joins} WHERE $filter)"
+    let postgres = sqlite.replace(" LIKE ?"," ILIKE ?")
+    SubqueryPart { sqlite, postgres, args: move params }
+}
+
+priv fn admin_apply_search(site: AdminSite, entry: AdminRegistration, mut db: bsqlite.Database,
+    user: User, mut q: QuerySet, text: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if text.is_empty() || entry.options.search_fields.is_empty() { return }
+    if text.len() > 4096 { fail bsqlite.Error.ResourceLimit }
+    let terms = admin_search_terms(text)
+    if terms.is_empty() { return }
+    let plan = admin_search_columns(site,entry,mut db,user)?
+    q.subqueries.push(admin_search_part(plan,entry.model,terms)?)
+}

@@ -1,0 +1,304 @@
+namespace briar
+
+/// Immutable SQLite query. Each stage operates on the columns produced by
+/// the last one. No intermediate data is read into the application.
+pub struct SummaryQuery {
+    priv sql: str,
+    priv args: Vec<bsqlite.OwnedVal>,
+    priv names: Vec<str> = [],
+    priv fields: Vec<Field> = [],
+    priv reals: Vec<str> = [],
+    priv sources: Vec<(str, Model)> = [],
+    priv roots: Vec<str> = [],
+}
+
+pub fn SummaryQuery.statement(q: SummaryQuery) -> (str, Vec<bsqlite.OwnedVal>) {
+    (q.sql.clone(), q.args.clone())
+}
+
+pub fn SummaryQuery.columns(q: SummaryQuery) -> Vec<str> { q.names.clone() }
+
+pub fn SummaryQuery.select(q: SummaryQuery, mut db: bsqlite.Database) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.query_params(q.sql, q.args)?
+}
+
+// QuerySet and Q generate anonymous slots, while DbExpr renders ?N.
+// Number the former too so nested projections may precede their inputs.
+// Only generated statements with checked identifiers pass through here.
+priv fn summary_slots(sql: str, offset: u64, total: u64) -> str fails { bsqlite.Error } {
+    let chunks = sql.split("?")
+    if chunks.len() + offset != total + 1 { fail bsqlite.Error.Usage }
+    let out = chunks[0].clone()
+    for i in 1..chunks.len() { out.push("?${offset+i}${chunks[i]}") }
+    out
+}
+
+priv fn summary_register(mut q: SummaryQuery, field: Field, real: bool = false) fails { bsqlite.Error } {
+    let _ = db_name(field.name)?
+    let lower = std.text.ascii_lower_str(field.name)
+    if lower.starts_with("__briar_stat_") { fail bsqlite.Error.Usage }
+    for n in q.names {
+        if lower == std.text.ascii_lower_str(n) { fail bsqlite.Error.Usage }
+    }
+    q.fields.push(field.clone())
+    q.names.push(field.name.clone())
+    if real { q.reals.push(field.name.clone()) }
+}
+
+priv fn summary_output(mut q: SummaryQuery, alias: str, kind: FunctionType) fails { bsqlite.Error } {
+    if std.text.ascii_lower_str(alias) == "id" { fail bsqlite.Error.Usage }
+    let storage: FieldKind = if kind == .Text { .Text } else { .Integer }
+    summary_register(mut q, Field { name: alias.clone(), kind: storage, nullable: true }, kind == .Real)?
+}
+
+pub fn QuerySet.summaries(base: QuerySet) -> SummaryQuery fails { bsqlite.Error } {
+    let out = SummaryQuery { sql: "", args: [], sources: [("", base.model.clone())] }
+    summary_register(mut out, Field { name: "id", kind: .Integer })?
+    for field in base.model.fields { summary_register(mut out, field)? }
+    out.roots = out.names.clone()
+    let (sql, args) = db_select_sql(base, out.names, .SQLite)?
+    out.sql = summary_slots(sql, 0, args.len())?
+    out.args = move args
+    out
+}
+
+priv fn summary_column(q: SummaryQuery, name: str) -> str fails { bsqlite.Error } {
+    if q.names.contains(name) { return name.clone() }
+    if name == "pk" && q.names.contains("id") { return "id" }
+    for (path, _) in q.sources {
+        if !path.is_empty() && (path == name || "${path}__pk" == name) { return "${path}__id" }
+    }
+    fail bsqlite.Error.Usage
+}
+
+priv fn summary_field(q: SummaryQuery, name: str) -> Field fails { bsqlite.Error } {
+    let col = summary_column(q, name)?
+    for field in q.fields { if field.name == col { return field.clone() } }
+    fail bsqlite.Error.Usage
+}
+
+priv fn summary_predicate(q: SummaryQuery, condition: Q, mut args: Vec<bsqlite.OwnedVal>) -> str fails { bsqlite.Error } {
+    if condition.is_empty() { return "1 = 1" }
+    let resolved = Q.empty()
+    for token in condition.code {
+        match token {
+            .Compare(p) => {
+                let item = p.clone()
+                item.column = summary_column(q, p.column)?
+                resolved.code.push(.Compare(move item))
+            }
+            .OneOf(name, values) => { resolved.code.push(.OneOf(summary_column(q, name)?, values.clone())) }
+            .Between(name, a, b) => { resolved.code.push(.Between(summary_column(q, name)?, a.clone(), b.clone())) }
+            .CompareF(name, op, expr) => {
+                let value = expr.clone()
+                for i in 0..value.code.len() {
+                    if value.code[i] is .Column(n) { value.code[i] = .Column(summary_column(q, n)?) }
+                }
+                resolved.code.push(.CompareF(summary_column(q, name)?, op, move value))
+            }
+            _ => { resolved.code.push(token.clone()) }
+        }
+    }
+    let offset = args.len()
+    let sql = db_compile_q(Model { table: "s", fields: q.fields.clone() }, resolved, .SQLite, mut args)?
+    summary_slots(sql, offset, args.len())?
+}
+
+/// Explicit LEFT joins preserve owners without matches. The target's scope
+/// is applied inside the join, never in the outer WHERE.
+pub fn SummaryQuery.join(q: SummaryQuery, relation: DbRelation, parent: str = "") -> SummaryQuery fails { bsqlite.Error } {
+    let found = false
+    for (path, model) in q.sources {
+        if path == parent && model == relation.owner { found = true }
+    }
+    if !found { fail bsqlite.Error.Usage }
+    let prefix = if parent.is_empty() { "" } else { "${parent}__" }
+    let path = "$prefix${relation.name}"
+    let id = db_name("${prefix}id")?
+    let out = q.clone()
+    let target = relation.target.objects()
+    target.where_q(relation.scope)
+    let subset = target.summaries()?
+    let target_sql = summary_nested(subset, mut out.args)?
+    let suffix = match relation.edge {
+        .Forward(fk) => {
+            let key = db_name("$prefix$fk")?
+            "($target_sql) AS t ON s.$key = t.id"
+        }
+        .Reverse(fk, _) => {
+            let key = db_name(fk)?
+            "($target_sql) AS t ON s.$id = t.$key"
+        }
+        .Through(r) => {
+            let link = db_name(r.link.table)?
+            let a = db_name(r.local)?
+            let b = db_name(r.remote)?
+            "(SELECT l.$a AS __briar_stat_owner, x.* FROM $link AS l JOIN ($target_sql) AS x ON x.id = l.$b) AS t ON t.__briar_stat_owner = s.$id"
+        }
+    }
+    let cols: Vec<str> = ["s.*"]
+    for field in subset.fields {
+        let n = "${path}__${field.name}"
+        summary_register(mut out, Field { name: n.clone(), kind: field.kind.clone(), nullable: true })?
+        let source = db_name(field.name)?
+        let alias = db_name(n)?
+        cols.push("t.$source AS $alias")
+    }
+    let select = std.text.join(cols, ", ")
+    out.sql = "SELECT $select FROM (${q.sql}) AS s LEFT JOIN $suffix"
+    out.sources.push((path.clone(), relation.target.clone()))
+    out
+}
+
+pub fn SummaryQuery.filter(q: SummaryQuery, condition: Q) -> SummaryQuery fails { bsqlite.Error } {
+    let out = q.clone()
+    let sql = summary_predicate(q, condition, mut out.args)?
+    out.sql = "SELECT * FROM (${q.sql}) AS s WHERE $sql"
+    out
+}
+
+pub fn SummaryQuery.filter_real(q: SummaryQuery, name: str, op: Lookup, value: f64) -> SummaryQuery fails { bsqlite.Error } {
+    let field = summary_field(q, name)?
+    if field.kind == .Text || !value.is_finite() { fail bsqlite.Error.Mismatch }
+    let out = q.clone()
+    let col = db_name(field.name)?
+    let cmp = db_comparison(op)?
+    out.args.push(.Real(value))
+    out.sql = "SELECT * FROM (${q.sql}) AS s WHERE $col $cmp ?${out.args.len()}"
+    out
+}
+
+pub fn SummaryQuery.order_by(q: SummaryQuery, fields: [str]) -> SummaryQuery fails { bsqlite.Error } {
+    if fields.len == 0 { return q.clone() }
+    let out = q.clone()
+    let parts: Vec<str> = []
+    for key in fields {
+        let (name, desc) = window_key(key)
+        let col = db_name(summary_column(q, name)?)?
+        let dir = if desc { "DESC" } else { "ASC" }
+        parts.push("$col $dir")
+    }
+    let order = std.text.join(parts, ", ")
+    out.sql = "SELECT * FROM (${q.sql}) AS s ORDER BY $order"
+    out
+}
+
+pub fn SummaryQuery.project(q: SummaryQuery, names: [str], distinct: bool = false) -> SummaryQuery fails { bsqlite.Error } {
+    if names.len == 0 { fail bsqlite.Error.Usage }
+    let out = SummaryQuery { sql: "", args: q.args.clone() }
+    let parts: Vec<str> = []
+    for name in names {
+        let field = summary_field(q, name)?
+        summary_register(mut out, field, q.reals.contains(field.name))?
+        parts.push(db_name(field.name)?)
+    }
+    let cols = std.text.join(parts, ", ")
+    let modifier = if distinct { "DISTINCT " } else { "" }
+    out.sql = "SELECT $modifier$cols FROM (${q.sql}) AS s"
+    out
+}
+
+/// Comparison against the output of a separately constructed summary query.
+pub fn SummaryQuery.in_query(q: SummaryQuery, name: str, inner: SummaryQuery, selected: str) -> SummaryQuery fails { bsqlite.Error } {
+    let left = summary_field(q, name)?
+    let right = summary_field(inner, selected)?
+    if (left.kind == .Text) != (right.kind == .Text) { fail bsqlite.Error.Mismatch }
+    let col = db_name(left.name)?
+    let key = db_name(right.name)?
+    let out = q.clone()
+    let nested = summary_nested(inner, mut out.args)?
+    out.sql = "SELECT * FROM (${q.sql}) AS s WHERE $col IN (SELECT $key FROM ($nested) AS i)"
+    out
+}
+
+// All summary fragments use generated ?N slots. Shift them once per
+// distinct subplan instead of rebuilding its predicates with outer fields.
+priv fn summary_nested(inner: SummaryQuery, mut args: Vec<bsqlite.OwnedVal>) -> str fails { bsqlite.Error } {
+    let offset = args.len()
+    args.append_cloned(inner.args)
+    if offset == 0 || inner.args.is_empty() { return inner.sql.clone() }
+    let chunks = inner.sql.split("?")
+    let out = chunks[0].clone()
+    for i in 1..chunks.len() {
+        let chunk = chunks[i].clone()
+        let n: u64 = 0
+        let j: u64 = 0
+        while j < chunk.len() && std.text.is_ascii_digit(chunk.byte(j)) {
+            n = n * 10 + (chunk.byte(j) - '0').to_u64()
+            j += 1
+        }
+        if n == 0 || n > inner.args.len() { fail bsqlite.Error.Usage }
+        out.push("?${offset+n}${chunk[j..chunk.len()]}")
+    }
+    out
+}
+
+priv fn summary_correlation(q: SummaryQuery, inner: SummaryQuery, on: [(str, str)]) -> str fails { bsqlite.Error } {
+    if on.len == 0 { return "" }
+    let terms: Vec<str> = []
+    for (left, right) in on {
+        let a = summary_field(q, left)?
+        let b = summary_field(inner, right)?
+        if (a.kind == .Text) != (b.kind == .Text) { fail bsqlite.Error.Mismatch }
+        let x = db_name(a.name)?
+        let y = db_name(b.name)?
+        terms.push("i.$y = s.$x")
+    }
+    let where_sql = std.text.join(terms, " AND ")
+    " WHERE $where_sql"
+}
+
+/// Add a boolean EXISTS column. Each pair is an outer and inner column.
+/// An empty list means the inner query is independent of the current row.
+pub fn SummaryQuery.mark_exists(q: SummaryQuery, alias: str, inner: SummaryQuery, on: [(str, str)]) -> SummaryQuery
+    fails { bsqlite.Error } {
+    let out = q.clone()
+    summary_register(mut out, Field { name: alias.clone(), kind: .Boolean })?
+    let where_sql = summary_correlation(q, inner, on)?
+    let nested = summary_nested(inner, mut out.args)?
+    let name = db_name(alias)?
+    out.sql = "SELECT s.*, EXISTS(SELECT 1 FROM ($nested) AS i$where_sql) AS $name FROM (${q.sql}) AS s"
+    if !out.roots.is_empty() { out.roots.push(alias.clone()) }
+    out
+}
+
+/// Scalar subquery, returning NULL when no matching row exists. Order is
+/// relative to the inner query. Include a tie breaker when ordering matters.
+pub fn SummaryQuery.lookup(q: SummaryQuery, alias: str, inner: SummaryQuery, on: [(str, str)],
+    selected: str, order: [str]) -> SummaryQuery fails { bsqlite.Error } {
+    let out = q.clone()
+    let field = summary_field(inner, selected)?
+    summary_register(mut out, Field { name: alias.clone(), kind: field.kind.clone(), nullable: true },
+        inner.reals.contains(field.name))?
+    let where_sql = summary_correlation(q, inner, on)?
+    let nested = summary_nested(inner, mut out.args)?
+    let name = db_name(alias)?
+    let col = db_name(field.name)?
+    let terms: Vec<str> = []
+    for item in order {
+        let (key, desc) = window_key(item)
+        let n = db_name(summary_column(inner, key)?)?
+        let dir = if desc { "DESC" } else { "ASC" }
+        terms.push("i.$n $dir")
+    }
+    let by = std.text.join(terms, ", ")
+    let suffix = if terms.is_empty() { "" } else { " ORDER BY $by" }
+    let subquery = "SELECT i.$col FROM ($nested) AS i$where_sql$suffix LIMIT 1"
+    out.sql = "SELECT s.*, ($subquery) AS $name FROM (${q.sql}) AS s"
+    if !out.roots.is_empty() { out.roots.push(alias.clone()) }
+    out
+}
+
+pub fn SummaryQuery.exists(q: SummaryQuery, mut db: bsqlite.Database) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT 1 FROM (${q.sql}) AS s LIMIT 1", q.args)?
+    !rows.rows.is_empty()
+}
+
+pub fn SummaryQuery.count(q: SummaryQuery, mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT COUNT(*) FROM (${q.sql}) AS s", q.args)?
+    let .Some(.Int(n)) = rows.cell(0, 0) else { fail bsqlite.Error.Mismatch }
+    n
+}

@@ -1,0 +1,249 @@
+namespace briar
+
+/// A named many-to-many entry in an explicit ModelForm allowlist. The
+/// underlying query limits which targets can be selected or removed.
+pub struct ModelManyField {
+    pub name: str,
+    pub relation: ManyToMany,
+    pub choices: ModelChoiceField,
+    pub through_defaults: Vec<(str,str)> = [],
+    pub initial: Vec<str> = [],
+    pub initial_query: Option<fn(Model) -> QuerySet> = .None,
+}
+
+pub fn ModelManyField.new(name: str, relation: ManyToMany, label: str = "name", required: bool = true) -> ModelManyField {
+    let source = ModelChoiceField.for_model(relation.target,label,true)
+    source.required = required
+    ModelManyField { name: name.clone(), relation: relation.clone(), choices: move source }
+}
+
+priv fn model_many_definition(config: ModelFormOptions, key: str) -> Option<ModelManyField> {
+    for entry in config.many { if entry.name == key { return .Some(entry.clone()) } }
+    .None
+}
+
+priv fn model_many_check(model: Model, config: ModelFormOptions) fails { ModelFormError } {
+    let names: Vec<str> = []
+    let tables: Vec<str> = []
+    for field in config.many {
+        let key = field.name.clone()
+        let table = std.text.ascii_lower_str(field.relation.link.table)
+        if key.is_empty() || names.contains(key) || tables.contains(table) || model.field(key).is_some() ||
+            model_form_declared(config,key).is_some() || field.relation.owner != model || !field.choices.multiple {
+            fail ModelFormError.Configuration("Invalid many-to-many field '$key'.")
+        }
+        let query = choice_query(field.choices) ?? fail ModelFormError.Configuration("Invalid choice query for '$key'.")
+        if query.model != field.relation.target {
+            fail ModelFormError.Configuration("Wrong target model for '$key'.")
+        }
+        names.push(key.clone())
+        tables.push(move table)
+    }
+}
+
+priv fn model_many_field(options: ModelFormOptions, link: ModelManyField) -> FormField {
+    let field = FormField { name: link.name.clone(), label: modelset_title(link.name), kind: .MultipleSelect,
+        disabled: link.choices.disabled, required: link.choices.required }
+    for (name,label) in options.labels { if name == link.name { field.label = label.clone() } }
+    for (name,text) in options.help_texts { if name == link.name { field.help_text = text.clone() } }
+    for (name,key,text) in options.messages {
+        if name == link.name { field.error_messages.push((key.clone(),text.clone())) }
+    }
+    field
+}
+
+priv struct ModelManyState {
+    priv spec: ModelManyField,
+    priv initial: Vec<str> = [],
+    priv snapshot: Vec<i64> = [],
+    priv visible: Vec<i64> = [],
+    priv selected: Vec<ModelOption> = [],
+    priv initialized: bool = false,
+}
+
+/// A normal model-to-dict conversion evaluates each requested relation now.
+/// Related records retain their original values even if the table changes.
+pub struct ModelData {
+    priv values: Record,
+    priv related_items: Map<str,Vec<ModelOption>> = Map.new(),
+}
+
+pub fn ModelData.value(data: ModelData, name: str) -> Option<str> { data.values.fields.lookup(name) }
+pub fn ModelData.related(data: ModelData, name: str) -> Vec<ModelOption> {
+    data.related_items.get_cloned(name) ?? []
+}
+
+priv fn model_related_rows(mut db: bsqlite.Database, id: i64, spec: ModelManyField) -> Vec<ModelOption>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let query = choice_query(spec.choices)?
+    query.limit(spec.choices.max_choices+1)
+    let cols: Vec<str> = ["id"]
+    for field in query.model.fields { cols.push(field.name.clone()) }
+    let rows = spec.relation.values(mut db,id,query,cols)?
+    if rows.len() > spec.choices.max_choices { fail bsqlite.Error.Usage }
+    let output: Vec<ModelOption> = []
+    for row in rows { output.push(model_option(query.model,row)) }
+    output
+}
+
+pub fn model_to_dict(mut db: bsqlite.Database, scope: QuerySet, id: i64, options: ModelFormOptions) -> ModelData
+    needs { std.sys.Fs } fails { ModelFormError, bsqlite.Error } {
+    if scope.skip_rows != 0 || scope.max_rows.is_some() { fail bsqlite.Error.Usage }
+    let form = ModelForm.new(scope.model,options)?
+    let query = scope.clone()
+    query.filter("id",.Eq,"$id")
+    let row = query.first(mut db)? ?? fail bsqlite.Error.NotFound
+    let result = ModelData { values: Record.new() }
+    for i in 0..scope.model.fields.len() {
+        let name = scope.model.fields[i].name.clone()
+        if form.writable.contains(name) { result.values.set(name,row[i+1]) }
+    }
+    for item in form.members {
+        result.related_items.insert(item.spec.name.clone(),model_related_rows(mut db,id,item.spec)?)
+    }
+    result
+}
+
+priv fn model_many_initial(mut db: bsqlite.Database, mut item: ModelManyState, owner: Option<i64>)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if item.initialized { return }
+    let keys: Vec<str> = []
+    if owner is .Some(id) {
+        let prior = item.spec.relation.ids(mut db,id)?
+        if prior.len() > item.spec.choices.max_choices { fail bsqlite.Error.Usage }
+        let visible: Vec<i64> = []
+        for option in model_related_rows(mut db,id,item.spec)? {
+            visible.push(db_integer(option.id())?)
+            keys.push(option.get(item.spec.choices.key))
+        }
+        visible.sort()
+        item.snapshot = move prior
+        item.visible = move visible
+    } else if item.spec.initial_query is .Some(provider) {
+        let query = provider(item.spec.relation.target).clone()
+        if query.model != item.spec.relation.target { fail bsqlite.Error.Usage }
+        let cap = item.spec.choices.max_choices
+        if (query.max_rows ?? (cap+1)) > cap { query.limit(cap+1) }
+        let rows = query.values(mut db,[item.spec.choices.key.clone()])?
+        if rows.len() > cap { fail bsqlite.Error.Usage }
+        for row in rows { keys.push(row[0].clone()) }
+    } else {
+        keys = item.spec.initial.clone()
+    }
+    item.initial = move keys
+    item.initialized = true
+}
+
+pub fn ModelForm.initial_many(form: ModelForm, name: str) -> Vec<str> {
+    for item in form.members { if item.spec.name == name { return item.initial.clone() } }
+    []
+}
+
+pub fn ModelForm.cleaned_many(form: ModelForm, name: str) -> Vec<ModelOption> {
+    if !form.fields.bound || form.fields.has_error(name) { return [] }
+    for item in form.members { if item.spec.name == name { return item.selected.clone() } }
+    []
+}
+
+pub fn ModelForm.many_changed(form: ModelForm, name: str) -> bool {
+    if !form.fields.bound { return false }
+    for item in form.members {
+        if item.spec.name == name {
+            return item.spec.choices.has_changed(item.initial,form.fields.cleaned_list(name))
+        }
+    }
+    false
+}
+
+priv fn model_many_widget(values: [str]) -> FormValue {
+    let items: Vec<FormValue> = []
+    for raw in values { items.push(.Text(raw.clone())) }
+    .Many(move items)
+}
+
+/// Binding disabled multiple selects uses every server-side initial value.
+/// Incoming disabled values have already been dropped before this function.
+priv fn model_many_bind(mut form: ModelForm, mut db: bsqlite.Database, mut pairs: Vec<(str,str)>)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    for item in form.members {
+        if !item.spec.choices.disabled { continue }
+        for field in mut form.fields.fields {
+            if field.name == item.spec.name { field.disabled = false }
+        }
+        for key in item.initial { pairs.push((item.spec.name.clone(),key.clone())) }
+    }
+    form.fields.bind(pairs)
+    for item in mut form.members {
+        let name = item.spec.name.clone()
+        if item.spec.choices.disabled {
+            for field in mut form.fields.fields { if field.name == name { field.disabled = true } }
+        }
+        item.selected = []
+        if form.fields.has_error(name) { continue }
+        let keys = form.fields.cleaned_list(name)
+        let selected = item.spec.choices.clean_many(mut db,keys) catch {
+            FormIssue { message, code } => {
+                form.fields.add_error(name,model_message(form.config,name,code,message),code)
+                continue
+            },
+            err => fail err,
+        }
+        item.selected = move selected
+    }
+}
+
+priv fn model_many_ids(items: [ModelOption]) -> Vec<i64> fails { bsqlite.Error } {
+    let ids: Vec<i64> = []
+    for row in items { ids.push(db_integer(row.id())?) }
+    ids.sort()
+    ids
+}
+
+/// Recheck visibility as well as membership. A target hidden by the scoped
+/// queryset may neither be newly linked nor silently removed by an editor.
+priv fn model_apply_many(mut db: bsqlite.Database, owner: i64, items: [ModelManyState])
+    needs { std.sys.Fs } fails { bsqlite.Error, ModelFormError } {
+    for item in items {
+        let link = item.spec.relation.clone()
+        if link.ids(mut db,owner)? != item.snapshot { fail ModelFormError.Stale }
+        let now = model_related_rows(mut db,owner,item.spec)?
+        if model_many_ids(now)? != item.visible { fail ModelFormError.Stale }
+        let keys: Vec<str> = []
+        for target in item.selected { keys.push(target.get(item.spec.choices.key)) }
+        let selected = item.spec.choices.clean_many(mut db,keys) catch {
+            FormIssue { .. } => fail ModelFormError.Stale,
+            err => fail err,
+        }
+        let wanted = model_many_ids(selected)?
+        if wanted != model_many_ids(item.selected)? { fail ModelFormError.Stale }
+        for prior in item.snapshot { if !item.visible.contains(prior) { wanted.push(prior) } }
+        let _ = link.set_with(mut db,owner,wanted,item.spec.through_defaults)?
+    }
+}
+
+pub fn ModelDraft.save_m2m(mut draft: ModelDraft, mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error, ModelFormError } {
+    if !draft.written { fail ModelFormError.Invalid("Save the instance before its many-to-many fields.") }
+    if draft.links_written { fail ModelFormError.AlreadySaved }
+    if draft.definition.members.is_empty() { draft.links_written = true; return }
+    let id = draft.pk ?? fail ModelFormError.Stale
+    db_atomic(mut db, |mut tx: bsqlite.Database| {
+        let form = draft.definition.clone()
+        let current = form.model.get(mut tx,id)? ?? fail ModelFormError.Stale
+        if current != draft.saved_row { fail ModelFormError.Stale }
+        if form.scope is .Some(scope) {
+            if !scope.exists(mut tx)? { fail ModelFormError.Stale }
+        }
+        model_apply_many(mut tx,id,form.members)?
+    })?
+    draft.links_written = true
+}
+
+/// Resolve relation choices alongside scalar fields for code that builds
+/// controls outside the ModelForm renderer.
+pub fn prepared_fields_for_model(mut db: bsqlite.Database, model: Model, options: ModelFormOptions)
+    -> Vec<FormField> needs { std.sys.Fs } fails { bsqlite.Error, ModelFormError } {
+    let form = ModelForm.new(model,options)?
+    form.prepare(mut db)?
+    form.fields.fields
+}

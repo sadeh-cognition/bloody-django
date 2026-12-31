@@ -1,0 +1,230 @@
+namespace briar
+
+/// A snapshot for a choice label or a clean() result. Keys are read from
+/// the configured queryset for every validation, including instance inputs.
+pub struct ModelOption {
+    priv table: str,
+    priv data: Record,
+}
+
+pub fn ModelOption.get(option: ModelOption, name: str) -> str { option.data.get(name) }
+pub fn ModelOption.id(option: ModelOption) -> str { option.data.get("id") }
+pub fn ModelOption.table(option: ModelOption) -> str { option.table.clone() }
+
+pub enum ModelChoiceInput { Empty, Key(str), Instance(ModelOption), Json(std.json.Value) }
+
+pub struct ModelChoiceField {
+    pub query: Option<QuerySet> = .None,
+    pub key: str = "id",
+    pub label: str = "name",
+    pub label_from_instance: Option<fn(ModelOption) -> str> = .None,
+    pub empty_label: Option<str> = .Some("---------"),
+    pub multiple: bool = false,
+    pub required: bool = true,
+    pub disabled: bool = false,
+    pub radio: bool = false,
+    pub blank: bool = false,
+    pub max_choices: u64 = 1000,
+    pub limit_choices_to: Option<fn(mut QuerySet)> = .None,
+    pub validators: Vec<fn([str]) -> Option<str>> = [],
+}
+
+pub fn ModelChoiceField.new(query: QuerySet, label: str = "name", multiple: bool = false) -> ModelChoiceField {
+    ModelChoiceField { query: .Some(query.clone()), label: label.clone(), multiple }
+}
+
+pub fn ModelChoiceField.for_model(model: Model, label: str = "name", multiple: bool = false) -> ModelChoiceField {
+    ModelChoiceField.new(model.objects(),label,multiple)
+}
+
+priv fn model_option(model: Model, row: [str]) -> ModelOption {
+    let values = Record.new()
+    values.set("id",row[0])
+    for i in 0..model.fields.len() { values.set(model.fields[i].name,row[i+1]) }
+    ModelOption { table: model.table.clone(), data: move values }
+}
+
+priv fn choice_query(field: ModelChoiceField) -> QuerySet fails { bsqlite.Error } {
+    let query = field.query.clone() ?? fail bsqlite.Error.Usage
+    if field.limit_choices_to is .Some(restrict) { restrict(mut query) }
+    if query.skip_rows != 0 || query.max_rows.is_some() || query.model.field(field.key).is_none() ||
+        field.max_choices == 0 || field.max_choices > 10000 { fail bsqlite.Error.Usage }
+    query
+}
+
+priv fn model_choice_empty(field: ModelChoiceField) -> Option<str> {
+    if field.multiple || (field.radio && !field.blank) { return .None }
+    field.empty_label.clone()
+}
+
+pub fn ModelChoiceField.has_choices(field: ModelChoiceField, mut db: bsqlite.Database) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if model_choice_empty(field).is_some() { return true }
+    choice_query(field)?.exists(mut db)?
+}
+
+pub fn ModelChoiceField.choices(field: ModelChoiceField, mut db: bsqlite.Database) -> Vec<(str,str)>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let query = choice_query(field)?
+    if field.label_from_instance.is_none() && query.model.field(field.label).is_none() { fail bsqlite.Error.Usage }
+    query.limit(field.max_choices+1)
+    let rows = query.all(mut db)?
+    if rows.len() > field.max_choices { fail bsqlite.Error.Usage }
+    let pairs: Vec<(str,str)> = []
+    if model_choice_empty(field) is .Some(label) { pairs.push(("",label.clone())) }
+    let seen: Set<str> = Set.new()
+    for row in rows {
+        let item = model_option(query.model,row)
+        let key = item.get(field.key)
+        if key.is_empty() || seen.contains(key) { fail bsqlite.Error.Constraint }
+        let _ = seen.insert(key.clone())
+        let title = if field.label_from_instance is .Some(format) { format(item).clone() } else { item.get(field.label) }
+        pairs.push((move key,move title))
+    }
+    pairs
+}
+
+pub fn ModelChoiceField.formfield(field: ModelChoiceField, mut db: bsqlite.Database, name: str) -> FormField
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    FormField { name: name.clone(), kind: if field.multiple { .MultipleSelect } else { .Select },
+        display: if field.radio { .Radio } else { .Auto }, choices: field.choices(mut db)?,
+        disabled: field.disabled, required: field.required }
+}
+
+priv fn model_choice_error() -> FormIssue {
+    FormIssue { code: "invalid_choice", message: "Select a valid choice. That choice is not one of the available choices." }
+}
+
+priv fn model_choice_value(raw: ModelChoiceInput, field: ModelChoiceField, target: Model) -> str fails { FormIssue } {
+    match raw {
+        .Empty => "",
+        .Key(value) => value.clone(),
+        .Instance(item) => {
+            if item.table != target.table { fail model_choice_error() }
+            item.get(field.key)
+        }
+        .Json(value) => {
+            if value is .Null { return "" }
+            let encoded = std.json.encode(value)
+            if (try std.json.decode<str>(encoded)) is .Ok(s) { return s.clone() }
+            let n = std.json.decode<i64>(encoded) ?? fail model_choice_error()
+            "$n"
+        }
+    }
+}
+
+priv fn model_choice_normalize(target: Field, value: str) -> str fails { FormIssue } {
+    if value.contains("\0") { fail FormIssue { code: "null_characters_not_allowed", message: "Null characters are not allowed." } }
+    if target.kind == .Text { return value.clone() }
+    let id = std.num.parse_i64(value) ?? fail model_choice_error()
+    "$id"
+}
+
+pub fn ModelChoiceField.clean(field: ModelChoiceField, mut db: bsqlite.Database, value: ModelChoiceInput)
+    -> Option<ModelOption> needs { std.sys.Fs } fails { bsqlite.Error, FormIssue } {
+    let query = choice_query(field)?
+    let target = query.model.field(field.key) ?? fail bsqlite.Error.Usage
+    let raw = model_choice_value(value,field,query.model)?
+    if raw.is_empty() {
+        if field.required { fail FormIssue { code: "required", message: "This field is required." } }
+        return .None
+    }
+    let key = model_choice_normalize(target,raw)?
+    query.filter(field.key,.Eq,key)
+    query.limit(2)
+    let rows = query.all(mut db)?
+    if rows.len() != 1 { fail model_choice_error() }
+    .Some(model_option(query.model,rows[0]))
+}
+
+/// Keep both a validated snapshot and a query restricted to the same keys.
+/// Re-executing the query sees later database changes.
+pub struct ModelSelection {
+    pub query: QuerySet,
+    pub rows: Vec<ModelOption>,
+}
+
+pub fn ModelChoiceField.select_many(field: ModelChoiceField, mut db: bsqlite.Database, values: [str])
+    -> ModelSelection needs { std.sys.Fs } fails { bsqlite.Error, FormIssue } {
+    let query = choice_query(field)?
+    let target = query.model.field(field.key) ?? fail bsqlite.Error.Usage
+    if values.is_empty() {
+        if field.required { fail FormIssue { code: "required", message: "This field is required." } }
+        query.where_q(Q.one_of(field.key,[]))
+        return ModelSelection { query: move query, rows: [] }
+    }
+    let seen: Set<str> = Set.new()
+    let keys: Vec<str> = []
+    for value in values {
+        let key = model_choice_normalize(target,value)?
+        if seen.contains(key) { continue }
+        if keys.len() == field.max_choices { fail model_choice_error() }
+        let _ = seen.insert(key.clone())
+        keys.push(move key)
+    }
+    query.where_q(Q.one_of(field.key,keys))
+    let limited = query.clone()
+    limited.limit(keys.len()+1)
+    let options: Vec<ModelOption> = []
+    for row in limited.all(mut db)? {
+        let item = model_option(query.model,row)
+        let key = item.get(field.key)
+        if !seen.contains(key) { fail model_choice_error() }
+        let _ = seen.remove(key)
+        options.push(move item)
+    }
+    if !seen.is_empty() { fail model_choice_error() }
+    for check in field.validators {
+        if check(values) is .Some(message) { fail FormIssue { code: "invalid", message: message.clone() } }
+    }
+    ModelSelection { query: move query, rows: move options }
+}
+
+pub fn ModelChoiceField.clean_many(field: ModelChoiceField, mut db: bsqlite.Database, values: [str])
+    -> Vec<ModelOption> needs { std.sys.Fs } fails { bsqlite.Error, FormIssue } {
+    field.select_many(mut db,values)?.rows
+}
+
+/// Hidden initial values affect change detection only. The caller-supplied
+/// initial data is always authoritative for disabled fields.
+pub struct ModelMultipleBinding {
+    pub rows: Vec<ModelOption>,
+    pub changed: bool,
+    pub hidden: str,
+}
+
+pub fn ModelChoiceField.bind_many(field: ModelChoiceField, mut db: bsqlite.Database, name: str, data: QueryDict,
+    initial: [str] = [], show_hidden_initial: bool = false) -> ModelMultipleBinding
+    needs { std.sys.Fs } fails { bsqlite.Error, FormIssue } {
+    let before = initial.to_vec()
+    let current = if field.disabled { initial.to_vec() } else { data.getlist(name) }
+    let hidden = ""
+    if show_hidden_initial {
+        before = data.getlist("initial-$name")
+        hidden = Widget { kind: .MultipleHidden }.render("initial-$name",model_many_widget(initial))
+    }
+    let selected = field.clean_many(mut db,current)?
+    ModelMultipleBinding { rows: move selected, changed: field.has_changed(before,current), hidden: move hidden }
+}
+
+pub fn ModelChoiceField.clean_json_many(field: ModelChoiceField, mut db: bsqlite.Database, input: str)
+    -> Vec<ModelOption> needs { std.sys.Fs } fails { bsqlite.Error, FormIssue } {
+    if input.trim() == "null" { return field.clean_many(mut db,[])? }
+    let items = std.json.decode<Vec<std.json.Value>>(input) ?? fail FormIssue { code: "invalid_list", message: "Enter a list of values." }
+    let query = choice_query(field)?
+    let keys: Vec<str> = []
+    for item in items { keys.push(model_choice_value(.Json(item.clone()),field,query.model)?) }
+    field.clean_many(mut db,keys)?
+}
+
+pub fn ModelChoiceField.has_changed(field: ModelChoiceField, initial: [str], data: [str]) -> bool {
+    if field.disabled { return false }
+    if initial.len() != data.len() { return true }
+    let before: Set<str> = Set.new()
+    let after: Set<str> = Set.new()
+    for item in initial { let _ = before.insert(item.clone()) }
+    for item in data { let _ = after.insert(item.clone()) }
+    if before.len() != after.len() { return true }
+    for item in data { if !before.contains(item) { return true } }
+    false
+}

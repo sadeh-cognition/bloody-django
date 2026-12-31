@@ -1,0 +1,118 @@
+namespace briar
+
+// Adapted from tests/admin_changelist/tests.py in Django 5.2.20.
+// See compatibility/LICENSE.Django. SQLite triggers simulate log failures
+// on each write. Briar uses its own integer primary keys and numeric forms.
+priv fn swallow_table(mut db: bsqlite.Database) -> (AdminSite,Model)
+    needs { std.sys.Fs } fails { bsqlite.Error, AdminError } {
+    let objects = Model { table: "swallows", fields: [
+        Field { name: "origin",kind: .Text },Field { name: "load",kind: .Integer },Field { name: "speed",kind: .Integer }] }
+    objects.create(mut db)?
+    for (origin,load,speed) in [("A","4","1"),("B","2","2"),("C","5","5"),("D","9","9")] {
+        let _ = objects.insert(mut db,[("origin","Swallow $origin"),("load",load.clone()),("speed",speed.clone())])?
+    }
+    let site = AdminSite.new()
+    site.register(objects,ModelAdmin { list_display: ["origin","load","speed"], list_editable: ["load","speed"],
+        list_per_page: 3,ordering: ["-speed"] })?
+    (site,objects)
+}
+
+priv fn swallow_changes() -> QueryDict {
+    QueryDict.from_pairs([("form-TOTAL_FORMS","2"),("form-INITIAL_FORMS","2"),("_save","Save"),
+        ("form-0-id","1"),("form-1-id","2"),("form-0-load","9"),("form-0-speed","3"),
+        ("form-1-load","5"),("form-1-speed","1")],true)
+}
+
+test "django admin_changelist.tests.ChangeListTests.test_get_edited_object_ids" {
+    let data = QueryDict.from_pairs([("form-TOTAL_FORMS","3"),("form-INITIAL_FORMS","3"),("form-MIN_NUM_FORMS","0"),("form-MAX_NUM_FORMS","1000"),
+        ("form-0-uuid","8c0952f1-a142-40b5-8575-f4068788d9d4"),("form-1-uuid","10bf8957-ef9c-438f-a659-8b730aec5301"),
+        ("form-2-uuid","dae3fa33-a161-4b2d-b9a2-205774b12a81"),("form-0-load","9.0"),("form-0-speed","9.0"),
+        ("form-1-load","5.0"),("form-1-speed","5.0"),("form-2-load","5.0"),("form-2-speed","4.0"),("_save","Save")])
+    assert edited_object_ids(data,"form","uuid") == ["8c0952f1-a142-40b5-8575-f4068788d9d4","10bf8957-ef9c-438f-a659-8b730aec5301","dae3fa33-a161-4b2d-b9a2-205774b12a81"]
+}
+
+priv fn check_edit_filter(prefix: str) needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { bsqlite.Error, AdminError, QueryError } {
+    let db = open_database(":memory:")?
+    defer bsqlite.Database.close(move db)
+    let (_,model) = swallow_table(mut db)?
+    let scope = model.objects()
+    scope.filter("id",.Lte,"2")
+    let data = QueryDict.from_pairs([("$prefix-TOTAL_FORMS","2"),("$prefix-INITIAL_FORMS","2"),
+        ("$prefix-0-id","1"),("$prefix-0-load","10"),("_save","Save")],true)
+    assert list_editable_queryset(scope,data,prefix).count(mut db)? == 1
+    data.set("$prefix-0-id","INVALID_PRIMARY_KEY")?
+    assert list_editable_queryset(scope,data,prefix).count(mut db)? == 2
+}
+
+test "django admin_changelist.tests.ChangeListTests.test_get_list_editable_queryset" {
+    provide { std.sys.Host } { check_edit_filter("form")? }
+}
+
+test "django admin_changelist.tests.ChangeListTests.test_get_list_editable_queryset_with_regex_chars_in_prefix" {
+    provide { std.sys.Host } { check_edit_filter("form$$")? }
+}
+
+test "django admin_changelist.tests.ChangeListTests.test_list_editable_atomicity" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let actor = list_actor(mut db)?
+        let (site,objects) = swallow_table(mut db)?
+        let original = objects.objects().all(mut db)?
+        install_admin_log(mut db)?
+        for fail_at in ["1","2"] {
+            let _ = db.exec("CREATE TRIGGER forbid_history BEFORE INSERT ON briar_admin_log WHEN NEW.object_id='$fail_at' BEGIN SELECT RAISE(ABORT, 'no'); END")?
+            let failed: Option<Vec<i64>> = try site.save_list(mut db,actor,objects.objects(),swallow_changes())
+            assert failed.is_none()
+            assert objects.objects().all(mut db)? == original
+            assert db_rows(mut db,"SELECT * FROM briar_admin_log",[])?.is_empty()
+            let _ = db.exec("DROP TRIGGER forbid_history")?
+        }
+        assert site.save_list(mut db,actor,objects.objects(),swallow_changes())? == [1,2]
+        assert db_rows(mut db,"SELECT object_id FROM briar_admin_log ORDER BY id",[])? == [["1"],["2"]]
+    }
+}
+
+test "related admin_changelist.tests.ChangeListTests.test_multiuser_edit" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let actor = list_actor(mut db)?
+        let (site,objects) = swallow_table(mut db)?
+        let stale = QueryDict.parse("form-TOTAL_FORMS=3&form-INITIAL_FORMS=3&form-0-id=4&form-1-id=3&form-2-id=1&form-0-load=9&form-0-speed=9&form-1-load=5&form-1-speed=5&form-2-load=5&form-2-speed=4&_save=Save")
+        assert site.save_list(mut db,actor,objects.objects(),stale)? == [1]
+        let current = objects.objects()
+        current.order_by("id",false)
+        assert current.all(mut db)? == [["1","Swallow A","5","4"],["2","Swallow B","2","2"],["3","Swallow C","5","5"],["4","Swallow D","9","9"]]
+        let page = site.change_list(mut db,actor,objects.objects(),QueryDict.parse("o=-2"))? ?? fail bsqlite.Error.Usage
+        assert page.result_list[2][1] == "Swallow A"
+    }
+}
+
+test "list editing rejects invented IDs, duplicates, stale submissions, out of scope rows and bad values atomically" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let actor = list_actor(mut db)?
+        let (site,objects) = swallow_table(mut db)?
+        let original = objects.objects().all(mut db)?
+        for (key,value) in [("form-1-id","1"),("form-1-id","9"),("form-1-id","x"),("form-1-.stamp","stale"),
+            ("form-1-load","invalid"),("form-INITIAL_FORMS","1"),("form-TOTAL_FORMS","0"),("form-2-id","3")] {
+            let data = swallow_changes()
+            data.set(key,value)?
+            let denied: Option<Vec<i64>> = try site.save_list(mut db,actor,objects.objects(),data)
+            assert denied.is_none() && objects.objects().all(mut db)? == original
+        }
+        let scope = objects.objects()
+        scope.filter("id",.Eq,"1")
+        let forbidden: Option<Vec<i64>> = try site.save_list(mut db,actor,scope,swallow_changes())
+        assert forbidden.is_none() && objects.objects().all(mut db)? == original
+        let data = swallow_changes()
+        data.appendlist("form-0-load","3")?
+        let duplicate: Option<Vec<i64>> = try site.save_list(mut db,actor,objects.objects(),data)
+        assert duplicate.is_none() && objects.objects().all(mut db)? == original
+        let _ = db.exec("UPDATE auth_user SET is_staff=0")?
+        let revoked: Option<Vec<i64>> = try site.save_list(mut db,actor,objects.objects(),swallow_changes())
+        assert revoked.is_none() && objects.objects().all(mut db)? == original
+    }
+}

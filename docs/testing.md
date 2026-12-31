@@ -60,11 +60,82 @@ Pass fields and headers as sequences of string pairs. This preserves duplicate f
 
 Responses use `http.TestRes`. Check `reply.status`, `reply.header("Location")`, `reply.headers_all("Set-Cookie")`, `reply.body`, `reply.body_text()?` or `reply.json<MyType>()?`. The `error` field records transport or parser failures. HTTP errors such as 403 and 404 are normal responses.
 
+## Requests with metadata and assertions
+
+Use `TestClient.send` when a test needs the submitted request, redirect chain, or Django-style response assertions. This API uses the same gateway, host checks, transport and cookie jar as `get` and `post`. Existing methods continue to return `http.TestRes` directly.
+
+```blood
+let options = briar.ClientOptions.form([("text", "Tea & coffee")])
+options.follow = true
+options.auto_csrf = true
+let saved = client.send(.Post, "/", options)?
+client.assert_redirects(saved, "/")?
+saved.assert_contains("Tea &amp; coffee")?
+assert saved.request.meta.get("REQUEST_METHOD") == .Some("GET")
+assert saved.raw.status == 200
+```
+
+`auto_csrf` defaults to false. Enabling it in a test creates a matching cookie and masked token for unsafe methods when needed. The gateway still checks the cookie, the token and the origin. Explicit headers and submitted form tokens take precedence. Keep using `submit` when testing an actual form’s CSRF field.
+
+```blood
+let filter = briar.ClientOptions {
+    query: [("tag", "blue"), ("tag", "red")],
+    headers: [("Accept", "application/json")],
+}
+let listing = client.send(.Get, "/api/items/", filter)?
+assert listing.request.web.query.getlist("tag") == ["blue", "red"]
+let payload = listing.json()?
+briar.assert_json_equal(std.json.encode(payload), "{\"items\":[]}")?
+```
+
+The following options work with `send` and the standalone request factory.
+
+| Input | Behavior |
+| --- | --- |
+| `ClientOptions.form(pairs)` or `data` | GET and HEAD replace the URL query. Other methods send URL-encoded fields. `data` supports typed `UrlParameter` values, including repeated lists. |
+| `query` | Replaces the URL query independently of a non-GET body. GET and HEAD reject simultaneous `data` and `query`. |
+| `text` and `content_type` | Encode a string using UTF-8 by default or UTF-16, Latin-1, Latin-9 or KOI8-R when requested. |
+| `body` | Use raw bytes as supplied. Send only one body representation. |
+| `ClientOptions.json(value)` | Serialize a `std.Json` value with the JSON content type. |
+| `headers` or `environ` | Supply headers by HTTP name or WSGI-style key. Request headers override factory defaults. Host, Cookie and message framing are reserved. |
+| `secure` | Use `.Some(true)` or `.Some(false)` to override the scheme on a single request. |
+
+`send_lazy(method, LazyUrl, options)` reverses a named link against the active site before dispatch. `client.set_cookie("theme=dark; Path=/")?` validates and stores a single Set-Cookie field, including its scope and expiry.
+
+`ClientResponse.raw` retains the transport result. `request.web` and `request.meta` describe the final submitted request before middleware and application state changes. They are reconstructed from the outgoing data and URL patterns. In particular, they do not capture view-local session state, template context or middleware-generated CSRF secrets.
+
+- `assert_contains(text, count, status, prefix)` checks status 200 and at least one match by default. Supply `.Some(0)` for zero, or use `assert_not_contains`. `assert_bytes` examines binary data directly. `assert_message` resolves a lazy translated message.
+- `header(name)` is case insensitive. `text()` decodes the response charset. `json()` requires `application/json` or an application media type ending in `+json`. `assert_json_equal` and `assert_json_not_equal` parse both arguments and compare objects independently of key order.
+- `assert_url_equal` compares the URL and its decoded query pairs. It follows Django 5.2’s implementation, which sorts pairs, ignores blank query values and keeps duplicate counts.
+- `client.assert_redirects(response, expected, RedirectExpectation { status: 301, target_status: 200 })` checks the redirect’s original status, final destination and target status. Defaults are 302 and 200. For an unfollowed response it sends one GET request unless `fetch: false` is set. This request runs the view and can update cookies.
+
+### Redirects in send
+
+Set `follow: true` to collect `response.redirects`. In this interface 301, 302 and 303 switch to GET. A 307 or 308 preserves the method and entity. When a GET or HEAD was sent with explicit parameters, they take precedence over the next location’s query on 307 and 308. A repeated location and status produces `ClientIssue.RedirectCycle(last)`. Exceeding `client.max_redirects` produces `ClientIssue.RedirectLimit(last)`. Both carry the last response.
+
+Cross-origin visits require both a permitted hostname in `Settings.allowed_hosts` and an exact destination origin in `ClientOptions.redirect_origins`, including scheme and nondefault port. These are still in-process visits to the supplied site. No external server is contacted. The client drops custom and authorization headers when crossing origins and selects cookies for the destination. An allowed 307 or 308 can still forward the body, so only allow trusted test origins.
+
+### Testing a view without middleware
+
+```blood
+let factory = briar.RequestFactory.new([("X-Example", "default")])
+factory.load_cookies("theme=dark; Path=/")?
+let req = factory.get("/items/?page=2")?
+assert req.web.query.get("page") == .Some("2")
+assert req.meta.get("SERVER_NAME") == .Some("testserver")
+```
+
+Pass `req.web` to a view directly. `factory.request(method, path, options)` accepts all eight client methods. The factory builds a request without dispatching a route or running middleware. Its cookie inputs are header pairs, without the expiry or scope handling of a browser jar. `TestPayload.new(req.web.body)` supplies a forward-only stream with bounded `read` and `readline`. Writes after reading fail.
+
+### Verification and limits
+
+From `framework`, run `blood test --frozen --engine native client*tests.blood`. The test ports use actual in-process routes and fixtures adapted from the Django suite. Two 307/308 cases are marked related because the HTTP transport rejects TRACE requests with bodies. A separate CSRF comparison is marked related because automatic token issuance still enforces gateway checks. There is no Python object identity, template signal capture or asynchronous event loop emulation.
+
 ## Library boundary
 
 The [application checks](../scripts/check_apps.py) generate a fresh Notebook workspace and add [three consumer tests](../scripts/consumer_tests.blood) only in that disposable copy. The tests import Briar like an application would. They exercise session-backed notifications across database reads, cached counts, humanize templates, page links, conditional responses and query dictionaries. The normal generator includes the two Notebook-specific tests.
 
-## Redirects and limitations
+## Redirects in get, post and request
 
 Redirect following defaults to false. With `true`, the client resolves same-origin relative or absolute locations, strips fragments, sends cookies for the new path and records `(target, status)` entries in `client.redirects`. The final request target is `client.path`. A 301 or 302 after a POST becomes a GET. A 303 becomes a GET except for HEAD. A 307 or 308 preserves the method and body. Set `client.max_redirects` to override the default limit of ten.
 

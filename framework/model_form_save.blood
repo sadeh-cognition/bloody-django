@@ -1,0 +1,279 @@
+namespace briar
+
+priv fn model_relation(config: ModelFormOptions, field: Field) -> ModelChoiceField {
+    for (name,relation) in config.relations { if name == field.name { return relation.clone() } }
+    let table = if field.kind is .Foreign(parent) { parent.clone() } else { "" }
+    let fallback = ModelChoiceField.for_model(Model { table: move table, fields: [] },"id")
+    fallback.required = !field.nullable
+    fallback
+}
+
+/// Call before rendering an unbound form with related choices. Binding always
+/// refreshes the available choices from the database, even after this call.
+pub fn ModelForm.prepare(mut form: ModelForm, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for item in mut form.members {
+        model_many_initial(mut db,mut item,.None)?
+        for field in mut form.fields.fields {
+            if field.name == item.spec.name { field.choices = item.spec.choices.choices(mut db)? }
+        }
+    }
+    for field in mut form.fields.fields {
+        if !form.writable.contains(field.name) || field.kind != .Select { continue }
+        let column = form.model.field(field.name) ?? fail bsqlite.Error.Usage
+        if column.kind is .Foreign(_) {
+            let source = model_relation(form.config,column)
+            source.required = field.required
+            if (source.required && column.default_value.is_some()) || (field.display == .Radio && !source.blank) {
+                source.empty_label = .None
+            }
+            field.choices = source.choices(mut db)?
+        }
+    }
+}
+
+priv fn model_message(options: ModelFormOptions, name: str, code: str, fallback: str) -> str {
+    for (key,kind,text) in options.messages {
+        if key == name && kind == code { return text.clone() }
+    }
+    fallback.clone()
+}
+
+priv fn model_constraints(model: Model, opts: ModelFormOptions) -> Vec<Vec<str>> {
+    let constraints: Vec<Vec<str>> = []
+    for field in model.fields { if field.unique { constraints.push([field.name.clone()]) } }
+    constraints.append_cloned(opts.unique_together)
+    constraints
+}
+
+priv fn model_constraint_exists(mut db: bsqlite.Database, model: Model, id: Option<i64>,
+    columns: [str], data: Record) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let query = model.objects()
+    if id is .Some(pk) { query.filter("id",.Ne,"$pk") }
+    for key in columns {
+        let value = data.fields.lookup(key) ?? return false
+        let definition = model.field(key) ?? fail bsqlite.Error.Usage
+        if value.is_empty() && definition.nullable { return false }
+        query.filter(key,.Eq,value)
+    }
+    query.exists(mut db)?
+}
+
+priv fn model_form_values(form: ModelForm) -> Record {
+    let data = Record.new()
+    for name in form.writable {
+        let value = form.fields.data.fields.lookup(name) ?? continue
+        let col = form.model.field(name) ?? continue
+        if value.is_empty() && !form.submitted.contains(name) && col.kind != .Boolean && col.default_value.is_some() {
+            if form.original.is_empty() { data.set(name,col.default_value.clone() ?? "") }
+            else {
+                let fallback = form.field(name) ?? continue
+                data.set(name,fallback.initial)
+            }
+        } else { data.set(name,value) }
+    }
+    data
+}
+
+priv fn model_check_relations(mut db: bsqlite.Database, form: ModelForm, data: Record) -> Vec<(str,FormIssue)>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let failures: Vec<(str,FormIssue)> = []
+    for name in form.writable {
+        let value = data.fields.lookup(name) ?? continue
+        let column = form.model.field(name) ?? fail bsqlite.Error.Usage
+        if column.nullable && value.is_empty() { continue }
+        if column.kind is .Foreign(_) {
+            if value.is_empty() && form.field(name) is .Some(input) {
+                if !input.required { continue }
+            }
+            let relation = model_relation(form.config,column)
+            relation.required = !column.nullable
+            let _ = relation.clean(mut db,.Key(value.clone())) catch {
+                FormIssue { .. } => { failures.push((name.clone(),model_choice_error())); .None },
+                err => fail err,
+            }
+        } else if (try db_bound(column.kind,value)).is_err() {
+            failures.push((name.clone(),FormIssue { code: "invalid", message: "Invalid value for this field." }))
+        } else if column.max_length > 0 && std.text.char_count(value) > column.max_length {
+            let length = std.text.char_count(value)
+            failures.push((name.clone(),FormIssue { code: "max_length",
+                message: "Ensure this value has at most ${column.max_length} characters (it has $length)." }))
+        }
+    }
+    failures
+}
+
+priv fn model_validate(mut db: bsqlite.Database, mut form: ModelForm) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let model = form.model.clone()
+    let label = model_form_label(model,form.config)
+    let id: Option<i64> = if form.original.is_empty() { .None } else { .Some(db_integer(form.original[0])?) }
+    let data = model_form_values(form)
+    for (name,problem) in model_check_relations(mut db,form,data)? {
+        form.fields.add_error(name,model_message(form.config,name,problem.code,problem.message),problem.code)
+        let _ = data.fields.remove(name)
+    }
+    for keys in model_constraints(model,form.config) {
+        if !model_constraint_exists(mut db,model,id,keys,data)? { continue }
+        let labels: Vec<str> = []
+        for key in keys { labels.push(modelset_title(key)) }
+        let joined = std.text.join(labels," and ")
+        let name = if keys.len() == 1 { keys[0].clone() } else { "" }
+        let code = if keys.len() == 1 { "unique" } else { "unique_together" }
+        let template = model_message(form.config,name,code,"$label with this $joined already exists.")
+        let issue = FormIssue.format(template,[("model_name",label.clone()),("field_label",joined.clone()),("field_labels",joined.clone())],code)
+        form.fields.add_error(name,issue.message,code)
+    }
+}
+
+pub fn ModelForm.bind(mut form: ModelForm, mut db: bsqlite.Database, values: [(str,str)])
+    needs { std.sys.Fs } fails { bsqlite.Error, ModelFormError } {
+    if form.saved { fail ModelFormError.AlreadySaved }
+    form.fields.bound = false
+    errdefer { form.fields.bound = false }
+    form.prepare(mut db)?
+    let pairs: Vec<(str,str)> = []
+    form.submitted = []
+    let prefix = if form.config.prefix.is_empty() { "" } else { "${form.config.prefix}-" }
+    for (key,value) in values {
+        if !key.starts_with(prefix) { continue }
+        let name = key[prefix.len()..key.len()].clone()
+        let field = form.field(name) ?? continue
+        if field.disabled { continue }
+        form.submitted.push(name.clone())
+        pairs.push((move name,value.clone()))
+    }
+    model_many_bind(mut form,mut db,mut pairs)?
+    if form.config.clean is .Some(clean) { clean(mut form.fields) }
+    model_validate(mut db,mut form)?
+}
+
+/// A deferred write keeps the model, allowed columns and edit scope private.
+/// Only explicitly supplied values and the original server ID may be written.
+pub struct ModelDraft {
+    priv definition: ModelForm,
+    priv data: Record,
+    priv pk: Option<i64> = .None,
+    priv written: bool = false,
+    priv links_written: bool = false,
+    priv saved_row: Vec<str> = [],
+}
+
+pub fn ModelDraft.id(draft: ModelDraft) -> Option<i64> { draft.pk }
+pub fn ModelDraft.value(draft: ModelDraft, name: str) -> Option<str> {
+    if name == "id" {
+        if draft.pk is .Some(id) { return .Some("$id") }
+        return .None
+    }
+    let col = draft.definition.model.field(name) ?? return .None
+    if draft.data.fields.lookup(name) is .Some(value) {
+        if col.nullable && value.is_empty() { return .None }
+        return .Some(value.clone())
+    }
+    if !draft.definition.original.is_empty() {
+        for i in 0..draft.definition.model.fields.len() {
+            if draft.definition.model.fields[i].name == name {
+                let current = draft.definition.original[i+1].clone()
+                if col.nullable && current.is_empty() { return .None }
+                return .Some(move current)
+            }
+        }
+    }
+    if col.default_value.is_some() { return col.default_value.clone() }
+    if col.kind == .Text && !col.nullable { return .Some("") }
+    .None
+}
+
+pub fn ModelDraft.full_clean(draft: ModelDraft) -> Vec<(str,FormIssue)> {
+    let issues: Vec<(str,FormIssue)> = []
+    for field in draft.definition.model.fields {
+        if draft.value(field.name).is_none() && !field.nullable {
+            issues.push((field.name.clone(),FormIssue { code: "null", message: "This field cannot be null." }))
+        }
+    }
+    issues
+}
+
+pub fn ModelForm.construct_instance(form: ModelForm, fields: ModelFields = .All) -> ModelDraft
+    fails { ModelFormError } {
+    if form.saved { fail ModelFormError.AlreadySaved }
+    if !form.is_valid() {
+        let label = model_form_label(form.model,form.config)
+        let action = if form.original.is_empty() { "created" } else { "changed" }
+        fail ModelFormError.Invalid("The $label could not be $action because the data didn't validate.")
+    }
+    let data = model_form_values(form)
+    if fields is .Only(keys) {
+        for name in form.writable { if !keys.contains(name) { let _ = data.fields.remove(name) } }
+    } else if fields == .Unspecified { fail ModelFormError.Configuration("Specify the instance fields.") }
+    let pk: Option<i64> = if form.original.is_empty() { .None } else { try std.num.parse_i64(form.original[0]) }
+    let definition = form.clone()
+    if fields is .Only(keys) {
+        let retained: Vec<ModelManyState> = []
+        for item in form.members { if keys.contains(item.spec.name) { retained.push(item.clone()) } }
+        definition.members = move retained
+    }
+    ModelDraft { definition: move definition, data: move data, pk }
+}
+
+priv fn model_commit(mut draft: ModelDraft, mut db: bsqlite.Database, save_many: bool) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error, ModelFormError } {
+    if draft.written { fail ModelFormError.AlreadySaved }
+    let form = draft.definition.clone()
+    let values: Vec<(str,str)> = []
+    for name in form.writable {
+        if draft.data.fields.lookup(name) is .Some(value) {
+            let column = form.model.field(name) ?? fail bsqlite.Error.Usage
+            if !column.nullable && value.is_empty() && column.kind is .Foreign(_) {
+                fail ModelFormError.Invalid("The required foreign key '$name' is missing.")
+            }
+            values.push((name.clone(),value.clone()))
+        }
+    }
+    let (id,after) = db_atomic(mut db, |mut tx: bsqlite.Database| -> (i64,Vec<str>) {
+        if form.scope is .Some(query) {
+            let row = query.first(mut tx)? ?? fail ModelFormError.Stale
+            if row != form.original { fail ModelFormError.Stale }
+        }
+        if !model_check_relations(mut tx,form,draft.data)?.is_empty() { fail ModelFormError.Stale }
+        for keys in model_constraints(form.model,form.config) {
+            if model_constraint_exists(mut tx,form.model,draft.pk,keys,draft.data)? { fail ModelFormError.Stale }
+        }
+        let owner = if !values.is_empty() { modelset_write(mut tx,form.model,draft.pk,values)? }
+            else if draft.pk is .Some(pk) { pk }
+            else {
+                let table = db_name(form.model.table)?
+                let _ = tx.exec("INSERT INTO $table DEFAULT VALUES")?
+                tx.last_insert_rowid()
+            }
+        let snapshot: Vec<str> = []
+        if save_many { model_apply_many(mut tx,owner,form.members)? }
+        else if !form.members.is_empty() { snapshot = form.model.get(mut tx,owner)? ?? fail ModelFormError.Stale }
+        (owner,move snapshot)
+    })?
+    draft.saved_row = move after
+    draft.links_written = save_many
+    draft.pk = .Some(id)
+    draft.written = true
+    id
+}
+
+/// With a deferred draft this saves only the parent. Call save_m2m() after
+/// the parent has an ID, or use save_all() for an atomic deferred write.
+pub fn ModelDraft.save(mut draft: ModelDraft, mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error, ModelFormError } {
+    model_commit(mut draft,mut db,false)?
+}
+
+pub fn ModelDraft.save_all(mut draft: ModelDraft, mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error, ModelFormError } {
+    model_commit(mut draft,mut db,true)?
+}
+
+pub fn ModelForm.save(mut form: ModelForm, mut db: bsqlite.Database, commit: bool = true) -> ModelDraft
+    needs { std.sys.Fs } fails { bsqlite.Error, ModelFormError } {
+    let draft = form.construct_instance()?
+    if commit {
+        let _ = draft.save_all(mut db)?
+        form.saved = true
+    }
+    draft
+}

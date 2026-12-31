@@ -27,6 +27,11 @@ def port_index():
                 raise ValueError(f"Duplicate upstream label {name}")
             line = source.count("\n", 0, match.start()) + 1
             entries[name] = (kind, path.name, line)
+    with (FILES / "django-tests.csv").open(encoding="utf-8", newline="") as stream:
+        missing = entries.keys() - {row["source_name"] for row in csv.DictReader(stream)}
+    if missing:
+        detail = [f"{entries[n][1]}:{entries[n][2]} {n}" for n in sorted(missing)]
+        raise ValueError("No matching Django test definition for " + ", ".join(detail))
     return entries
 
 
@@ -209,8 +214,6 @@ def record(directory):
         inventory = list(csv.DictReader(stream))
     with (FILES / "template-audit.csv").open() as stream:
         notes = {row["source_name"]: row["status"] for row in csv.DictReader(stream)}
-    if set(index).difference(row["source_name"] for row in inventory):
-        raise ValueError("A Blood port has no matching upstream test definition")
     rows = []
     for row in inventory:
         name = row["source_name"]
@@ -244,6 +247,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--require-complete", action="store_true", help="Reject any unresolved source definition")
     args = parser.parse_args()
+    port_index()  # Reject unmapped labels before the expensive native builds.
     digest = evidence_hash()
     with tempfile.TemporaryDirectory(prefix="briar-ports-") as tmp:
         native(Path(tmp))

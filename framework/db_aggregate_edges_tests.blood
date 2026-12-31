@@ -1,0 +1,82 @@
+namespace briar
+
+test "Centered sample and population statistics share filtered group boundaries" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let model = Model { table: "measurements", fields: [
+            Field { name: "bucket", kind: .Integer },
+            Field { name: "v", kind: .Integer, nullable: true },
+        ] }
+        model.create(mut db)?
+        let _ = db.exec("INSERT INTO measurements(bucket, v) VALUES (1,10000000000), (1,10000000002), (1,10000000004), (1,-5), (1,NULL), (2,1), (3,NULL)")?
+        let valid = Q.compare("v", .Gt, "0")
+        let rows = model.objects().summaries()?.group(["bucket"], [
+            ("size", Metric.of(.Count, "*")),
+            ("variance", Metric.of(.Variance, "v", .Some(valid.clone()))),
+            ("sample", Metric.of(.SampleVariance, "v", .Some(valid.clone()))),
+            ("deviation", Metric.of(.SampleStdDev, "v", .Some(valid.clone()))),
+        ])?.order_by(["bucket"])?
+        summary_expect(mut db, rows, ["bucket", "size", "variance", "sample", "deviation"], [
+            [.Int(1), .Int(5), .Real(2.6666666666666665), .Real(4.0), .Real(2.0)],
+            [.Int(2), .Int(1), .Real(0.0), .Null, .Null],
+            [.Int(3), .Int(1), .Null, .Null, .Null],
+        ])?
+    }
+}
+
+test "Scoped many-to-many joins discard invisible links before the outer join and keep empty owners" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let f = library_for_metrics(mut db, false)?
+        let visible = f.authors.scoped(Q.compare("age", .Gt, "50"))
+        let rows = f.book.filter_real("rating", .Gte, 3.0)?.join(visible)?
+            .annotate([("links", Metric.of(.Count, "authors")), ("rows", Metric.of(.Count, "*"))])?.order_by(["pk"])?
+        summary_expect(mut db, rows, ["id", "links", "rows"], [
+            [.Int(1), .Int(0), .Int(1)], [.Int(2), .Int(0), .Int(1)], [.Int(3), .Int(0), .Int(1)],
+            [.Int(4), .Int(0), .Int(1)], [.Int(5), .Int(1), .Int(1)], [.Int(6), .Int(1), .Int(1)],
+        ])?
+    }
+}
+
+test "Summary projection enforces scope after grouping and rejects ambiguous or invalid names" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let f = library_for_metrics(mut db, false)?
+        let grouped = f.book.group(["rating"], [("count", Metric.of(.Count, "*"))])?
+        assert (try grouped.filter(Q.compare("id", .Eq, "1"))) is .Err(.Usage)
+        assert (try grouped.project(["pages"])) is .Err(.Usage)
+        assert (try grouped.project(["count", "count"])) is .Err(.Usage)
+        assert (try grouped.order_by(["nonexistent"])) is .Err(.Usage)
+        assert (try grouped.join(f.authors)) is .Err(.Usage)
+        assert (try f.book.join(f.friends)) is .Err(.Usage)
+        assert (try f.author.join(f.friends)?.join(f.friends)) is .Err(.Usage)
+        assert (try f.author.lookup("pub date", f.book, [("pk", "contact")], "pubdate", [])) is .Err(.Usage)
+        assert (try f.author.in_query("name", f.book, "pages")) is .Err(.Mismatch)
+        assert (try Metric.of(.Maximum, "age", .None, true).validate()) is .Err(.Invalid(_))
+        assert (try Metric.of(.Sum, "*").validate()) is .Err(.Invalid(_))
+        assert (try Metric.scalar(DbExpr.number(0)).validate()) is .Err(.Invalid(_))
+        assert grouped.count(mut db)? == 4
+    }
+}
+
+test "Multi-digit SQLite parameter positions survive nested projections, names, and correlated conditions" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let f = library_for_metrics(mut db, false)?
+        let allowed = Q.one_of("pk", ["10", "9", "8", "7", "6", "5", "4", "3", "2", "1", "11"])
+        let outer = f.author.filter(Q.compare("age", .Gt, "30"))?
+        let inner = f.book.filter(allowed)?.compute("extra_pages", DbExpr.field("pages").pair(.Add, DbExpr.number(7)))?
+        let rows = outer.lookup("longest", inner, [("pk", "contact")], "extra_pages", ["-pages"])?
+        let total = Metric.of(.Sum, "longest", .Some(Q.compare("name", .Contains, "Norvig")))
+        let fallback = Metric.of(.Minimum, "longest", .Some(Q.compare("name", .Eq, "missing")))
+            .fallback(Metric.scalar(DbExpr.text("¿Where?")))?
+        let query = rows.group([], [("longest", total), ("missing", fallback)])?
+        let (sql, args) = query.statement()
+        assert args.len() == 16 && !sql.contains("Norvig") && !sql.contains("¿Where?")
+        summary_expect(mut db, query, ["longest", "missing"], [[.Int(1139), .Text(std.bytes.of_str("¿Where?"))]])?
+    }
+}

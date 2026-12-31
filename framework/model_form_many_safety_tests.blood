@@ -1,0 +1,112 @@
+namespace briar
+
+priv fn mf_many_visible(mut query: QuerySet) { query.filter("name",.Ne,"Restricted") }
+
+priv fn mf_many_failure(mut db: bsqlite.Database, mut draft: ModelDraft) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error, ModelFormError } {
+    draft.save_m2m(mut db) catch { ModelFormError.Stale => return true, err => fail err }
+    false
+}
+
+test "scoped joins retain invisible links, reject forged choices and deduplicate visible selections" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let entry = mf_colours(mut db)?
+        let rel = entry.relation.clone()
+        let _ = rel.target.insert(mut db,[("name","public")])?
+        let _ = rel.target.insert(mut db,[("name","Restricted")])?
+        let _ = rel.target.insert(mut db,[("name","second public")])?
+        let id = rel.owner.insert(mut db,[("name","Old")])?
+        let _ = rel.set(mut db,id,[1,2])?
+        entry.choices.limit_choices_to = .Some(mf_many_visible)
+        let spec = ModelFormOptions { fields: .Only(["colours"]), many: [entry] }
+        let edit = ModelForm.edit(mut db,rel.owner.objects(),id,spec)?
+        assert edit.initial_many("colours") == ["1"]
+        edit.bind(mut db,[("colours","2")])?
+        assert !edit.is_valid() && !edit.render().contains("Restricted")
+        edit.bind(mut db,[("name","Blocked"),("colours","3"),("colours","3")])?
+        assert edit.is_valid() && edit.many_changed("colours")
+        assert edit.cleaned_many("colours").len() == 1
+        let _ = edit.save(mut db)?
+        assert rel.ids(mut db,id)? == [2,3]
+        assert rel.owner.objects().values(mut db,["name"])? == [["Old"]]
+    }
+}
+
+test "revoked targets roll back even an already inserted parent in an atomic form save" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let entry = mf_colours(mut db)?
+        let rel = entry.relation.clone()
+        let _ = rel.target.insert(mut db,[("name","public")])?
+        entry.choices.limit_choices_to = .Some(mf_many_visible)
+        let form = ModelForm.new(rel.owner,ModelFormOptions { fields: .All, many: [entry] })?
+        form.bind(mut db,[("name","New"),("colours","1")])?
+        assert form.is_valid()
+        let _ = rel.target.update(mut db,1,[("name","Restricted")])?
+        let result: Option<ModelDraft> = try form.save(mut db)
+        assert result.is_none()
+        assert rel.owner.objects().count(mut db)? == 0 && rel.through().objects().count(mut db)? == 0
+    }
+}
+
+test "deferred links detect concurrent edits to their parent and their join rows" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let entry = mf_colours(mut db)?
+        let rel = entry.relation.clone()
+        let _ = rel.target.insert(mut db,[("name","first")])?
+        let _ = rel.target.insert(mut db,[("name","second")])?
+        let spec = ModelFormOptions { fields: .All, many: [entry] }
+        for kind in ["link","parent"] {
+            let form = ModelForm.new(rel.owner,spec)?
+            form.bind(mut db,[("name","New"),("colours","1")])?
+            let draft = form.save(mut db,false)?
+            let early: Option<()> = try draft.save_m2m(mut db)
+            assert early.is_none()
+            let id = draft.save(mut db)?
+            if kind == "link" { let _ = rel.set(mut db,id,[2])? }
+            else { let _ = rel.owner.update(mut db,id,[("name","Competing edit")])? }
+            assert mf_many_failure(mut db,mut draft)?
+            assert !rel.contains(mut db,id,1)?
+        }
+    }
+}
+
+test "through defaults survive retained memberships and rejected joins roll back owner edits" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let owner = mf_person()
+        let target = mf_category()
+        let join = Model { table: "membership", fields: [
+            Field { name: "person", kind: .Foreign("person") },Field { name: "category", kind: .Foreign("category") },
+            Field { name: "source", kind: .Text, max_length: 8 }] }
+        let relation = ManyToMany.via(owner,target,join,"person","category")?
+        owner.create(mut db)?
+        let _ = mf_categories(mut db)?
+        join.create(mut db)?
+        relation.ensure_indexes(mut db)?
+        let id = owner.insert(mut db,[("name","Initial")])?
+        let _ = relation.add_with(mut db,id,[1],[("source","old")])?
+        let entry = ModelManyField.new("groups",relation)
+        entry.through_defaults = [("source","web")]
+        let config = ModelFormOptions { fields: .All, many: [entry.clone()] }
+        let form = ModelForm.edit(mut db,owner.objects(),id,config)?
+        form.bind(mut db,[("name","Edited"),("groups","1"),("groups","2")])?
+        let pending = form.save(mut db,false)?
+        assert pending.save_all(mut db)? == id
+        assert join.objects().values(mut db,["category","source"])? == [["1","old"],["2","web"]]
+        config.many[0].through_defaults = [("source","too long to store")]
+        let retry = ModelForm.edit(mut db,owner.objects(),id,config)?
+        retry.bind(mut db,[("name","Bad"),("groups","3")])?
+        assert retry.is_valid()
+        let rejected: Option<ModelDraft> = try retry.save(mut db)
+        assert rejected.is_none()
+        assert join.objects().values(mut db,["category","source"])? == [["1","old"],["2","web"]]
+        assert owner.objects().values(mut db,["name"])? == [["Edited"]]
+    }
+}

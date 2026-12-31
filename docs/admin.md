@@ -44,9 +44,25 @@ Supported Django diagnostics include invalid raw ID and autocomplete relations, 
 
 - Staff need the matching `table.view`, `table.add`, `table.change` or `table.delete` permission. Change permission also grants view and history access. A list edit requires change permission. Related columns and suggestions require view permission on the target. An unauthorized related column renders blank.
 - Use `pk` or `id` for the primary key. `author__name` follows one foreign key to a registered model and fetches the page's related rows in one query per related column. `__str__` renders the table name and ID. An empty link list selects the first column. `.None` disables column links.
-- Search splits `q` on spaces. Each term must match at least one configured text field. Exact filters use `filter_<field>` parameters. Prefix a local ordering field with `-` for descending order. Primary key order breaks ties.
-- `fields` and `fieldsets` determine the editor's writable candidates. Excluded and read-only fields never enter the bound form, even when submitted manually. Supply defaults for required columns omitted from the add form. List edits save one row per submission and bind only `list_editable` fields.
+- Use `q` for word or quoted phrase searches. Use `filter_<field>` or `<field>__exact` for exact list filters. Repeated values on the same field combine with OR.
+- `fields` and `fieldsets` determine the editor's writable candidates. Excluded and read-only fields never enter the bound form, even when submitted manually. Supply defaults for required columns omitted from the add form. List edits bind only `list_editable` fields.
 - Foreign keys use numeric IDs. `raw_id_fields` validates that the declared fields are relationships. `autocomplete_fields` adds a local suggestion list containing the first 50 related IDs and labels from the target's search fields. Additional IDs can be entered directly.
+
+## Search and pagination
+
+Each term must match at least one configured search field. The default lookup is case-insensitive substring search under SQLite's LIKE rules. Use `^name` for prefix matches, `=name` for case-insensitive equality and `age__exact` for exact text comparison of a number. Other explicit lookups include `iexact`, `icontains`, `istartswith` and `iendswith`. User input is bound as a value and wildcard characters are escaped. Add `search_help_text` to explain the fields to staff.
+
+A forward foreign key such as `publisher__name` requires a registered publisher model. Register reverse relations explicitly. For example, if `book.publisher` points to a publisher, configure the publisher admin with `search_fields: ["books__title"]` and `search_relations: [AdminSearchLink.children("books",book,"publisher")]`. Use `AdminSearchLink.many("members",membership)` for a `ManyToMany` relation. Search joins reuse each path once, so two conditions on a child must match the same child. Unauthorized targets cannot contribute matches. The outer query returns each base record once. Search spans one relationship and accepts at most 4,096 bytes, 128 distinct terms, 64 searchable fields and 900 bound search parameters.
+
+`AdminSite.change_list(mut db,actor,query,params)?` returns the page, total, counts, ordering and diagnostic messages for an authorized staff account. Supply an unsliced base queryset to restrict the rows before applying search terms. Set `show_full_result_count` to false to omit the extra total query. The generated view uses an unrestricted base for registered models. It has no row-level permission hook.
+
+Column links set `o` to zero-based indices separated by periods. Use `-` for descending order. Otherwise the admin uses its configured ordering, the base query ordering or the supplied `model_ordering`. A descending primary key breaks ties unless a unique non-null column is already present. Both `page` and `p` select one-based pages. `p` rejects out-of-range page numbers when pagination is active. The Show all link respects `list_max_show_all`, default 200 and maximum 10,000 rows.
+
+## Edit multiple records
+
+The generated form submits the visible primary keys and editable values as a single transaction. It uses row stamps to detect changes since rendering. A stale page returns 409. Invalid fields, duplicate IDs, missing rows, revoked permissions and failed history writes roll back the batch. Oversized pages fall back to individual row forms. The threshold assumes the standard 1,000-field request limit. Choose a smaller page size if your gateway has a lower limit.
+
+Use `AdminSite.save_list(mut db,actor,scope,data)?` to apply the same checks to an application-defined queryset. Pass `form-TOTAL_FORMS` and `form-INITIAL_FORMS` with the same count, `form-0-id`, `form-0-<field>` and the corresponding names for each index. The return value contains only changed IDs. Only existing records in the supplied scope can be updated. Custom submissions that omit `form-0-.stamp` and the corresponding stamps for other rows do not detect concurrent changes. A stamp is a conflict check. Authorization always uses the account and database.
 
 ## Track changes
 

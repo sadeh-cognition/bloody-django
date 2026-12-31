@@ -34,13 +34,36 @@ GET also allows HEAD. A path with an unsupported method gets 405. A missing slas
 | `req.csrf_token`, `req.csrf_secret` | Masked form token and cookie secret |
 | `req.origin`, `req.secure`, `req.language` | Configured canonical origin or validated request origin, scheme flag and Accept-Language header |
 
-For repeated keys, `get` returns the last value. `getlist` retains all values in submission order. A missing key returns `.None` and a blank key value returns `.Some("")`. The form decoder replaces malformed UTF-8 with the Unicode replacement character.
+For repeated keys, `get` returns the last value. `getlist` retains all values in submission order. A missing key returns `.None` and a blank key value returns `.Some("")`. URL-encoded forms require UTF-8 when a charset is declared. The decoder uses a Latin-1 fallback for malformed raw bytes and replaces invalid percent-decoded UTF-8 with the Unicode replacement character.
 
 The query and form dictionaries are read-only by default. Replace direct access to the old `pairs` field with `entries()`. Make a writable copy with `mutable_copy()` before calling `set`, `setlist`, `appendlist`, `update`, `pop`, `popitem` or `clear`. Mutations on the request value fail with `QueryError.Immutable`. Use `items()` for final values and `lists()` to preserve repeated keys. `urlencode(safe)` accepts optional safe characters.
 
 For an HTML form, place `req.csrf_token` in the context under `csrf_token`, render `{% csrf_token %}`, and wrap the response with `briar.add_csrf_cookie(response, req.csrf_secret, req.secure)`. Unsafe requests must supply a matching token as a form field or `X-CSRFToken` header. The gateway checks allowed hosts, body size, field count and request origin before calling the application. This is a subset of [Django's CSRF behavior](https://docs.djangoproject.com/en/5.2/ref/csrf/).
 
 Set `Settings.csrf_header` to replace the default header name. `Settings.trusted_origins` takes origins including scheme and any explicit port. A pattern like `https://*.example.com` trusts the base domain and its subdomains. Keep it empty unless those applications share the same trust boundary. The gateway accepts legacy masked cookies. [Token comparison](../framework/csrf.blood) uses [libsodium](https://doc.libsodium.org/helpers) through `briar.PasswordEngine`. Provide this service alongside `std.sys.Host` at the program or test root, including for the test client.
+
+## Reading the request body
+
+`WebRequest` already contains the buffered body, immutable POST values and uploads. The gateway checks size and field limits and rejects malformed forms before calling a view. For tests or other transports, `RequestBody` provides lazy form parsing over an existing byte buffer. Both paths use the same [form decoder](../framework/request_body.blood).
+
+```blood
+let r = briar.RequestBody.new(.Post,"application/x-www-form-urlencoded","tag=a&tag=b")?
+let original = r.body()?
+let prefix = r.read(3)
+let tags = r.post()?.getlist("tag")
+assert std.bytes.eq(original,"tag=a&tag=b")
+assert std.bytes.eq(prefix,"tag")
+assert tags == ["a","b"]
+```
+
+- `read(n)`, `readline(n)` and `readlines()` share a cursor. A declared length shorter than the buffer hides the remaining bytes. Use `briar.LimitedStream.new(buffer,limit)` for just the byte cursor.
+- Call `body()` first to cache the entire payload before a partial read. Reading first makes `body()` fail with `.RawPostData` and leaves the form empty. URL-encoded POST parsing caches the body automatically.
+- Reading multipart fields through `post()`, `files()` or `get_files(name)` consumes the uncached stream. Request the body first if you also need the raw bytes. Non-form content stays available.
+- `RequestBody.new` accepts a fourth argument for content length followed by maximum field and byte counts. Defaults are the supplied length, 1,000 fields and 1 MiB. It copies at most the allowed bytes. This API has no socket reader or disk spool.
+
+For [multipart uploads](../framework/upload.blood), the gateway permits binary, 8bit and MIME base64 transfer encodings. Each part's headers including the blank line must fit in 1 KiB. A malformed base64 file returns HTTP 400. A malformed base64 text field keeps its original value. UTF-8 extended names and filenames are accepted in quoted or unquoted form. Store uploads under server-selected keys.
+
+The fifth argument to `parse_multipart` can replace the default file receiver. Its signature is `fn(mut std.bytes.Bytes,[u8])`. Each call gets up to 65,536 decoded bytes and the destination for one file. This processes chunks of a buffered request. Data can still fail validation later in the submission. Defer durable writes until the entire request succeeds.
 
 ## Content negotiation
 

@@ -1,0 +1,285 @@
+namespace briar
+
+@derive(Copy, std.Eq)
+pub enum MetricOp {
+    Count, Sum, Average, Minimum, Maximum, StdDev, Variance, SampleStdDev, SampleVariance,
+}
+
+priv struct MetricInput {
+    op: MetricOp,
+    value: DbExpr,
+    filter: Option<Q>,
+    distinct: bool,
+    condition: Option<Q>,
+}
+
+priv enum MetricStep { Reduce(MetricInput), Scalar(DbExpr), Apply(DbFn, u64) }
+
+/// A typed SQL expression. Combine complete reductions with pair() or
+/// apply(), and use calculate() for expressions evaluated before reduction.
+pub struct Metric { priv steps: Vec<MetricStep> }
+
+pub fn Metric.calculate(op: MetricOp, value: DbExpr, filter: Option<Q> = .None,
+    distinct: bool = false, condition: Option<Q> = .None) -> Metric {
+    Metric { steps: [.Reduce(MetricInput { op, value: value.clone(), filter: filter.clone(),
+        distinct, condition: condition.clone() })] }
+}
+
+pub fn Metric.of(op: MetricOp, name: str, filter: Option<Q> = .None, distinct: bool = false) -> Metric {
+    Metric.calculate(op, DbExpr.field(name), filter, distinct)
+}
+
+/// Scalar constants or expressions over the grouping keys.
+pub fn Metric.scalar(value: DbExpr) -> Metric { Metric { steps: [.Scalar(value.clone())] } }
+
+pub fn Metric.pair(left: Metric, op: DbFn, right: Metric) -> Metric {
+    let result = left.clone()
+    result.steps.append_cloned(right.steps)
+    result.steps.push(.Apply(op, 2))
+    result
+}
+
+pub fn Metric.apply(value: Metric, op: DbFn) -> Metric {
+    let result = value.clone()
+    result.steps.push(.Apply(op, 1))
+    result
+}
+
+pub fn Metric.fallback(value: Metric, default_value: Metric) -> Metric fails { DbFunctionError } {
+    if value.steps.len() == 1 && value.steps[0] is .Reduce(input) && input.op == .Count {
+        fail DbFunctionError.Invalid("Count does not allow default.")
+    }
+    value.pair(.Coalesce, default_value)
+}
+
+priv fn metric_function(op: MetricOp) -> str {
+    match op {
+        .Count => "COUNT", .Sum => "SUM", .Average => "AVG", .Minimum => "MIN", .Maximum => "MAX",
+        .StdDev | .SampleStdDev => "STDDEV", .Variance | .SampleVariance => "VARIANCE",
+    }
+}
+
+priv fn metric_column(expr: DbExpr) -> Option<str> {
+    if expr.steps.len() == 1 && expr.steps[0] is .Column(name) { return .Some(name.clone()) }
+    .None
+}
+
+pub fn Metric.alias(value: Metric, annotation: bool = false) -> str fails { DbFunctionError } {
+    if value.steps.len() == 1 && value.steps[0] is .Reduce(term) && term.filter.is_none() &&
+        term.condition.is_none() && metric_column(term.value) is .Some(name) && name != "*" {
+        let suffix = std.text.ascii_lower_str(metric_function(term.op))
+        return "${name}__$suffix"
+    }
+    if annotation { fail DbFunctionError.Invalid("Complex annotations require an alias") }
+    fail DbFunctionError.Invalid("Complex aggregates require an alias")
+}
+
+pub fn Metric.validate(value: Metric) fails { DbFunctionError } {
+    let has_aggregate = false
+    for step in value.steps {
+        if step is .Reduce(term) {
+            has_aggregate = true
+            if metric_column(term.value) == .Some("*") {
+                if term.filter.is_some() {
+                    fail DbFunctionError.Invalid("Star cannot be used with filter. Please specify a field.")
+                }
+                if term.op != .Count || term.distinct || term.condition.is_some() {
+                    fail DbFunctionError.Invalid("Only COUNT(*) accepts a star.")
+                }
+            }
+            if term.distinct && term.op != .Count && term.op != .Average && term.op != .Sum {
+                fail DbFunctionError.Invalid("This aggregate does not allow distinct.")
+            }
+        }
+    }
+    if !has_aggregate { fail DbFunctionError.Invalid("Expected a reduction.") }
+}
+
+priv fn metric_apply(mut stack: Vec<FunctionPart>, op: DbFn, count: u64) fails { bsqlite.Error, DbFunctionError } {
+    if count > stack.len() { fail bsqlite.Error.Usage }
+    let start = stack.len() - count
+    if op == .Add || op == .Subtract || op == .Multiply || op == .Divide {
+        for i in start..stack.len() {
+            if stack[i].kind == .Text { fail bsqlite.Error.Mismatch }
+        }
+    }
+    let result = db_function_call(op, stack[start..stack.len()])?
+    if op == .Divide && stack[start].kind == .Integer && stack[start+1].kind == .Integer {
+        result.sql = "(${stack[start].sql} / ${stack[start+1].sql})"
+        result.kind = .Integer
+    }
+    for _ in 0..count { let _ = stack.pop() ?? fail bsqlite.Error.Usage }
+    stack.push(move result)
+}
+
+// Unlike a bare Model, the output of a previous annotation can also have
+// real-valued fields. Keep those types through expression compilation.
+priv fn metric_scalar(q: SummaryQuery, value: DbExpr, allowed: [str], mut args: Vec<bsqlite.OwnedVal>)
+    -> FunctionPart fails { bsqlite.Error, DbFunctionError } {
+    let stack: Vec<FunctionPart> = []
+    for step in value.steps {
+        match step {
+            .Column(name) => {
+                let field = summary_field(q, name)?
+                let found = false
+                for n in allowed { if n == field.name { found = true } }
+                if !found { fail bsqlite.Error.Usage }
+                let kind: FunctionType = if field.kind == .Text { .Text }
+                    else if q.reals.contains(field.name) { .Real } else { .Integer }
+                stack.push(FunctionPart { sql: db_name(field.name)?, kind })
+            }
+            .Value(v) => {
+                let literal: Option<i64> = .None
+                let kind: FunctionType = match v {
+                    .Int(n) => {
+                        literal = .Some(n)
+                        .Integer
+                    }
+                    .Real(x) => {
+                        if !x.is_finite() { fail bsqlite.Error.Mismatch }
+                        .Real
+                    }
+                    .Text(_) => .Text, .Null => .Null, .Blob(_) => fail bsqlite.Error.Mismatch,
+                }
+                args.push(v.clone())
+                stack.push(FunctionPart { sql: "?${args.len()}", kind, literal })
+            }
+            .Apply(op, count) => { metric_apply(mut stack, op, count)? }
+        }
+    }
+    if stack.len() != 1 { fail bsqlite.Error.Usage }
+    stack.pop() ?? fail bsqlite.Error.Usage
+}
+
+pub fn SummaryQuery.compute(q: SummaryQuery, name: str, value: DbExpr)
+    -> SummaryQuery fails { bsqlite.Error, DbFunctionError } {
+    let out = q.clone()
+    let expr = metric_scalar(q, value, q.names, mut out.args)?
+    summary_output(mut out, name, expr.kind)?
+    let alias = db_name(name)?
+    out.sql = "SELECT s.*, ${expr.sql} AS $alias FROM (${q.sql}) AS s"
+    let local = true
+    for step in value.steps {
+        if step is .Column(n) && !q.roots.contains(summary_column(q, n)?) { local = false }
+    }
+    if local && !out.roots.is_empty() { out.roots.push(name.clone()) }
+    out
+}
+
+priv struct SummaryStats {
+    partition: str,
+    values: Vec<str> = [],
+    means: Vec<str> = [],
+}
+
+// Two-pass centered squares avoid the cancellation of E[x*x] - E[x]^2.
+// A window partitions the filtered values exactly like the outer GROUP BY.
+priv fn metric_stat(mut stats: SummaryStats, op: MetricOp, expr: str, predicate: str) -> str {
+    let index = stats.values.len()
+    let x = "__briar_stat_x$index"
+    let mean = "__briar_stat_mean$index"
+    stats.values.push("CASE WHEN $predicate THEN $expr END AS $x")
+    stats.means.push("AVG($x) OVER (${stats.partition}) AS $mean")
+    let sq = "(($x - $mean) * ($x - $mean))"
+    let variance = if op == .SampleVariance || op == .SampleStdDev {
+        "(SUM($sq) / NULLIF(COUNT($x) - 1, 0))"
+    } else { "AVG($sq)" }
+    if op == .SampleStdDev || op == .StdDev { return "SQRT($variance)" }
+    variance
+}
+
+priv fn metric_reduce(q: SummaryQuery, term: MetricInput, mut args: Vec<bsqlite.OwnedVal>, mut stats: SummaryStats)
+    -> FunctionPart fails { bsqlite.Error, DbFunctionError } {
+    if metric_column(term.value) == .Some("*") { return FunctionPart { sql: "COUNT(*)", kind: .Integer } }
+    let value = metric_scalar(q, term.value, q.names, mut args)?
+    if term.condition is .Some(when) {
+        let condition = summary_predicate(q, when, mut args)?
+        value.sql = "CASE WHEN $condition THEN ${value.sql} END"
+    }
+    let predicate = "1 = 1"
+    let suffix = ""
+    if term.filter is .Some(condition) && !condition.is_empty() {
+        predicate = summary_predicate(q, condition, mut args)?
+        suffix = " FILTER (WHERE $predicate)"
+    }
+    if term.op != .Count && term.op != .Maximum && term.op != .Minimum && value.kind == .Text {
+        fail bsqlite.Error.Mismatch
+    }
+    if term.op == .Variance || term.op == .StdDev || term.op == .SampleStdDev || term.op == .SampleVariance {
+        return FunctionPart { sql: metric_stat(mut stats, term.op, value.sql, predicate), kind: .Real }
+    }
+    let kind = match term.op { .Count => FunctionType.Integer, .Average => FunctionType.Real, _ => value.kind }
+    let fn_name = metric_function(term.op)
+    let distinct = if term.distinct { "DISTINCT " } else { "" }
+    FunctionPart { sql: "$fn_name($distinct${value.sql})$suffix", kind }
+}
+
+priv fn metric_compile(q: SummaryQuery, metric: Metric, grouped: [str], mut args: Vec<bsqlite.OwnedVal>,
+    mut stats: SummaryStats) -> FunctionPart fails { bsqlite.Error, DbFunctionError } {
+    metric.validate()?
+    let stack: Vec<FunctionPart> = []
+    for step in metric.steps {
+        match step {
+            .Scalar(expr) => { stack.push(metric_scalar(q, expr, grouped, mut args)?) }
+            .Reduce(input) => { stack.push(metric_reduce(q, input, mut args, mut stats)?) }
+            .Apply(op, count) => { metric_apply(mut stack, op, count)? }
+        }
+    }
+    if stack.len() != 1 { fail bsqlite.Error.Usage }
+    stack.pop() ?? fail bsqlite.Error.Usage
+}
+
+/// Empty grouping keys give one summary row even for an empty source.
+pub fn SummaryQuery.group(q: SummaryQuery, keys: [str], measures: [(str, Metric)])
+    -> SummaryQuery fails { bsqlite.Error, DbFunctionError } {
+    if measures.len == 0 { fail bsqlite.Error.Usage }
+    let out = SummaryQuery { sql: "", args: q.args.clone() }
+    let columns: Vec<str> = []
+    for key in keys {
+        let field = summary_field(q, key)?
+        summary_register(mut out, field, q.reals.contains(field.name))?
+        columns.push(db_name(field.name)?)
+    }
+    let grouped = out.names.clone()
+    let partition = std.text.join(columns, ", ")
+    let suffix = if keys.len == 0 { "" } else { " GROUP BY $partition" }
+    let stats = SummaryStats { partition: if keys.len == 0 { "" } else { "PARTITION BY $partition" } }
+    for (name, measure) in measures {
+        let alias = if name.is_empty() { measure.alias(keys.len > 0)? } else { name.clone() }
+        let value = metric_compile(q, measure, grouped, mut out.args, mut stats)?
+        summary_output(mut out, alias, value.kind)?
+        let col = db_name(alias)?
+        columns.push("${value.sql} AS $col")
+    }
+    let select = std.text.join(columns, ", ")
+    let source = q.sql.clone()
+    if !stats.values.is_empty() {
+        let values = std.text.join(stats.values, ", ")
+        let means = std.text.join(stats.means, ", ")
+        source = "SELECT a.*, $means FROM (SELECT i.*, $values FROM ($source) AS i) AS a"
+    }
+    out.sql = "SELECT $select FROM ($source) AS s$suffix"
+    out
+}
+
+/// Group by the original model and its explicit computed columns, excluding
+/// the related columns introduced with join().
+pub fn SummaryQuery.annotate(q: SummaryQuery, measures: [(str, Metric)])
+    -> SummaryQuery fails { bsqlite.Error, DbFunctionError } {
+    if measures.len == 0 { return q.clone() }
+    if q.roots.is_empty() { fail bsqlite.Error.Usage }
+    q.group(q.roots, measures)?
+}
+
+pub fn SummaryQuery.aggregate(q: SummaryQuery, mut db: bsqlite.Database, measures: [(str, Metric)])
+    -> Vec<(str, bsqlite.OwnedVal)> needs { std.sys.Fs } fails { bsqlite.Error, DbFunctionError } {
+    let result: Vec<(str, bsqlite.OwnedVal)> = []
+    if measures.len == 0 { return result }
+    let summary = q.group([], measures)?
+    let rows = summary.select(mut db)?
+    if rows.rows.len() != 1 { fail bsqlite.Error.Mismatch }
+    for i in 0..summary.names.len() {
+        result.push((summary.names[i].clone(), rows.rows[0].vals[i].clone()))
+    }
+    result
+}

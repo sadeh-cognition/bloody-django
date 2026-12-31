@@ -1,0 +1,219 @@
+namespace briar
+
+pub struct AdminChangeList {
+    pub result_list: Vec<Vec<str>>,
+    pub result_count: u64,
+    pub full_result_count: Option<u64>,
+    pub paginator: Paginator,
+    pub page: PageRange,
+    pub can_show_all: bool,
+    pub show_all: bool,
+    pub ordering: Vec<str>,
+    pub messages: Vec<str>,
+    pub active_filters: Vec<str>,
+    pub search_help_text: str,
+}
+
+priv fn admin_requested_order(model: Model, opts: ModelAdmin, input: str) -> Vec<str> {
+    let order: Vec<str> = []
+    if input.is_empty() || input.len() > 256 { return order }
+    for raw in input.split(".") {
+        let descending = raw.starts_with("-")
+        let part = if descending { raw[1..raw.len()].clone() } else { raw.clone() }
+        let index = std.num.parse_u64(part) ?? continue
+        if index >= opts.list_display.len() { continue }
+        let name = admin_column(opts.list_display[index])
+        if model.field(name).is_some() && !order.contains(name) && !order.contains("-$name") {
+            order.push(if descending { "-$name" } else { name.clone() })
+        }
+    }
+    order
+}
+
+pub fn ModelAdmin.get_queryset(options: ModelAdmin, base: QuerySet, requested: str = "")
+    -> QuerySet fails { bsqlite.Error } {
+    let q = base.clone()
+    let terms = admin_requested_order(q.model,options,requested)
+    if terms.is_empty() {
+        if !options.ordering.is_empty() { terms.append_cloned(options.ordering) }
+        else if q.ordering.is_empty() { terms.append_cloned(options.model_ordering) }
+    }
+    if !terms.is_empty() {
+        q.ordering = []
+        for term in terms {
+            let desc = term.starts_with("-")
+            let key = if desc { term[1..term.len()].clone() } else { term.clone() }
+            let name = admin_column(key)
+            if q.model.field(name).is_none() { fail bsqlite.Error.Usage }
+            q.order_by(name,desc)
+        }
+    }
+    q
+}
+
+priv fn admin_deterministic_order(mut q: QuerySet) -> Vec<str> fails { bsqlite.Error } {
+    let terms: Vec<str> = []
+    let total = false
+    for (name,desc) in q.ordering {
+        let field = q.model.field(name) ?? fail bsqlite.Error.Usage
+        if name == "id" || (field.unique && !field.nullable) { total = true }
+        terms.push(if desc { "-$name" } else { name.clone() })
+    }
+    if !total { q.order_by("id",true); terms.push("-id") }
+    terms
+}
+
+priv fn admin_filter_values(params: QueryDict, field: str) -> (str,Vec<str>) {
+    let lookup = "${field}__exact"
+    if params.contains(lookup) { return (lookup.clone(),params.getlist(lookup)) }
+    let key = "filter_$field"
+    (key.clone(),params.getlist(key))
+}
+
+priv fn admin_apply_filters(mut q: QuerySet, fields: [str], params: QueryDict) -> Vec<str> fails { bsqlite.Error } {
+    let active: Vec<str> = []
+    for field in fields {
+        let (key,choices) = admin_filter_values(params,field)
+        let column = q.model.field(field) ?? fail bsqlite.Error.Usage
+        let branch = Q.empty()
+        if choices.len() > 100 { fail bsqlite.Error.ResourceLimit }
+        for item in choices {
+            if item.is_empty() && key.starts_with("filter_") { continue }
+            let _ = db_bound(column.kind,item)?
+            branch.extend(.Or,Q.compare(field,.Eq,item))
+        }
+        if !branch.is_empty() {
+            q.where_q(branch)
+            active.push(key.clone())
+        }
+    }
+    active
+}
+
+priv fn admin_list_results(site: AdminSite, mut db: bsqlite.Database, user: User, entry: AdminRegistration,
+    base: QuerySet, params: QueryDict) -> AdminChangeList needs { std.sys.Fs } fails { bsqlite.Error } {
+    if base.model != entry.model || base.skip_rows != 0 || base.max_rows.is_some() { fail bsqlite.Error.Usage }
+    let options = entry.options
+    let q = options.get_queryset(base,params.get("o") ?? "")?
+    let ordering = admin_deterministic_order(mut q)?
+    let messages: Vec<str> = []
+    let search = params.get("q") ?? ""
+    if search.contains("\0") { messages.push("Null characters are not allowed.") }
+    else { admin_apply_search(site,entry,mut db,user,mut q,search)? }
+    let active = admin_apply_filters(mut q,options.list_filter,params)?
+    let count = q.count(mut db)?.to_u64()
+    let full: Option<u64> = if options.show_full_result_count { .Some(base.count(mut db)?.to_u64()) } else { .None }
+    let paginator = Paginator.new(count,options.list_per_page) ?? fail bsqlite.Error.Usage
+    let number = params.get("p") ?? (params.get("page") ?? "1")
+    let legal = count <= options.list_max_show_all && options.list_max_show_all <= 10000
+    let all = legal && params.contains("all")
+    let page = if all { PageRange { number: 1,total_pages: 1,start: 0,end: count } }
+        else if params.contains("p") && paginator.num_pages > 1 {
+            let index = std.num.parse_i64(number) ?? 1
+            paginator.page(.Integer(index)) ?? fail bsqlite.Error.Mismatch
+        } else { paginator.get_page(.Text(number)) ?? fail bsqlite.Error.Usage }
+    q.offset(page.start)
+    q.limit(page.end-page.start)
+    AdminChangeList { result_list: q.all(mut db)?, result_count: count, full_result_count: full, paginator,
+        page, can_show_all: legal, show_all: all, ordering, messages, active_filters: active,
+        search_help_text: options.search_help_text.clone() }
+}
+
+/// The supplied queryset can restrict the visible record set. Counts, search
+/// terms, ordering and the show-all threshold are evaluated after this scope.
+pub fn AdminSite.change_list(site: AdminSite, mut db: bsqlite.Database, user: User, base: QuerySet,
+    params: QueryDict = QueryDict {}) -> Option<AdminChangeList> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let entry = admin_lookup(site,base.model.table) ?? return .None
+    if !user.active || !user.staff || !site.check().is_empty() { return .None }
+    if db_rows(mut db,"SELECT id FROM auth_user WHERE id=? AND is_active=1 AND is_staff=1",[user.id.clone()])?.is_empty() { return .None }
+    if !admin_allowed(mut db,user,entry.model,.View)? { return .None }
+    .Some(admin_list_results(site,mut db,user,entry,base,params)?)
+}
+
+priv fn admin_list_link(params: QueryDict, omit: [str], add: [(str,str)] = []) -> str {
+    let kept: Vec<(str,str)> = []
+    for (k,v) in params.pairs {
+        if k == "p" || k == "page" || k == "all" { continue }
+        let skip = for name in omit { if name == k { break true } } else { false }
+        if !skip { kept.push((k.clone(),v.clone())) }
+    }
+    for pair in add { kept.push(pair.clone()) }
+    let query = QueryDict.from_pairs(kept).urlencode()
+    html_escape("?$query")
+}
+
+priv fn admin_total_link(params: QueryDict) -> str {
+    let keep: Vec<str> = []
+    if params.contains("_facets") { keep.push("_facets") }
+    if params.get("_popup") is .Some(value) {
+        let field = QueryDict.from_pairs([("_popup",value.clone())])
+        keep.push(field.urlencode())
+    }
+    let query = std.text.join(keep,"&")
+    html_escape("?$query")
+}
+
+priv fn admin_search_bar(config: ModelAdmin, results: AdminChangeList, params: QueryDict) -> str {
+    let html = ""
+    for message in results.messages { html.push("<p role=\"alert\">${html_escape(message)}</p>") }
+    if config.search_fields.is_empty() && config.list_filter.is_empty() { return html }
+    html.push("<form id=\"changelist-search\" method=\"get\" role=\"search\">")
+    if !config.search_fields.is_empty() {
+        let search = params.get("q") ?? ""
+        let value = html_escape(search.replace("\0",""))
+        let help = html_escape(config.search_help_text)
+        let aria = if help.is_empty() { "" } else { " aria-describedby=\"searchbar_helptext\"" }
+        html.push("<label for=\"searchbar\">Search</label><input type=\"text\" size=\"40\" name=\"q\" value=\"$value\" id=\"searchbar\"$aria>")
+        if !help.is_empty() { html.push("<div class=\"help\" id=\"searchbar_helptext\">$help</div>") }
+    }
+    for field in config.list_filter {
+        let (_,values) = admin_filter_values(params,field)
+        let value = if values.is_empty() { "" } else { html_escape(values[values.len()-1]) }
+        html.push("<label>$field <input name=\"filter_$field\" value=\"$value\"></label>")
+    }
+    for key in ["o","_popup","_facets"] {
+        if params.get(key) is .Some(value) { html.push("<input type=\"hidden\" name=\"$key\" value=\"${html_escape(value)}\">") }
+    }
+    html.push("<button>Search</button></form>")
+    if !results.active_filters.is_empty() {
+        let clear = admin_list_link(params,results.active_filters)
+        html.push("<a href=\"$clear\">&#10006; Clear all filters</a> ")
+    }
+    let count = results.result_count
+    let label = if count == 1 { "result" } else { "results" }
+    html.push("<p>$count $label")
+    if results.full_result_count is .Some(total) && count != total {
+        let link = admin_total_link(params)
+        html.push(" (<a href=\"$link\">$total total</a>)")
+    }
+    html.push("</p>")
+    html
+}
+
+pub fn AdminChangeList.page_links(list: AdminChangeList) -> Vec<str> {
+    let labels: Vec<str> = []
+    if list.show_all || list.paginator.num_pages < 2 { return labels }
+    let links = list.paginator.get_elided_page_range(.Natural(list.page.number)) ?? return labels
+    loop {
+        let item = links.next() ?? break
+        labels.push(item.label())
+    }
+    labels
+}
+
+priv fn admin_pagination(list: AdminChangeList, params: QueryDict) -> str {
+    let pages = list.page_links()
+    if pages.is_empty() { return "" }
+    let html = "<nav aria-label=\"Pages\">"
+    let current = "${list.page.number}"
+    for label in pages {
+        if label == current { html.push("<strong aria-current=\"page\">$label</strong> ") }
+        else if label == "…" { html.push("… ") }
+        else {
+            let url = admin_list_link(params,[],[("page",label.clone())])
+            html.push("<a href=\"$url\">$label</a> ")
+        }
+    }
+    html.push("</nav>")
+    html
+}

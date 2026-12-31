@@ -1,0 +1,202 @@
+namespace briar
+
+// Adapted from tests/file_uploads and tests/requests_tests in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+priv fn b64_field(encoded: str) -> str {
+    "--boundary\r\nContent-Disposition: form-data; name=\"name\"\r\nContent-Transfer-Encoding: base64\r\n\r\n$encoded\r\n--boundary--\r\n"
+}
+
+priv fn b64_file(encoded: str, filename: str = "test.txt") -> str {
+    let head = "--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$filename\"\r\n"
+    head.push("Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+    head.push(encoded)
+    head.push("\r\n--boundary--\r\n")
+    head
+}
+
+test "django requests_tests.tests.RequestsTests.test_base64_invalid_encoding" {
+    let r = RequestBody.new(.Post,BODY_FORM,b64_file("\r\nZsg£"))?
+    assert (try r.post()) is .Err(.Upload(.InvalidBase64))
+    assert RequestBodyError.Upload(.InvalidBase64).message() == "Could not decode base64 data."
+}
+
+test "django requests_tests.tests.RequestsTests.test_multipart_post_field_with_base64" {
+    let payload = b64_field("dmFsdWU=")
+    let r = RequestBody.new(.Post,BODY_FORM,payload)?
+    assert std.bytes.eq(r.body()?,payload)
+    assert r.post()?.lists() == [("name",["value"])]
+}
+
+test "django requests_tests.tests.RequestsTests.test_multipart_post_field_with_invalid_base64" {
+    let payload = b64_field("123")
+    let r = RequestBody.new(.Post,BODY_FORM,payload)?
+    assert std.bytes.eq(r.body()?,payload)
+    assert r.post()?.lists() == [("name",["123"])]
+}
+
+// There is no LazyStream.unget on the buffered transport. Keep this related
+// until the WSGI-specific seven-read instrumentation has an equivalent.
+test "related requests_tests.tests.RequestsTests.test_multipart_file_upload_base64_whitespace_heavy" {
+    let spaces = std.text.repeat(" ",70000)
+    let r = RequestBody.new(.Post,BODY_FORM,b64_file("AAA${spaces}A"))?
+    let files = r.files()?
+    assert files.len() == 1
+    assert files[0].field == "file"
+    assert files[0].data == [0,0,0]
+}
+
+priv fn record_upload_chunk(mut output: std.bytes.Bytes, chunk: [u8]) {
+    let n = chunk.len
+    output.push_str("$n\n")
+    output.push_bytes(chunk)
+}
+
+test "django requests_tests.tests.RequestsTests.test_multipart_file_upload_base64_streamed_in_chunks" {
+    let content: Vec<u8> = []
+    for i in 0..262144 { content.push((i%256).to_u8()) }
+    let encoded = std.enc.base64_str(content,.Standard)
+    for name in ["a","ab","abc","abcd"] {
+        let parts = parse_multipart(BODY_FORM,b64_file(encoded,name),1000,1048576,record_upload_chunk)?
+        assert parts.files.len() == 1
+        let stream = LimitedStream.new(parts.files[0].data)
+        let count: u64 = 0
+        let joined = std.bytes.Bytes.new()
+        while stream.remaining() > 0 {
+            let digits = std.text.from_utf8_lossy(stream.readline()).trim()
+            let size = std.num.parse_u64(digits) ?? 0
+            assert size > 0 && size <= 65536 && size <= stream.remaining()
+            joined.push_bytes(stream.read(size))
+            count += 1
+        }
+        assert count > 1
+        assert joined.view_of().to_vec() == content
+    }
+}
+
+test "django requests_tests.tests.RequestsTests.test_multipart_file_upload_base64_truncated" {
+    for value in ["A","AA","AAA","AAAAA"] {
+        let r = RequestBody.new(.Post,BODY_FORM,b64_file(value))?
+        assert (try r.files()) is .Err(.Upload(.InvalidBase64))
+        assert RequestBodyError.Upload(.InvalidBase64).message() == "Could not decode base64 data."
+    }
+}
+
+test "multipart rejects duplicate transfer encoding, invalid padding and encoded header controls" {
+    let extra = "Content-Transfer-Encoding: base64\r\nContent-Transfer-Encoding: binary"
+    let ambiguous = b64_file("AAAA").replace("Content-Transfer-Encoding: base64",extra)
+    assert (try parse_multipart(BODY_FORM,ambiguous)) is .Err(.Invalid)
+    for payload in ["AA=A","AA==AAAA","AAA==","====","!","AAAA\n$"] {
+        assert (try parse_multipart(BODY_FORM,b64_file(payload))) is .Err(.InvalidBase64)
+    }
+    let injected = b64_file("AAAA").replace("name=\"file\"","name*=UTF-8''value%0Amore")
+    assert (try parse_multipart(BODY_FORM,injected)) is .Err(.Invalid)
+}
+
+priv fn upload_base64_parts(encoded: str) -> str {
+    let part = "--BoUnDaRyStRiNg\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.txt\"\r\n"
+    part.push("Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+    part.push(encoded)
+    part
+}
+
+priv fn upload_mime_lines(text: str) -> str {
+    let encoded = std.enc.base64_str(text,.Standard)
+    let result = ""
+    let i: u64 = 0
+    while i < encoded.len() {
+        let end = std.num.min<u64>(i+76,encoded.len())
+        result.push(encoded[i..end])
+        result.push("\n")
+        i = end
+    }
+    result
+}
+
+test "django file_uploads.tests.FileUploadTests.test_base64_upload" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, PasswordEngine, UploadTestSite, SanitizeUploads } {
+        let c = TestClient.new()?
+        let content = "This data will be transmitted base64-encoded."
+        let parts = upload_base64_parts(std.enc.base64_str(content,.Standard))
+        let response = upstream_upload_request(mut c,"/echo_content/",parts)?
+        assert response.status == 200
+        let files = std.json.decode<Vec<UploadEcho>>(response.body_text()?)?
+        assert files.len() == 1 && files[0].field == "file" && files[0].value == content
+    }
+}
+
+test "django file_uploads.tests.FileUploadTests.test_big_base64_upload" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, PasswordEngine, UploadTestSite, SanitizeUploads } {
+        let c = TestClient.new()?
+        let content = std.text.repeat("Big data",68000)
+        let parts = upload_base64_parts(std.enc.base64_str(content,.Standard))
+        let response = upstream_upload_request(mut c,"/echo_content/",parts)?
+        assert response.status == 200
+        let files = std.json.decode<Vec<UploadEcho>>(response.body_text()?)?
+        assert files.len() == 1 && files[0].field == "file" && files[0].value == content
+    }
+}
+
+test "django file_uploads.tests.FileUploadTests.test_big_base64_newlines_upload" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, PasswordEngine, UploadTestSite, SanitizeUploads } {
+        let c = TestClient.new()?
+        let content = std.text.repeat("Big data",68000)
+        let parts = upload_base64_parts(upload_mime_lines(content))
+        let response = upstream_upload_request(mut c,"/echo_content/",parts)?
+        assert response.status == 200
+        let files = std.json.decode<Vec<UploadEcho>>(response.body_text()?)?
+        assert files.len() == 1 && files[0].field == "file" && files[0].value == content
+    }
+}
+
+test "django file_uploads.tests.FileUploadTests.test_base64_invalid_upload" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, PasswordEngine, UploadTestSite, SanitizeUploads } {
+        let c = TestClient.new()?
+        assert upstream_upload_request(mut c,"/echo_content/",upload_base64_parts("!"))?.status == 400
+    }
+}
+
+test "django file_uploads.tests.FileUploadTests.test_unicode_name_rfc2231" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, PasswordEngine, UploadTestSite, SanitizeUploads } {
+        let c = TestClient.new()?
+        let parts = "--BoUnDaRyStRiNg\r\nContent-Disposition: form-data; name*=UTF-8''file_unicode; "
+        parts.push("filename*=UTF-8''test-0123456789_%E4%B8%AD%E6%96%87_Orl%C3%A9ans.jpg\r\n")
+        parts.push("Content-Type: application/octet-stream\r\n\r\nYou got pwnd.\r\n\r\n")
+        assert upstream_upload_request(mut c,"/unicode_name/",parts)?.status == 200
+    }
+}
+
+test "django file_uploads.tests.FileUploadTests.test_unicode_name_rfc2231_with_double_quotes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, PasswordEngine, UploadTestSite, SanitizeUploads } {
+        let c = TestClient.new()?
+        let parts = "--BoUnDaRyStRiNg\r\nContent-Disposition: form-data; name*=\"UTF-8''file_unicode\"; "
+        parts.push("filename*=\"UTF-8''test-0123456789_%E4%B8%AD%E6%96%87_Orl%C3%A9ans.jpg\"\r\n")
+        parts.push("Content-Type: application/octet-stream\r\n\r\nYou got pwnd.\r\n\r\n")
+        assert upstream_upload_request(mut c,"/unicode_name/",parts)?.status == 200
+    }
+}
+
+test "django file_uploads.tests.FileUploadTests.test_upload_large_header_fields" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, PasswordEngine, UploadTestSite, SanitizeUploads } {
+        let c = TestClient.new()?
+        let parts = "--BoUnDaRyStRiNg\r\nContent-Disposition: form-data; name=\"my_file\"; filename=\"test.txt\"\r\n"
+        parts.push("Content-Type: text/plain\r\nX-Long-Header: ")
+        parts.push(std.text.repeat("-",500))
+        parts.push("\r\n\r\nfile contents")
+        let response = upstream_upload_request(mut c,"/echo_content/",parts)?
+        assert response.status == 200
+        let got = std.json.decode<Vec<UploadEcho>>(response.body_text()?)?
+        assert got.len() == 1 && got[0].field == "my_file" && got[0].value == "file contents"
+    }
+}
+
+test "django file_uploads.tests.FileUploadTests.test_upload_header_fields_too_large" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, PasswordEngine, UploadTestSite, SanitizeUploads } {
+        let c = TestClient.new()?
+        let parts = "--BoUnDaRyStRiNg\r\nContent-Disposition: form-data; name=\"my_file\"; filename=\"test.txt\"\r\n"
+        parts.push("Content-Type: text/plain\r\nX-Long-Header: ")
+        parts.push(std.text.repeat("-",1025))
+        parts.push("\r\n\r\nfile contents")
+        let response = upstream_upload_request(mut c,"/echo_content/",parts)?
+        assert response.status == 400
+    }
+}

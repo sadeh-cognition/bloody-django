@@ -1,0 +1,117 @@
+namespace briar
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AdminEditError { Denied, Invalid, Stale, Missing }
+
+/// Extract only literal prefix-N-key names. The prefix is not a pattern.
+pub fn edited_object_ids(data: QueryDict, prefix: str = "form", key: str = "id") -> Vec<str> {
+    let ids: Vec<str> = []
+    let start = "$prefix-"
+    let suffix = "-$key"
+    for (name,value) in data.pairs {
+        if !name.starts_with(start) || !name.ends_with(suffix) || name.len() <= start.len()+suffix.len() { continue }
+        let index = name[start.len()..name.len()-suffix.len()].clone()
+        let number = std.num.parse_u64(index) ?? continue
+        if "$number" == index { ids.push(value.clone()) }
+    }
+    ids
+}
+
+/// Use for redisplaying invalid submissions. Never use a permissive
+/// fallback to select write targets. save_list checks each key separately.
+pub fn list_editable_queryset(base: QuerySet, data: QueryDict, prefix: str = "form") -> QuerySet {
+    let ids = edited_object_ids(data,prefix)
+    for id in ids {
+        let n = std.num.parse_i64(id) ?? return base.clone()
+        if n <= 0 || "$n" != id { return base.clone() }
+    }
+    let limited = base.clone()
+    limited.where_q(Q.one_of("id",ids))
+    limited
+}
+
+priv fn admin_once(data: QueryDict, name: str) -> str fails { AdminEditError } {
+    let values = data.getlist(name)
+    if values.len() != 1 { fail AdminEditError.Invalid }
+    values[0].clone()
+}
+
+priv fn admin_stamp(entry: AdminRegistration, row: [str]) -> str {
+    let fields = [entry.model.table.clone(),row[0].clone()].to_vec()
+    for name in entry.options.list_editable {
+        fields.push(name.clone())
+        fields.push(admin_value(entry.model,row,name))
+    }
+    std.enc.hex_str(std.hash.blake3(std.json.encode(fields)))
+}
+
+/// Update existing records by key. Validate all rows and append audit
+/// entries inside one immediate transaction, including nested savepoints.
+/// When provided, stamps detect stale snapshots from the generated form.
+pub fn AdminSite.save_list(site: AdminSite, mut db: bsqlite.Database, actor: User,
+    scope: QuerySet, data: QueryDict, prefix: str = "form") -> Vec<i64>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, AdminEditError } {
+    let entry = admin_lookup(site,scope.model.table) ?? fail AdminEditError.Denied
+    if !actor.active || !actor.staff || entry.options.list_editable.is_empty() || entry.model != scope.model ||
+       !site.check().is_empty() || scope.max_rows.is_some() || scope.skip_rows > 0 { fail AdminEditError.Denied }
+    let raw = admin_once(data,"$prefix-TOTAL_FORMS")?
+    let count = std.num.parse_u64(raw) ?? fail AdminEditError.Invalid
+    if "$count" != raw || count > 1000 || admin_once(data,"$prefix-INITIAL_FORMS")? != raw ||
+       edited_object_ids(data,prefix).len() != count { fail AdminEditError.Invalid }
+    let ids: Vec<str> = []
+    for i in 0..count {
+        let key = admin_once(data,"$prefix-$i-id")?
+        let n = std.num.parse_i64(key) ?? fail AdminEditError.Invalid
+        if n <= 0 || "$n" != key || ids.contains(key) { fail AdminEditError.Invalid }
+        ids.push(move key)
+    }
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> Vec<i64> {
+        if db_rows(mut tx,"SELECT id FROM auth_user WHERE id=? AND is_active=1 AND is_staff=1",[actor.id.clone()])?.is_empty() ||
+           !admin_allowed(mut tx,actor,entry.model,.Change)? { fail AdminEditError.Denied }
+        let submitted = list_editable_queryset(scope,data,prefix)
+        let selected: Map<i64,Vec<str>> = Map.new()
+        for row in submitted.all(mut tx)? { selected.insert(db_integer(row[0])?,row.clone()) }
+        let changed: Vec<i64> = []
+        for i in 0..count {
+            let id = db_integer(ids[i])?
+            let row = selected.get_cloned(id) ?? fail AdminEditError.Missing
+            let stamp = "$prefix-$i-.stamp"
+            if data.contains(stamp) && admin_once(data,stamp)? != admin_stamp(entry,row) {
+                fail AdminEditError.Stale
+            }
+            let pairs: Vec<(str,str)> = []
+            for name in entry.options.list_editable {
+                let key = "$prefix-$i-$name"
+                let column = entry.model.field(name) ?? fail AdminEditError.Invalid
+                if column.kind == .Boolean && !data.contains(key) { continue }
+                pairs.push((name.clone(),admin_once(data,key)?))
+            }
+            let form = Form.for_fields(entry.model,entry.options.list_editable)
+            form.bind(pairs)
+            if !form.is_valid() { fail AdminEditError.Invalid }
+            let values = form.values()
+            let modified = for (name,value) in values {
+                if value != admin_value(entry.model,row,name) { break true }
+            } else { false }
+            if modified {
+                if admin_mutate(mut tx,actor,entry,.Change(id),values)? != id { fail AdminEditError.Missing }
+                changed.push(id)
+            }
+        }
+        changed
+    })?
+}
+
+priv fn admin_change_list_post(site: AdminSite, req: WebRequest, mut db: bsqlite.Database,
+    actor: User, entry: AdminRegistration) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !req.post.contains("_save") { return admin_list_edit(req,mut db,actor,entry)? }
+    let _ = site.save_list(mut db,actor,entry.model.objects(),req.post) catch {
+        AdminEditError.Denied => return http.Response.status(403),
+        AdminEditError.Stale => return http.Response.status(409),
+        AdminEditError.Missing => return http.Response.status(404),
+        AdminEditError.Invalid => return http.Response.status(400),
+        bsqlite.Error.Constraint => return http.Response.status(400),
+        e => fail e,
+    }
+    redirect_to("/admin/${entry.model.table}/")
+}

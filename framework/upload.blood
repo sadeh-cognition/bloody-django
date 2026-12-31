@@ -5,6 +5,8 @@ pub enum UploadError {
     Invalid,
     Limit,
     Storage,
+    InvalidBase64,
+    HeaderSize,
 }
 
 /// The browser-supplied name and MIME type are display metadata only.
@@ -83,9 +85,11 @@ priv fn upload_basename(s: str) -> str fails { UploadError } {
     name
 }
 
-priv fn upload_part(mut data: Multipart, headers: str, content: [u8]) fails { UploadError } {
+priv fn upload_part(mut data: Multipart, headers: str, content: [u8],
+    receiver: fn(mut std.bytes.Bytes,[u8])) fails { UploadError } {
     let disposition = ""
     let media = ""
+    let transfer = ""
     for line in headers.split("\r\n") {
         if line.contains("\0") || line.contains("\r") || line.contains("\n") { fail UploadError.Invalid }
         let colon = line.find(":") catch { _ => fail UploadError.Invalid }
@@ -98,28 +102,40 @@ priv fn upload_part(mut data: Multipart, headers: str, content: [u8]) fails { Up
         } else if key == "content-type" {
             if !media.is_empty() { fail UploadError.Invalid }
             media = move value
-        } else if key == "content-transfer-encoding" && value != "binary" && value != "8bit" {
-            fail UploadError.Invalid
+        } else if key == "content-transfer-encoding" {
+            if !transfer.is_empty() { fail UploadError.Invalid }
+            transfer = std.text.ascii_lower_str(value)
+            if transfer != "base64" && transfer != "8bit" && transfer != "binary" { fail UploadError.Invalid }
         }
     }
-    let .Some(field) = upload_parameter(disposition, "form-data", "name")? else { fail UploadError.Invalid }
+    let .Some(field) = upload_disposition(disposition,"name")? else { fail UploadError.Invalid }
     if field.is_empty() { fail UploadError.Invalid }
-    let filename = upload_parameter(disposition, "form-data", "filename")?
-    if upload_parameter(disposition, "form-data", "filename*")? is .Some(encoded) {
-        if !std.text.ascii_lower_str(encoded).starts_with("utf-8''") { fail UploadError.Invalid }
-        let decoded = ""
-        std.enc.push_percent_decode_lossy(mut decoded, encoded[7..encoded.len()])
-        filename = .Some(move decoded)
-    }
+    let filename = upload_disposition(disposition,"filename")?
     if filename is .Some(raw) {
         if raw.is_empty() { return }
         let name = upload_basename(raw)?
         if media.is_empty() { media = "application/octet-stream" }
+        let bytes = if transfer == "base64" {
+            decode_upload(content,receiver)?
+        } else {
+            let buffer = std.bytes.Bytes.new()
+            let at: u64 = 0
+            while at < content.len {
+                let end = at + std.num.min<u64>(65536,content.len-at)
+                receiver(mut buffer,content[at..end])
+                at = end
+            }
+            buffer.view_of().to_vec()
+        }
         data.files.push(UploadedFile {
-            field: move field, name: move name, content_type: move media, data: content.to_vec()
+            field: move field, name: move name, content_type: move media, data: move bytes
         })
     } else {
-        data.pairs.push((move field, std.text.from_utf8_lossy(content)))
+        let value = if transfer == "base64" {
+            let decoded = decode_upload(content,upload_append) catch { UploadError.InvalidBase64 => content.to_vec(), issue => fail issue }
+            std.text.from_utf8_lossy(decoded)
+        } else { std.text.from_utf8_lossy(content) }
+        data.pairs.push((move field, move value))
     }
 }
 
@@ -141,7 +157,8 @@ priv fn upload_next(body: [u8], from: u64, delimiter: str) -> u64 fails { Upload
 
 /// Bounded, binary-safe multipart/form-data decoder for buffered HTTP bodies.
 /// Counts files, empty file controls and text fields against the same budget.
-pub fn parse_multipart(content_type: str, body: [u8], max_fields: u64 = 1000, max_bytes: u64 = 1048576)
+pub fn parse_multipart(content_type: str, body: [u8], max_fields: u64 = 1000, max_bytes: u64 = 1048576,
+    receiver: fn(mut std.bytes.Bytes,[u8]) = default_upload_receiver())
     -> Multipart fails { UploadError } {
     if body.len > max_bytes { fail UploadError.Limit }
     let boundary = upload_boundary(content_type)?
@@ -158,16 +175,64 @@ pub fn parse_multipart(content_type: str, body: [u8], max_fields: u64 = 1000, ma
         if parts >= max_fields { fail UploadError.Limit }
         parts += 1
         let start = at + 2
-        let cap = std.num.min<u64>(body.len, start + 4096)
+        let cap = std.num.min<u64>(body.len, start + 1024)
         let end = std.bytes.find(body, start, cap, "\r\n\r\n")
         if end == cap {
-            if cap < body.len { fail UploadError.Limit }
+            if cap < body.len { fail UploadError.HeaderSize }
             fail UploadError.Invalid
         }
         let headers = std.text.from_utf8_slice(body[start..end]) catch { _ => fail UploadError.Invalid }
         let next = upload_next(body, end + 4, delimiter)?
-        upload_part(mut data, headers, body[end + 4..next])?
+        upload_part(mut data, headers, body[end + 4..next], receiver)?
         at = next + delimiter.len()
     }
     data
 }
+
+priv fn upload_disposition(header: str, name: str) -> Option<str> fails { UploadError } {
+    let plain = upload_parameter(header,"form-data",name)?
+    let .Some(encoded) = upload_parameter(header,"form-data","$name*")? else { return plain }
+    if !std.text.ascii_lower_str(encoded).starts_with("utf-8'") { fail UploadError.Invalid }
+    let rest = encoded[6..encoded.len()]
+    let lang_end = rest.find("'") ?? fail UploadError.Invalid
+    let decoded = ""
+    std.enc.push_percent_decode_lossy(mut decoded,rest[lang_end+1..rest.len()])
+    if decoded.contains("\0") || decoded.contains("\r") || decoded.contains("\n") { fail UploadError.Invalid }
+    .Some(move decoded)
+}
+
+priv fn upload_append(mut dest: std.bytes.Bytes, chunk: [u8]) { dest.push_bytes(chunk) }
+
+/// Carry incomplete groups across input blocks. Whitespace never causes
+/// extra probes into the transport, even between two base64 digits.
+priv fn decode_upload(data: [u8], receiver: fn(mut std.bytes.Bytes,[u8])) -> Vec<u8> fails { UploadError } {
+    let output = std.bytes.Bytes.new()
+    let encoded: Vec<u8> = []
+    let padding: u64 = 0
+    let at: u64 = 0
+    while at < data.len {
+        let end = at + std.num.min<u64>(65536,data.len-at)
+        for b in data[at..end] {
+            if b == 32 || (b >= 9 && b <= 13) { continue }
+            if b == '=' {
+                padding += 1
+                if padding > 2 { fail UploadError.InvalidBase64 }
+            } else if padding > 0 || !(std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '+' || b == '/') {
+                fail UploadError.InvalidBase64
+            }
+            encoded.push(b)
+        }
+        let count = encoded.len() - encoded.len()%4
+        if count > 0 {
+            let digits = std.text.from_utf8_slice(encoded[0..count]) ?? fail UploadError.InvalidBase64
+            let bytes = std.enc.base64_decode_vec(digits,.Standard) ?? fail UploadError.InvalidBase64
+            receiver(mut output,bytes)
+            encoded = encoded[count..encoded.len()].to_vec()
+        }
+        at = end
+    }
+    if !encoded.is_empty() { fail UploadError.InvalidBase64 }
+    output.view_of().to_vec()
+}
+
+priv fn default_upload_receiver() -> fn(mut std.bytes.Bytes,[u8]) { upload_append }

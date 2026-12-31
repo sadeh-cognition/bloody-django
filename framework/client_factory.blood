@@ -1,0 +1,294 @@
+namespace briar
+
+/// Settings shared by RequestFactory and TestClient.send. Data on GET or HEAD
+/// replaces any existing query string. On other methods it becomes form data.
+pub struct ClientOptions {
+    pub data: Vec<(str, UrlParameter)> = [],
+    pub query: Vec<(str, str)> = [],
+    pub body: Vec<u8> = [],
+    pub text: Option<str> = .None,
+    pub content_type: str = "",
+    pub headers: Vec<(str, str)> = [],
+    pub environ: Vec<(str, str)> = [],
+    pub follow: bool = false,
+    pub secure: Option<bool> = .None,
+    pub auto_csrf: bool = false,
+    pub redirect_origins: Vec<str> = [],
+}
+
+pub fn ClientOptions.form(fields: [(str, str)]) -> ClientOptions {
+    let opts = ClientOptions {}
+    for (name, value) in fields { opts.data.push((name.clone(), .Scalar(.Text(value.clone())))) }
+    opts
+}
+
+pub fn ClientOptions.json<T: std.Json>(value: T) -> ClientOptions {
+    ClientOptions { text: .Some(std.json.encode(value)), content_type: "application/json" }
+}
+
+pub enum ClientIssue {
+    RedirectCycle(ClientResponse),
+    RedirectLimit(ClientResponse),
+    Invalid(str),
+    Transport(TestClientError),
+    Assertion(str),
+}
+
+pub fn ClientIssue.message(issue: ClientIssue) -> str {
+    match issue {
+        .RedirectCycle(_) => "Redirect loop detected.",
+        .RedirectLimit(_) => "Too many redirects.",
+        .Invalid(text) | .Assertion(text) => text.clone(),
+        .Transport(kind) => "$kind",
+    }
+}
+
+pub struct RequestFactory {
+    pub host: str = "testserver",
+    pub secure: bool = false,
+    pub headers: Vec<(str, str)> = [],
+    priv cookies: Vec<(str, str)> = [],
+}
+
+pub fn RequestFactory.new(headers: [(str, str)] = []) -> RequestFactory {
+    RequestFactory { headers: headers.to_vec() }
+}
+
+/// Load cookie pairs while keeping quoted values and excluding cookie options.
+pub fn RequestFactory.load_cookies(mut factory: RequestFactory, raw: str) fails { ClientIssue } {
+    if !http.is_valid_header("Cookie", raw) { fail ClientIssue.Invalid("Invalid cookie header.") }
+    for chunk in raw.split(";") {
+        let eq = chunk.find("=") ?? continue
+        let key = chunk[0..eq].trim()
+        let value = chunk[eq+1..chunk.len()].trim()
+        match std.text.ascii_lower_str(key) {
+            "domain" | "expires" | "path" | "max-age" | "version" | "comment" |
+            "samesite" | "secure" | "httponly" | "partitioned" => continue,
+            _ => {}
+        }
+        if !http.is_valid_header(key, value) { fail ClientIssue.Invalid("Invalid cookie name.") }
+        let replaced = for i in 0..factory.cookies.len() {
+            if factory.cookies[i].0 == key {
+                factory.cookies[i] = (key.clone(), value.clone())
+                break true
+            }
+        } else { false }
+        if !replaced { factory.cookies.push((move key, move value)) }
+    }
+}
+
+pub struct FactoryRequest {
+    pub web: WebRequest,
+    pub meta: QueryDict,
+    pub target: str,
+}
+
+priv fn client_method_name(method: http.Method) -> str {
+    match method {
+        .Get => "GET", .Head => "HEAD", .Post => "POST", .Put => "PUT", .Patch => "PATCH",
+        .Delete => "DELETE", .Options => "OPTIONS", .Trace => "TRACE", _ => "UNKNOWN",
+    }
+}
+
+priv fn client_charset(content_type: str) -> str {
+    let response = HttpResponse { headers: [("Content-Type", content_type.clone())] }
+    std.text.ascii_lower_str(response.charset())
+}
+
+priv fn client_codec(content_type: str) -> QueryEncoding fails { ClientIssue } {
+    let charset = client_charset(content_type)
+    match charset {
+        "utf-8" | "utf8" => .Utf8,
+        "latin1" | "latin-1" | "iso-8859-1" => .Latin1,
+        "iso-8859-15" | "latin9" => .Latin9,
+        "utf-16" | "utf16" => .Utf16,
+        _ => fail ClientIssue.Invalid("Unsupported encoding: $charset"),
+    }
+}
+
+priv struct ClientInput {
+    priv target: str,
+    priv body: Vec<u8>,
+    priv headers: Vec<(str, str)>,
+    priv query_override: Option<str> = .None,
+}
+
+priv fn client_header(mut headers: Vec<(str, str)>, name: str, value: str) fails { ClientIssue } {
+    if !http.is_valid_header(name, value) { fail ClientIssue.Invalid("Invalid HTTP header.") }
+    if std.text.eq_ignore_ascii_case(name,"Host") || std.text.eq_ignore_ascii_case(name,"Cookie") ||
+        std.text.eq_ignore_ascii_case(name,"Content-Length") || std.text.eq_ignore_ascii_case(name,"Transfer-Encoding") {
+        fail ClientIssue.Transport(.ReservedHeader)
+    }
+    for i in 0..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].0, name) {
+            headers[i] = (name.clone(), value.clone())
+            return
+        }
+    }
+    headers.push((name.clone(), value.clone()))
+}
+
+priv fn client_input(method: http.Method, path: str, options: ClientOptions, defaults: [(str, str)]) -> ClientInput
+    fails { ClientIssue } {
+    if !path.starts_with("/") || path.starts_with("//") || path.contains("\\") || path.contains("#") {
+        fail ClientIssue.Transport(.InvalidTarget)
+    }
+    let read = method == .Get || method == .Head
+    if read && !options.data.is_empty() && !options.query.is_empty() {
+        fail ClientIssue.Invalid("query_params and data arguments are mutually exclusive.")
+    }
+    if (!options.body.is_empty() && options.text.is_some()) ||
+        (!read && !options.data.is_empty() && (!options.body.is_empty() || options.text.is_some())) {
+        fail ClientIssue.Invalid("Only one body representation may be supplied.")
+    }
+    let headers: Vec<(str, str)> = []
+    for (name, value) in defaults { client_header(mut headers,name,value)? }
+    for (name, value) in options.environ {
+        let .Some(header) = HttpHeaders.parse_header_name(name) else { fail ClientIssue.Invalid("Invalid WSGI header name.") }
+        client_header(mut headers,header,value)?
+    }
+    for (name, value) in options.headers { client_header(mut headers,name,value)? }
+    let content_type = options.content_type.clone()
+    if content_type.is_empty() {
+        for (name, value) in headers {
+            if std.text.eq_ignore_ascii_case(name,"Content-Type") { content_type = value.clone() }
+        }
+    }
+    let query: Option<str> = .None
+    if !options.query.is_empty() { query = .Some(QueryDict.from_pairs(options.query).urlencode()) }
+    let body = options.body.clone()
+    if !options.data.is_empty() {
+        let encoded = urlencode(options.data, true) catch {
+            UrlEncodeError.Null(key) => {
+                let role = if read { "in a query string" } else { "as POST data" }
+                fail ClientIssue.Invalid("Cannot encode None for key '$key' $role. Did you mean to pass an empty string or omit the value?")
+            },
+            _ => fail ClientIssue.Invalid("Too many query parameters."),
+        }
+        if read { query = .Some(move encoded) }
+        else {
+            if content_type.is_empty() { content_type = "application/x-www-form-urlencoded" }
+            let media = content_type.split(";").get_cloned(0) ?? ""
+            if !std.text.eq_ignore_ascii_case(media.trim(), "application/x-www-form-urlencoded") {
+                fail ClientIssue.Invalid("Use text, body, or ClientOptions.json for a non-form request body.")
+            }
+            body = std.bytes.of_str(encoded)
+        }
+    }
+    if options.text is .Some(text) {
+        if client_charset(content_type) == "koi8-r" { body = client_koi8_encode(text)? }
+        else { body = query_encode(client_codec(content_type)?, text) ?? fail ClientIssue.Invalid("Invalid request encoding.") }
+    }
+    if !content_type.is_empty() { client_header(mut headers, "Content-Type", content_type)? }
+    let target = iri_to_uri(path)
+    if query is .Some(encoded) {
+        let at = target.find("?") ?? target.len()
+        target = "${target[0..at]}?$encoded"
+    }
+    if !read { query = .None }
+    ClientInput { target: move target, body: move body, headers: move headers, query_override: move query }
+}
+
+priv fn factory_request(method: http.Method, input: ClientInput, host: str, cookies: str, secure: bool)
+    -> FactoryRequest fails { ClientIssue } {
+    if !valid_authority(host) { fail ClientIssue.Transport(.InvalidTarget) }
+    let scheme = if secure { "https" } else { "http" }
+    let origin = "$scheme://$host"
+    let parsed = std.url.parse(origin) ?? fail ClientIssue.Transport(.InvalidTarget)
+    let port = if parsed.port is .Some(value) { "$value" } else if secure { "443" } else { "80" }
+    let sep = input.target.find("?") ?? input.target.len()
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, input.target[0..sep])
+    let query = if sep == input.target.len() { "" } else { input.target[sep+1..input.target.len()].clone() }
+    let raw = "Host: $host\r\n"
+    let meta: Vec<(str,str)> = [
+        ("REQUEST_METHOD",client_method_name(method)), ("SERVER_NAME",parsed.host.clone()),
+        ("REMOTE_ADDR","127.0.0.1"), ("SERVER_PORT",port.clone()), ("SERVER_PROTOCOL","HTTP/1.1"),
+        ("SCRIPT_NAME",""), ("PATH_INFO",path.clone()), ("wsgi.url_scheme",scheme.clone()), ("HTTP_HOST",host.clone()),
+        ("HTTP_COOKIE",cookies.clone()), ("QUERY_STRING",query.clone()),
+    ]
+    if !cookies.is_empty() { raw.push("Cookie: $cookies\r\n") }
+    let size = input.body.len()
+    if size != 0 {
+        meta.push(("CONTENT_LENGTH","$size"))
+        raw.push("Content-Length: $size\r\n")
+    }
+    let content_type = ""
+    for (name, value) in input.headers {
+        meta.push((HttpHeaders.to_wsgi_name(name), value.clone()))
+        if std.text.eq_ignore_ascii_case(name,"Content-Type") { content_type = value.clone() }
+        raw.push("$name: $value\r\n")
+    }
+    let media = std.text.ascii_lower_str(content_type.split(";").get_cloned(0) ?? "").trim()
+    let post = QueryDict {}
+    let files: Vec<UploadedFile> = []
+    if method == .Post && media == "application/x-www-form-urlencoded" {
+        post = QueryDict.parse(std.text.from_utf8_lossy(input.body))
+    } else if method == .Post && media == "multipart/form-data" {
+        let parts = parse_multipart(content_type,input.body,1000,16777216) ?? fail ClientIssue.Invalid("Invalid multipart data.")
+        files = move parts.files
+        post = QueryDict.from_pairs(parts.pairs)
+    }
+    let env = QueryDict.from_pairs(meta)
+    let web = WebRequest {
+        method: method, path: move path, origin: move origin, secure: secure, raw_headers: std.bytes.of_str(raw),
+        raw_query: .Some(query.clone()), query: QueryDict.parse(query), post: move post, files: move files,
+        csrf_secret: "", csrf_token: "", cookies: cookies.clone(), content_type: move content_type, body: input.body.clone(),
+        language: env.get("HTTP_ACCEPT_LANGUAGE") ?? "", if_none_match: env.get("HTTP_IF_NONE_MATCH") ?? "",
+        match_info: Resolution { name: "", args: QueryDict {}, methods: [method] },
+    }
+    FactoryRequest { web: move web, meta: move env, target: input.target.clone() }
+}
+
+pub fn RequestFactory.request(factory: RequestFactory, method: http.Method, path: str,
+    options: ClientOptions = ClientOptions {}) -> FactoryRequest fails { ClientIssue } {
+    let cookies: Vec<str> = []
+    for (key, value) in factory.cookies { cookies.push("$key=$value") }
+    cookies.sort()
+    let input = client_input(method, path, options, factory.headers)?
+    factory_request(method, input, factory.host, std.text.join(cookies, "; "), options.secure ?? factory.secure)?
+}
+
+pub fn RequestFactory.get(factory: RequestFactory, path: str, options: ClientOptions = ClientOptions {})
+    -> FactoryRequest fails { ClientIssue } {
+    factory.request(.Get, path, options)?
+}
+
+
+// RFC 1489. Bytes 0..127 retain their ASCII values.
+priv fn client_koi8_table() -> Vec<u32> {
+    [
+        9472, 9474, 9484, 9488, 9492, 9496, 9500, 9508, 9516, 9524, 9532, 9600, 9604, 9608, 9612, 9616,
+        9617, 9618, 9619, 8992, 9632, 8729, 8730, 8776, 8804, 8805, 160, 8993, 176, 178, 183, 247,
+        9552, 9553, 9554, 1105, 9555, 9556, 9557, 9558, 9559, 9560, 9561, 9562, 9563, 9564, 9565, 9566,
+        9567, 9568, 9569, 1025, 9570, 9571, 9572, 9573, 9574, 9575, 9576, 9577, 9578, 9579, 9580, 169,
+        1102, 1072, 1073, 1094, 1076, 1077, 1092, 1075, 1093, 1080, 1081, 1082, 1083, 1084, 1085, 1086,
+        1087, 1103, 1088, 1089, 1090, 1091, 1078, 1074, 1100, 1099, 1079, 1096, 1101, 1097, 1095, 1098,
+        1070, 1040, 1041, 1062, 1044, 1045, 1060, 1043, 1061, 1048, 1049, 1050, 1051, 1052, 1053, 1054,
+        1055, 1071, 1056, 1057, 1058, 1059, 1046, 1042, 1068, 1067, 1047, 1064, 1069, 1065, 1063, 1066,
+    ]
+}
+
+priv fn client_koi8_encode(text: str) -> Vec<u8> fails { ClientIssue } {
+    let table = client_koi8_table()
+    let encoded: Vec<u8> = []
+    for c in text.chars() {
+        let code: u32 = c
+        if code < 128 { encoded.push(code.to_u8()); continue }
+        let found = for i in 0..table.len() {
+            if table[i] == code { encoded.push((i+128).to_u8()); break true }
+        } else { false }
+        if !found { fail ClientIssue.Invalid("Invalid request encoding.") }
+    }
+    encoded
+}
+
+priv fn client_koi8_decode(bytes: [u8]) -> str {
+    let table = client_koi8_table()
+    let out = ""
+    for byte in bytes {
+        let code = if byte < 128 { byte.to_u32() } else { table[byte.to_u64()-128] }
+        out.push(std.text.from_scalar(code))
+    }
+    out
+}

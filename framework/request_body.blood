@@ -1,0 +1,181 @@
+namespace briar
+
+/// Byte-oriented cursor over a transport buffer. The declared length may
+/// shorten the available bytes, but cannot expose a subsequent request.
+pub struct LimitedStream {
+    priv data: Vec<u8>,
+    priv offset: u64 = 0,
+}
+
+pub fn LimitedStream.new(data: [u8], limit: u64 = std.u64.MAX) -> LimitedStream {
+    LimitedStream { data: data[0..std.num.min<u64>(data.len,limit)].to_vec() }
+}
+
+pub fn LimitedStream.remaining(s: LimitedStream) -> u64 { s.data.len() - s.offset }
+
+pub fn LimitedStream.read(mut s: LimitedStream, size: u64 = std.u64.MAX) -> Vec<u8> {
+    let start = s.offset
+    s.offset += std.num.min<u64>(size,s.remaining())
+    s.data[start..s.offset].to_vec()
+}
+
+pub fn LimitedStream.readline(mut s: LimitedStream, size: u64 = std.u64.MAX) -> Vec<u8> {
+    let end = s.offset + std.num.min<u64>(size,s.remaining())
+    let lf = std.bytes.find(s.data,s.offset,end,"\n")
+    s.read(if lf == end { end-s.offset } else { lf-s.offset+1 })
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RequestBodyError {
+    RawPostData,
+    BodyTooLarge,
+    TooManyFields,
+    Charset,
+    MissingBoundary,
+    NonAscii,
+    Upload(UploadError),
+}
+
+pub fn RequestBodyError.message(err: RequestBodyError, content_type: str = "") -> str {
+    match err {
+        .RawPostData => "You cannot access body after reading from request's data stream",
+        .BodyTooLarge => "Request body exceeded settings.DATA_UPLOAD_MAX_MEMORY_SIZE.",
+        .TooManyFields => "The number of GET/POST parameters exceeded settings.DATA_UPLOAD_MAX_NUMBER_FIELDS.",
+        .Charset => "HTTP requests with the 'application/x-www-form-urlencoded' content type must be UTF-8 encoded.",
+        .MissingBoundary => "Invalid boundary in multipart: None",
+        .NonAscii => "Invalid non-ASCII Content-Type in multipart: $content_type",
+        .Upload(reason) => match reason {
+            .HeaderSize => "Request max total header size exceeded.",
+            .InvalidBase64 => "Could not decode base64 data.",
+            .Invalid => "Invalid multipart upload.",
+            .Limit => "Upload limit exceeded.",
+            .Storage => "Upload storage failed.",
+        },
+    }
+}
+
+pub fn RequestBodyError.status(err: RequestBodyError) -> u16 {
+    match err {
+        .BodyTooLarge => 413,
+        .Upload(reason) => if reason == .Storage { 500 } else if reason == .Limit { 413 } else { 400 },
+        _ => 400,
+    }
+}
+
+priv fn request_media(content_type: str) -> str {
+    std.text.ascii_lower_str(content_type[0..content_type.find(";") ?? content_type.len()].trim())
+}
+
+/// Common form entry point for the live gateway and the replayable API.
+priv fn parse_submission(method: http.Method, content_type: str, data: [u8], max_fields: u64,
+    max_bytes: u64) -> Multipart fails { RequestBodyError } {
+    if data.len > max_bytes { fail RequestBodyError.BodyTooLarge }
+    if method != .Post { return Multipart {} }
+    let media = request_media(content_type)
+    if media == "application/x-www-form-urlencoded" {
+        let charset = upload_parameter(content_type,media,"charset") catch { _ => fail RequestBodyError.Charset }
+        if charset is .Some(name) && !std.text.eq_ignore_ascii_case(name,"utf-8") { fail RequestBodyError.Charset }
+        let text = std.text.from_utf8_slice(data) catch { _ => query_decode(.Latin1,data) ?? fail RequestBodyError.Charset }
+        if !field_count_ok(text,max_fields) { fail RequestBodyError.TooManyFields }
+        let query = QueryDict.parse(text)
+        return Multipart { pairs: move query.pairs }
+    }
+    if media != "multipart/form-data" { return Multipart {} }
+    if content_type.len() > 4096 { fail RequestBodyError.Upload(.Limit) }
+    for i in 0..content_type.len() { if content_type.byte(i) >= 128 { fail RequestBodyError.NonAscii } }
+    let boundary = upload_parameter(content_type,media,"boundary") catch { _ => fail RequestBodyError.Upload(.Invalid) }
+    if boundary is .None { fail RequestBodyError.MissingBoundary }
+    if data.is_empty() {
+        let _ = upload_boundary(content_type) catch { reason => fail RequestBodyError.Upload(reason) }
+        return Multipart {}
+    }
+    parse_multipart(content_type,data,max_fields,max_bytes) catch { reason => fail RequestBodyError.Upload(reason) }
+}
+
+/// Models Django's distinction between a raw read and a cached body. Form
+/// data is parsed at most once. Errors never expose partially parsed fields.
+pub struct RequestBody {
+    priv stream: LimitedStream,
+    priv method: http.Method,
+    priv media: str,
+    priv max_fields: u64,
+    priv max_bytes: u64,
+    priv declared: u64,
+    priv started: bool = false,
+    priv cached: bool = false,
+    priv parsed: bool = false,
+    priv form: QueryDict = QueryDict {},
+    priv uploads: Vec<UploadedFile> = [],
+    priv error: Option<RequestBodyError> = .None,
+}
+
+pub fn RequestBody.new(method: http.Method, content_type: str, data: [u8],
+    content_length: Option<u64> = .None, max_fields: u64 = 1000, max_bytes: u64 = 1048576)
+    -> RequestBody fails { RequestBodyError } {
+    let declared = content_length ?? data.len
+    if std.num.min<u64>(declared,data.len) > max_bytes { fail RequestBodyError.BodyTooLarge }
+    RequestBody { stream: LimitedStream.new(data,declared), method, media: content_type.clone(),
+        declared, max_fields, max_bytes }
+}
+
+pub fn RequestBody.read(mut req: RequestBody, size: u64 = std.u64.MAX) -> Vec<u8> {
+    req.started = true
+    req.stream.read(size)
+}
+
+pub fn RequestBody.readline(mut req: RequestBody, size: u64 = std.u64.MAX) -> Vec<u8> {
+    req.started = true
+    req.stream.readline(size)
+}
+
+pub fn RequestBody.readlines(mut req: RequestBody) -> Vec<Vec<u8>> {
+    let lines: Vec<Vec<u8>> = []
+    while req.stream.remaining() > 0 { lines.push(req.readline()) }
+    lines
+}
+
+priv fn cache_raw_body(mut req: RequestBody) fails { RequestBodyError } {
+    if req.cached { return }
+    if req.started { fail RequestBodyError.RawPostData }
+    if req.declared > req.max_bytes { fail RequestBodyError.BodyTooLarge }
+    req.cached = true
+}
+
+pub fn RequestBody.body(mut req: RequestBody) -> Vec<u8> fails { RequestBodyError } {
+    cache_raw_body(mut req)?
+    req.stream.data.clone()
+}
+
+priv fn load_submission(mut req: RequestBody) fails { RequestBodyError } {
+    if req.error is .Some(reason) { fail reason }
+    if req.parsed || req.method != .Post || (req.started && !req.cached) { return }
+    let media = request_media(req.media)
+    if media == "application/x-www-form-urlencoded" { cache_raw_body(mut req)? }
+    if media == "multipart/form-data" && !req.cached {
+        req.started = true
+        req.stream.offset = req.stream.data.len()
+    }
+    let parts = parse_submission(req.method,req.media,req.stream.data,req.max_fields,req.max_bytes) catch {
+        reason => { req.error = .Some(reason); fail reason }
+    }
+    req.form = QueryDict { pairs: move parts.pairs }
+    req.uploads = move parts.files
+    req.parsed = true
+}
+
+pub fn RequestBody.post(mut req: RequestBody) -> QueryDict fails { RequestBodyError } {
+    load_submission(mut req)?
+    req.form.clone()
+}
+
+pub fn RequestBody.files(mut req: RequestBody) -> Vec<UploadedFile> fails { RequestBodyError } {
+    load_submission(mut req)?
+    req.uploads.clone()
+}
+
+pub fn RequestBody.get_files(mut req: RequestBody, field: str) -> Vec<UploadedFile> fails { RequestBodyError } {
+    load_submission(mut req)?
+    let result: Vec<UploadedFile> = []
+    for file in req.uploads { if file.field == field { result.push(file.clone()) } }
+    result
+}

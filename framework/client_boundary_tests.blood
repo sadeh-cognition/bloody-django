@@ -1,0 +1,111 @@
+namespace briar
+
+test "related test_client.tests.CSRFEnabledClientTests.test_csrf_enabled_client" {
+    // Django disables CSRF for the ordinary client. Here the opt-in helper
+    // issues a real masked token and both visits go through enforcement.
+    provide { std.sys.Host, PasswordEngine, DjangoClientFixture } {
+        let c = fixture_client()?
+        let checked = fixture_client()?
+        let r = c.send(.Post,"/post_view/",ClientOptions { auto_csrf: true })?
+        assert r.raw.status == 200
+        assert r.request.web.header("X-CSRFToken").is_some()
+        assert c.cookie("csrftoken").is_some()
+        assert checked.send(.Post,"/post_view/")?.raw.status == 403
+        let invalid = ClientOptions { auto_csrf: true, headers: [("X-CSRFToken","bad")] }
+        assert c.send(.Post,"/post_view/",invalid)?.raw.status == 403
+        let foreign = ClientOptions { auto_csrf: true, headers: [("Origin","https://example.test")] }
+        assert c.send(.Post,"/post_view/",foreign)?.raw.status == 403
+    }
+}
+
+test "browser cookies, real response cookie updates and blocked domains" {
+    provide { std.sys.Host, PasswordEngine, DjangoClientFixture } {
+        let c = fixture_client()?
+        c.set_cookie("one=initial; Path=/cookie_view/")?
+        assert c.cookie("one").is_none()
+        assert c.send(.Get,"/cookie_view/")?.text()? == "initial"
+        assert (try c.set_cookie("one=intruder; Domain=invalid.example; Path=/")).is_err()
+        assert (try c.set_cookie("one=evil\r\nInjected: 1")).is_err()
+        c.set_cookie("one=initial; Path=/cookie_view/; Max-Age=0")?
+        assert c.send(.Get,"/cookie_view/")?.text()? == "anonymous"
+        let r = c.send(.Get,"/set_cookie/",ClientOptions { follow: true })?
+        assert r.text()? == "fresh" && c.cookie("one") == .Some("fresh")
+        assert r.request.web.cookie("one") == .Some("fresh")
+        assert r.request.meta.require("HTTP_COOKIE")?.contains("one=fresh")
+        let other = fixture_client()?
+        assert other.send(.Get,"/cookie_view/")?.text()? == "anonymous"
+    }
+}
+
+test "redirect allowlists, origin credentials and default host restoration" {
+    provide { std.sys.Host, PasswordEngine, DjangoClientFixture } {
+        let c = fixture_client()?
+        c.set_cookie("sid=sensitive; Path=/")?
+        let options = ClientOptions { follow: true, headers: [("Authorization","Bearer secret"),("X-API-Key","private")] }
+        assert (try c.send(.Get,"/redirect_other_host/",options)) is .Err(.Transport(.CrossOrigin))
+        options.redirect_origins = ["https://otherserver"]
+        assert (try c.send(.Get,"/redirect_other_host/",options)) is .Err(.Transport(.CrossOrigin))
+        options.redirect_origins = ["https://otherserver:8443"]
+        let allowed = c.send(.Get,"/redirect_other_host/",options)?
+        assert allowed.raw.status == 200
+        assert allowed.request.web.header("Authorization").is_none()
+        assert allowed.request.web.header("X-API-Key").is_none()
+        assert allowed.request.web.cookie("sid").is_none()
+        let next = c.send(.Get,"/get_host_view/")?
+        assert next.text()? == "testserver"
+        assert !next.request.web.secure && next.request.web.cookie("sid") == .Some("sensitive")
+        options.redirect_origins = ["https://www.djangoproject.com"]
+        assert (try c.send(.Get,"/django_project_redirect/",options)) is .Err(.Transport(.CrossOrigin))
+    }
+}
+
+test "raw data and query rich client defaults reject ambiguity and header injection" {
+    let factory = RequestFactory.new([("X-Default","a")])
+    let valid = ClientOptions { headers: [("X-default","b")], query: [("k","1"),("k","2")] }
+    let built = factory.get("/test/?other=old",valid)?
+    assert built.web.query.getlist("k") == ["1","2"]
+    assert !built.web.query.contains("other")
+    assert built.web.header("x-default") == .Some("b")
+    let mixed = ClientOptions { text: .Some("one"), body: [50] }
+    assert (try factory.request(.Post,"/test/",mixed)).is_err()
+    let form = ClientOptions.form([("x","y")])
+    form.content_type = "application/json"
+    assert (try factory.request(.Post,"/",form)).is_err()
+    for name in ["Host","Cookie","Content-Length","Transfer-Encoding"] {
+        let invalid = ClientOptions { headers: [(name.clone(),"bad")] }
+        assert (try factory.get("/",invalid)) is .Err(.Transport(.ReservedHeader))
+    }
+    let injected = ClientOptions { headers: [("X-A","first\r\nX-B: 2")] }
+    assert (try factory.get("/",injected)).is_err()
+    assert (try factory.get("//external/")).is_err()
+}
+
+test "request payloads are read forward only including read limits and split lines" {
+    let data = TestPayload.new(b"a\nb")
+    data.write(b"c\nd")?
+    assert data.remaining() == 6
+    assert data.readline() == std.bytes.of_str("a\n")
+    assert data.readline(1) == std.bytes.of_str("b")
+    assert data.read(99999) == std.bytes.of_str("c\nd")
+    assert data.remaining() == 0 && data.read().is_empty()
+    assert (try data.write(b"x")).is_err()
+}
+
+test "JSON requests and body assertions preserve arrays, duplicate counts and nested values" {
+    provide { std.sys.Host, PasswordEngine, DjangoClientFixture } {
+        let c = fixture_client()?
+        let payload = std.json.decode<std.json.Value>("{\"b\":[2,1],\"a\":{\"x\":true}}")?
+        for method in [http.Method.Post,.Put,.Patch,.Delete] {
+            let options = ClientOptions.json(payload)
+            options.auto_csrf = true
+            let r = c.send(method,"/json_echo/",options)?
+            assert r.raw.status == 200
+            assert_json_equal(std.json.encode(r.json()?),"{\"a\":{\"x\":true},\"b\":[2,1]}")?
+            assert_json_not_equal(r.text()?,"{\"a\":{\"x\":true},\"b\":[1,2]}")?
+        }
+        let repeated = c.send(.Post,"/body/",ClientOptions { text: .Some("aaaaa"), auto_csrf: true })?
+        repeated.assert_contains("aa",.Some(2))?
+        repeated.assert_contains("",.Some(6))?
+        assert (try assert_url_equal("/?a=1&a=1","/?a=1")).is_err()
+    }
+}

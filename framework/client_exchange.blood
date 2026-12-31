@@ -1,0 +1,188 @@
+namespace briar
+
+/// The final request is a snapshot of the submitted data, before application
+/// middleware or view-local state changes. The response is the real HTTP result.
+pub struct ClientResponse {
+    pub raw: http.TestRes,
+    pub request: FactoryRequest,
+    pub redirects: Vec<(str,u16)> = [],
+    pub followed: bool = false,
+    priv input: ClientInput,
+    priv options: ClientOptions,
+}
+
+priv struct ClientOrigin {
+    priv scheme: str,
+    priv host: str,
+    priv domain: str,
+    priv origin: str,
+}
+
+priv fn client_origin(scheme: str, host: str) -> ClientOrigin fails { ClientIssue } {
+    if !valid_authority(host) || (scheme != "https" && scheme != "http") { fail ClientIssue.Transport(.InvalidTarget) }
+    let parsed = std.url.parse("$scheme://$host") ?? fail ClientIssue.Transport(.InvalidTarget)
+    ClientOrigin { scheme: scheme.clone(), host: host.clone(), domain: parsed.host.clone(), origin: parsed.origin() }
+}
+
+priv fn client_redirect_origin(c: TestClient, current: ClientOrigin, destination: str, options: ClientOptions)
+    -> ClientOrigin fails { ClientIssue } {
+    if destination == current.origin { return current.clone() }
+    let parsed = std.url.parse(destination) ?? fail ClientIssue.Transport(.InvalidTarget)
+    let authority = destination[parsed.scheme.len()+3..destination.len()].clone()
+    if !options.redirect_origins.contains(destination) || !check_host(c.settings,authority) {
+        fail ClientIssue.Transport(.CrossOrigin)
+    }
+    client_origin(parsed.scheme,authority)?
+}
+
+priv struct ClientDestination {
+    priv origin: str,
+    priv location: str,
+    priv target: str,
+}
+
+priv fn client_destination(current: str, target: str, location: str) -> ClientDestination fails { ClientIssue } {
+    let resolved = std.url.resolve("$current$target", location) ?? fail ClientIssue.Transport(.InvalidTarget)
+    if !resolved.userinfo.is_empty() || (resolved.scheme != "http" && resolved.scheme != "https") {
+        fail ClientIssue.Transport(.InvalidTarget)
+    }
+    let relative = if resolved.path.is_empty() { "/" } else { resolved.path.clone() }
+    if resolved.query is .Some(query) { relative.push("?$query") }
+    let label = if location.starts_with("https://") || location.starts_with("http://") || location.starts_with("//") {
+        location.clone()
+    } else { relative.clone() }
+    ClientDestination { origin: resolved.origin(), location: move label, target: move relative }
+}
+
+/// Set a test cookie using the same domain, expiry and path validation as
+/// response cookies. A caller supplies one complete Set-Cookie field.
+pub fn TestClient.set_cookie(mut c: TestClient, line: str, path: str = "/") needs { std.sys.Clock }
+    fails { ClientIssue } {
+    if !http.is_valid_header("Set-Cookie", line) || !path.starts_with("/") { fail ClientIssue.Invalid("Invalid cookie.") }
+    if !c.jar.store_set_cookie(c.domain, path, c.settings.scheme == "https", line, now_seconds()) {
+        fail ClientIssue.Invalid("Cookie rejected by the client cookie jar.")
+    }
+}
+
+priv fn client_has_header(input: ClientInput, key: str) -> bool {
+    for (name, _) in input.headers {
+        if std.text.eq_ignore_ascii_case(name,key) { return true }
+    }
+    false
+}
+
+priv fn client_visit(mut c: TestClient, endpoint: ClientOrigin, method: http.Method,
+    input: ClientInput, options: ClientOptions) -> ClientResponse
+    needs { Site, PasswordEngine, std.sys.Clock, std.sys.Random } fails { ClientIssue } {
+    let outgoing = input.clone()
+    let path = input.target.clone()
+    let boundary = path.find("?") ?? path.len()
+    let scope = path[0..boundary].clone()
+    let secure = endpoint.scheme == "https"
+    let domain = endpoint.domain.clone()
+    let unsafe_method = method != .Get && method != .Head && method != .Options && method != .Trace
+    if unsafe_method && !client_has_header(input, "Origin") {
+        outgoing.headers.push(("Origin", endpoint.origin.clone()))
+    }
+    // Test convenience only. The gateway still verifies the actual cookie,
+    // masked token, and origin. Explicitly supplied credentials take priority.
+    if options.auto_csrf && unsafe_method && !client_has_header(input, c.settings.csrf_header) {
+        let line = c.jar.cookie_header(domain, scope, secure, now_seconds()) ?? ""
+        let secret = http.Cookie.get(line,"csrftoken") ?? ""
+        let csrf = CsrfState { secret: csrf_secret(secret) ?? "" }
+        let token = csrf.token() ?? fail ClientIssue.Transport(.MissingToken)
+        if secret.is_empty() {
+            let value = csrf.secret.clone()
+            if !c.jar.store_set_cookie(domain, scope, secure, "csrftoken=$value; Path=/", now_seconds()) {
+                fail ClientIssue.Transport(.MissingToken)
+            }
+        }
+        outgoing.headers.push((c.settings.csrf_header.clone(), move token))
+    }
+    let cookies = c.jar.cookie_header(domain, scope, secure, now_seconds()) ?? ""
+    let snapshot = factory_request(method, outgoing, endpoint.host, cookies, secure)?
+    if resolve(Site.patterns(), snapshot.web.path) is .Some(found) { snapshot.web.match_info = move found }
+    // A redirect may temporarily switch to another explicitly allowed origin.
+    // Always restore the client defaults, including after a transport failure.
+    let saved = ClientOrigin { scheme: c.settings.scheme.clone(), domain: c.domain.clone(),
+        origin: c.origin.clone(), host: c.host.clone() }
+    c.settings.scheme = endpoint.scheme.clone()
+    c.domain = endpoint.domain.clone()
+    c.host = endpoint.host.clone()
+    c.origin = endpoint.origin.clone()
+    let reply = try client_fetch(mut c, method, path, outgoing.body, outgoing.headers, false)
+    c.settings.scheme = move saved.scheme
+    c.domain = move saved.domain
+    c.host = move saved.host
+    c.origin = move saved.origin
+    let response = match reply {
+        .Ok(result) => move result,
+        .Err(reason) => fail ClientIssue.Transport(reason),
+    }
+    ClientResponse { raw: move response, request: move snapshot, input: input.clone(), options: options.clone() }
+}
+
+priv fn client_next(input: ClientInput, destination: ClientDestination, keep: bool, external: bool,
+    credential_header: str) -> ClientInput {
+    let next = ClientInput { target: destination.target.clone(), body: [], headers: [] }
+    if keep {
+        next.body = input.body.clone()
+        next.query_override = input.query_override.clone()
+        if input.query_override is .Some(query) {
+            let end = next.target.find("?") ?? next.target.len()
+            next.target = "${next.target[0..end]}?$query"
+        }
+    }
+    for (name, value) in input.headers {
+        let key = std.text.ascii_lower_str(name)
+        if (!keep || external) && (key == "origin" || key == "x-csrftoken" ||
+            std.text.eq_ignore_ascii_case(key,credential_header)) { continue }
+        if !keep && (key == "content-type" || key == "content-encoding") { continue }
+        // An allowed destination can receive the redirected entity, but do
+        // not forward application-specific secrets from the previous origin.
+        if external && key != "content-type" && key != "content-encoding" &&
+            key != "accept" && key != "accept-language" && key != "user-agent" { continue }
+        next.headers.push((name.clone(),value.clone()))
+    }
+    next
+}
+
+/// Rich client API. All visits use the same in-process gateway and cookie jar
+/// as get(), post() and request(). No network access is performed.
+pub fn TestClient.send(mut c: TestClient, method: http.Method, path: str, options: ClientOptions = ClientOptions {})
+    -> ClientResponse needs { Site, PasswordEngine, std.sys.Clock, std.sys.Random } fails { ClientIssue } {
+    c.redirects.clear()
+    let scheme = if options.secure ?? (c.settings.scheme == "https") { "https" } else { "http" }
+    let endpoint = client_origin(scheme, c.host)?
+    let input = client_input(method,path,options,[])?
+    let verb = method
+    loop {
+        let response = client_visit(mut c, endpoint, verb, input, options)?
+        response.followed = options.follow
+        response.redirects = c.redirects.clone()
+        if !options.follow || !client_redirect(response.raw.status) { return response }
+        let .Some(location) = response.raw.header("Location") else { return response }
+        let destination = client_destination(endpoint.origin, input.target, location.to_owned())?
+        let status = response.raw.status
+        let event = (destination.location.clone(), status)
+        let cycle = c.redirects.contains(event)
+        if c.redirects.len() >= c.max_redirects { fail ClientIssue.RedirectLimit(move response) }
+        c.redirects.push(move event)
+        if cycle {
+            response.redirects = c.redirects.clone()
+            fail ClientIssue.RedirectCycle(move response)
+        }
+        let external = destination.origin != endpoint.origin
+        endpoint = client_redirect_origin(c,endpoint,destination.origin,options)?
+        let keep = status == 307 || status == 308
+        if !keep { verb = .Get }
+        input = client_next(input,destination,keep,external,c.settings.csrf_header)
+    }
+}
+
+pub fn TestClient.send_lazy(mut c: TestClient, method: http.Method, link: LazyUrl,
+    options: ClientOptions = ClientOptions {}) -> ClientResponse
+    needs { Site, PasswordEngine, std.sys.Clock, std.sys.Random } fails { ClientIssue, ReverseError } {
+    let path = link.render(Site.patterns())?
+    c.send(method,path,options)?
+}
