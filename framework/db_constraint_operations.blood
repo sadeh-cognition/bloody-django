@@ -1,0 +1,104 @@
+namespace briar
+
+// Compare the actual catalog definitions, not just identifiers. A stale
+// snapshot must never drop an unrelated index or erase an extra table check.
+priv fn constraint_catalog(mut db: bsqlite.Database, model: Model, statements: [str])
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = model.table
+    let tables = db_rows(mut db, "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?", [table.clone()])?
+    if tables.len() != 1 || tables[0][0] != statements[0] { fail bsqlite.Error.Mismatch }
+    let indexes = db_rows(mut db, "SELECT sql FROM sqlite_schema WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL", [table.clone()])?
+    for i in 1..statements.len {
+        let found = for row in indexes { if row[0] == statements[i] { break true } } else { false }
+        if !found { fail bsqlite.Error.Mismatch }
+    }
+}
+
+/// Return the verified names of the constraints declared in this schema.
+/// Does not attempt to parse unrelated third-party SQL.
+pub fn ConstraintSchema.installed_names(schema: ConstraintSchema, mut db: bsqlite.Database) -> Vec<str>
+    needs { std.sys.Fs } fails { bsqlite.Error, ConstraintError } {
+    let statements = schema.create_sql()?
+    constraint_catalog(mut db, schema.model, statements)?
+    let names: Vec<str> = []
+    for rule in schema.rules { names.push(constraint_name(schema, rule)?) }
+    names
+}
+
+priv struct ConstraintPlan {
+    model: Model,
+    before: Vec<str>,
+    after: Vec<str>,
+    statements: Vec<str>,
+    rebuild: bool,
+}
+
+priv fn constraint_plan(current: ConstraintSchema, target: ConstraintSchema)
+    -> ConstraintPlan fails { bsqlite.Error, ConstraintError } {
+    if current.model != target.model { fail bsqlite.Error.Usage }
+    let before = current.create_sql()?
+    let after = target.create_sql()?
+    let rebuild = before[0] != after[0]
+    let statements: Vec<str> = []
+    let i: u64 = 0
+    for rule in current.rules {
+        if rule.kind != .Unique { continue }
+        i += 1
+        if !rebuild && after.contains(before[i]) { continue }
+        let name = db_name(constraint_name(current, rule)?)?
+        statements.push("DROP INDEX $name")
+    }
+    if rebuild {
+        let name = current.model.table.clone()
+        if std.text.ascii_lower_str(name) == REBUILD_TABLE { fail bsqlite.Error.Usage }
+        let table = db_name(name)?
+        let shadow = db_name(REBUILD_TABLE)?
+        let names: Vec<str> = ["id"]
+        for field in current.model.fields { names.push(db_name(field.name)?) }
+        let columns = std.text.join(names, ", ")
+        let replacement = constraint_statements(target, REBUILD_TABLE)?
+        statements.push(replacement[0].clone())
+        statements.push("INSERT INTO sqlite_sequence (name, seq) SELECT '$REBUILD_TABLE', seq FROM sqlite_sequence WHERE name = '$name'")
+        statements.push("INSERT INTO $shadow ($columns) SELECT $columns FROM $table")
+        statements.push("DROP TABLE $table")
+        statements.push("ALTER TABLE $shadow RENAME TO $table")
+    }
+    for j in 1..after.len() {
+        if rebuild || !before.contains(after[j]) { statements.push(after[j].clone()) }
+    }
+    ConstraintPlan { model: current.model.clone(), before, after, statements, rebuild }
+}
+
+pub fn ConstraintSchema.changes(current: ConstraintSchema, target: ConstraintSchema)
+    -> Vec<str> fails { bsqlite.Error, ConstraintError } {
+    constraint_plan(current, target)?.statements
+}
+
+priv fn constraint_apply(mut db: bsqlite.Database, plan: ConstraintPlan)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    constraint_catalog(mut db, plan.model, plan.before)?
+    db_run_plan(mut db, plan.statements, plan.rebuild)?
+    constraint_catalog(mut db, plan.model, plan.after)?
+}
+
+/// Apply an atomic diff. Switching just unique indexes can use a savepoint.
+/// A table rebuild owns the transaction and verifies all references before
+/// commit. To reverse a change, call target.replace(mut db, current).
+pub fn ConstraintSchema.replace(current: ConstraintSchema, mut db: bsqlite.Database, target: ConstraintSchema)
+    needs { std.sys.Fs } fails { bsqlite.Error, ConstraintError } {
+    let plan = constraint_plan(current, target)?
+    if !plan.rebuild {
+        db_atomic(mut db, |mut tx: bsqlite.Database| { constraint_apply(mut tx, plan)? })?
+        return
+    }
+    if db.is_in_transaction() { fail bsqlite.Error.Usage }
+    let enabled = db_rows(mut db, "PRAGMA foreign_keys", [])? == [["1"]]
+    if enabled { let _ = db.exec("PRAGMA foreign_keys = OFF")? }
+    errdefer {
+        if enabled { let _ = try db.exec("PRAGMA foreign_keys = ON") }
+    }
+    if db_rows(mut db, "PRAGMA foreign_keys", [])? != [["0"]] { fail bsqlite.Error.Unsupported }
+    db.transaction_immediate(|mut tx: bsqlite.Database| { constraint_apply(mut tx, plan)? })?
+    if enabled { let _ = db.exec("PRAGMA foreign_keys = ON")? }
+}
+

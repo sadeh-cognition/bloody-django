@@ -1,0 +1,262 @@
+namespace briar
+
+pub struct CollectOptions {
+    pub ignore: Vec<str> = [],
+    pub default_ignore: bool = true,
+    pub dry_run: bool = false,
+    pub manifest: bool = false,
+    pub prune: bool = false,
+    pub verbosity: u8 = 1,
+    pub confirm: Option<fn(str) -> str> = .None,
+}
+
+pub struct StaticCandidate { pub name: str, pub path: str }
+pub struct StaticCollection {
+    pub copied: Vec<str> = [],
+    pub shadowed: Vec<str> = [],
+    pub pruned: Vec<str> = [],
+    pub output: str = "",
+    pub manifest: Option<StaticManifest> = .None,
+}
+
+priv fn static_chars(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    for ch in text.chars() {
+        let s = ""
+        std.text.push_char(mut s,ch)
+        parts.push(move s)
+    }
+    parts
+}
+
+/// Nonrecursive shell-style '*' and '?' wildcard matching. The full relative
+/// path and the basename are matched independently for each file.
+priv fn static_pattern(path: str, pattern: str) -> bool {
+    if !pattern.contains("*") && !pattern.contains("?") { return path == pattern }
+    let input = static_chars(path)
+    let glob = static_chars(pattern)
+    let i: u64 = 0
+    let j: u64 = 0
+    let star = glob.len()
+    let last: u64 = 0
+    while i < input.len() {
+        if j < glob.len() && glob[j] == "*" { star = j; j += 1; last = i }
+        else if j < glob.len() && (glob[j] == "?" || glob[j] == input[i]) { i += 1; j += 1 }
+        else if star != glob.len() { j = star+1; last += 1; i = last }
+        else { return false }
+    }
+    while j < glob.len() && glob[j] == "*" { j += 1 }
+    j == glob.len()
+}
+
+priv fn static_ignored(options: CollectOptions, leaf: str, key: str) -> bool {
+    if options.default_ignore && (leaf.starts_with(".") || leaf.ends_with("~") || leaf == "CVS") { return true }
+    for pattern in options.ignore {
+        if static_pattern(leaf,pattern) || (leaf != key && static_pattern(key,pattern)) { return true }
+    }
+    false
+}
+
+priv struct StaticWalk { priv candidates: Vec<StaticCandidate> = [], priv remaining: u64 }
+
+priv fn static_child_dir(root: str, relative: str) -> str {
+    if relative.is_empty() { root.clone() } else { std.path.join(root,relative) }
+}
+
+priv fn static_walk(mut walk: StaticWalk, location: StaticLocation, options: CollectOptions)
+    needs { std.sys.Fs } fails { StaticProblem } {
+    if !static_root_dir(location.root)? { return }
+    let stack: Vec<str> = [""]
+    while !stack.is_empty() {
+        let relative = stack.pop() ?? break
+        let path = static_child_dir(location.root,relative)
+        let _ = static_root_dir(path)?
+        let entries = std.sys.Fs.list(path) ?? fail StaticProblem.Io
+        if entries.len() > walk.remaining { fail StaticProblem.Limit }
+        walk.remaining -= entries.len()
+        let files: Vec<str> = []
+        let dirs: Vec<str> = []
+        for entry in entries {
+            let key = static_join(relative,entry.name)
+            if static_ignored(options,entry.name,if entry.kind == .Dir { entry.name.clone() } else { key.clone() }) { continue }
+            let _ = static_key(key)?
+            if entry.kind == .Dir { dirs.push(move key) }
+            else if entry.kind == .File { files.push(move key) }
+            else { fail StaticProblem.UnsafePath }
+        }
+        files.sort()
+        dirs.sort()
+        for key in files {
+            let source = static_local_path(location.root,key)?
+            if !static_regular(source)? { fail StaticProblem.Io }
+            let name = static_key(static_join(location.prefix,key))?
+            walk.candidates.push(StaticCandidate { name: move name, path: move source })
+        }
+        for i in 0..dirs.len() { stack.push(dirs[dirs.len()-1-i].clone()) }
+    }
+}
+
+pub fn StaticSettings.list(settings: StaticSettings, options: CollectOptions = CollectOptions {}) -> Vec<StaticCandidate>
+    needs { std.sys.Fs } fails { StaticProblem } {
+    let walk = StaticWalk { remaining: settings.max_entries }
+    for finder in settings.finders()? {
+        for entry in finder.locations { static_walk(mut walk,entry,options)? }
+    }
+    walk.candidates
+}
+
+/// Ensure that no two output names are ASCII case aliases, that a file is
+/// never also a parent directory, and that generated outputs cannot shadow
+/// inputs. Exact input duplicates are resolved earlier, in finder order.
+priv struct StaticReservations { priv names: Map<str,bool> = Map.new() }
+
+priv fn static_reserve(mut reserved: StaticReservations, name: str) fails { StaticProblem } {
+    let pieces = name.split("/")
+    let path = ""
+    for i in 0..pieces.len() {
+        path = static_join(path,std.text.ascii_lower_str(pieces[i]))
+        let leaf = i+1 == pieces.len()
+        if reserved.names.get_cloned(path) is .Some(was_file) {
+            if leaf || was_file { fail StaticProblem.Collision }
+        } else { reserved.names.insert(path.clone(),leaf) }
+    }
+}
+
+priv fn static_overlaps(left: str, right: str) -> bool {
+    left == right || left.starts_with("$right/") || right.starts_with("$left/")
+}
+
+priv fn static_output_root(settings: StaticSettings) -> str needs { std.sys.Fs } fails { StaticProblem } {
+    settings.check_settings()?
+    let root = settings.root.clone() ?? ""
+    if root.is_empty() {
+        fail StaticProblem.Config("You're using the staticfiles app without having set the STATIC_ROOT setting to a filesystem path.")
+    }
+    let _ = static_root_dir(root)?
+    for issue in settings.check_finders()? {
+        if !issue.warning { fail StaticProblem.Config(issue.message.clone()) }
+    }
+    for finder in settings.finders()? {
+        for source in finder.locations {
+            if static_overlaps(root,source.root) { fail StaticProblem.UnsafePath }
+        }
+    }
+    if !settings.media_root.is_empty() && static_overlaps(root,settings.media_root) { fail StaticProblem.UnsafePath }
+    root
+}
+
+priv fn static_output_path(root: str, key: str) needs { std.sys.Fs } fails { StaticProblem } {
+    let path = static_local_path(root,key)?
+    if (storage_stat(path) ?? fail StaticProblem.Io) is .Some(entry) {
+        if entry.kind != .File { fail StaticProblem.Collision }
+    }
+}
+
+priv struct StaticBuild { priv name: str, priv source: str, priv bytes: Vec<u8>, priv versioned: str }
+
+/// Prune only content previously emitted by this collector. An old mapping,
+/// a modified file, or an unexpected digest never licenses a directory wipe.
+priv fn static_stale(store: StaticManifestStore, reserved: StaticReservations, max_bytes: u64)
+    -> Vec<str> needs { std.sys.Fs } fails { StaticProblem } {
+    let old = store.load_manifest()?
+    let stale: Vec<str> = []
+    if old.files.is_empty() { return stale }
+    if old.fingerprint != static_fingerprint(old.files) { fail StaticProblem.Manifest }
+    for original in old.files.keys_view() {
+        let versioned = old.files.lookup(original) ?? fail StaticProblem.Manifest
+        for name in [original.clone(),versioned.clone()] {
+            if reserved.names.contains(std.text.ascii_lower_str(name)) || stale.contains(name) { continue }
+            let path = static_local_path(store.root,name)?
+            if !static_regular(path)? { continue }
+            let bytes = static_read(path,max_bytes)?
+            if static_hashed_name(original,bytes)? == versioned { stale.push(name.clone()) }
+        }
+    }
+    stale.sort()
+    stale
+}
+
+pub fn StaticSettings.collectstatic(settings: StaticSettings, options: CollectOptions = CollectOptions {})
+    -> StaticCollection needs { std.sys.Fs } fails { StaticProblem } {
+    let root = static_output_root(settings)?
+    if options.prune && !options.manifest { fail StaticProblem.Config("Pruning requires a manifest.") }
+    let store = StaticManifestStore { root: root.clone() }
+    let files: Vec<StaticBuild> = []
+    let report = StaticCollection {}
+    if options.confirm is .Some(ask) {
+        if !options.dry_run && static_root_dir(root)? {
+            let entries = std.sys.Fs.list(root) ?? fail StaticProblem.Io
+            if !entries.is_empty() {
+                let prompt = "Collect static files in '$root'. This will overwrite existing files!\n"
+                if options.prune { prompt.push("Unchanged obsolete files in the prior manifest will be removed.\n") }
+                prompt.push("Type 'yes' to continue, or 'no' to cancel: ")
+                if ask(prompt) != "yes" { fail StaticProblem.Config("Collecting static files cancelled.") }
+                report.output.push(prompt)
+                report.output.push("\n")
+            }
+        }
+    }
+    let manifest = StaticManifest.new()
+    let reserved = StaticReservations {}
+    if options.manifest { static_reserve(mut reserved,store.name)? }
+    let remaining = settings.max_total_bytes
+    let originals: Map<str,bool> = Map.new()
+    for entry in settings.list(options)? {
+        let name = entry.name.clone()
+        if originals.contains(name) {
+            report.shadowed.push(name.clone())
+            if options.verbosity > 0 { report.output.push("Found another file with the destination path '$name'. Ignored.\n") }
+            continue
+        }
+        originals.insert(name.clone(),true)
+        static_reserve(mut reserved,name)?
+        let limit = if remaining < settings.max_file_bytes { remaining } else { settings.max_file_bytes }
+        let bytes = static_read(entry.path,limit)?
+        remaining -= bytes.len()
+        static_output_path(root,name)?
+        let versioned = ""
+        if options.manifest {
+            versioned = static_hashed_name(name,bytes)?
+            static_reserve(mut reserved,versioned)?
+            static_output_path(root,versioned)?
+            manifest.files.insert(name.clone(),versioned.clone())
+        }
+        files.push(StaticBuild { name: move name, source: entry.path.clone(), bytes: move bytes, versioned: move versioned })
+    }
+    if options.manifest {
+        static_output_path(store.root,store.name)?
+        manifest.fingerprint = static_fingerprint(manifest.files)
+        if manifest.encode().len() > store.max_bytes { fail StaticProblem.Limit }
+        if options.prune { report.pruned = static_stale(store,reserved,settings.max_file_bytes)? }
+    }
+    if !options.dry_run { let _ = static_root_dir(root,true)? }
+    for file in files {
+        if options.verbosity >= 2 {
+            let action = if options.dry_run { "Would copy" } else { "Copying" }
+            report.output.push("$action '${file.source}'\n")
+        }
+        if !options.dry_run { static_write(root,file.name,file.bytes)? }
+        report.copied.push(file.name.clone())
+        if options.manifest {
+            if !options.dry_run { static_write(root,file.versioned,file.bytes)? }
+            if options.verbosity >= 2 { report.output.push("Post-processed '${file.name}' as '${file.versioned}'\n") }
+        }
+    }
+    if options.manifest {
+        if !options.dry_run {
+            store.save_manifest(manifest)?
+            for name in report.pruned {
+                let path = static_local_path(root,name)?
+                if !static_regular(path)? { fail StaticProblem.UnsafePath }
+                std.sys.Fs.remove(path) catch { _ => fail StaticProblem.Io }
+            }
+        }
+        report.manifest = .Some(move manifest)
+    }
+    if options.verbosity > 0 {
+        let action = if options.dry_run { "would be copied" } else { "copied" }
+        let label = if report.copied.len() == 1 { "file" } else { "files" }
+        report.output.push("${report.copied.len()} static $label $action to '$root'.\n")
+    }
+    report
+}

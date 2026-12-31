@@ -1,0 +1,157 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum CatalogError {
+    BadMagic,
+    Revision,
+    InvalidTable,
+    Encoding,
+    Limit,
+    InvalidFormula,
+    InvalidCount,
+    InvalidLocale,
+    MissingLanguage(str),
+    MissingKey(str),
+    InvalidFormat,
+}
+
+/// Compile the bounded C-style subset used by GNU gettext Plural-Forms.
+/// Expressions are data, never passed to a runtime evaluator.
+priv struct PluralInstruction {
+    priv op: str,
+    priv literal: i64 = 0,
+    priv lhs: u64 = 0,
+    priv rhs: u64 = 0,
+    priv alternate: u64 = 0,
+}
+
+pub struct PluralFormula {
+    priv count: u64,
+    priv code: Vec<PluralInstruction>,
+}
+
+priv struct PluralParser {
+    priv tokens: Vec<str> = [],
+    priv pos: u64 = 0,
+    priv code: Vec<PluralInstruction> = [],
+}
+
+priv fn plural_precedence(op: str) -> u64 {
+    match op {
+        "?" => 1,
+        "||" => 2,
+        "&&" => 3,
+        "==" | "!=" => 4,
+        "<" | ">" | "<=" | ">=" => 5,
+        "+" | "-" => 6,
+        "*" | "/" | "%" => 7,
+        _ => 0,
+    }
+}
+
+priv fn PluralParser.peek(p: PluralParser) -> str {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].clone() } else { "" }
+}
+
+priv fn PluralParser.consume(mut p: PluralParser) -> str fails { CatalogError } {
+    if p.pos == p.tokens.len() { fail CatalogError.InvalidFormula }
+    p.pos += 1
+    p.tokens[p.pos - 1].clone()
+}
+
+priv fn PluralParser.emit(mut p: PluralParser, move op: PluralInstruction) -> u64 fails { CatalogError } {
+    if p.code.len() >= 128 { fail CatalogError.Limit }
+    p.code.push(move op)
+    p.code.len() - 1
+}
+
+priv fn PluralParser.expression(mut p: PluralParser, min_prec: u64, depth: u64) -> u64 fails { CatalogError } {
+    if depth > 48 { fail CatalogError.Limit }
+    let head = p.consume()?
+    let left = if head == "(" {
+        let term = p.expression(1, depth + 1)?
+        if p.consume()? != ")" { fail CatalogError.InvalidFormula }
+        term
+    } else if head == "!" {
+        let child = p.expression(8, depth + 1)?
+        p.emit(PluralInstruction { op: "!", lhs: child })?
+    } else if head == "n" {
+        p.emit(PluralInstruction { op: "n" })?
+    } else {
+        let value = std.num.parse_i64(head) ?? fail CatalogError.InvalidFormula
+        p.emit(PluralInstruction { op: "number", literal: value })?
+    }
+    while p.pos < p.tokens.len() {
+        let prec = plural_precedence(p.peek())
+        if prec < min_prec { break }
+        let op = p.consume()?
+        if op == "?" {
+            let yes = p.expression(1, depth + 1)?
+            if p.consume()? != ":" { fail CatalogError.InvalidFormula }
+            let no = p.expression(1, depth + 1)?
+            left = p.emit(PluralInstruction { op: "?", lhs: left, rhs: yes, alternate: no })?
+        } else {
+            let right = p.expression(prec + 1, depth + 1)?
+            left = p.emit(PluralInstruction { op: move op, lhs: left, rhs: right })?
+        }
+    }
+    left
+}
+
+pub fn PluralFormula.parse(count: u64, expression: str) -> PluralFormula fails { CatalogError } {
+    if count == 0 || count > 32 { fail CatalogError.InvalidCount }
+    if expression.len() > 1024 { fail CatalogError.Limit }
+    let parser = PluralParser {}
+    let i: u64 = 0
+    while i < expression.len() {
+        let start = i
+        let c = expression.byte(i)
+        i += 1
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { continue }
+        if c >= 128 { fail CatalogError.InvalidFormula }
+        if std.text.is_ascii_digit(c) {
+            while i < expression.len() && std.text.is_ascii_digit(expression.byte(i)) { i += 1 }
+        } else if i < expression.len() && expression.byte(i) < 128 && plural_precedence(expression[start..i+1]) != 0 {
+            i += 1
+        }
+        parser.tokens.push(expression[start..i].clone())
+    }
+    let _ = parser.expression(1, 0)?
+    if parser.pos != parser.tokens.len() { fail CatalogError.InvalidFormula }
+    PluralFormula { count: count, code: parser.code.clone() }
+}
+
+priv fn evaluate_plural(code: [PluralInstruction], at: u64, n: i64) -> i64 fails { CatalogError } {
+    let op = code[at].op.clone()
+    if op == "n" { return n }
+    if op == "number" { return code[at].literal }
+    let a = evaluate_plural(code, code[at].lhs, n)?
+    if op == "!" { return if a == 0 { 1 } else { 0 } }
+    if op == "?" { return evaluate_plural(code, if a == 0 { code[at].alternate } else { code[at].rhs }, n)? }
+    if op == "&&" && a == 0 { return 0 }
+    if op == "||" && a != 0 { return 1 }
+    let b = evaluate_plural(code, code[at].rhs, n)?
+    if (op == "/" || op == "%") && (b == 0 || (a == std.i64.MIN && b == -1)) { fail CatalogError.InvalidCount }
+    match op {
+        "&&" | "||" => if b == 0 { 0 } else { 1 },
+        "==" => if a == b { 1 } else { 0 },
+        "!=" => if a != b { 1 } else { 0 },
+        "<=" => if a <= b { 1 } else { 0 },
+        ">=" => if a >= b { 1 } else { 0 },
+        "<" => if a < b { 1 } else { 0 },
+        ">" => if a > b { 1 } else { 0 },
+        "+" => a.checked_add(b) ?? fail CatalogError.InvalidCount,
+        "-" => a.checked_sub(b) ?? fail CatalogError.InvalidCount,
+        "*" => a.checked_mul(b) ?? fail CatalogError.InvalidCount,
+        "/" => a / b,
+        "%" => a % b,
+        _ => fail CatalogError.InvalidFormula,
+    }
+}
+
+pub fn PluralFormula.select(formula: PluralFormula, n: u64) -> u64 fails { CatalogError } {
+    if n > std.i64.MAX.to_u64() || formula.code.is_empty() { fail CatalogError.InvalidCount }
+    let index = evaluate_plural(formula.code, formula.code.len() - 1, n.to_i64())?
+    if index < 0 || index.to_u64() >= formula.count { fail CatalogError.InvalidCount }
+    index.to_u64()
+}

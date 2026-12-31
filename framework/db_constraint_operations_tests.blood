@@ -1,0 +1,168 @@
+namespace briar
+
+test "constraint replacement preserves child rows, original primary keys and deleted high water mark" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let target = constraint_product()
+        let plain = target.model.constraints()
+        plain.create(mut db)?
+        let parent = target.model
+        let child = Model { table: "purchase", fields: [Field { name: "item", kind: .Foreign("product") }] }
+        child.create(mut db)?
+        let id = parent.insert(mut db, [("price", "8")])?
+        let _ = parent.insert(mut db, [("id", "87"), ("price", "20")])?
+        let _ = parent.delete(mut db, 87)?
+        let _ = child.insert(mut db, [("item", "$id")])?
+        let plan = plain.changes(target)?
+        assert plan.len() == 5
+        plain.replace(mut db, target)?
+        assert target.installed_names(mut db)?.len() == 3
+        assert (try parent.insert(mut db, [("price", "-1")])) is .Err(.Constraint)
+        assert parent.insert(mut db, [("price", "11")])? == 88
+        target.replace(mut db, plain)?
+        assert parent.insert(mut db, [("price", "-3")])? == 89
+        assert child.objects().values(mut db, ["item"])? == [["$id"]]
+        assert db_rows(mut db, "PRAGMA foreign_keys", [])? == [["1"]]
+        assert db_rows(mut db, "PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}
+
+test "failed constraint additions roll back rows and named indexes, preserving foreign key mode" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let target = constraint_product()
+        let current = target.model.constraints([DbConstraint.unique("price_unique", ["price"])])
+        current.create(mut db)?
+        let _ = current.model.insert(mut db, [("price", "-2")])?
+        let failed: bool = try { current.replace(mut db, target)?; false } catch {
+            bsqlite.Error.Constraint => true, err => fail err,
+        }
+        assert failed
+        assert current.installed_names(mut db)? == ["price_unique"]
+        assert current.model.objects().values(mut db, ["price"])? == [["-2"]]
+        assert db_rows(mut db, "PRAGMA foreign_keys", [])? == [["1"]]
+        assert (try current.model.insert(mut db, [("price", "-2")])) is .Err(.Constraint)
+        assert !table_names(mut db)?.contains("__briar_rebuild")
+    }
+}
+
+test "constraint replacement refuses stale baselines and unmanaged triggers" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let target = constraint_product()
+        let plain = target.model.constraints()
+        plain.create(mut db)?
+        let _ = db.exec("CREATE TRIGGER product_log AFTER UPDATE ON product BEGIN SELECT 1; END")?
+        let rejected: bool = try { plain.replace(mut db, target)?; false } catch {
+            bsqlite.Error.Unsupported => true, err => fail err,
+        }
+        assert rejected
+        assert db_rows(mut db, "SELECT name FROM sqlite_schema WHERE type = 'trigger'", [])? == [["product_log"]]
+        let stale: bool = try { target.replace(mut db, plain)?; false } catch {
+            bsqlite.Error.Mismatch => true, err => fail err,
+        }
+        assert stale
+        assert db_rows(mut db, "PRAGMA foreign_keys", [])? == [["1"]]
+    }
+}
+
+test "expression and partial unique constraints run in SQLite and can be reversed independently" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let baseline = constraint_unique_product(mut db)?
+        let target = baseline.clone()
+        let lower = DbExpr.field("name").apply(.Lower)
+        let only_null = Q.compare("color", .IsNull, "1")
+        target.rules.push(DbConstraint.expression("lower_name_null_color", lower, .Some(only_null)))
+        assert baseline.changes(target)?.len() > 1
+        baseline.replace(mut db, target)?
+        let model = target.model
+        assert (try model.insert(mut db, [("name", "P2")])) is .Err(.Constraint)
+        let _ = model.insert(mut db, [("name", "P2"), ("color", "blue")])?
+        target.replace(mut db, baseline)?
+        let _ = model.insert(mut db, [("name", "P2")])?
+        let failed: bool = try { baseline.replace(mut db, target)?; false } catch {
+            bsqlite.Error.Constraint => true, err => fail err,
+        }
+        assert failed
+        assert model.objects().count(mut db)? == 4
+        assert baseline.installed_names(mut db)? == ["name_color_uniq"]
+    }
+}
+
+test "nulls not distinct enforces a separate NULL bucket without consuming a real zero" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let model = Model { table: "numeric_sample", fields: [Field { name: "n", kind: .Integer, nullable: true }] }
+        let rule = DbConstraint.unique("single_null", ["n"])
+        rule.nulls_distinct = false
+        model.constraints([rule]).create(mut db)?
+        let _ = model.insert(mut db, [])?
+        let _ = model.insert(mut db, [("n","0")])?
+        assert (try model.insert(mut db, [])) is .Err(.Constraint)
+        assert (try model.insert(mut db, [("n","0")])) is .Err(.Constraint)
+    }
+}
+
+test "schema literal generation handles question marks, quote characters and UTF-8" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let model = Model { table: "punctuation", fields: [Field { name: "label", kind: .Text }] }
+        let allowed = "O'Brien ?21 café"
+        let check = DbConstraint.check("allowed", Q.compare("label", .Eq, allowed))
+        let schema = model.constraints([check])
+        schema.create(mut db)?
+        let _ = model.insert(mut db, [("label", allowed)])?
+        assert (try model.insert(mut db, [("label","wrong")])) is .Err(.Constraint)
+    }
+}
+
+test "plain unique index changes use savepoints and retain unrelated indexes" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let current = constraint_unique_product(mut db)?
+        let model = current.model
+        let target = model.constraints([DbConstraint.unique("only_name", ["name"])])
+        assert current.changes(target)?.len() == 2
+        let _ = db.exec("CREATE INDEX other_index ON unique_constraint_product (age)")?
+        let _ = model.insert(mut db, [("name", "p1"), ("color", "blue")])?
+        let _ = db.exec("BEGIN")?
+        let failed: bool = try { current.replace(mut db, target)?; false } catch {
+            bsqlite.Error.Constraint => true, err => fail err,
+        }
+        assert failed && db.is_in_transaction()
+        assert current.installed_names(mut db)? == ["name_color_uniq"]
+        let _ = model.delete(mut db, 3)?
+        current.replace(mut db, target)?
+        assert target.installed_names(mut db)? == ["only_name"]
+        assert (try model.insert(mut db, [("name","p1"),("color","blue")])) is .Err(.Constraint)
+        let _ = db.exec("ROLLBACK")?
+        assert current.installed_names(mut db)? == ["name_color_uniq"]
+        assert model.objects().count(mut db)? == 3
+        assert db_rows(mut db, "SELECT name FROM sqlite_schema WHERE name = 'other_index'", [])? == [["other_index"]]
+    }
+}
+
+test "candidate validation follows generated values on partial edits and skips all referenced exclusions" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let schema = constraint_computed(true)
+        schema.rules.push(DbConstraint.check("nonnegative", Q.compare("rebate", .Gte, "0")))
+        schema.create(mut db)?
+        let id = schema.model.insert(mut db, [("price","20"),("discounted_price","10"),("name","Parcel")])?
+        assert schema.shape()?.objects().values(mut db, ["lower_name","rebate"])? == [["parcel","10"]]
+        let bad = ConstraintRow.new([("discounted_price","21")], .Some(id))
+        assert schema.validate(mut db, bad)?.len() == 1
+        assert schema.validate(mut db, bad, ["price"])?.is_empty()
+        assert schema.validate(mut db, bad, ["rebate"])?.is_empty()
+        assert schema.model.objects().values(mut db, ["discounted_price"])? == [["10"]]
+    }
+}

@@ -1,0 +1,157 @@
+namespace briar
+
+/// New rows use field defaults and then NULL for omitted values. On an edit,
+/// unspecified columns retain the stored values and the row excludes itself.
+pub struct ConstraintRow {
+    pub values: Vec<(str, Option<str>)> = [],
+    pub existing_id: Option<i64> = .None,
+}
+
+pub fn ConstraintRow.new(values: [(str, str)] = [], existing_id: Option<i64> = .None) -> ConstraintRow {
+    let candidate = ConstraintRow { existing_id }
+    for (name, value) in values { candidate.values.push((name.clone(), .Some(value.clone()))) }
+    candidate
+}
+
+pub fn ConstraintRow.set_null(mut row: ConstraintRow, name: str) { row.values.push((name.clone(), .None)) }
+
+@derive(std.Eq, std.Show)
+pub struct ConstraintViolation {
+    pub name: str,
+    pub message: str,
+    pub code: str,
+}
+
+priv fn constraint_title(raw: str) -> str {
+    let text = raw.replace("_", " ")
+    if text.is_empty() || !std.text.is_ascii(text) { return text }
+    let head = std.text.ascii_upper_str(text[0..1].clone())
+    "$head${text[1..text.len()]}"
+}
+
+priv fn constraint_failure(schema: ConstraintSchema, rule: DbConstraint) -> ConstraintViolation fails { bsqlite.Error } {
+    let name = constraint_name(schema, rule)?
+    let code = rule.violation_error_code.clone()
+    let resolved = rule.clone()
+    resolved.name = name.clone()
+    let message = resolved.error_message()
+    if !rule.fields.is_empty() && rule.condition.is_none() && rule.violation_error_message.is_empty() {
+        let title = if schema.verbose_name.is_empty() { constraint_title(schema.model.table) }
+            else { constraint_title(schema.verbose_name) }
+        let labels: Vec<str> = []
+        for field in rule.fields { labels.push(constraint_title(field)) }
+        let last = labels.pop() ?? fail bsqlite.Error.Usage
+        let fields = if labels.is_empty() { last } else { "${std.text.join(labels, ", ")} and $last" }
+        message = "$title with this $fields already exists."
+        if code.is_empty() { code = if rule.fields.len() == 1 { "unique" } else { "unique_together" } }
+    }
+    ConstraintViolation { name, message, code }
+}
+
+priv fn constraint_excluded(schema: ConstraintSchema, rule: DbConstraint, excluded: [str]) -> bool {
+    if excluded.len == 0 { return false }
+    let names = constraint_refs(rule)
+    for generated in schema.generated {
+        if names.contains(generated.name) { constraint_expr_names(generated.expression, mut names) }
+    }
+    for field in names {
+        for name in excluded {
+            if constraint_column(schema.model, name) == constraint_column(schema.model, field) { return true }
+        }
+    }
+    false
+}
+
+priv fn constraint_input(schema: ConstraintSchema, mut db: bsqlite.Database, row: ConstraintRow,
+    mut args: Vec<bsqlite.OwnedVal>) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let names: Vec<str> = ["id"]
+    for field in schema.model.fields { names.push(field.name.clone()) }
+    let supplied: Vec<str> = []
+    for (name, _) in row.values {
+        let column = constraint_column(schema.model, name)
+        if !names.contains(column) || supplied.contains(column) || (column == "id" && row.existing_id.is_some()) {
+            fail bsqlite.Error.Usage
+        }
+        supplied.push(move column)
+    }
+    if row.existing_id is .Some(id) {
+        let existing = schema.model.objects()
+        existing.filter("id", .Eq, "$id")
+        let data = existing.select(mut db, names)?
+        if data.rows.len() != 1 { fail bsqlite.Error.Usage }
+        args.append_cloned(data.rows[0].vals)
+    }
+    let columns: Vec<str> = []
+    for i in 0..names.len() {
+        let name = names[i]
+        let field = schema.model.field(name) ?? fail bsqlite.Error.Usage
+        let kind = if field.kind == .Text { "TEXT" } else { "INTEGER" }
+        let col = db_name(name)?
+        columns.push("CAST(? AS $kind) AS $col")
+        if row.existing_id.is_none() {
+            if field.default_value is .Some(value) { args.push(db_bound(field.kind, value)?) }
+            else { args.push(.Null) }
+        }
+        for j in 0..supplied.len() {
+            if supplied[j] != name { continue }
+            let (_, replacement) = row.values[j]
+            if replacement is .Some(value) { args[i] = db_bound(field.kind, value)? }
+            else { args[i] = .Null }
+        }
+    }
+    let source = "(SELECT ${std.text.join(columns, ", ")})"
+    let extra: Vec<str> = []
+    for generated in schema.generated {
+        let col = db_name(generated.name)?
+        let formula = constraint_generated(schema.model, generated)?
+        extra.push("$formula AS $col")
+    }
+    if extra.is_empty() { return source }
+    "(SELECT *, ${std.text.join(extra, ", ")} FROM $source AS input)"
+}
+
+priv fn constraint_validation_sql(model: Model, rule: DbConstraint, input: str, edit: bool)
+    -> str fails { bsqlite.Error } {
+    let predicate = if rule.condition is .Some(q) { constraint_condition(model, q)? } else { "1" }
+    if rule.kind == .Check {
+        // A SQL CHECK rejects false, and accepts UNKNOWN (usually a NULL).
+        return "SELECT 1 FROM $input AS candidate WHERE NOT ($predicate)"
+    }
+    let table = db_name(model.table)?
+    let keys = constraint_keys(model, rule)?
+    let projections: Vec<str> = []
+    let matches: Vec<str> = []
+    let op = if rule.nulls_distinct { "=" } else { "IS" }
+    for i in 0..keys.len() {
+        projections.push("${keys[i]} AS k$i")
+        matches.push("stored.k$i $op candidate.k$i")
+    }
+    if edit { matches.push("stored.id <> candidate.id") }
+    let columns = std.text.join(projections, ", ")
+    let on = std.text.join(matches, " AND ")
+    let candidate = "(SELECT id, $columns FROM $input AS input_row WHERE $predicate)"
+    let saved = "(SELECT id, $columns FROM $table WHERE $predicate)"
+    "SELECT 1 FROM $candidate AS candidate JOIN $saved AS stored ON $on LIMIT 1"
+}
+
+/// Advisory validation uses the same SQL expressions as the database rules.
+/// The database remains authoritative when concurrent writers race.
+pub fn ConstraintSchema.validate(schema: ConstraintSchema, mut db: bsqlite.Database, row: ConstraintRow,
+    exclude: [str] = []) -> Vec<ConstraintViolation> needs { std.sys.Fs } fails { bsqlite.Error, ConstraintError } {
+    let _ = schema.create_sql()?
+    let model = schema.shape()?
+    let args: Vec<bsqlite.OwnedVal> = []
+    let input = constraint_input(schema, mut db, row, mut args)?
+    let failures: Vec<ConstraintViolation> = []
+    for rule in schema.rules {
+        if constraint_excluded(schema, rule, exclude) { continue }
+        let sql = constraint_validation_sql(model, rule, input, row.existing_id.is_some())?
+        if !db.query_params(sql, args)?.rows.is_empty() { failures.push(constraint_failure(schema, rule)?) }
+    }
+    failures
+}
+
+pub fn DbConstraint.validate(rule: DbConstraint, mut db: bsqlite.Database, model: Model, row: ConstraintRow,
+    exclude: [str] = []) -> Option<ConstraintViolation> needs { std.sys.Fs } fails { bsqlite.Error, ConstraintError } {
+    model.constraints([rule.clone()]).validate(mut db, row, exclude)?.get_cloned(0)
+}

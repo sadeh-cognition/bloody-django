@@ -1,0 +1,152 @@
+namespace briar
+
+/// Each imported domain keeps its own plural equation. Later layers can
+/// override individual messages without changing the formulas of earlier ones.
+pub struct TranslationLayer {
+    priv formula: PluralFormula,
+    priv singular: Map<str, str> = Map.new(),
+    priv multiple: Map<str, Vec<str>> = Map.new(),
+}
+
+pub fn TranslationLayer.new(count: u64 = 2, expression: str = "n != 1") -> TranslationLayer fails { CatalogError } {
+    TranslationLayer { formula: PluralFormula.parse(count, expression)? }
+}
+
+priv fn translation_id(id: str, context: str) -> str {
+    if context.is_empty() { return id.clone() }
+    "$context\x04$id"
+}
+
+pub fn TranslationLayer.add(mut layer: TranslationLayer, id: str, text: str, context: str = "") {
+    let _ = layer.singular.insert(translation_id(id, context), text.clone())
+}
+
+pub fn TranslationLayer.add_plural(mut layer: TranslationLayer, id: str, translations: [str], context: str = "")
+    fails { CatalogError } {
+    if translations.len != layer.formula.count { fail CatalogError.InvalidCount }
+    let _ = layer.multiple.insert(translation_id(id, context), translations.to_vec())
+}
+
+priv fn mo_word(bytes: [u8], at: u64, le: bool) -> u64 {
+    let value: u64 = 0
+    for i in 0..4 {
+        let pos = if le { 3 - i } else { i }
+        value = value * 256 + bytes[at + pos].to_u64()
+    }
+    value
+}
+
+priv fn mo_string(bytes: [u8], at: u64, le: bool, mut budget: u64) -> str fails { CatalogError } {
+    let size = mo_word(bytes, at, le)
+    let offset = mo_word(bytes, at + 4, le)
+    let end = offset + size
+    if end >= bytes.len || bytes[end] != 0 { fail CatalogError.InvalidTable }
+    if size > 1048576 || size > budget { fail CatalogError.Limit }
+    budget -= size
+    std.text.from_utf8_slice(bytes[offset..end]) ?? fail CatalogError.Encoding
+}
+
+priv fn mo_metadata(header: str) -> TranslationLayer fails { CatalogError } {
+    if header.len() > 65536 { fail CatalogError.Limit }
+    let count: u64 = 2
+    let expression = "n != 1"
+    for line in header.lines() {
+        let lower = std.text.ascii_lower_str(line.trim())
+        if lower.starts_with("content-type:") {
+            for part in lower.split(";") {
+                let item = part.trim()
+                let sep = item.find("=") ?? item.len()
+                if sep == item.len() || item[0..sep].trim() != "charset" { continue }
+                let encoding = item[sep+1..item.len()].trim().replace("\"", "")
+                if encoding != "utf-8" && encoding != "utf8" && encoding != "us-ascii" { fail CatalogError.Encoding }
+            }
+        }
+        if lower.starts_with("plural-forms:") {
+            let value = lower[13..lower.len()].trim()
+            if value.starts_with("plural-forms:") { value = value[13..value.len()].trim() }
+            let found_count = false
+            let found_formula = false
+            for part in value.split(";") {
+                if part.trim().is_empty() { continue }
+                let sep = part.find("=") ?? fail CatalogError.InvalidFormula
+                let field = part[0..sep].trim()
+                let data = part[sep+1..part.len()].trim()
+                if field == "nplurals" && !found_count {
+                    count = std.num.parse_u64(data) ?? fail CatalogError.InvalidCount
+                    found_count = true
+                } else if field == "plural" && !found_formula {
+                    expression = move data
+                    found_formula = true
+                } else { fail CatalogError.InvalidFormula }
+            }
+            if !found_count || !found_formula { fail CatalogError.InvalidFormula }
+        }
+    }
+    TranslationLayer.new(count, expression)?
+}
+
+/// Parse a revision-0 GNU gettext MO catalog, in either byte order. The
+/// aggregate decoded length is bounded even for overlapping string offsets.
+pub fn TranslationLayer.from_mo(bytes: [u8]) -> TranslationLayer fails { CatalogError } {
+    if bytes.len > 16777216 { fail CatalogError.Limit }
+    if bytes.len < 28 { fail CatalogError.InvalidTable }
+    let magic = mo_word(bytes, 0, true)
+    let le = magic == 0x950412de
+    if !le && magic != 0xde120495 { fail CatalogError.BadMagic }
+    if mo_word(bytes, 4, le) != 0 { fail CatalogError.Revision }
+    let count = mo_word(bytes, 8, le)
+    let source = mo_word(bytes, 12, le)
+    let target = mo_word(bytes, 16, le)
+    if count > 100000 { fail CatalogError.Limit }
+    if source + count * 8 > bytes.len || target + count * 8 > bytes.len { fail CatalogError.InvalidTable }
+    let result = TranslationLayer.new()?
+    let budget: u64 = 16777216
+    for i in 0..count {
+        let key = mo_string(bytes, source + i * 8, le, mut budget)?
+        let value = mo_string(bytes, target + i * 8, le, mut budget)?
+        if key.is_empty() {
+            if i != 0 { fail CatalogError.InvalidTable }
+            result = mo_metadata(value)?
+        } else if (try key.find("\x00")) is .Ok(separator) {
+            if separator == 0 || separator + 1 == key.len() || key[separator+1..key.len()].contains("\x00") {
+                fail CatalogError.InvalidTable
+            }
+            let start: u64 = 0
+            let forms: Vec<str> = []
+            while start <= value.len() {
+                if forms.len() == 32 { fail CatalogError.InvalidCount }
+                let end = value.find_from("\x00", start) ?? value.len()
+                forms.push(value[start..end].clone())
+                start = end + 1
+            }
+            // Real gettext files sometimes contain extra translations beyond the
+            // declared equation (for example Django's Spanish humanize domain).
+            // Preserve those entries for indexed access as GNUTranslations does.
+            let _ = result.multiple.insert(key[0..separator].clone(), move forms)
+        } else {
+            if value.contains("\x00") { fail CatalogError.InvalidTable }
+            result.add(key, value)
+        }
+    }
+    result
+}
+
+priv struct LocaleLayer {
+    priv language: str,
+    priv messages: TranslationLayer,
+}
+
+pub fn Catalog.install(mut catalog: Catalog, language: str, move layer: TranslationLayer) {
+    catalog.layers.push(LocaleLayer { language: language_tag(language), messages: move layer })
+}
+
+/// Each load is atomic. Invalid data does not alter prior translations.
+pub fn Catalog.load_mo(mut catalog: Catalog, language: str, bytes: [u8]) fails { CatalogError } {
+    catalog.install(language, TranslationLayer.from_mo(bytes)?)
+}
+
+pub fn Catalog.load_mo_file(mut catalog: Catalog, language: str, path: str)
+    needs { std.sys.Fs } fails { CatalogError, std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)?
+    catalog.load_mo(language, data)?
+}

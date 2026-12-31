@@ -1,0 +1,227 @@
+namespace briar
+
+// Regexes that need lookarounds or backreferences run with the regex
+// package's bounded PCRE engine. Keep the Unicode matcher for ordinary
+// routes. Byte captures must also be valid UTF-8 before becoming strings.
+priv fn url_extended_captures(item: Route, target: str, mut positional: Vec<str>) -> Option<QueryDict> {
+    let source = item.expression
+    if !(source.contains("(?=") || source.contains("(?!") || source.contains("(?<=") ||
+         source.contains("(?<!") || source.contains("(?P=")) { return .None }
+    let matcher = regex.compile_pcre(source) ?? return .None
+    let bytes = std.bytes.of_str(target)
+    let groups = matcher.captures_at(bytes,0) ?? return .None
+    let span = groups[0] ?? return .None
+    if span.lo != 0 || (source.ends_with("$") && span.hi != bytes.len()) { return .None }
+    let keys = matcher.capture_names()
+    let named = false
+    for key in keys { if !key.is_empty() { named = true } }
+    let captured = QueryDict {}
+    if keys.len+1 != groups.len() { return .None }
+    for i in 0..keys.len {
+        let .Some(s) = groups[i+1] else { continue }
+        let text = std.text.from_utf8_slice(bytes[s.lo..s.hi]) ?? return .None
+        if !named { positional.push(move text) }
+        else if !keys[i].is_empty() { captured.pairs.push((keys[i].clone(),move text)) }
+    }
+    .Some(move captured)
+}
+
+priv enum UrlPiece { Literal(str), Parameter(str), Reference(str) }
+priv struct UrlPlan {
+    parts: Vec<UrlPiece> = [],
+    params: u64 = 0,
+    size: u64 = 0,
+}
+
+priv fn url_char_end(source: str, at: u64) -> u64 {
+    let end = at+1
+    while end < source.len() && source.byte(end) >= 128 && source.byte(end) < 192 { end += 1 }
+    end
+}
+
+// Find a closing parenthesis without confusing literals inside character
+// classes and escaped parentheses with group boundaries.
+priv fn url_boundary(source: str, at: u64, bracket: bool) -> Option<u64> {
+    let depth = 1u64
+    let inside = bracket
+    let i = at+1
+    while i < source.len() {
+        let b = source.byte(i)
+        if b == '\\' { i += 2; continue }
+        if inside {
+            if b == ']' {
+                if bracket { return .Some(i) }
+                inside = false
+            }
+        } else if b == '[' { inside = true }
+        else if b == '(' { depth += 1 }
+        else if b == ')' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn url_example(raw: str) -> Option<str> {
+    if raw.is_empty() { return .None }
+    if raw.starts_with("\\") {
+        if raw.len() < 2 { return .None }
+        return match raw.byte(1) {
+            'w' | 'D' | 'S' => .Some("x"),
+            'd' => .Some("0"),
+            'W' => .Some("!"),
+            's' => .Some(" "),
+            'A' | 'Z' | 'b' | 'B' => .Some(""),
+            _ => .Some(raw[1..url_char_end(raw,1)].clone()),
+        }
+    }
+    .Some(raw[0..url_char_end(raw,0)].clone())
+}
+
+priv fn url_join_plan(a: UrlPlan, b: UrlPlan) -> Option<UrlPlan> {
+    if a.size+b.size > 16384 || a.parts.len()+b.parts.len() > 1024 { return .None }
+    let merged = a.clone()
+    merged.size += b.size
+    merged.params += b.params
+    for part in b.parts {
+        if part is .Literal(s) && !merged.parts.is_empty() {
+            let at = merged.parts.len()-1
+            if merged.parts[at] is .Literal(before) {
+                let text = "$before$s"
+                merged.parts[at] = .Literal(move text)
+                continue
+            }
+        }
+        merged.parts.push(part.clone())
+    }
+    .Some(move merged)
+}
+
+priv fn url_minimum(source: str, at: u64) -> Option<(u64,u64)> {
+    if at == source.len() { return .Some((1,at)) }
+    let b = source.byte(at)
+    if b == '*' || b == '?' { return .Some((0,at+1)) }
+    if b == '+' { return .Some((1,at+1)) }
+    if b != '{' { return .Some((1,at)) }
+    let spec = source[at+1..source.len()].clone()
+    let stop = spec.find("}") ?? return .None
+    let first = spec[0..stop].clone().split(",")
+    let n = std.num.parse_u64(first[0]) ?? return .None
+    if n > 1024 { return .None }
+    .Some((n,at+stop+2))
+}
+
+// Enumerate only optional groups containing parameters. Other quantifiers
+// use their minimum repetitions. Capturing groups consume one argument,
+// including any nested captures. Validate every expansion against the
+// original expression before percent-encoding the path.
+priv fn url_plans(source: str, depth: u64) -> Option<Vec<UrlPlan>> {
+    if depth > 32 || source.len() > 4096 { return .None }
+    let plans: Vec<UrlPlan> = [UrlPlan {}]
+    let i = 0u64
+    while i < source.len() {
+        let c = source.byte(i)
+        if c == '^' { i += 1; continue }
+        if c == '$' { break }
+        if c == '|' || c == ')' { return .None }
+        let end = url_char_end(source,i)
+        let choices: Vec<UrlPlan> = []
+        if c == '(' {
+            let close = url_boundary(source,i,false) ?? return .None
+            end = close+1
+            let content = source[i+1..close].clone()
+            if content.starts_with("?:") {
+                choices = url_plans(content[2..content.len()],depth+1) ?? return .None
+            } else if content.starts_with("?=") || content.starts_with("?!") ||
+                      content.starts_with("?<=") || content.starts_with("?<!") {
+                i = end
+                continue
+            } else if content.starts_with("?P=") {
+                choices.push(UrlPlan { parts: [.Reference(content[3..content.len()].clone())] })
+            } else {
+                let label = if content.starts_with("?P<") {
+                    let close = content.find(">") ?? return .None
+                    content[3..close].clone()
+                } else if content.starts_with("?") { return .None }
+                else { "" }
+                choices.push(UrlPlan { params: 1, parts: [.Parameter(move label)] })
+            }
+        } else {
+            let literal = if c == '[' {
+                let close = url_boundary(source,i,true) ?? return .None
+                end = close+1
+                url_example(source[i+1..close]) ?? return .None
+            } else if c == '\\' {
+                if end >= source.len() { return .None }
+                end = url_char_end(source,end)
+                url_example(source[i..end]) ?? return .None
+            } else if c == '.' { "x" } else { source[i..end].clone() }
+            choices.push(UrlPlan { size: literal.len(), parts: [.Literal(move literal)] })
+        }
+        let (minimum,next) = url_minimum(source,end) ?? return .None
+        i = next
+        if next > end && i < source.len() && source.byte(i) == '?' { i += 1 }
+        if minimum == 0 {
+            let options: Vec<UrlPlan> = [UrlPlan {}]
+            for p in choices { if p.params > 0 { options.push(p.clone()) } }
+            choices = move options
+        }
+        let copies = std.num.max<u64>(1,minimum)
+        for rep in 0..copies {
+            if choices.is_empty() || plans.len()*choices.len() > 64 { return .None }
+            let product: Vec<UrlPlan> = []
+            for prefix in plans {
+                for part in choices { product.push(url_join_plan(prefix,part) ?? return .None) }
+            }
+            plans = move product
+        }
+    }
+    .Some(move plans)
+}
+
+priv fn url_arguments_fit(item: Route, args: QueryDict, used: [str]) -> bool {
+    if args.pairs.len() != args.len() { return false }
+    for (key,value) in args.pairs {
+        let supplied = for param in used { if param == key { break true } } else { false }
+        if !supplied && item.defaults.get(key) != .Some(value.clone()) { return false }
+    }
+    true
+}
+
+priv fn url_fill_plan(item: Route, plan: UrlPlan, args: QueryDict, positional: [str]) -> Option<str> {
+    if positional.len != 0 && positional.len != plan.params { return .None }
+    let decoded = "/"
+    let pos = 0u64
+    let bindings = QueryDict {}
+    for part in plan.parts {
+        match part {
+            .Literal(s) => decoded.push(s),
+            .Parameter(key) => {
+                let value = if positional.len != 0 { positional[pos].clone() }
+                    else if key.is_empty() { return .None } else { args.get(key) ?? return .None }
+                decoded.push(value)
+                if !key.is_empty() { bindings.pairs.push((key.clone(),move value)) }
+                pos += 1
+            },
+            .Reference(key) => decoded.push(bindings.get(key) ?? return .None),
+        }
+        if decoded.len() > 65536 { return .None }
+    }
+    if !url_arguments_fit(item,args,bindings.keys()) { return .None }
+    let captures: Vec<str> = []
+    if regex_captures(item,decoded,mut captures).is_none() { return .None }
+    let url = ""
+    std.enc.push_percent(mut url,decoded,.Path)
+    if url.starts_with("//") { return .Some("/%2F${url[2..url.len()]}") }
+    .Some(move url)
+}
+
+priv fn url_reverse_regex(item: Route, args: QueryDict, positional: [str]) -> Option<str> {
+    let plans = url_plans(item.expression,0) ?? return .None
+    for plan in plans {
+        if url_fill_plan(item,plan,args,positional) is .Some(path) { return .Some(move path) }
+    }
+    .None
+}

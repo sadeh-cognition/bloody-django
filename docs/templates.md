@@ -318,9 +318,9 @@ ctx.set_int("count", 2)
 {% blocktranslate count n=count %}{{ n }} vote{% plural %}{{ n }} votes{% endblocktranslate %}
 ```
 
-Add a contextual translation with `catalog.add_context("fr", ContextMessage { context: "month", id: "May", translation: "mai" })` and use `{% translate "May" context "month" %}`. Block translations support `with`, `count`, `context`, `trimmed` and `asvar`. Invalid placeholders fall back to the original message. Supply `LanguageInfo` records with `catalog.language` to make language name, native name and text direction available to the `get_language_info` family of tags and the `language_name` family of filters. Use `{% language 'fr' %}...{% endlanguage %}` to switch languages locally.
+Add a contextual translation with `catalog.add_context("fr", ContextMessage { context: "month", id: "May", translation: "mai" })` and use `{% translate "May" context "month" %}`. Block translations support `with`, `count`, `context`, `trimmed` and `asvar`. Invalid placeholders fall back to the original message. The `get_language_info` tags and `language_name` filters use Django’s language metadata. Register `LanguageInfo` records with `catalog.language` to customize names and text direction or populate `get_available_languages`. Use `{% language 'fr' %}...{% endlanguage %}` to switch languages locally.
 
-Translations use an application-supplied catalog, regional fallback and an explicit choice of plural policy. Only two message forms are supported. There is no automatic gettext catalog discovery or timezone conversion.
+For multiple plural forms, contextual translations, GNU gettext `.mo` files and request language selection, see [Translation catalogs](catalogs.md). The simple `catalog.add` interface above uses two source forms. Translation does not perform timezone conversion.
 
 Use `Messages.new()` and `messages.add(.Success, "Saved")` for a flash message. Persist `messages.encode()` in application-managed session data before redirecting. On the next request restore it with `Messages.decode(raw)?`, call `messages.drain(mut ctx)` and persist the emptied queue. Render with `{% for m in messages %}<p class="{{ m.tags }}">{{ m }}</p>{% endfor %}`. Avoid overwriting unrelated session data.
 

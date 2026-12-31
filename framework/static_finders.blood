@@ -1,0 +1,275 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum StaticProblem {
+    Config(str), UnsafePath, Collision, Io, Limit, Missing(str), Manifest, UnknownFinder(str),
+}
+
+@derive(std.Eq, std.Show)
+pub struct StaticIssue {
+    pub id: str,
+    pub message: str,
+    pub hint: str = "",
+    pub warning: bool = false,
+}
+
+pub struct StaticLocation {
+    pub root: str,
+    pub prefix: str = "",
+}
+
+/// Keep the default storage finder opt-in. Point it at a trusted public
+/// assets directory only, never a private or user-writable upload tree.
+pub struct StaticSettings {
+    pub dirs: Vec<StaticLocation> = [],
+    pub apps: Vec<str> = [],
+    pub public_storage: Option<str> = .None,
+    pub root: Option<str> = .None,
+    pub static_url: str = "/static/",
+    pub media_url: str = "/media/",
+    pub media_root: str = "",
+    pub debug: bool = false,
+    pub max_file_bytes: u64 = 16777216,
+    pub max_total_bytes: u64 = 268435456,
+    pub max_entries: u64 = 10000,
+}
+
+pub fn StaticSettings.check_settings(settings: StaticSettings) fails { StaticProblem } {
+    if settings.static_url.is_empty() {
+        fail StaticProblem.Config("You're using the staticfiles app without having set the required STATIC_URL setting.")
+    }
+    if settings.static_url == settings.media_url {
+        fail StaticProblem.Config("The MEDIA_URL and STATIC_URL settings must have different values")
+    }
+    if settings.debug && settings.media_url.starts_with(settings.static_url) {
+        fail StaticProblem.Config("runserver can't serve media if MEDIA_URL is within STATIC_URL.")
+    }
+    if !settings.media_root.is_empty() && settings.root == .Some(settings.media_root.clone()) {
+        fail StaticProblem.Config("The MEDIA_ROOT and STATIC_ROOT settings must have different values")
+    }
+}
+
+pub fn check_static_storages(aliases: [str]) -> Vec<StaticIssue> {
+    for item in aliases { if item == "staticfiles" { return [] } }
+    [StaticIssue { id: "staticfiles.E005", message: "The STORAGES setting must define a 'staticfiles' storage." }]
+}
+
+/// Accept an encoded list of absolute paths or [prefix,path] pairs. Validate
+/// the entire setting before replacing any previously configured locations.
+pub fn StaticSettings.set_dirs_json(mut settings: StaticSettings, raw: str) fails { StaticIssue } {
+    let bad = StaticIssue { id: "staticfiles.E001", message: "The STATICFILES_DIRS setting is not a tuple or list.",
+        hint: "Perhaps you forgot a trailing comma?" }
+    let inputs = std.json.decode<Vec<std.json.Value>>(raw) ?? fail bad.clone()
+    let dirs: Vec<StaticLocation> = []
+    for value in inputs {
+        let json = std.json.encode(value)
+        if (try std.json.decode<str>(json)) is .Ok(path) {
+            dirs.push(StaticLocation { root: path.clone() })
+        } else {
+            let pair = std.json.decode<Vec<str>>(json) ?? fail bad.clone()
+            if pair.len() != 2 { fail bad.clone() }
+            dirs.push(StaticLocation { prefix: pair[0].clone(), root: pair[1].clone() })
+        }
+    }
+    settings.dirs = move dirs
+}
+
+priv fn static_key(name: str) -> str fails { StaticProblem } {
+    let key = storage_key(name) ?? fail StaticProblem.UnsafePath
+    if key != name { fail StaticProblem.UnsafePath }
+    key
+}
+
+priv fn static_root_key(root: str) -> str fails { StaticProblem } {
+    if !root.starts_with("/") || root.len() < 2 { fail StaticProblem.UnsafePath }
+    static_key(root[1..root.len()].clone())?
+}
+
+priv fn static_root_dir(root: str, create: bool = false) -> bool needs { std.sys.Fs } fails { StaticProblem } {
+    let key = static_root_key(root)?
+    let current = "/"
+    for part in key.split("/") {
+        current = std.path.join(current,part)
+        let found = storage_dir(current,create) ?? fail StaticProblem.UnsafePath
+        if !found { return false }
+    }
+    true
+}
+
+priv fn static_regular(path: str) -> bool needs { std.sys.Fs } fails { StaticProblem } {
+    let found = storage_stat(path) ?? fail StaticProblem.Io
+    let .Some(stat) = found else { return false }
+    if stat.kind == .Dir { return false }
+    if stat.kind != .File || stat.nlink > 1 { fail StaticProblem.UnsafePath }
+    true
+}
+
+pub fn StaticSettings.check_finders(settings: StaticSettings) -> Vec<StaticIssue>
+    needs { std.sys.Fs } fails { StaticProblem } {
+    let issues: Vec<StaticIssue> = []
+    for location in settings.dirs {
+        let prefix = location.prefix.clone()
+        let root = location.root.clone()
+        if prefix.ends_with("/") {
+            issues.push(StaticIssue { id: "staticfiles.E003",
+                message: "The prefix '$prefix' in the STATICFILES_DIRS setting must not end with a slash." })
+        }
+        if settings.root == .Some(root.clone()) {
+            issues.push(StaticIssue { id: "staticfiles.E002",
+                message: "The STATICFILES_DIRS setting should not contain the STATIC_ROOT setting." })
+        }
+        if !static_root_dir(root)? {
+            issues.push(StaticIssue { id: "staticfiles.W004", warning: true,
+                message: "The directory '$root' in the STATICFILES_DIRS setting does not exist." })
+        }
+    }
+    issues
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StaticFinderKind { FileSystem, AppDirectories, DefaultStorage }
+
+pub struct StaticFinder {
+    pub kind: StaticFinderKind,
+    priv locations: Vec<StaticLocation>,
+}
+
+pub fn StaticFinder.new(settings: StaticSettings, kind: StaticFinderKind) -> StaticFinder
+    needs { std.sys.Fs } fails { StaticProblem } {
+    let entries: Vec<StaticLocation> = []
+    match kind {
+        .FileSystem => {
+            for location in settings.dirs {
+                if !location.prefix.is_empty() { let _ = static_key(location.prefix)? }
+                let _ = static_root_key(location.root)?
+                entries.push(location.clone())
+            }
+        }
+        .AppDirectories => {
+            for root in settings.apps {
+                let _ = static_root_key(root)?
+                let path = std.path.join(root,"static")
+                if static_root_dir(path)? { entries.push(StaticLocation { root: move path }) }
+            }
+        }
+        .DefaultStorage => {
+            let path = settings.public_storage.clone() ?? ""
+            if path.is_empty() {
+                fail StaticProblem.Config("The storage backend of the staticfiles finder <class 'django.contrib.staticfiles.finders.DefaultStorageFinder'> doesn't have a valid location.")
+            }
+            let _ = static_root_key(path)?
+            entries.push(StaticLocation { root: move path })
+        }
+    }
+    StaticFinder { kind, locations: move entries }
+}
+
+pub fn StaticSettings.finders(settings: StaticSettings) -> Vec<StaticFinder>
+    needs { std.sys.Fs } fails { StaticProblem } {
+    let result = [StaticFinder.new(settings,.FileSystem)?,StaticFinder.new(settings,.AppDirectories)?]
+    if settings.public_storage.is_some() { result.push(StaticFinder.new(settings,.DefaultStorage)?) }
+    result
+}
+
+/// A cache belongs to one configuration. Only these three built-in backends
+/// may be selected by a string in application settings.
+pub struct StaticFinderRegistry {
+    priv settings: StaticSettings,
+    priv cache: Map<str,StaticFinder> = Map.new(),
+    priv count: u64 = 0,
+}
+
+pub fn StaticFinderRegistry.new(settings: StaticSettings) -> StaticFinderRegistry {
+    StaticFinderRegistry { settings: settings.clone() }
+}
+
+pub fn StaticFinderRegistry.clear(mut registry: StaticFinderRegistry) {
+    registry.cache = Map.new()
+    registry.count = 0
+}
+
+pub fn StaticFinderRegistry.cache_info(registry: StaticFinderRegistry) -> (u64,u64) {
+    (registry.count,registry.cache.len())
+}
+
+pub fn StaticFinderRegistry.get_finder(mut registry: StaticFinderRegistry, name: str) -> StaticFinder
+    needs { std.sys.Fs } fails { StaticProblem } {
+    if registry.cache.get_cloned(name) is .Some(entry) {
+        registry.count += 1
+        return entry.clone()
+    }
+    let kind = match name {
+        "django.contrib.staticfiles.finders.FileSystemFinder" => StaticFinderKind.FileSystem,
+        "django.contrib.staticfiles.finders.AppDirectoriesFinder" => StaticFinderKind.AppDirectories,
+        "django.contrib.staticfiles.finders.DefaultStorageFinder" => StaticFinderKind.DefaultStorage,
+        _ => fail StaticProblem.UnknownFinder(name.clone())
+    }
+    let result = StaticFinder.new(registry.settings,kind)?
+    registry.cache.insert(name.clone(),result.clone())
+    result
+}
+
+pub struct StaticSearch { pub paths: Vec<str> = [], pub searched_locations: Vec<str> = [] }
+
+priv fn static_join(prefix: str, key: str) -> str {
+    if prefix.is_empty() { key.clone() } else { "$prefix/$key" }
+}
+
+priv fn static_local_path(root: str, key: str, create: bool = false) -> str
+    needs { std.sys.Fs } fails { StaticProblem } {
+    let valid = static_key(key)?
+    let (parent,_) = storage_tail(valid)
+    let target = std.path.join(root,valid)
+    let directory = if parent.is_empty() { root.clone() } else { std.path.join(root,parent[0..parent.len()-1].clone()) }
+    let _ = static_root_dir(directory,create)?
+    let _ = static_regular(target)?
+    target
+}
+
+pub fn find_static(finders: [StaticFinder], name: str, find_all: bool = false) -> StaticSearch
+    needs { std.sys.Fs } fails { StaticProblem } {
+    let _ = static_key(name)?
+    let result = StaticSearch {}
+    for finder in finders {
+        for entry in finder.locations {
+            if !result.searched_locations.contains(entry.root) { result.searched_locations.push(entry.root.clone()) }
+            let key = name.clone()
+            if !entry.prefix.is_empty() {
+                let n = entry.prefix.len()+1
+                if !name.starts_with("${entry.prefix}/") { continue }
+                key = name[n..name.len()].clone()
+            }
+            let path = static_local_path(entry.root,key)?
+            if !static_regular(path)? { continue }
+            result.paths.push(move path)
+            if !find_all { return result }
+        }
+    }
+    result
+}
+
+pub fn StaticFinder.find(finder: StaticFinder, name: str, find_all: bool = false) -> StaticSearch
+    needs { std.sys.Fs } fails { StaticProblem } {
+    find_static([finder.clone()],name,find_all)?
+}
+
+pub fn StaticSettings.findstatic(settings: StaticSettings, names: [str], verbosity: u8 = 1, first: bool = false)
+    -> str needs { std.sys.Fs } fails { StaticProblem } {
+    if names.is_empty() { fail StaticProblem.Config("Enter at least one staticfile.") }
+    let finders = settings.finders()?
+    let lines: Vec<str> = []
+    for name in names {
+        let result = find_static(finders,name,!first)?
+        if result.paths.is_empty() {
+            if verbosity >= 1 { lines.push("No matching file found for '$name'.") }
+        } else {
+            if verbosity >= 1 { lines.push("Found '$name' here:") }
+            for path in result.paths { lines.push(if verbosity >= 1 { "  $path" } else { path.clone() }) }
+        }
+        if verbosity >= 2 {
+            lines.push("Looking in the following locations:")
+            for path in result.searched_locations { lines.push("  $path") }
+        }
+    }
+    std.text.join(lines,"\n")
+}

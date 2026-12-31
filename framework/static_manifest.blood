@@ -1,0 +1,132 @@
+namespace briar
+
+priv fn static_read(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { StaticProblem } {
+    let found = storage_stat(path) ?? fail StaticProblem.Io
+    let .Some(stat) = found else { fail StaticProblem.Missing(path.clone()) }
+    if stat.kind != .File || stat.nlink > 1 { fail StaticProblem.UnsafePath }
+    if stat.len > limit { fail StaticProblem.Limit }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,limit) ?? fail StaticProblem.Io
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn static_write(root: str, name: str, data: [u8]) needs { std.sys.Fs } fails { StaticProblem } {
+    let path = static_local_path(root,name,true)?
+    std.sys.Fs.write_atomic(path,data) catch { _ => fail StaticProblem.Io }
+}
+
+/// Use the same digest family as StaticFiles ETags. The short tag in a
+/// filename identifies a build artifact and is not an integrity proof.
+pub fn static_hashed_name(name: str, data: [u8]) -> str fails { StaticProblem } {
+    let _ = static_key(name)?
+    let (parent,leaf) = storage_tail(name)
+    let dot = leaf.len()
+    for i in 1..leaf.len() { if leaf.byte(i) == '.' { dot = i } }
+    let digest = std.enc.hex_str(std.hash.blake3(data))
+    static_key("$parent${leaf[0..dot]}.${digest[0..16]}${leaf[dot..leaf.len()]}")?
+}
+
+pub struct StaticManifest {
+    priv files: Map<str,str> = Map.new(),
+    priv fingerprint: str = "",
+}
+
+pub fn StaticManifest.new() -> StaticManifest { StaticManifest {} }
+pub fn StaticManifest.paths(manifest: StaticManifest) -> Map<str,str> { manifest.files.clone() }
+pub fn StaticManifest.hash(manifest: StaticManifest) -> str { manifest.fingerprint.clone() }
+pub fn StaticManifest.lookup(manifest: StaticManifest, name: str) -> Option<str> { manifest.files.lookup(name) }
+
+priv fn static_paths_json(files: Map<str,str>) -> str {
+    let names: Vec<str> = []
+    for key in files.keys_view() { names.push(key.clone()) }
+    names.sort()
+    let content = "{"
+    for name in names {
+        if content.len() > 1 { content.push(",") }
+        content.push(std.json.encode(name))
+        content.push(":")
+        content.push(std.json.encode(files.lookup(name) ?? ""))
+    }
+    content.push("}")
+    content
+}
+
+priv fn static_fingerprint(files: Map<str,str>) -> str {
+    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(static_paths_json(files))))
+}
+
+pub fn StaticManifest.encode(manifest: StaticManifest) -> str {
+    let json = static_paths_json(manifest.files)
+    let hash = std.json.encode(static_fingerprint(manifest.files))
+    "{\"paths\": $json, \"version\": \"1.1\", \"hash\": $hash}"
+}
+
+/// Accept v1.0 and v1.1 manifests, including those built by Django. The
+/// mapping remains data, never a request-selected filesystem root.
+pub fn StaticManifest.decode(json: str) -> StaticManifest fails { StaticProblem } {
+    let object = std.json.decode<Map<str,std.json.Value>>(json) ?? fail StaticProblem.Manifest
+    let version = object.get_cloned("version") ?? fail StaticProblem.Manifest
+    let number = std.json.decode<str>(std.json.encode(version)) ?? fail StaticProblem.Manifest
+    if number != "1.0" && number != "1.1" { fail StaticProblem.Manifest }
+    let paths = object.get_cloned("paths") ?? fail StaticProblem.Manifest
+    let files = std.json.decode<Map<str,str>>(std.json.encode(paths)) ?? fail StaticProblem.Manifest
+    for key in files.keys_view() {
+        let _ = static_key(key)?
+        let _ = static_key(files.lookup(key) ?? fail StaticProblem.Manifest)?
+    }
+    let hash = ""
+    if object.get_cloned("hash") is .Some(value) {
+        hash = std.json.decode<str>(std.json.encode(value)) ?? fail StaticProblem.Manifest
+    }
+    StaticManifest { files: move files, fingerprint: move hash }
+}
+
+pub struct StaticManifestStore {
+    pub root: str,
+    pub name: str = "staticfiles.json",
+    pub max_bytes: u64 = 8388608,
+}
+
+pub fn StaticManifestStore.read_manifest(store: StaticManifestStore) -> Option<str>
+    needs { std.sys.Fs } fails { StaticProblem } {
+    let path = static_local_path(store.root,store.name)?
+    if (storage_stat(path) ?? fail StaticProblem.Io).is_none() { return .None }
+    let bytes = static_read(path,store.max_bytes)?
+    let text = std.text.from_utf8_slice(bytes) ?? fail StaticProblem.Manifest
+    .Some(text.clone())
+}
+
+pub fn StaticManifestStore.load_manifest(store: StaticManifestStore) -> StaticManifest
+    needs { std.sys.Fs } fails { StaticProblem } {
+    let text = store.read_manifest()? ?? return StaticManifest.new()
+    StaticManifest.decode(text)?
+}
+
+pub fn StaticManifestStore.save_manifest(store: StaticManifestStore, manifest: StaticManifest)
+    needs { std.sys.Fs } fails { StaticProblem } {
+    let json = manifest.encode()
+    if json.len() > store.max_bytes { fail StaticProblem.Limit }
+    static_write(store.root,store.name,json)?
+}
+
+pub struct StaticUrls {
+    pub base: str = "/static/",
+    pub manifest: Option<StaticManifest> = .None,
+    pub strict: bool = true,
+    pub custom: Option<fn(str) -> str> = .None,
+}
+
+pub fn StaticUrls.url(urls: StaticUrls, name: str) -> str fails { StaticProblem } {
+    if urls.custom is .Some(resolve) { return resolve(name).clone() }
+    let key = static_key(name)?
+    let mapped = key.clone()
+    if urls.manifest is .Some(manifest) {
+        if manifest.lookup(key) is .Some(path) { mapped = path.clone() }
+        else if urls.strict { fail StaticProblem.Missing(key.clone()) }
+    }
+    file_url(urls.base,.Some(move mapped)) ?? fail StaticProblem.Config("Invalid STATIC_URL.")
+}
+
+pub fn StaticUrls.bind(urls: StaticUrls, mut context: Context) {
+    context.static_url = urls.base.clone()
+    context.static_assets = .Some(urls.clone())
+}

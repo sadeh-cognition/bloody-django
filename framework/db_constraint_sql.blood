@@ -1,0 +1,208 @@
+namespace briar
+
+// SQLite forbids host parameters in schema definitions. Resolve only the
+// placeholders emitted by our closed Q/F and scalar compilers. Input text is
+// quoted exactly once and never scanned again as SQL or as a placeholder.
+priv fn constraint_literal(value: bsqlite.OwnedVal) -> str fails { bsqlite.Error } {
+    match value {
+        .Null => "NULL",
+        .Int(n) => "$n",
+        .Text(bytes) => {
+            let text = std.text.from_utf8_slice(bytes) catch { _ => fail bsqlite.Error.Mismatch }
+            if text.contains("\0") { fail bsqlite.Error.Usage }
+            let quoted = text.replace("'", "''")
+            "'$quoted'"
+        }
+        _ => fail bsqlite.Error.Unsupported,
+    }
+}
+
+priv fn constraint_inline(sql: str, args: [bsqlite.OwnedVal]) -> str fails { bsqlite.Error } {
+    let chunks = sql.split("?")
+    let result = chunks[0].clone()
+    for i in 1..chunks.len() {
+        let term = chunks[i]
+        let end: u64 = 0
+        while end < term.len() && std.text.is_ascii_digit(term.byte(end)) { end += 1 }
+        let n = if end > 0 { std.num.parse_u64(term[0..end]) ?? fail bsqlite.Error.Usage } else { i }
+        if n == 0 || n > args.len { fail bsqlite.Error.Usage }
+        result.push(constraint_literal(args[n-1])?)
+        result.push(term[end..term.len()])
+    }
+    result
+}
+
+priv fn constraint_normalize(model: Model, condition: Q) -> Q {
+    let q = Q.empty()
+    for token in condition.code {
+        match token {
+            .Compare(p) => { q.code.push(.Compare(Predicate {
+                column: constraint_column(model, p.column), op: p.op, value: p.value.clone(),
+            })) }
+            .CompareF(name, op, rhs) => {
+                let expr = F { code: [] }
+                for step in rhs.code {
+                    if step is .Column(field) { expr.code.push(.Column(constraint_column(model, field))) }
+                    else { expr.code.push(step.clone()) }
+                }
+                q.code.push(.CompareF(constraint_column(model, name), op, move expr))
+            }
+            .Between(name, low, high) => {
+                q.code.push(.Between(constraint_column(model, name), low.clone(), high.clone()))
+            }
+            .OneOf(name, values) => {
+                q.code.push(.OneOf(constraint_column(model, name), values.clone()))
+            }
+            _ => { q.code.push(token.clone()) }
+        }
+    }
+    q
+}
+
+priv fn constraint_condition(model: Model, q: Q) -> str fails { bsqlite.Error } {
+    let condition = constraint_normalize(model, q)
+    let args: Vec<bsqlite.OwnedVal> = []
+    let sql = db_compile_q(model, condition, .SQLite, mut args)?
+    constraint_inline(sql, args)?
+}
+
+priv fn constraint_scalar(model: Model, value: DbExpr) -> (str, FunctionType) fails { bsqlite.Error } {
+    let copy = DbExpr { steps: [] }
+    for step in value.steps {
+        match step {
+            .Column(name) => { copy.steps.push(.Column(constraint_column(model, name))) }
+            .Apply(op, _) => {
+                match op {
+                    .Coalesce | .NullIf | .AsDate | .AsInteger | .AsText | .Abs | .Sqrt | .Lower | .Upper |
+                    .Trim | .LTrim | .RTrim | .Length | .Round | .Add | .Subtract | .Multiply | .Divide | .Substr => {}
+                    _ => fail bsqlite.Error.Unsupported,
+                }
+                copy.steps.push(step.clone())
+            }
+            _ => { copy.steps.push(step.clone()) }
+        }
+    }
+    let args: Vec<bsqlite.OwnedVal> = []
+    let result = db_function_compile(model, copy, mut args) catch {
+        DbFunctionError.Invalid(_) => fail bsqlite.Error.Mismatch,
+        err => fail err,
+    }
+    (constraint_inline(result.sql, args)?, result.kind)
+}
+
+priv fn constraint_generated(model: Model, generated: GeneratedColumn) -> str fails { bsqlite.Error } {
+    let (sql, kind) = constraint_scalar(model, generated.expression)?
+    if generated.kind == .Text && kind == .Text { return sql }
+    if generated.kind == .Integer && kind == .Integer { return sql }
+    fail bsqlite.Error.Mismatch
+}
+
+priv fn constraint_keys(model: Model, rule: DbConstraint) -> Vec<str> fails { bsqlite.Error } {
+    let keys: Vec<str> = []
+    for field in rule.fields {
+        let col = model.column(constraint_column(model, field))?
+        if keys.contains(col) { fail bsqlite.Error.Usage }
+        keys.push(move col)
+    }
+    for expr in rule.expressions {
+        let (sql, _) = constraint_scalar(model, expr.value)?
+        if expr.when is .Some(q) {
+            let predicate = constraint_condition(model, q)?
+            keys.push("(CASE WHEN $predicate THEN $sql END)")
+        } else { keys.push(move sql) }
+    }
+    keys
+}
+
+// This bsqlite release accepts unique indexes on virtual columns. Use
+// no affinity so expressions retain their native integer, real or text type.
+priv fn constraint_key_column(model: Model, expression: str, mut extra: Vec<str>) -> str fails { bsqlite.Error } {
+    let n = extra.len()
+    let alias = "__briar_constraint_$n"
+    for field in model.fields {
+        if std.text.ascii_lower_str(field.name) == alias { fail bsqlite.Error.Usage }
+    }
+    let col = db_name(alias)?
+    extra.push("$col GENERATED ALWAYS AS ($expression) VIRTUAL")
+    col
+}
+
+priv fn constraint_index(model: Model, name: str, rule: DbConstraint, mut extra: Vec<str>) -> str fails { bsqlite.Error } {
+    let table = db_name(model.table)?
+    let label = db_name(name)?
+    let keys = constraint_keys(model, rule)?
+    let terms: Vec<str> = []
+    for i in 0..keys.len() {
+        let expr = keys[i]
+        let direction = if !rule.expressions.is_empty() && rule.expressions[i].descending { " DESC" } else { "" }
+        // The flag separates NULL from a real zero or empty string.
+        if !rule.nulls_distinct {
+            terms.push(constraint_key_column(model, "$expr IS NULL", mut extra)?)
+            let key = constraint_key_column(model, "COALESCE($expr, 0)", mut extra)?
+            terms.push("$key$direction")
+        } else if !rule.expressions.is_empty() {
+            let key = constraint_key_column(model, expr, mut extra)?
+            terms.push("$key$direction")
+        } else { terms.push("$expr$direction") }
+    }
+    let columns = std.text.join(terms, ", ")
+    let statement = "CREATE UNIQUE INDEX $label ON $table ($columns)"
+    if rule.condition is .Some(q) {
+        let condition = constraint_condition(model, q)?
+        statement.push(" WHERE $condition")
+    }
+    statement
+}
+
+priv fn constraint_statements(schema: ConstraintSchema, table: str) -> Vec<str> fails { bsqlite.Error } {
+    let model = schema.shape()?
+    let base = schema.model.clone()
+    base.table = table.clone()
+    let ddl = base.create_sql()?
+    let create = ddl[0..ddl.len()-1].clone()
+    for column in schema.generated {
+        let col = db_name(column.name)?
+        let kind = if column.kind == .Integer { "INTEGER" } else { "TEXT" }
+        let sql = constraint_generated(schema.model, column)?
+        let mode = if column.stored { "STORED" } else { "VIRTUAL" }
+        create.push(", $col $kind GENERATED ALWAYS AS ($sql) $mode")
+    }
+    let names: Vec<str> = []
+    let indexes: Vec<str> = []
+    let extra: Vec<str> = []
+    let checks: Vec<str> = []
+    for rule in schema.rules {
+        let name = constraint_name(schema, rule)?
+        let folded = std.text.ascii_lower_str(name)
+        if names.contains(folded) { fail bsqlite.Error.Usage }
+        names.push(move folded)
+        if rule.kind == .Check {
+            let label = db_name(name)?
+            let q = rule.condition ?? fail bsqlite.Error.Usage
+            let condition = constraint_condition(model, q)?
+            checks.push("CONSTRAINT $label CHECK ($condition)")
+        } else { indexes.push(constraint_index(model, name, rule, mut extra)?) }
+    }
+    for column in extra { create.push(", $column") }
+    for clause in checks { create.push(", $clause") }
+    create.push(")")
+    let statements: Vec<str> = [move create]
+    statements.append_move(move indexes)
+    statements
+}
+
+pub fn ConstraintSchema.create_sql(schema: ConstraintSchema)
+    -> Vec<str> fails { bsqlite.Error, ConstraintError } {
+    for rule in schema.rules { rule.verify()? }
+    if !schema.check()?.is_empty() { fail bsqlite.Error.Usage }
+    constraint_statements(schema, schema.model.table)?
+}
+
+pub fn ConstraintSchema.create(schema: ConstraintSchema, mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error, ConstraintError } {
+    let statements = schema.create_sql()?
+    db_atomic(mut db, |mut tx: bsqlite.Database| {
+        for sql in statements { let _ = tx.exec(sql)? }
+    })?
+}
+

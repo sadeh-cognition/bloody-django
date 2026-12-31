@@ -17,7 +17,7 @@ The first match wins. Matching `/articles/2003/` selects the literal. Other matc
 
 For a group of routes, call `briar.include(mut routes, "/blog/", children, "blog")`. The group name prefixes the child names, so `detail` becomes `blog:detail`. Supply defaults to the group or call `Route.with_defaults` on an individual route. Attach a `PathConverter` with `Route.with_converter`. Both its decode and encode callbacks return an optional string. Returning `.None` lets the next route compete. To reverse positionally, pass an empty list of keyword pairs and the positional values as the fourth argument to `reverse`.
 
-Use `briar.re_path` for regular expressions. Supply an explicit path template in the fourth argument when reverse lookup is required. Regex routes inside a group require a literal prefix. Use trusted patterns and review [names, captures and reverse examples](../framework/urlpatterns_tests.blood). The engine and value types differ from Python's.
+Use `briar.re_path` for regular expressions. [Automatic URL reversal](url-reversing.md) handles common groups, parameters and repetitions. For a custom reverse path, supply an explicit template in the fourth argument. Use a literal prefix with `include` or a regex prefix with `include_regex`. Use trusted patterns and review [names, captures and reverse examples](../framework/urlpatterns_tests.blood). The engine and value types differ from Python's.
 
 GET also allows HEAD. A path with an unsupported method gets 405. A missing slash can trigger a 301 redirect for GET or HEAD when the slash-terminated route exists. Use `briar.redirect_to("/local/path/")` for local 302 redirects.
 
