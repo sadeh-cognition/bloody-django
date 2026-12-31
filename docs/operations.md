@@ -40,6 +40,14 @@ Use GET or HEAD with the configured host over the same protected route as applic
 
 `python3 scripts/check_load.py --seconds 120 --clients 6` creates a disposable database and uses four workers. It alternates page reads, static assets, form requests, valid votes and expected CSRF denials. It checks every response and compares the committed vote count and database integrity after shutdown, then restarts the server. [Recorded results](../compatibility/reports/load.json) include the executable digest. The verification script accepts `BRIAR_LOAD_DURATION` in seconds from 5 through 1800.
 
+The workload reports median, 95th and 99th percentile latency for each operation and the full run. Each write must appear exactly once after restart.
+
+## Restart with outstanding requests
+
+Run `python3 scripts/check_recovery.py` against the compiled Polls executable. The test starts five disposable instances in turn, issues one acknowledged vote followed by four outstanding writes, and forcibly stops only its own child process at different delays. Each trial restarts on a new loopback port, checks readiness, records a new vote, and verifies the visible and stored counts, SQLite integrity and foreign keys.
+
+A lost connection leaves the client uncertain whether a vote was committed. The test requires all acknowledged votes to persist and allows each interrupted request to account for zero or one extra vote in the total. It cannot identify an exact point within a storage transaction or prove exactly-once delivery. Do not retry a write blindly after a lost response. Power loss, network partitions and loss of storage require separate exercises.
+
 ## Data handling
 
 The demo launcher uses a private data directory and a restrictive umask. Credentials are set via a transient environment variable for management commands. Do not put them in command arguments, code, shell history or generated reports. Keep uploads, outbox files and databases in directories controlled by the local account. Do not publish the upload directory under a static URL.

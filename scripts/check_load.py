@@ -1,6 +1,6 @@
 """Bounded mixed workload against a new local Polls process and private data."""
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import concurrent.futures
 import contextlib
 import hashlib
@@ -16,13 +16,22 @@ import time
 from check_apps import POLLS, command, serve, send
 
 
+def summarize(samples):
+    ordered = sorted(samples)
+    return {
+        "median_ms": round(ordered[len(ordered)//2], 2),
+        "p95_ms": round(ordered[int(len(ordered)*.95)], 2),
+        "p99_ms": round(ordered[int(len(ordered)*.99)], 2),
+    }
+
+
 def workload(port, index, stop_at):
     headers, page = send(port, "/polls/7/")
     secret = SimpleCookie(headers["Set-Cookie"])["csrftoken"].value
     token = re.search(r'name="csrfmiddlewaretoken" value="(\w+)"', page)[1]
     answers = {"choice": "13", "csrfmiddlewaretoken": token}
     counts = Counter()
-    timings = []
+    timings = defaultdict(list)
     iteration = index
     while time.monotonic() < stop_at:
         group = iteration % 8
@@ -31,23 +40,24 @@ def workload(port, index, stop_at):
         if group == 0:
             hdrs, _ = send(port, "/polls/7/vote/", 302, answers, Cookie="csrftoken=" + secret)
             assert hdrs["Location"] == "/polls/7/results/"
-            counts["writes"] += 1
+            operation = "writes"
         elif group == 1:
             send(port, "/polls/7/vote/", 403, {"choice": "13"})
-            counts["denied"] += 1
+            operation = "denied"
         elif group == 2:
             assert "Coffee &amp;" in send(port, "/polls/7/results/")[1]
-            counts["results"] += 1
+            operation = "results"
         elif group == 3:
             assert "color" in send(port, "/static/site.css")[1]
-            counts["static"] += 1
+            operation = "static"
         elif group == 4:
             assert "csrfmiddlewaretoken" in send(port, "/polls/7/")[1]
-            counts["forms"] += 1
+            operation = "forms"
         else:
             assert "/polls/7/" in send(port, "/polls/")[1]
-            counts["lists"] += 1
-        timings.append((time.monotonic_ns() - started) / 1e6)
+            operation = "lists"
+        counts[operation] += 1
+        timings[operation].append((time.monotonic_ns() - started) / 1e6)
         time.sleep(0.01)
     return counts, timings
 
@@ -60,7 +70,7 @@ def check(duration, clients):
         command(POLLS, "migrate", db)
         command(POLLS, "seed", db)
         counts = Counter()
-        timings = []
+        timings = defaultdict(list)
         with serve(POLLS, db) as port:
             start = time.monotonic()
             with concurrent.futures.ThreadPoolExecutor(max_workers=clients) as pool:
@@ -68,7 +78,8 @@ def check(duration, clients):
                 for task in tasks:
                     own_counts, own_times = task.result()
                     counts.update(own_counts)
-                    timings.extend(own_times)
+                    for name, samples in own_times.items():
+                        timings[name].extend(samples)
             elapsed = time.monotonic() - start
         assert counts["writes"] > 0 and counts["denied"] > 0
         with contextlib.closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
@@ -78,12 +89,13 @@ def check(duration, clients):
         with serve(POLLS, db) as port:
             results = send(port, "/polls/7/results/")[1]
             assert f'Yes — {counts["writes"]} vote' in results
-        timings.sort()
+        samples = [duration_ms for values in timings.values() for duration_ms in values]
+        assert counts == {name: len(values) for name, values in timings.items()}
+        latency = {name: summarize(values) for name, values in sorted(timings.items())}
         assert hashlib.sha256(POLLS.read_bytes()).hexdigest() == binary_hash
         return dict(binary_sha256=binary_hash, workers=4, clients=clients, seconds=round(elapsed, 2),
-                    counts=counts, total=len(timings), median_ms=round(timings[len(timings)//2], 2),
-                    p95_ms=round(timings[int(len(timings)*.95)], 2),
-                    p99_ms=round(timings[int(len(timings)*.99)], 2), restart_and_integrity="passed")
+                    counts=counts, total=len(samples), **summarize(samples), latency_by_operation=latency,
+                    restart_and_integrity="passed")
 
 
 if __name__ == "__main__":

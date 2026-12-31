@@ -46,7 +46,7 @@ let _ = add_to_group(mut db, id, editors)?
 let _ = grant_user(mut db, id, "polls_choice.view")?
 ```
 
-The admin checks exact keys of the form `table.action`. Its actions are `view`, `add`, `change` and `delete`. Direct and inherited grants combine. A user who loses one grant retains access through any other matching grant. `User.can(mut db, permission)?` reads current account privileges on each call.
+The admin checks exact keys of the form `table.action`. Its actions are `view`, `add`, `change` and `delete`. Change permission also grants list and history access. Add or delete permission alone does not grant list or history access. Direct and inherited grants combine. A user who loses one grant retains access through any other matching grant. `User.can(mut db, permission)?` reads current account privileges on each call.
 
 | Action | Function |
 | --- | --- |

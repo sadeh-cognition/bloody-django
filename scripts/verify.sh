@@ -20,10 +20,12 @@ python3 scripts/check_storage.py
 python3 scripts/check_apps.py
 if [[ " $* " == *"--edge"* ]]; then
   python3 scripts/check_deployment.py
+  python3 scripts/check_recovery.py --report compatibility/reports/recovery.json
 fi
 cd compatibility
-uv run --locked python check.py --upstream --report reports/comparison.json
+BRIAR_WORKERS=0 uv run --locked python check.py --upstream --report reports/comparison.json
 BRIAR_WORKERS=4 uv run --locked python compare.py --concurrency 16 --report reports/workercomparison.json
+python3 ../scripts/check_comparisons.py
 if [[ " $* " == *"--browser"* ]]; then
   export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/browser"
   uv run --locked --extra browser python browser_smoke.py

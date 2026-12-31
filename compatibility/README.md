@@ -13,6 +13,8 @@ uv run --locked python check.py --report reports/comparison.json
 
 The command runs four suites. A failure in any suite causes a nonzero exit status. The JSON report covers the HTTP comparison. The other suites write results alongside it as `comparison.querydict.json`, `comparison.admin.json` and `comparison.contracts.json`. Each database is temporary and independent. No personal credentials, existing server or database are needed.
 
+For release verification, use `bash scripts/verify.sh` from the project root. It requests zero workers and eight simultaneous votes for the standard run, then four workers and sixteen simultaneous votes for the pooled run. Both HTTP reports record the configured worker count, vote concurrency and executable SHA-256. A successful `check.py` run also records the framework source digest and the SHA-256 of each sibling report in `comparison.json`. Running `compare.py` alone cannot assemble this full set. [The packaging checks](../scripts/package.py) reject mismatched profiles and stale files. Run `python3 ../scripts/check_comparisons.py` from this directory to test the checks against isolated modified copies. Digests catch accidental mismatches. They cannot establish how an executable was built or authenticate a report's author.
+
 | Suite | Coverage |
 | --- | --- |
 | [QueryDict](querydict.py) | Compare [38 saved cases](fixtures/querydict.json) with Django and Blood. Check ordered pairs, keys, lists and final values. Includes duplicates, empty values, malformed percent escapes and invalid UTF-8. |

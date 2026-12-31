@@ -1,0 +1,210 @@
+namespace briar
+
+/// Date-only values and naive datetimes use UTC when comparing instants.
+/// Unlike the HTTP header, the index keeps the author's original offset.
+priv fn publication_stamp(value: str) -> std.time.Timestamp fails { PublishError } {
+    let source = value.clone()
+    if source.len() == 10 { source.push("T00:00:00Z") }
+    else if source.len() == 19 { source.push("Z") }
+    std.time.parse_rfc3339(source) ?? fail PublishError.Date
+}
+
+priv fn sitemap_lastmod(entries: [SitemapPage]) -> str fails { PublishError } {
+    let result = ""
+    let current = std.i64.MIN
+    for entry in entries {
+        if entry.lastmod.is_empty() { return "" }
+        let stamp = publication_stamp(entry.lastmod)?
+        if result.is_empty() || stamp.ns > current {
+            current = stamp.ns
+            result = entry.lastmod.clone()
+        }
+    }
+    result
+}
+
+priv fn sitemap_reply(xml: str, latest: str, tag: str) -> http.Response fails { PublishError } {
+    let reply = publish_response(xml, "application/xml; charset=utf-8", tag)
+        .with_header("X-Robots-Tag", "noindex, noodp, noarchive")
+    if !latest.is_empty() {
+        return reply.with_header("Last-Modified", http.format_date(publication_stamp(latest)?))
+    }
+    reply
+}
+
+priv fn sitemap_language(name: str) -> bool {
+    if name.is_empty() || name.len() > 63 || name.starts_with("-") || name.ends_with("-") || name.contains("--") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '-' && !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) { return false }
+    }
+    true
+}
+
+pub struct SitemapSection {
+    pub name: str,
+    pub path: str,
+    pub entries: Vec<SitemapPage> = [],
+    pub limit: u64 = 50000,
+    /// None computes the maximum. Some("") suppresses the index timestamp.
+    pub latest_override: Option<str> = .None,
+}
+
+/// Expand just the languages in which this entry is available. The bare URL
+/// is linked as x-default only if the designated language is available.
+pub fn SitemapSection.localized(mut section: SitemapSection, entry: SitemapPage, languages: [str],
+        alternates: bool = true, default_language: str = "") fails { PublishError } {
+    if !entry.path.starts_with("/") || entry.path.starts_with("//") || !entry.alternates.is_empty() { fail PublishError.Path }
+    let variants: Vec<(str,str)> = []
+    let path = entry.path.clone()
+    let include_default = false
+    for lang in languages {
+        if !sitemap_language(lang) || lang == "x-default" { fail PublishError.Invalid }
+        for (code, _) in variants { if code == lang { fail PublishError.Invalid } }
+        if lang == default_language { include_default = true }
+        variants.push((lang.clone(), "/$lang$path"))
+    }
+    for (_, target) in variants {
+        let page = entry.clone()
+        page.path = target.clone()
+        if alternates {
+            page.alternates = variants.clone()
+            if include_default { page.alternates.push(("x-default", entry.path.clone())) }
+        }
+        section.entries.push(move page)
+    }
+}
+
+pub struct SitemapCollection {
+    pub domain: str,
+    pub protocol: str = "",
+    pub sections: Vec<SitemapSection> = [],
+    pub index_template: str = "",
+    pub template: str = "",
+}
+
+priv fn sitemap_protocol(configured: str, supplied: str) -> str {
+    if !configured.is_empty() { return configured.clone() }
+    if !supplied.is_empty() { return supplied.clone() }
+    "https"
+}
+
+priv fn sitemap_custom(map: Sitemap, source: str, index: bool) -> str fails { PublishError } {
+    let base = publish_origin(map.origin)?
+    let ctx = Context.new()
+    for entry in map.pages {
+        let row = Record.new()
+        row.set("location", publish_url(base, entry.path)?)
+        row.set("last_mod", entry.lastmod)
+        row.set("lastmod", entry.lastmod)
+        row.set("changefreq", entry.changefreq)
+        row.set("priority", entry.priority)
+        ctx.append(if index { "sitemaps" } else { "urlset" }, move row)
+    }
+    let xml = render_template(source, ctx) ?? fail PublishError.Invalid
+    if xml.len() > 52428800 { fail PublishError.Limit }
+    xml
+}
+
+priv fn sitemap_missing(message: str) -> http.Response {
+    http.Response.text(404, message.clone()).with_content_type("text/plain; charset=utf-8")
+}
+
+pub struct SitemapQuery {
+    pub index: bool = false,
+    pub section: str = "",
+    pub page: str = "1",
+    pub protocol: str = "",
+    pub if_none_match: str = "",
+}
+
+pub fn SitemapCollection.response(collection: SitemapCollection, query: SitemapQuery = SitemapQuery {})
+    -> http.Response fails { PublishError } {
+    let index = query.index
+    let section = query.section.clone()
+    let page = query.page.clone()
+    let scheme = sitemap_protocol(collection.protocol, query.protocol)
+    let domain = collection.domain.clone()
+    let map = Sitemap { origin: publish_origin("$scheme://$domain")?, xhtml: true }
+    let modified = true
+    let latest = ""
+    let matched = false
+    for part in collection.sections {
+        if !index && !section.is_empty() && section != part.name { continue }
+        matched = true
+        if part.limit == 0 || part.limit > 50000 { fail PublishError.Limit }
+        let count = part.entries.len()
+        let last = if count == 0 { 1u64 } else { 1 + (count - 1) / part.limit }
+        let date = ""
+        if index {
+            date = if part.latest_override is .Some(value) { value.clone() } else { sitemap_lastmod(part.entries)? }
+            if last > 50000 - map.pages.len() { fail PublishError.Limit }
+            for i in 1..last+1 {
+                let target = part.path.clone()
+                if i > 1 {
+                    if target.contains("?") { target.push("&p=$i") } else { target.push("?p=$i") }
+                }
+                map.pages.push(SitemapPage { path: move target, lastmod: date.clone() })
+            }
+        } else {
+            let number = std.num.parse_i64(page.trim()) ?? return sitemap_missing("No page '$page'")
+            if number <= 0 || number.to_u64() > last { return sitemap_missing("Page $page empty") }
+            let start = (number.to_u64() - 1) * part.limit
+            let end = std.num.min<u64>(count, start + part.limit)
+            if end - start > 50000 - map.pages.len() { fail PublishError.Limit }
+            date = sitemap_lastmod(part.entries[start..end])?
+            for i in start..end {
+                let entry = part.entries[i].clone()
+                if !entry.lastmod.is_empty() {
+                    let _ = publication_stamp(entry.lastmod)?
+                    entry.lastmod = entry.lastmod[0..10].clone()
+                }
+                map.pages.push(move entry)
+            }
+        }
+        if date.is_empty() { modified = false }
+        else if latest.is_empty() || publication_stamp(date)?.ns > publication_stamp(latest)?.ns { latest = move date }
+    }
+    if !matched && !section.is_empty() { return sitemap_missing("No sitemap available for section: '$section'") }
+    // Always validate paths and metadata before allowing a custom template.
+    let xml = if index { map.index_xml()? } else { map.xml()? }
+    let source = if index { collection.index_template.clone() } else { collection.template.clone() }
+    if !source.is_empty() { xml = sitemap_custom(map, source, index)? }
+    sitemap_reply(xml, if modified { latest.clone() } else { "" }, query.if_none_match)?
+}
+
+pub fn SitemapCollection.view(collection: SitemapCollection, req: WebRequest, index: bool = false,
+        section: str = "") -> http.Response fails { PublishError } {
+    let protocol = if req.secure { "https" } else { "http" }
+    collection.response(SitemapQuery { index, section: section.clone(), page: req.query.get("p") ?? "1",
+        protocol, if_none_match: req.if_none_match.clone() })?
+}
+
+/// Build a section from a queryset, reversing its primary key through a
+/// registered route. The date field must store an ISO date or datetime.
+pub struct GenericSitemap {
+    pub queryset: Option<QuerySet> = .None,
+    pub date_field: str = "",
+    pub changefreq: str = "",
+    pub priority: str = "",
+    pub protocol: str = "",
+}
+
+pub fn GenericSitemap.get_protocol(g: GenericSitemap, request_protocol: str = "") -> str {
+    sitemap_protocol(g.protocol, request_protocol)
+}
+
+pub fn GenericSitemap.collection(g: GenericSitemap, mut db: bsqlite.Database, domain: str,
+        section: str, path: str, routes: [Route], route_name: str, parameter: str = "id") -> SitemapCollection
+    needs { std.sys.Fs } fails { bsqlite.Error, PublishError } {
+    let query = g.queryset.clone() ?? fail PublishError.Invalid
+    let fields: Vec<str> = ["id"]
+    if !g.date_field.is_empty() { fields.push(g.date_field.clone()) }
+    let result = SitemapSection { name: section.clone(), path: path.clone() }
+    for row in query.values(mut db, fields)? {
+        let url = reverse(routes, route_name, [(parameter.clone(), row[0].clone())]) ?? fail PublishError.Path
+        let date = if row.len() == 1 { "" } else { row[1].clone() }
+        result.entries.push(SitemapPage { path: move url, lastmod: move date, priority: g.priority.clone(), changefreq: g.changefreq.clone() })
+    }
+    SitemapCollection { domain: domain.clone(), protocol: g.protocol.clone(), sections: [move result] }
+}

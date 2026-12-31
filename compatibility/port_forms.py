@@ -380,5 +380,34 @@ def duration_tests():
             yield f'test "django {case.id()}" {{\n    ' + "\n    ".join(lines) + "\n}\n"
 
 
+def temporal_tests():
+    from utils_tests import test_dateparse as suite
+
+    for case in unittest.defaultTestLoader.loadTestsFromTestCase(suite.DateParseTests):
+        name = case._testMethodName.removeprefix("test_")
+        original = getattr(suite, name)
+        lines = []
+
+        def capture(value):
+            call = f"{name}({q(value)})"
+            try:
+                result = original(value)
+            except ValueError:
+                lines.append(f"assert (try {call}) is .Err(.Invalid)")
+                raise
+            if result is None:
+                lines.append(f"assert {call}?.is_none()")
+            else:
+                inner = typed(result).split("(", 1)[1][:-1]
+                lines.append(f"assert {call}? == .Some({inner})")
+            return result
+
+        with patch.object(suite, name, capture):
+            getattr(case, case._testMethodName)()
+        assert lines, case.id()
+        yield f'test "django {case.id()}" {{\n    ' + "\n    ".join(lines) + "\n}\n"
+
+
+blocks.extend(temporal_tests())
 blocks.extend(duration_tests())
 print("\n".join(blocks))

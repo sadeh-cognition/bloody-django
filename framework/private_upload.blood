@@ -1,0 +1,116 @@
+namespace briar
+
+/// Normalize a browser label once, before validating file extensions.
+/// This is display metadata. It is never a trusted storage path.
+pub fn sanitize_upload_name(raw: str) -> Option<str> {
+    if raw.len() > 4096 { return .None }
+    let decoded = html.decode_entities(raw)
+    let name = ""
+    for ch in decoded.chars() {
+        let c: u32 = ch
+        if c == 47 || c == 92 { name = ""; continue }
+        // Strip control characters, invisible direction overrides and separators.
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 8203 && c <= 8207)
+            || (c >= 8232 && c <= 8238) || (c >= 8294 && c <= 8297) || c == 65279 { continue }
+        std.text.push_char(mut name,ch)
+    }
+    let clean: Option<str> = try upload_basename(name)
+    clean
+}
+
+pub fn UploadedFile.new(field: str, name: str, data: [u8], content_type: str = "application/octet-stream",
+    max_bytes: u64 = 1048576) -> UploadedFile fails { UploadError } {
+    if field.is_empty() || field.len() > 255 || content_type.len() > 255 { fail UploadError.Invalid }
+    if data.len > max_bytes { fail UploadError.Limit }
+    let .Some(label) = sanitize_upload_name(name) else { fail UploadError.Invalid }
+    UploadedFile { field: field.clone(), name: move label, data: data.to_vec(), content_type: content_type.clone() }
+}
+
+/// Optional middleware for views that need entity-decoded display names.
+/// Reject invalid names before passing any files to the application.
+pub layer SanitizeUploads: Site needs { Site } {
+    fn patterns() -> Vec<Route> { Site.patterns() }
+    fn respond(req: WebRequest) -> http.Response {
+        if req.files.is_empty() { return Site.respond(req) }
+        let request = req.clone()
+        for file in mut request.files {
+            let .Some(label) = sanitize_upload_name(file.name) else { return http.Response.status(400) }
+            file.name = move label
+        }
+        Site.respond(request)
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum PrivateUploadError {
+    Missing, Multiple, Disabled, Invalid(str), Storage(FileError),
+}
+
+@derive(std.Json)
+pub struct StoredUpload {
+    pub key: str,
+    pub filename: str,
+    pub size: u64,
+}
+
+/// A single application-private directory. Use a separate root from any
+/// user-addressable FileStorage or static content.
+pub struct PrivateUploadStore { priv storage: FileStorage }
+
+pub fn PrivateUploadStore.new(root: str, max_bytes: u64 = 1048576) -> PrivateUploadStore
+    needs { std.sys.Fs } fails { FileError } {
+    PrivateUploadStore { storage: FileStorage.new(root,"",false,max_bytes)? }
+}
+
+/// Save exactly one matching form part. Validate the entire selection before
+/// generating a key. Fail closed if random generation or exclusive create fails.
+pub fn PrivateUploadStore.save(store: PrivateUploadStore, files: [UploadedFile], field: FileField) -> StoredUpload
+    needs { std.sys.Fs, std.sys.Random } fails { PrivateUploadError } {
+    if field.disabled || field.name.is_empty() { fail PrivateUploadError.Disabled }
+    let found = files.len
+    for i in 0..files.len {
+        if files[i].field != field.name { continue }
+        if found != files.len { fail PrivateUploadError.Multiple }
+        found = i
+    }
+    if found == files.len { fail PrivateUploadError.Missing }
+    let file = files[found]
+    if file.data.len() > store.storage.max_bytes { fail PrivateUploadError.Storage(.Limit) }
+    if (try upload_basename(file.name)) != .Ok(file.name.clone()) { fail PrivateUploadError.Invalid("Invalid filename.") }
+    let problem = file_problem(field,file)
+    if !problem.is_empty() { fail PrivateUploadError.Invalid(move problem) }
+    let bytes = std.sys.Random.bytes(24) catch { _ => fail PrivateUploadError.Storage(.Io) }
+    let key = std.enc.hex_str(bytes)
+    let path = store.storage.path(key) catch { issue => fail PrivateUploadError.Storage(issue) }
+    upload_create(path,file.data) catch { issue => fail PrivateUploadError.Storage(file_io_error(issue)) }
+    StoredUpload { key: move key, filename: file.name.clone(), size: file.data.len() }
+}
+
+priv fn check_upload_key(key: str) fails { FileError } {
+    if key.len() != 48 || !std.enc.is_lower_hex(key) { fail FileError.InvalidName(key.clone()) }
+}
+
+pub fn PrivateUploadStore.open(store: PrivateUploadStore, key: str) -> ContentFile
+    needs { std.sys.Fs } fails { FileError } {
+    check_upload_key(key)?
+    store.storage.open(key)?
+}
+
+pub fn PrivateUploadStore.delete(store: PrivateUploadStore, key: str) needs { std.sys.Fs } fails { FileError } {
+    check_upload_key(key)?
+    store.storage.delete(.Some(key.clone()))?
+}
+
+/// Only call after authorizing access to the persisted record. Browser MIME
+/// metadata is deliberately excluded from the response.
+pub fn PrivateUploadStore.attachment(store: PrivateUploadStore, item: StoredUpload) -> http.Response
+    needs { std.sys.Fs } fails { FileError } {
+    if (try upload_basename(item.filename)) != .Ok(item.filename.clone()) { fail FileError.InvalidName(item.filename.clone()) }
+    let file = store.open(item.key)?
+    if file.size() != item.size { fail FileError.Io }
+    let disposition = content_disposition_header(true,item.filename) ?? "attachment"
+    http.Response.bytes(200,file.read_bytes()?).with_content_type("application/octet-stream")
+        .with_header("Content-Disposition", disposition)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "private, no-store")
+}

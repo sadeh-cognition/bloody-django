@@ -9,6 +9,7 @@ pub fn admin_patterns(mut patterns: Vec<Route>) {
     patterns.push(route("admin:view", "/admin/<slug:model>/", [.Get, .Post]))
     patterns.push(route("admin:add", "/admin/<slug:model>/add/", [.Get, .Post]))
     patterns.push(route("admin:change", "/admin/<slug:model>/<int:id>/change/", [.Get, .Post]))
+    patterns.push(route("admin:history", "/admin/<slug:model>/<int:id>/history/", [.Get]))
     patterns.push(route("admin:delete", "/admin/<slug:model>/<int:id>/delete/", [.Get, .Post]))
 }
 
@@ -54,14 +55,14 @@ priv fn sign_in(req: WebRequest, mut db: bsqlite.Database, staff_only: bool) -> 
     account_page(req, "Sign in", content)
 }
 
-priv fn admin_dashboard(req: WebRequest, mut db: bsqlite.Database, user: User, models: [Model])
+priv fn admin_dashboard(req: WebRequest, mut db: bsqlite.Database, user: User, site: AdminSite)
     -> http.Response needs { std.sys.Fs } fails { bsqlite.Error } {
     let ctx = Context.new()
     ctx.set("username", user.username)
     ctx.set("csrf_token", req.csrf_token)
-    for model in models {
-        let table = model.table.clone()
-        if user.can(mut db, "$table.view")? {
+    for entry in site.registrations {
+        let table = entry.model.table.clone()
+        if admin_allowed(mut db, user, entry.model, .View)? {
             let item = Record.new()
             item.set("table", table)
             item.set("name", table.replace("_", " "))
@@ -69,15 +70,29 @@ priv fn admin_dashboard(req: WebRequest, mut db: bsqlite.Database, user: User, m
         }
     }
     let source = r#"<p>Signed in as {{ username }}</p><ul>{% for m in models %}<li><a href="/admin/{{ m.table }}/">{{ m.name }}</a></li>{% empty %}<li>No models available.</li>{% endfor %}</ul><form method="post" action="/admin/logout/">{% csrf_token %}<button type="submit">Sign out</button></form>"#
-    admin_page(req, "Administration", render_template(source, ctx) ?? "")
+    let body = render_template(source, ctx) ?? ""
+    let events = site.recent_actions(mut db, user)?
+    if !events.is_empty() {
+        body.push("<h2>Recent actions</h2><ul>")
+        for event in events {
+            let text = html_escape(event.description())
+            if event.action_flag != ADMIN_DELETION && event.get_admin_url(site) is .Some(url) {
+                let history = url.replace("/change/", "/history/")
+                body.push("<li><a href=\"$history\">$text</a></li>")
+            } else { body.push("<li>$text</li>") }
+        }
+        body.push("</ul>")
+    }
+    admin_page(req, "Administration", body)
 }
 
 priv fn admin_editor(req: WebRequest, mut db: bsqlite.Database, user: User, site: AdminSite, entry: AdminRegistration, action: str)
-    -> http.Response needs { std.sys.Fs } fails { bsqlite.Error } {
+    -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let model = entry.model.clone()
     let config = entry.options.clone()
     let table = model.table.clone()
     let base = "/admin/$table/"
+    let destination = if req.method == .Post && !admin_allowed(mut db,user,model,.View)? { "/admin/" } else { base.clone() }
     let form = config.form(model)
     let original: Vec<str> = []
     let id = std.num.parse_i64(req.match_info.args.get("id") ?? "") ?? 0
@@ -86,8 +101,8 @@ priv fn admin_editor(req: WebRequest, mut db: bsqlite.Database, user: User, site
         let .Some(row) = model.get(mut db, id)? else { return http.Response.status(404) }
         if action == "delete" {
             if req.method == .Post {
-                let _ = model.delete(mut db, id)?
-                return redirect_to(base)
+                if admin_mutate(mut db, user, entry, .Delete(id), [])? == 0 { return http.Response.status(404) }
+                return redirect_to(destination)
             }
             return admin_page(req, "Delete $table #$id", post_form(req, "<p>This will also delete related records.</p>", "Confirm deletion"))
         }
@@ -100,14 +115,18 @@ priv fn admin_editor(req: WebRequest, mut db: bsqlite.Database, user: User, site
         form.bind(req.post.pairs)
         if form.is_valid() {
             let fields = form.values()
-            let saved = if action == "add" { try model.insert(mut db, fields) } else { try model.update(mut db, id, fields) }
-            if saved is .Ok(_) { return redirect_to(base) }
+            let operation: AdminWrite = if action == "add" { .Add } else { .Change(id) }
+            let saved = try admin_mutate(mut db, user, entry, operation, fields)
+            if saved is .Ok(0) { return http.Response.status(404) }
+            if saved is .Ok(_) { return redirect_to(destination) }
             form.add_error("", "Could not save this record. Check related fields and unique values.")
         }
     }
     let title = table.replace("_", " ")
     let rendered = admin_render_form(site, mut db, user, entry, form, original)?
-    admin_page(req, "$action $title", post_form(req, rendered, "Save"))
+    let link = if action == "change" { "<p><a href=\"$base$id/history/\">History</a></p>" } else { "" }
+    let body = post_form(req, rendered, "Save")
+    admin_page(req, "$action $title", "$link$body")
 }
 
 pub fn admin_view(req: WebRequest, mut db: bsqlite.Database, models: [Model]) -> http.Response
@@ -126,6 +145,12 @@ pub fn admin_view(req: WebRequest, mut db: bsqlite.Database, models: [Model]) ->
 
 pub fn AdminSite.view(site: AdminSite, req: WebRequest, mut db: bsqlite.Database) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine } fails { bsqlite.Error } {
+    let response = admin_dispatch(site, req, mut db)?
+    response.with_header("Cache-Control", "max-age=0, no-cache, no-store, must-revalidate, private")
+}
+
+priv fn admin_dispatch(site: AdminSite, req: WebRequest, mut db: bsqlite.Database) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine } fails { bsqlite.Error } {
     if !site.check().is_empty() { fail bsqlite.Error.Usage }
     let name = req.match_info.name.clone()
     if name == "admin:login" { return sign_in(req, mut db, true)? }
@@ -136,16 +161,19 @@ pub fn AdminSite.view(site: AdminSite, req: WebRequest, mut db: bsqlite.Database
         end_session(mut db, key)?
         return session_redirect("/admin/login/", "", req.secure)
     }
-    if name == "admin:index" {
-        let models: Vec<Model> = []
-        for entry in site.registrations { models.push(entry.model.clone()) }
-        return admin_dashboard(req, mut db, user, models)?
-    }
+    if name == "admin:index" { return admin_dashboard(req, mut db, user, site)? }
     let action = name.split(":").get_cloned(1) ?? ""
     let table = req.match_info.args.get("model") ?? ""
     let .Some(entry) = admin_lookup(site, table) else { return http.Response.status(404) }
-    if action != "view" && action != "add" && action != "change" && action != "delete" { return http.Response.status(404) }
-    if !user.can(mut db, "$table.$action")? { return http.Response.status(403) }
+    let required: AdminPermission = match action {
+        "view" | "history" => .View,
+        "change" => .Change,
+        "add" => .Add,
+        "delete" => .Delete,
+        _ => return http.Response.status(404),
+    }
+    if !admin_allowed(mut db, user, entry.model, required)? { return http.Response.status(403) }
+    if action == "history" { return admin_history_page(req, mut db, entry)? }
     if action == "view" { return admin_changelist(req, mut db, user, site, entry)? }
     admin_editor(req, mut db, user, site, entry, action)?
 }

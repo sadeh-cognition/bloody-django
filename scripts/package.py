@@ -26,7 +26,7 @@ PATTERNS = (
     "deploy/nginx.conf.in", "deploy/briar.service",
     "compatibility/reports/django-tests.csv", "compatibility/reports/django-ports.json",
     "compatibility/reports/port-areas.csv", "compatibility/reports/port-status.csv", "compatibility/reports/template-audit.csv",
-    "compatibility/reports/native.json", "compatibility/reports/load.json",
+    "compatibility/reports/native.json", "compatibility/reports/load.json", "compatibility/reports/recovery.json",
     "compatibility/reports/comparison.querydict.json", "compatibility/reports/comparison.admin.json",
     "compatibility/reports/comparison.contracts.json", "compatibility/reports/workercomparison.json",
 )
@@ -60,11 +60,52 @@ def check_binary():
     if (load["binary_sha256"] != digest or load["restart_and_integrity"] != "passed"
             or not load["counts"]["writes"] or load["total"] != sum(load["counts"].values())):
         raise SystemExit("Missing or stale mixed-workload test results for this executable")
+    if set(load["latency_by_operation"]) != set(load["counts"]):
+        raise SystemExit("Missing per-operation latency results")
+    recovery = json.loads((ROOT / "compatibility/reports/recovery.json").read_text())
+    trials = recovery["trials"]
+    if (recovery.get("binary_sha256") != digest or recovery.get("restart_readiness_and_integrity") != "passed"
+            or [t["delay_ms"] for t in trials] != [0, 2, 10, 25, 50]):
+        raise SystemExit("Missing or stale interrupted-write test results")
+    for trial in trials:
+        acknowledged = trial["acknowledged"]
+        if not (2 <= acknowledged <= trial["persisted"] <= 6 and acknowledged + trial["interrupted"] == 6):
+            raise SystemExit("Inconsistent interrupted-write results")
+    return digest
 
 
-def check_reports():
+def check_comparisons(directory, binary_sha256, source_sha256):
     def report(suffix):
-        return json.loads((ROOT / f"compatibility/reports/{suffix}.json").read_text())
+        return json.loads((directory / f"{suffix}.json").read_bytes())
+
+    for name, workers, votes in [("comparison", 0, 8), ("workercomparison", 4, 16)]:
+        result = report(name)
+        if (result.get("candidate") != "Blood" or result.get("django_version") != "5.2.20"
+                or result.get("binary_sha256") != binary_sha256
+                or result.get("workers") != workers or result.get("concurrent_votes") != votes):
+            raise SystemExit(f"Wrong executable or worker profile in {name}")
+        rows = result["observations"]
+        if (result["failures"] or len(rows) != 65 or rows != result["reference"]
+                or not all(row["ok"] is True and row["observed"] == row["expected"] for row in rows.values())
+                or len(rows["concurrency.redirects"]["observed"]) != votes):
+            raise SystemExit(f"Missing or unsuccessful comparison in {name}")
+        if name == "comparison":
+            if result.get("source_sha256") != source_sha256:
+                raise SystemExit("Comparison reports refer to a different framework source")
+            for suite in ("querydict", "admin", "contracts"):
+                digest = hashlib.sha256((directory / f"comparison.{suite}.json").read_bytes()).hexdigest()
+                if result.get("reports_sha256", {}).get(suite) != digest:
+                    raise SystemExit(f"Stale {suite} comparison report. Rerun compatibility/check.py")
+    groups = (
+        (69, list(report("comparison.admin").values())),
+        (38, [case["ok"] for case in report("comparison.querydict")]),
+        (236, [case["ok"] for case in report("comparison.contracts")["cases"].values()]),
+    )
+    if any(len(group) != expected or not all(value is True for value in group) for expected, group in groups):
+        raise SystemExit("Missing or unsuccessful tests in the comparison reports")
+
+
+def check_reports(binary_sha256):
     sys.path.insert(0, str(ROOT / "scripts"))
     from port_report import audit, table
 
@@ -73,18 +114,9 @@ def check_reports():
         summary = list(csv.reader(file))[1:]
     if summary != [list(map(str, row)) for row in table(areas)]:
         raise SystemExit("Stale port summary. Rerun scripts/port_report.py --csv compatibility/reports/port-areas.csv")
-    for name in ("comparison", "workercomparison"):
-        result = report(name)
-        if (result["candidate"] != "Blood" or result["django_version"] != "5.2.20"
-                or result["failures"] or len(result["observations"]) != 65):
-            raise SystemExit(f"Missing or unsuccessful comparison in {name}")
-    groups = (
-        (69, list(report("comparison.admin").values())),
-        (38, [case["ok"] for case in report("comparison.querydict")]),
-        (236, [case["ok"] for case in report("comparison.contracts")["cases"].values()]),
-    )
-    if any(len(group) != expected or not all(group) for expected, group in groups):
-        raise SystemExit("Missing or unsuccessful tests in the comparison reports")
+    directory = ROOT / "compatibility/reports"
+    source_sha256 = json.loads((directory / "native.json").read_bytes())["source_sha256"]
+    check_comparisons(directory, binary_sha256, source_sha256)
     with (ROOT / "compatibility/reports/django-tests.csv").open(encoding="utf-8") as file:
         if sum(1 for _ in csv.DictReader(file)) != 16660:
             raise SystemExit("Unexpected source inventory for Django 5.2.20")
@@ -95,8 +127,7 @@ def main():
     version = re.search(r'version: "([0-9]+\.[0-9]+\.[0-9]+)"', source)[1]
     prefix = f"briar-{version}"
     files = inputs()
-    check_binary()
-    check_reports()
+    check_reports(check_binary())
     OUT.mkdir(exist_ok=True)
     name = f"{prefix}-linux-x86_64.tar.gz"
     with tempfile.TemporaryDirectory(dir=OUT) as work:

@@ -3,7 +3,9 @@
 set -euo pipefail
 umask 077
 cd -- "$(dirname -- "$0")/../framework"
-if [[ ! -x ./polls ]]; then
+# A checkout can contain an ignored executable from an older commit. Let
+# Blood's cache decide what to rebuild. A standalone archive ships its binary.
+if [[ -e ../.git || ! -x ./polls ]]; then
     blood pkg fetch
     blood build --frozen -o polls
 fi

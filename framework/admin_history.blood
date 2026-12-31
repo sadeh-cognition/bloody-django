@@ -1,0 +1,137 @@
+namespace briar
+
+@derive(Copy, std.Eq)
+pub enum AdminPermission { View, Add, Change, Delete, Module }
+
+/// The generated site enforces the staff requirement before it evaluates
+/// model permissions. Change access also permits viewing the model.
+pub fn admin_allowed(mut db: bsqlite.Database, user: User, model: Model, permission: AdminPermission)
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = model.table.clone()
+    match permission {
+        .View => user.can(mut db, "$table.view")? || user.can(mut db, "$table.change")?,
+        .Add => user.can(mut db, "$table.add")?,
+        .Change => user.can(mut db, "$table.change")?,
+        .Delete => user.can(mut db, "$table.delete")?,
+        .Module => user.has_module_perms(mut db, table)?,
+    }
+}
+
+@derive(Copy)
+priv enum AdminWrite { Add, Change(i64), Delete(i64) }
+
+priv fn admin_history_label(entry: AdminRegistration, row: [str]) -> str {
+    let key = entry.options.object_label.clone()
+    if !key.is_empty() { return admin_value(entry.model, row, key) }
+    admin_value(entry.model, row, "__str__")
+}
+
+priv fn admin_changed_fields(model: Model, old: [str], new: [str], values: [(str, str)]) -> str {
+    let changes: Vec<str> = []
+    for (name, _) in values {
+        if admin_value(model, old, name) == admin_value(model, new, name) { continue }
+        let label = name.replace("_", " ")
+        let first = std.text.upper(label[0..1])
+        changes.push("$first${label[1..label.len()]}")
+    }
+    if changes.is_empty() { return "[]" }
+    let encoded = std.json.encode(changes)
+    "[{\"changed\":{\"fields\":$encoded}}]"
+}
+
+/// The row snapshot, write and history record share the same writer lock.
+/// The return value is the affected primary key, or 0 for a missing object.
+priv fn admin_mutate(mut db: bsqlite.Database, user: User, entry: AdminRegistration, operation: AdminWrite, values: [(str, str)])
+    -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let model = entry.model.clone()
+    let actor = db_integer(user.id)?
+    db_atomic(mut db, |mut tx: bsqlite.Database| -> i64 {
+        let id: i64 = 0
+        let flag = ADMIN_ADDITION
+        let message = "[{\"added\":{}}]"
+        let label = ""
+        match operation {
+            .Add => {
+                id = model.insert(mut tx, values)?
+                let .Some(saved) = model.get(mut tx, id)? else { fail bsqlite.Error.Corrupt }
+                label = admin_history_label(entry, saved)
+            }
+            .Change(key) => {
+                id = key
+                flag = ADMIN_CHANGE
+                let .Some(before) = model.get(mut tx, id)? else { return 0 }
+                if model.update(mut tx, id, values)? == 0 { return 0 }
+                let .Some(saved) = model.get(mut tx, id)? else { fail bsqlite.Error.Corrupt }
+                message = admin_changed_fields(model, before, saved, values)
+                label = admin_history_label(entry, saved)
+            }
+            .Delete(key) => {
+                id = key
+                flag = ADMIN_DELETION
+                message = ""
+                let .Some(before) = model.get(mut tx, id)? else { return 0 }
+                label = admin_history_label(entry, before)
+                if model.delete(mut tx, id)? == 0 { return 0 }
+            }
+        }
+        if !admin_log_installed(mut tx)? { install_admin_log(mut tx)? }
+        let _ = admin_log_actions(mut tx, actor, model, [(id, move label)], flag, message)?
+        id
+    })?
+}
+
+/// Read recent actions belonging to this user and visible on this site.
+pub fn AdminSite.recent_actions(site: AdminSite, mut db: bsqlite.Database, user: User, limit: u64 = 10)
+    -> Vec<AdminLogEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !user.staff || !user.active || limit == 0 || !admin_log_installed(mut db)? { return [] }
+    let tables: Vec<str> = []
+    for item in site.registrations {
+        if admin_allowed(mut db, user, item.model, .View)? { tables.push(item.model.table.clone()) }
+    }
+    if tables.is_empty() { return [] }
+    let q = admin_log_model().objects()
+    q.filter("user_id", .Eq, user.id)
+    q.where_q(Q.one_of("content_type", tables))
+    q.order_by("id", true)
+    q.limit(std.num.min<u64>(limit, 1000))
+    let out: Vec<AdminLogEntry> = []
+    for row in q.all(mut db)? { out.push(admin_log_decode(row)?) }
+    out
+}
+
+priv fn admin_history_page(req: WebRequest, mut db: bsqlite.Database, entry: AdminRegistration)
+    -> http.Response needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = entry.model.table.clone()
+    let id = std.num.parse_i64(req.match_info.args.get("id") ?? "") ?? 0
+    if id <= 0 || entry.model.get(mut db, id)?.is_none() { return http.Response.status(404) }
+    let html = "<p><a href=\"/admin/$table/\">Back to list</a></p>"
+    let title = "Change history for $table #$id"
+    if !admin_log_installed(mut db)? { return admin_page(req, title, "$html<p>No changes recorded.</p>") }
+    let q = admin_log_model().objects()
+    q.filter("content_type", .Eq, table)
+    q.filter("object_id", .Eq, "$id")
+    q.order_by("id", true)
+    let page = q.get_page(mut db, 50, req.query.get("page") ?? "1")?
+    if page.rows.is_empty() { return admin_page(req, title, "$html<p>No changes recorded.</p>") }
+    let actors: Vec<str> = []
+    for row in page.rows { actors.push(row[2].clone()) }
+    let users = user_model().objects()
+    users.where_q(Q.one_of("id", actors))
+    let names = Record.new()
+    for row in users.values(mut db, ["id", "username"])? { names.set(row[0], row[1]) }
+    html.push("<table><thead><tr><th>Date and time</th><th>User</th><th>Action</th></tr></thead><tbody>")
+    for row in page.rows {
+        let event = admin_log_decode(row)?
+        let actor = html_escape(names.get(row[2]))
+        let ns = std.i64.checked_mul(event.action_time, 1000000000) ?? fail bsqlite.Error.Corrupt
+        let stamp = std.time.format_rfc3339(std.time.Timestamp { ns })
+        let description = html_escape(event.description())
+        html.push("<tr><td><time>$stamp</time></td><td>$actor</td><td>$description</td></tr>")
+    }
+    html.push("</tbody></table>")
+    let n = page.range.number
+    if n > 1 { html.push("<a href=\"?page=${n-1}\">Previous</a> ") }
+    if page.range.has_next() { html.push("<a href=\"?page=${n+1}\">Next</a>") }
+    admin_page(req, title, html)
+}
+

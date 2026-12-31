@@ -1,0 +1,151 @@
+namespace briar
+
+// Native ports of Django 5.2.20 tests/admin_utils/test_logentry.py and
+// tests/modeladmin/tests.py. Table names replace ContentType instances.
+priv fn history_database() -> bsqlite.Database needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_database(":memory:")?
+    errdefer bsqlite.Database.close(move db)
+    db_migrate(mut db, [Migration { version: 1, models: auth_models() }], 1)?
+    move db
+}
+
+priv fn history_user(mut db: bsqlite.Database, username: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    user_model().insert(mut db, [("username", username.clone()), ("password", "!"), ("is_staff", "1"), ("is_superuser", "0")])?
+}
+
+priv fn log_fixture(mut db: bsqlite.Database) -> AdminLogEntry needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let model = admin_person("article")
+    model.create(mut db)?
+    let actor = history_user(mut db, "super")?
+    let id = model.insert(mut db, [("name", "Title")])?
+    install_admin_log(mut db)?
+    let _ = admin_log_actions(mut db, actor, model, [(id, "Title")], ADMIN_CHANGE, "Changed something")?
+    admin_log_decode(admin_log_model().objects().all(mut db)?[0])?
+}
+
+test "django admin_utils.test_logentry.LogEntryTests.test_logentry_get_edited_object" {
+    provide { std.sys.Host } {
+        let db = history_database()?
+        defer bsqlite.Database.close(move db)
+        let log = log_fixture(mut db)?
+        let site = AdminSite.new()
+        site.register(admin_person("article"))?
+        let .Some(obj) = log.get_edited_object(site, mut db)? else { fail bsqlite.Error.Corrupt }
+        assert log.object_id == obj[0]
+    }
+}
+
+test "django admin_utils.test_logentry.LogEntryTests.test_logentry_get_admin_url" {
+    provide { std.sys.Host } {
+        let db = history_database()?
+        defer bsqlite.Database.close(move db)
+        let log = log_fixture(mut db)?
+        let site = AdminSite.new()
+        site.register(admin_person("article"))?
+        let routes: Vec<Route> = []
+        admin_patterns(mut routes)
+        let expected = reverse(routes, "admin:change", [("model", "article"), ("id", log.object_id.clone())])
+        assert log.get_admin_url(site) == expected
+        assert (log.get_admin_url(site) ?? "").contains("article/1/change/")
+        log.content_type = "nonexistent"
+        assert log.get_admin_url(site).is_none()
+    }
+}
+
+test "django admin_utils.test_logentry.LogEntryTests.test_logentry_change_message_not_json" {
+    let log = AdminLogEntry { change_message: "non-JSON string" }
+    assert log.get_change_message() == log.change_message
+}
+
+test "django admin_utils.test_logentry.LogEntryTests.test_action_flag_choices" {
+    let choices: Vec<(i64, str)> = [(1, "Addition"), (2, "Change"), (3, "Deletion")]
+    for (flag, label) in choices {
+        let log = AdminLogEntry { action_flag: flag }
+        assert log.action_display() == label
+    }
+}
+
+test "django admin_utils.test_logentry.LogEntryTests.test_logentry_unicode" {
+    let log = AdminLogEntry {}
+    log.action_flag = ADMIN_ADDITION
+    assert log.description().starts_with("Added ")
+    log.action_flag = ADMIN_CHANGE
+    assert log.description().starts_with("Changed ")
+    log.action_flag = ADMIN_DELETION
+    assert log.description().starts_with("Deleted ")
+    log.action_flag = 4
+    assert log.description() == "LogEntry Object"
+}
+
+test "django modeladmin.tests.ModelAdminTests.test_log_actions" {
+    provide { std.sys.Host } {
+        let db = history_database()?
+        defer bsqlite.Database.close(move db)
+        let actor = history_user(mut db, "bill")?
+        let model = admin_band()
+        model.create(mut db)?
+        let id = model.insert(mut db, [("name", "The Doors"), ("bio", ""), ("sign_date", "1965-01-01")])?
+        install_admin_log(mut db)?
+        let cases = [(ADMIN_ADDITION, "{'added': {}}"), (ADMIN_CHANGE, "{'changed': {'fields': ['name', 'bio']}}")]
+        for (flag, message) in cases {
+            let created = admin_log_actions(mut db, actor, model, [(id, "The Doors")], flag, message)?
+            let q = admin_log_model().objects()
+            q.filter("action_flag", .Eq, "$flag")
+            q.order_by("id", true)
+            q.limit(1)
+            let fetched = admin_log_decode(q.all(mut db)?[0])?
+            assert created == [fetched.clone()]
+            assert fetched.action_flag == flag && fetched.content_type == "Band"
+            assert fetched.object_id == "$id" && fetched.user_id == actor
+            assert fetched.change_message == message && fetched.object_repr == "The Doors"
+        }
+    }
+}
+
+test "Log batches preserve order, Unicode labels and field changes without disclosing record values" {
+    provide { std.sys.Host } {
+        let db = history_database()?
+        defer bsqlite.Database.close(move db)
+        let actor = history_user(mut db, "editor")?
+        install_admin_log(mut db)?
+        let model = admin_person("article")
+        let long = std.text.repeat("春", 200)
+        let input: Vec<(i64, str)> = [(3, "Third"), (2, "Second"), (1, "$long!")]
+        let logs = admin_log_actions(mut db, actor, model, input, ADMIN_DELETION)?
+        assert logs.len() == 3 && logs[0].id < logs[1].id && logs[1].id < logs[2].id
+        assert logs[2].object_repr == long
+        let q = admin_log_model().objects()
+        q.order_by("id", false)
+        let rows = q.all(mut db)?
+        for i in 0..rows.len() {
+            assert admin_log_decode(rows[i])? == logs[i]
+            assert logs[i].object_id == "${input[i].0}"
+        }
+        let log = AdminLogEntry { change_message: r#"[{"changed":{"fields":["Domain"]}},{"added":{"object":"Added article","name":"article"}},{"changed":{"fields":["Title","not_a_form_field"],"object":"Changed Title","name":"article"}},{"deleted":{"name":"article","object":"Title second article"}}]"# }
+        assert log.get_change_message() == "Changed Domain. Added article “Added article”. Changed Title and not_a_form_field for article “Changed Title”. Deleted article “Title second article”."
+        log.change_message = "[broken"
+        assert log.get_change_message() == "[broken"
+    }
+}
+
+test "Any history failure rolls back the underlying add, edit and delete" {
+    provide { std.sys.Host } {
+        let db = history_database()?
+        defer bsqlite.Database.close(move db)
+        let actor = history_user(mut db, "operator")?
+        let user = User { id: "$actor", username: "operator", staff: true, superuser: false }
+        let model = admin_person("article")
+        model.create(mut db)?
+        let entry = AdminRegistration { model: model.clone(), options: ModelAdmin {} }
+        assert !admin_log_installed(mut db)?
+        let key = admin_mutate(mut db, user, entry, .Add, [("name", "First")])?
+        assert admin_log_installed(mut db)?
+        let _ = db.exec("CREATE TRIGGER forbid_history BEFORE INSERT ON briar_admin_log BEGIN SELECT RAISE(ABORT, 'no'); END")?
+        assert (try admin_mutate(mut db, user, entry, .Add, [("name", "Second")])).is_err()
+        assert (try admin_mutate(mut db, user, entry, .Change(key), [("name", "Modified")])).is_err()
+        assert (try admin_mutate(mut db, user, entry, .Delete(key), [])).is_err()
+        assert model.objects().all(mut db)? == [["1", "First"]]
+        assert admin_log_model().objects().count(mut db)? == 1
+    }
+}
+

@@ -44,6 +44,8 @@ For HTML, use `field.widget(raw)`, `field.render(raw, error)` or `form.render()`
 
 ## Temporal values
 
+The independent [ISO helpers](../framework/utils_dateparse.blood) accept calendar dates, clocks and combined datetimes. `parse_date`, `parse_time` and `parse_datetime` return `.None` for unrecognized syntax and fail with `TemporalError.Invalid` for out-of-range civil values. The datetime helper preserves a numeric offset in minutes, including the distinction between UTC and an unspecified zone. A standalone time discards the offset. Fractions are truncated to microseconds. These helpers implement a bounded subset of ISO input and do not resolve regional time zones.
+
 Date, time and datetime fields accept typed initial values with `validate_value` and compare them with submitted strings using `changed_value`. The [temporal parser](../framework/forms_temporal.blood) checks leap years, calendar limits, and clock ranges. Set `input_formats` for custom formats. Supported directives are `%Y %y %m %b %B %d %H %I %M %S %f %p %z`. English month names and US numerical dates are the defaults. Datetimes also recognize ISO dates and timestamps even when custom formats are set. A `FormMoment` keeps a civil date, clock and optional fixed UTC offset in minutes. Named time zones and daylight saving transitions require separate handling.
 
 ```blood

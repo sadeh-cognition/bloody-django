@@ -2,14 +2,16 @@
 
 Briar is an experimental web framework written in Blood. It comes with a local Polls application, a generator for a second app called Notebook and an executable comparison suite against Django 5.2.20 LTS. The application server runs independently of Python. The test tools use Python to run Django, drive both servers and inspect their databases.
 
-**Briar 0.3.0 is for local test data only.** This is an early development release with selected Django behaviors. See [coverage and limitations](docs/coverage.md) and [operating notes](docs/operations.md) before using it. Existing Python apps and extensions need to be rewritten or integrated separately.
+**Briar 0.3.1 is for local test data only.** This is an early development release with selected Django behaviors. See [coverage and limitations](docs/coverage.md) and [operating notes](docs/operations.md) before using it. Existing Python apps and extensions need to be rewritten or integrated separately.
 
 ## Try Polls on this computer
 
-Use PowerShell from the project directory. The supplied executable targets Linux x86-64 in the existing Ubuntu WSL distribution.
+Use a Linux x86-64 shell or WSL from the project directory. A Git checkout requires the [build tools](#build-and-create-an-application) below. The launcher checks the build on every start in Git. The [Linux archive](#package-the-checked-build) includes the tested executable and requires the system libsodium runtime.
+
+On Linux run `bash scripts/demo.sh`. With a Linux distribution configured as your WSL default, use PowerShell.
 
 ```powershell
-wsl.exe --distribution personal-ubuntu-24-04 --exec bash scripts/demo.sh
+wsl.exe --exec bash scripts/demo.sh
 ```
 
 Open [the latest polls](http://127.0.0.1:8000/polls/). Choose a question, submit the form without a choice to see validation, then vote. Stop the server with Ctrl+C. Restarting keeps the votes in `~/.local/state/briar/polls.db` unless `XDG_STATE_HOME` overrides that location.
@@ -17,7 +19,7 @@ Open [the latest polls](http://127.0.0.1:8000/polls/). Choose a question, submit
 To create an administrator, run the launcher with `--admin` once. It prompts for a new username and a local password. Open [the administration site](http://127.0.0.1:8000/admin/) to manage questions and choices. Subsequent starts can omit the flag.
 
 ```powershell
-wsl.exe --distribution personal-ubuntu-24-04 --exec bash scripts/demo.sh --admin
+wsl.exe --exec bash scripts/demo.sh --admin
 ```
 
 The example uses Unix seconds for publication times. Newer published questions appear first. It also exposes [RSS](http://127.0.0.1:8000/polls/rss.xml), [Atom](http://127.0.0.1:8000/polls/atom.xml) and a [sitemap](http://127.0.0.1:8000/sitemap.xml).
@@ -48,7 +50,7 @@ Visit [Notebook](http://127.0.0.1:8000/). The generator requires a new directory
 | --- | --- |
 | Requests, ordered URL patterns, middleware and worker threads | [Web guide](docs/web.md) · [Polls source](framework/polls.blood) |
 | Typed model definitions, query building, transactions, SQLite and PostgreSQL | [Database and migrations](docs/database.md) |
-| Escaping, templates, forms, uploads, static assets, localization and messages | [Rendering guide](docs/templates.md) · [File storage](docs/files.md) · [Text and HTML](docs/utilities.md) |
+| Escaping, templates, forms, uploads, static assets, localization and messages | [Rendering guide](docs/templates.md) · [File storage](docs/files.md) · [Private uploads](docs/uploads.md) · [Text and HTML](docs/utilities.md) |
 | Widget validation, pagination and translated formatting | [Form fields](docs/formfields.md) · [Formsets](docs/formsets.md) · [Paginator](docs/pagination.md) · [Humanize](docs/humanize.md) |
 | Anonymous sessions and notifications after redirects | [Sessions](docs/sessions.md) · [Messages](docs/messages.md) · [Signing and cookies](docs/signing.md) |
 | Application signals and subscriptions | [Signal guide](docs/signals.md) |
@@ -72,14 +74,14 @@ For the additional browser and PostgreSQL checks, install the Playwright browser
 
 ## Package the checked build
 
-After a successful verification including `--load`, measure the executable and bundle it with the source, guides, licenses and selected test reports. These commands require Linux or WSL with Python 3.12. Run them from the project root.
+After a successful verification including `--edge --load`, measure the executable and bundle it with the source, guides, licenses and selected test reports. These commands require Linux or WSL with Python 3.12. Run them from the project root.
 
 ```sh
 (cd compatibility && UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference" uv run --locked python benchmark.py --requests 150 --report ../docs/benchmark.json)
 python3 scripts/package.py
-python3 scripts/check_package.py dist/briar-0.3.0-linux-x86_64.tar.gz
+python3 scripts/check_package.py dist/briar-0.3.1-linux-x86_64.tar.gz
 ```
 
-Extract the archive into a fresh directory and run `bash scripts/demo.sh` from its `briar-0.3.0` folder. Data from a running application is excluded.
+Extract the archive into a fresh directory and run `bash scripts/demo.sh` from its `briar-0.3.1` folder. Data from a running application is excluded.
 
 The [original proposal](PROPOSAL.md) records the starting assumptions. The coverage document tracks what shipped. [Django's license](compatibility/LICENSE.Django) accompanies the adapted tests and tutorial. [Blood's notices](notices/blood/THIRD-PARTY-NOTICES.md) accompany the compiler runtime.

@@ -171,3 +171,34 @@ for case in unittest.defaultTestLoader.loadTestsFromTestCase(utils.ContentDispos
     for (attachment, filename), expected in literal(getattr(case, case._testMethodName)):
         lines.append(f"assert content_disposition_header({q(attachment)},{q(filename or '')}) == {option(expected)}")
     emit(case, lines)
+
+
+def redirect_cases():
+    original = utils.url_has_allowed_host_and_scheme
+    for case in unittest.defaultTestLoader.loadTestsFromTestCase(utils.URLHasAllowedHostAndSchemeTests):
+        if case._testMethodName == "test_basic_auth":
+            # Briar deliberately refuses userinfo in redirect URLs.
+            continue
+        lines = []
+
+        def capture(url, allowed_hosts=None, require_https=False):
+            expected = original(url, allowed_hosts, require_https)
+            hosts = [allowed_hosts] if isinstance(allowed_hosts, str) else sorted(allowed_hosts or [])
+            value = q(url)
+            if url.startswith("\b"):
+                value = '"${std.text.from_scalar(8)}' + q(url[1:])[1:]
+            lines.append(f"assert url_has_allowed_host_and_scheme({value},{q(hosts)},{q(require_https)}) == {q(expected)}")
+            return expected
+
+        with patch.object(utils, "url_has_allowed_host_and_scheme", capture):
+            getattr(case, case._testMethodName)()
+        emit(case, lines)
+
+
+redirect_cases()
+
+for case in unittest.defaultTestLoader.loadTestsFromTestCase(utils.IsSameDomainTests):
+    loops = ast.walk(ast.parse(textwrap.dedent(inspect.getsource(getattr(case, case._testMethodName)))))
+    pairs = ast.literal_eval(next(node.iter for node in loops if isinstance(node, ast.For)))
+    expected = case._testMethodName == "test_good"
+    emit(case, [f"assert is_same_domain({q(host)},{q(pattern)}) == {q(expected)}" for host, pattern in pairs])

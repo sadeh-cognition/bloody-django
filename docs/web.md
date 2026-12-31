@@ -49,6 +49,12 @@ When the response depends on Accept, call `patch_vary_headers(response, ["Accept
 
 `parse_header_parameters` reads quoted parameters and extended UTF-8, ASCII and Latin-1 values. Parsing is bounded to 512 media ranges and 127 parameters per range. `content_disposition_header` constructs an inline or attachment field with an optional filename. Treat incoming filenames as untrusted display text and apply storage rules independently.
 
+## Redirect targets and identifiers
+
+`url_has_allowed_host_and_scheme(target, ["app.example"], true)` accepts relative links and HTTPS links to the listed authorities. It checks whole host and port strings, caps targets at 2,048 characters and rejects credentials, backslashes, controls and unsupported schemes. The authority parser accepts ASCII DNS labels and optional numeric ports. This is separate from the incoming Host allowlist. `is_same_domain` supports a leading dot for subdomains. `escape_leading_slashes` escapes the second slash of a path beginning with two slashes.
+
+`int_to_base36` encodes a nonnegative signed 64-bit identifier. `base36_to_int` bounds input to 13 bytes and rejects overflow. `urlsafe_base64_encode` and `urlsafe_base64_decode` operate on unpadded URL-safe values. Neither representation authenticates its contents.
+
 ## Middleware and concurrency
 
 Wrap a site with service layers. In Polls, `RequestIds` attaches a generated response ID and `ContentPolicy` adds a content security policy. The [middleware source](../framework/middleware.blood) shows how a layer delegates to the inner site's patterns and response. The gateway applies common security headers to rejected requests as well as successful results.

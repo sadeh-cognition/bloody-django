@@ -1,17 +1,17 @@
 # Django test port review
 
-Briar 0.3.0 targets the behavior of Django 5.2.20 LTS. It remains a development build. The [coverage table](coverage.md) describes the implemented APIs. The [method report](../compatibility/reports/port-status.csv) lists every inventoried source definition with a direct link to Django, the matching Blood file and line if present, and separate Python, release and sanitizer outcomes. The [area summary](../compatibility/reports/port-areas.csv) groups the records by Django test directory.
+Briar 0.3.1 targets the behavior of Django 5.2.20 LTS. It remains a development build. The [coverage table](coverage.md) describes the implemented APIs. The [method report](../compatibility/reports/port-status.csv) lists every inventoried source definition with a direct link to Django, the matching Blood file and line if present, and separate Python, release and sanitizer outcomes. The [area summary](../compatibility/reports/port-areas.csv) groups the records by Django test directory.
 
 ## Reading the evidence
 
 | Classification | Definitions | Evidence required |
 | --- | ---: | --- |
-| Ported | 1,947 | A named Blood adaptation, passing native tests in both configurations and a successful run of the original method under Python. |
+| Ported | 2,083 | A named Blood adaptation, passing native tests in both configurations and a successful run of the original method under Python. |
 | Partial | 50 | A related Blood test passes in both configurations, but some inputs, outputs, provider behavior or diagnostics differ. |
-| Unreviewed | 14,663 | No accepted test port. This includes cases outside the current generators' capabilities, missing features and methods whose applicability still needs review. |
+| Unreviewed | 14,527 | No accepted test port. This includes cases outside the current generators' capabilities, missing features and methods whose applicability still needs review. |
 | Total | 16,660 | Static method definitions across 812 source files in 208 areas. |
 
-**14,713 definitions remain unresolved.** There is no defensible count of all *applicable* methods yet. Methods can be inherited by multiple backends or depend on Python's runtime. The inventory includes them. None have been excluded wholesale. Two areas, `conditional_processing` and `xor_lookups`, have a named case for every inventoried method. This says nothing about untested behavior elsewhere.
+**14,577 definitions remain unresolved.** There is no defensible count of all *applicable* methods yet. Methods can be inherited by multiple backends or depend on Python's runtime. The inventory includes them. None have been excluded wholesale. Two areas, `conditional_processing` and `xor_lookups`, have a named case for every inventoried method. This says nothing about untested behavior elsewhere.
 
 The label on a native method is a reviewable assertion about its scope. The audit verifies the source mapping and execution. It cannot prove that a translation captures every implication of a Python test. A test of equivalent behavior through a Blood API does not imply compatibility with Python imports, subclassing, third-party packages, exceptions or on-disk formats.
 
@@ -26,10 +26,15 @@ Five `queries.test_qs_combinators` ports are partial in the default report. The 
 | Model formsets | 21 | 0 | 81 |
 | Queries | 49 | 5 | 493 |
 | Requests | 23 | 0 | 120 |
-| Utilities | 99 | 1 | 595 |
+| Utilities | 132 | 1 | 595 |
 | Files | 20 | 0 | 45 |
+| File uploads | 10 | 0 | 40 |
+| Sitemaps | 45 | 0 | 51 |
+| Syndication | 28 | 0 | 35 |
+| Admin views | 8 | 0 | 471 |
+| Admin utilities | 6 | 0 | 52 |
 | File storage | 41 | 0 | 111 |
-| Model admin | 32 | 0 | 187 |
+| Model admin | 38 | 0 | 187 |
 | Admin checks | 10 | 0 | 58 |
 | Admin registration | 11 | 0 | 19 |
 | Flat pages | 53 | 0 | 54 |
@@ -47,7 +52,7 @@ Five `queries.test_qs_combinators` ports are partial in the default report. The 
 | Signing | 14 | 3 | 19 |
 | Signed cookies | 9 | 1 | 12 |
 
-Of the 1,947 methods, 1,065 come from four generators for templates, fields, conditional requests and media headers. The [template audit](../compatibility/reports/template-audit.csv) identifies 354 further methods with unsupported fixtures or assertions and 221 outside the syntax and filter groups. The [upstream manifest](../compatibility/reports/django-ports.json) identifies 98 source methods run via a concrete subclass. Running one backend does not verify every backend. Separate application comparisons, browser checks, property trials and a second run under AddressSanitizer do not increase the method count.
+Of the 2,083 methods, 1,077 come from four generators for templates, fields, conditional requests and HTTP utilities. The [template audit](../compatibility/reports/template-audit.csv) identifies 354 further methods with unsupported fixtures or assertions and 221 outside the syntax and filter groups. The [upstream manifest](../compatibility/reports/django-ports.json) identifies 98 source methods run via a concrete subclass. Running one backend does not verify every backend. Separate application comparisons, browser checks, property trials and a second run under AddressSanitizer do not increase the method count.
 
 ## Reproduce the review
 
@@ -65,7 +70,7 @@ The last command intentionally exits unsuccessfully while any definition is unre
 ## Remaining work in priority order
 
 1. **Database and migrations.** The migrations area has 781 unmatched definitions. The queries area has 444. Extend schema evolution, historical state, relation loading, inheritance, expression support, multi-database routing and backend-specific behavior. Test rollback, data preservation and failure modes on each supported database.
-2. **Forms, templates and admin.** The forms area has 620 unresolved methods. The admin views area has 471. Extend model formset persistence to many-to-many relations and additional backends. Expand widgets, loaders, translation and timezone behavior, action handling, inlines and admin history. Reuse browser and database comparisons where output crosses several APIs.
+2. **Forms, templates and admin.** The forms area has 620 unresolved methods. The admin views area has 463. Extend model formset persistence to many-to-many relations and additional backends. Expand widgets, loaders, translation and timezone behavior, action handling, inlines and admin history retention. Reuse browser and database comparisons where output crosses several APIs.
 3. **Authentication and web behavior.** The authentication area has 652 unresolved methods. Expand authentication backends, recovery views, session storage, streaming, async behavior, validators and authorization tests. Include failure cases and review security boundaries independently.
 4. **Remaining packages and test applicability.** Review each unassigned source method, including the PostgreSQL, GIS, localization, utility and backend suites. For Python-specific mechanics, state which public invariant can be exercised in Blood. Preserve distinct records for genuinely inapplicable tests, unsupported features and incomplete ports. The current strict checker gives no automatic exemptions.
 5. **Operational evidence.** Qualify the target platform, storage and failover arrangements with its operators. The [operating guide](operations.md) separates reproducible local checks from deployment-dependent work. Passing the test inventory alone cannot establish production readiness.

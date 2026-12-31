@@ -1,0 +1,120 @@
+namespace briar
+
+priv fn history_test_admin(custom: bool) -> AdminSite fails { AdminError } {
+    let site = AdminSite.new("archive")
+    site.register(admin_person("article"), ModelAdmin { object_label: "name", list_display: ["name"] })?
+    if !custom { site.register(admin_person("car"))? }
+    site
+}
+
+priv layer HistoryTestSite(move file: str, move custom: bool): Site needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PasswordEngine } {
+    fn patterns() -> Vec<Route> {
+        let routes: Vec<Route> = []
+        admin_patterns(mut routes)
+        routes
+    }
+
+    fn respond(req: WebRequest) -> http.Response {
+        let db = open_database(file) ?? return http.Response.status(500)
+        defer bsqlite.Database.close(move db)
+        let site = history_test_admin(custom) ?? return http.Response.status(500)
+        site.view(req, mut db) ?? http.Response.status(500)
+    }
+}
+
+priv fn history_site_fixture(file: str, password: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PasswordEngine }
+    fails { bsqlite.Error } {
+    let db = open_database(file)?
+    defer bsqlite.Database.close(move db)
+    let models = auth_models()
+    models.push(admin_person("article"))
+    models.push(admin_person("car"))
+    db_migrate(mut db, [Migration { version: 1, models: move models }], 1)?
+    let _ = create_user(mut db, "super", password, .Superuser)?
+    for role in ["view", "change", "add", "delete"] {
+        let id = create_user(mut db, role, password, .Staff)?
+        assert grant_user(mut db, id, "article.$role")?
+    }
+}
+
+test "django admin_utils.test_logentry.LogEntryTests.test_hook_get_log_entries" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("admin-log-hook")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("site.db")?
+        let password = random_token()?
+        history_site_fixture(file, password)?
+        {
+            let db = open_database(file)?
+            defer bsqlite.Database.close(move db)
+            let article = admin_person("article")
+            let car = admin_person("car")
+            let a = article.insert(mut db, [("name", "Title & notes")])?
+            let c = car.insert(mut db, [("name", "Car <object>")])?
+            install_admin_log(mut db)?
+            let _ = admin_log_actions(mut db, 1, article, [(a, "Title & notes")], ADMIN_CHANGE, "Article changed message")?
+            let _ = admin_log_actions(mut db, 1, car, [(c, "Car <object>")], ADMIN_ADDITION, "Car created message")?
+        }
+        for (custom, source) in [(false, file.clone()), (true, file.clone())] {
+            provide { HistoryTestSite(source.clone(), custom) } {
+                let client = TestClient.new()?
+                let form = client.get("/admin/login/")?
+                let page = client.submit("/admin/login/", form, [("username","super"),("password",password.clone())], true)?
+                assert page.status == 200
+                let html = page.body_text()?
+                assert html.contains("Title &amp; notes")
+                assert html.contains("Car &lt;object&gt;") == !custom
+            }
+        }
+    }
+}
+
+test "Change history records writes, escapes labels, limits access, and leaves original fields private" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("admin-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("site.db")?
+        let password = random_token()?
+        history_site_fixture(file, password)?
+        provide { HistoryTestSite(file.clone(), false) } {
+            let client = TestClient.new()?
+            let form = client.get("/admin/login/")?
+            assert client.submit("/admin/login/", form, [("username","super"),("password",password.clone())])?.status == 302
+            let add = "/admin/article/add/"
+            let edit = "/admin/article/1/change/"
+            let history = "/admin/article/1/history/"
+            let deletion = "/admin/article/1/delete/"
+            let adding = client.get(add)?
+            assert client.submit(add, adding, [("name","First & last")])?.status == 302
+            let editing = client.get(edit)?
+            assert editing.body_text()?.contains(history)
+            assert client.submit(edit, editing, [("name","Revised <title>")])?.status == 302
+            let page = client.get(history)?
+            assert page.status == 200
+            let html = page.body_text()?
+            assert html.contains("Changed Name.")
+            assert html.contains("First &amp; last") && html.contains("Revised &lt;title&gt;")
+            assert html.contains("<td>super</td>")
+            assert client.get("/admin/car/1/history/")?.status == 404
+            for role in ["view", "change", "add", "delete"] {
+                let staff = TestClient.new()?
+                let login = staff.get("/admin/login/")?
+                let index = staff.submit("/admin/login/", login, [("username",role.clone()),("password",password.clone())], true)?
+                assert index.status == 200 && !index.body_text()?.contains("Recent actions")
+                let viewed = staff.get(history)?
+                if role == "change" || role == "view" { assert viewed.status == 200 }
+                else { assert viewed.status == 403 }
+            }
+            let deleting = client.get(deletion)?
+            assert client.submit(deletion, deleting, [])?.status == 302
+            assert client.get(history)?.status == 404
+            assert client.get("/admin/")?.body_text()?.contains("Deleted “Revised &lt;title&gt;.”")
+        }
+        let db = open_database(file)?
+        defer bsqlite.Database.close(move db)
+        let events = admin_log_model().objects()
+        events.order_by("id", false)
+        let rows = events.values(mut db, ["action_flag", "change_message"])?
+        assert rows == [["1", "[{\"added\":{}}]"], ["2", "[{\"changed\":{\"fields\":[\"Name\"]}}]"], ["3", ""]]
+    }
+}

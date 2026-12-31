@@ -1,7 +1,9 @@
 """Run real HTTP Polls checks against separate Django and Blood processes."""
 
 import argparse
+import hashlib
 import json
+import os
 import re
 import socket
 import sqlite3
@@ -392,6 +394,11 @@ def exercise(command, concurrency):
     return checks.rows
 
 
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -405,6 +412,12 @@ def main():
         parser.error("--concurrency must be between 2 and 32")
     if not args.self_test and not args.blood.is_file():
         parser.error(f"Build the Blood app first. Missing executable {args.blood}")
+    profile = {}
+    if not args.self_test and args.report:
+        workers = os.environ.get("BRIAR_WORKERS", "0")
+        if not re.fullmatch(r"[0-9]{1,2}", workers) or int(workers) > 32:
+            parser.error("BRIAR_WORKERS must be between 0 and 32")
+        profile = {"binary_sha256": sha256(args.blood), "workers": int(workers)}
     candidate = REFERENCE if args.self_test else [str(args.blood.resolve())]
     name = "Django control" if args.self_test else "Blood"
     print(f"Django {django.get_version()} vs {name}, {args.concurrency} simultaneous votes", flush=True)
@@ -424,12 +437,15 @@ def main():
     total = len(reference)
     print(f"{total - len(failures)}/{total} checks passed")
     if args.report:
+        if profile and sha256(args.blood) != profile["binary_sha256"]:
+            raise SystemExit("Polls executable changed during the HTTP comparison")
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(
             json.dumps(
                 {
                     "django_version": django.get_version(),
                     "candidate": name,
+                    **profile,
                     "concurrent_votes": args.concurrency,
                     "failures": failures,
                     "reference": reference,

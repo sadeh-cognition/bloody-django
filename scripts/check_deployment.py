@@ -181,8 +181,10 @@ def check(work):
                                       {"Cookie": "csrftoken=" + jar["csrftoken"].value, "Origin": origin})
             session = jar["sessionid"]
             assert session["secure"] and session["httponly"] and session["samesite"] == "Lax"
-            assert headers["Cache-Control"] == "private, no-store"
-            request("/admin/", headers={"Cookie": "sessionid=" + session.value})
+            admin_policy = {"private", "no-store", "no-cache", "max-age=0", "must-revalidate"}
+            assert set(headers["Cache-Control"].split(", ")) == admin_policy
+            _, admin_headers, _ = request("/admin/", headers={"Cookie": "sessionid=" + session.value})
+            assert set(admin_headers["Cache-Control"].split(", ")) == admin_policy
             blocked = 0
             for _ in range(15):
                 try:

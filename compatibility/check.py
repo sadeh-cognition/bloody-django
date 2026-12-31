@@ -1,11 +1,13 @@
 """Run all local compatibility checks, returning a nonzero exit code for any failure."""
 
 import argparse
+import json
 import subprocess
 import sys
 from pathlib import Path
 
-from compare import BLOOD, HOME
+from compare import BLOOD, HOME, sha256
+from port_status import evidence_hash
 
 
 def main():
@@ -20,15 +22,17 @@ def main():
     args = parser.parse_args()
     if not args.self_test and not args.blood.is_file():
         parser.error(f"Build the Blood app first. Missing executable {args.blood}")
+    publish = args.report is not None and not args.self_test
+    if publish:
+        binary = sha256(args.blood)
+        source = evidence_hash(args.framework)
     common = ["--self-test"] if args.self_test else ["--blood", str(args.blood.resolve())]
 
+    def report_path(suite):
+        return args.report.with_name(f"{args.report.stem}.{suite}.json") if suite else args.report
+
     def report(suite=None):
-        if args.report is None:
-            return []
-        filename = args.report
-        if suite:
-            filename = filename.with_name(f"{filename.stem}.{suite}.json")
-        return ["--report", str(filename)]
+        return ["--report", str(report_path(suite))] if args.report else []
 
     command_sets = [("querydict.py", common + report("querydict")), ("compare.py", common + report())]
     if not args.self_test:
@@ -44,6 +48,19 @@ def main():
             failed.append(script)
     if failed:
         print("Failed checks:", ", ".join(failed), file=sys.stderr)
+    elif publish:
+        # Keep the original three sibling report schemas. Only the complete
+        # suite can bind those exact files to the HTTP run and framework.
+        report_data = json.loads(args.report.read_text())
+        if binary != report_data.get("binary_sha256") or binary != sha256(args.blood):
+            raise SystemExit("Polls executable changed during the comparison suite")
+        if source != evidence_hash(args.framework):
+            raise SystemExit("Framework source changed during the comparison suite")
+        report_data["source_sha256"] = source
+        report_data["reports_sha256"] = {
+            suite: sha256(report_path(suite)) for suite in ("querydict", "admin", "contracts")
+        }
+        args.report.write_text(json.dumps(report_data, indent=2) + "\n")
     return int(bool(failed))
 
 

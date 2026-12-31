@@ -30,9 +30,9 @@ def port_index():
     return entries
 
 
-def evidence_hash():
+def evidence_hash(framework=FRAMEWORK):
     digest = hashlib.sha256()
-    for path in sorted([*FRAMEWORK.glob("*.blood"), FRAMEWORK / "package.lock", FRAMEWORK / "native/libsodium.so"]):
+    for path in sorted([*framework.glob("*.blood"), framework / "package.lock", framework / "native/libsodium.so"]):
         digest.update(path.name.encode() + b"\0" + path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
     return digest.hexdigest()
 
