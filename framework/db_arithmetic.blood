@@ -1,0 +1,181 @@
+namespace briar
+
+/// Semantic types for SQLite arithmetic. Calendar values use signed
+/// microseconds, with dates and timestamps measured from the Unix epoch.
+@derive(Copy, std.Eq)
+pub enum MathType {
+    Integer, Positive, Auto, Real, Decimal, Date, Time, DateTime, Duration, Text, Null, Unknown,
+}
+
+@derive(Copy, std.Eq)
+pub enum MathOp { Add, Subtract, Multiply, Divide, Modulo, Power, BitAnd, BitOr, BitXor, LeftShift, RightShift }
+
+priv fn math_symbol(op: MathOp) -> str {
+    match op {
+        .Add => "+", .Subtract => "-", .Multiply => "*", .Divide => "/", .Modulo => "%",
+        .Power => "^", .BitAnd => "&", .BitOr => "|", .BitXor => "#", .LeftShift => "<<", .RightShift => ">>",
+    }
+}
+
+priv fn math_class(t: MathType) -> str {
+    match t {
+        .Integer => "IntegerField", .Auto => "AutoField", .Positive => "PositiveIntegerField",
+        .Real => "FloatField", .Decimal => "DecimalField", .Date => "DateField", .Time => "TimeField",
+        .DateTime => "DateTimeField", .Duration => "DurationField", .Text => "CharField", .Null | .Unknown => "NoneType",
+    }
+}
+
+priv fn math_integral(t: MathType) -> bool { t == .Integer || t == .Auto || t == .Positive }
+priv fn math_numeric(t: MathType) -> bool { math_integral(t) || t == .Real || t == .Decimal }
+priv fn math_calendar(t: MathType) -> bool { t == .Date || t == .DateTime }
+priv fn math_bitwise(op: MathOp) -> bool {
+    op == .BitAnd || op == .BitOr || op == .BitXor || op == .LeftShift || op == .RightShift
+}
+
+/// Infer a result independently from the SQL renderer. Unknown represents
+/// an unresolved output field, while Null is an actual untyped NULL value.
+pub fn math_result(left: MathType, op: MathOp, right: MathType) -> MathType fails { DbFunctionError } {
+    let a = if left == .Null && math_numeric(right) { right } else { left }
+    let b = if right == .Null && math_numeric(left) { left } else { right }
+    if math_integral(a) && math_integral(b) {
+        if a == .Positive && b == .Positive && op != .Subtract && !math_bitwise(op) { return .Positive }
+        return .Integer
+    }
+    if math_numeric(a) && math_numeric(b) && !math_bitwise(op) {
+        if a == .Decimal || b == .Decimal {
+            if a != .Real && b != .Real { return .Decimal }
+        } else { return .Real }
+    }
+    if op == .Add || op == .Subtract {
+        if a == .Duration && b == .Duration { return .Duration }
+        if b == .Duration && math_calendar(a) { return .DateTime }
+        if b == .Duration && a == .Time { return .Time }
+        if op == .Add && a == .Duration {
+            if math_calendar(b) { return .DateTime }
+            if b == .Time { return .Time }
+        }
+        if op == .Subtract && ((math_calendar(a) && math_calendar(b)) || (a == .Time && b == .Time)) {
+            return .Duration
+        }
+    }
+    if op == .Multiply && ((a == .Duration && math_numeric(b)) || (math_numeric(a) && b == .Duration)) {
+        return .Duration
+    }
+    if op == .Divide && a == .Duration && math_numeric(b) { return .Duration }
+    let symbol = math_symbol(op)
+    let lhs = math_class(left)
+    let rhs = math_class(right)
+    fail DbFunctionError.Invalid("Cannot infer type of '$symbol' expression involving these types: $lhs, $rhs. You must set output_field.")
+}
+
+priv enum MathStep { Field(str), Literal(MathType, bsqlite.OwnedVal), Pair(MathOp) }
+
+/// Immutable postfix expression. Column references are resolved when the
+/// expression is attached to a query, so it can be reused across models.
+pub struct DbMath { priv steps: Vec<MathStep> }
+
+pub fn DbMath.field(name: str) -> DbMath { DbMath { steps: [.Field(name.clone())] } }
+pub fn DbMath.integer(n: i64) -> DbMath { DbMath { steps: [.Literal(.Integer, .Int(n))] } }
+pub fn DbMath.real(n: f64) -> DbMath { DbMath { steps: [.Literal(.Real, .Real(n))] } }
+pub fn DbMath.decimal(n: DbDecimal) -> DbMath fails { DbDecimalError } {
+    DbMath { steps: [.Literal(.Decimal, .Real(n.real()?))] }
+}
+
+pub fn DbMath.null_value(kind: MathType = .Null) -> DbMath { DbMath { steps: [.Literal(kind, .Null)] } }
+pub fn DbMath.interval(us: i64) -> DbMath { DbMath { steps: [.Literal(.Duration, .Int(us))] } }
+pub fn DbMath.moment(us: i64) -> DbMath { DbMath { steps: [.Literal(.DateTime, .Int(us))] } }
+
+pub fn DbMath.date(us: i64) -> DbMath fails { bsqlite.Error } {
+    if us % 86400000000 != 0 { fail bsqlite.Error.Mismatch }
+    DbMath { steps: [.Literal(.Date, .Int(us))] }
+}
+
+pub fn DbMath.time(us: i64) -> DbMath fails { bsqlite.Error } {
+    if us < 0 || us >= 86400000000 { fail bsqlite.Error.Mismatch }
+    DbMath { steps: [.Literal(.Time, .Int(us))] }
+}
+
+pub fn DbMath.timestamp(value: std.time.Timestamp) -> DbMath fails { bsqlite.Error } {
+    if value.ns % 1000 != 0 { fail bsqlite.Error.Mismatch }
+    DbMath.moment(value.ns / 1000)
+}
+
+pub fn DbMath.duration(value: std.time.Duration) -> DbMath fails { bsqlite.Error } {
+    if value.ns % 1000 != 0 { fail bsqlite.Error.Mismatch }
+    DbMath.interval(value.ns / 1000)
+}
+
+pub fn DbMath.combine(left: DbMath, op: MathOp, right: DbMath) -> DbMath {
+    let out = left.clone()
+    out.steps.append_cloned(right.steps)
+    out.steps.push(.Pair(op))
+    out
+}
+
+pub fn DbMath.negate(value: DbMath) -> DbMath { value.combine(.Multiply, DbMath.integer(-1)) }
+
+pub fn DbMath.same_expression(a: DbMath, b: DbMath) -> bool {
+    if a.steps.len() != b.steps.len() { return false }
+    for i in 0..a.steps.len() {
+        let other = b.steps[i]
+        match a.steps[i] {
+            .Field(name) => { if !(other is .Field(n) && name == n) { return false } }
+            .Pair(op) => { if !(other is .Pair(next) && op == next) { return false } }
+            .Literal(t, v) => {
+                if !(other is .Literal(kind, value) && kind == t && db_literal_equal(v, value)) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv struct MathPart { sql: str, kind: MathType }
+
+// For scaled durations, halves round to the nearest even microsecond.
+// Integral date and duration addition never passes through floating point.
+priv fn math_nearest(value: str) -> str {
+    let whole = "CAST(($value) AS INTEGER)"
+    let rounded = "CASE WHEN ABS(($value) - $whole) = 0.5 AND $whole % 2 = 0 THEN $whole ELSE CAST(ROUND($value) AS INTEGER) END"
+    // Out-of-range reals must reach the write validator without saturation.
+    "(CASE WHEN ABS($value) >= 9223372036854775808.0 THEN ($value) ELSE $rounded END)"
+}
+
+priv fn math_divide_duration(a: str, b: str) -> str {
+    // Stay in integer arithmetic for all signed divisors. Dividing the
+    // divisor avoids overflow when twice the absolute remainder won't fit.
+    let quotient = "($a / $b)"
+    let rem = "ABS($a % $b)"
+    let half = "ABS($b / 2)"
+    let odd = "($quotient % 2 <> 0)"
+    let round_up = "($rem > $half OR ($rem = $half AND $b % 2 = 0 AND $odd))"
+    let sign = "(CASE WHEN ($a < 0) = ($b < 0) THEN 1 ELSE -1 END)"
+    "($quotient + CASE WHEN $round_up THEN $sign ELSE 0 END)"
+}
+
+priv fn math_binary(left: MathPart, op: MathOp, right: MathPart) -> MathPart fails { DbFunctionError } {
+    let kind = math_result(left.kind, op, right.kind)?
+    let a = left.sql.clone()
+    let b = right.sql.clone()
+    let symbol = math_symbol(op)
+    let sql = if op == .Power {
+        let power = "POWER($a, $b)"
+        if math_integral(kind) {
+            "(CASE WHEN $b >= 0 AND ABS($power) <= 9007199254740991 THEN CAST($power AS INTEGER) ELSE $power END)"
+        } else { power.clone() }
+    } else if op == .BitXor {
+        "(($a | $b) & ~($a & $b))"
+    } else if op == .Modulo && !math_integral(kind) {
+        "MOD($a, $b)"
+    } else if kind == .Duration && op == .Divide && math_integral(right.kind) {
+        math_divide_duration(a, b)
+    } else if kind == .Duration && op == .Multiply && (math_integral(left.kind) || math_integral(right.kind)) {
+        "($a * $b)"
+    } else if kind == .Duration && (op == .Divide || op == .Multiply) {
+        math_nearest("CAST($a AS REAL) $symbol $b")
+    } else if kind == .Time {
+        "(((($a $symbol $b) % 86400000000) + 86400000000) % 86400000000)"
+    } else { "($a $symbol $b)" }
+    if sql.len() > 262144 { fail DbFunctionError.Invalid("Arithmetic expression exceeds SQL size limit.") }
+    MathPart { sql: move sql, kind }
+}
+

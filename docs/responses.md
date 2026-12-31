@@ -33,4 +33,6 @@ let answer = download.to_http()?
 
 `FileResponse.new` starts at the file's current cursor. `FileResponse.open` snapshots a trusted regular file at a given offset. The entire input file must fit the configured limit, including any skipped bytes. `from_reader` takes a borrowed `ReplyReader` and buffers the remaining input. The caller closes that reader. Each response records its original remaining byte length for inspection. Use `next()?` to read blocks, or `to_http()?` for a fresh response. The transport calculates its own length.
 
+For a finite pipe, use `FileResponse.from_stream_fd(move fd,options,limit)?`. It closes the descriptor even on error, caps buffered data at the specified byte limit (8 MiB by default) and leaves Content-Length unset on the file response. The HTTP transport can determine the size after buffering. Reads can block on a live producer. Arrange for the writer to finish before reading. This method has no timeout.
+
 The filename is display metadata. Supply a trusted filename and media type. For user uploads, use the [private upload controls](uploads.md) and choose an attachment with an explicit safe type. The built-in type table covers common extensions. Compressed tar archives are served as compressed files without an extra Content-Encoding header.

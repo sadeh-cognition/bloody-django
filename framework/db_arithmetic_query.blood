@@ -1,0 +1,259 @@
+namespace briar
+
+pub struct ArithmeticQuery {
+    priv source: SummaryQuery,
+    priv kinds: Vec<(str, MathType)> = [],
+    priv model: Option<Model> = .None,
+}
+
+/// An existing summary can participate in arithmetic, including columns
+/// introduced by joins or aggregates. Only a direct QuerySet can write.
+pub fn SummaryQuery.arithmetic(q: SummaryQuery, hints: [(str, MathType)] = [])
+    -> ArithmeticQuery fails { bsqlite.Error } {
+    let out = ArithmeticQuery { source: q.clone() }
+    let names: Vec<str> = []
+    for (name, kind) in hints {
+        let field = summary_field(q, name)?
+        if names.contains(field.name) || field.name == "id" || field.kind != .Integer ||
+            kind == .Unknown || kind == .Null || kind == .Text || kind == .Auto {
+            fail bsqlite.Error.Mismatch
+        }
+        names.push(field.name.clone())
+        out.kinds.push((field.name.clone(), kind))
+        if (kind == .Real || kind == .Decimal) && !out.source.reals.contains(field.name) {
+            out.source.reals.push(field.name.clone())
+        }
+    }
+    out
+}
+
+pub fn QuerySet.arithmetic(q: QuerySet, hints: [(str, MathType)] = [])
+    -> ArithmeticQuery fails { bsqlite.Error } {
+    let out = q.summaries()?.arithmetic(hints)?
+    if q.skip_rows == 0 && q.max_rows.is_none() && !q.distinct_rows { out.model = .Some(q.model.clone()) }
+    out
+}
+
+pub fn ArithmeticQuery.result(q: ArithmeticQuery) -> SummaryQuery { q.source.clone() }
+
+pub fn ArithmeticQuery.kind(q: ArithmeticQuery, name: str) -> MathType fails { bsqlite.Error } {
+    let field = summary_field(q.source, name)?
+    for (col, kind) in q.kinds { if col == field.name { return kind } }
+    if field.name == "id" { return .Auto }
+    if field.kind == .Text { return .Text }
+    if q.source.reals.contains(field.name) { return .Real }
+    .Integer
+}
+
+priv fn math_render(q: ArithmeticQuery, expr: DbMath, mut args: Vec<bsqlite.OwnedVal>)
+    -> MathPart fails { bsqlite.Error, DbFunctionError } {
+    let stack: Vec<MathPart> = []
+    if expr.steps.len() > 1024 { fail bsqlite.Error.Usage }
+    for step in expr.steps {
+        match step {
+            .Field(name) => {
+                let key = summary_column(q.source, name)?
+                let col = db_name(key)?
+                let kind = q.kind(key)?
+                let sql = if kind == .Real || kind == .Decimal { "CAST(s.$col AS REAL)" } else { "s.$col" }
+                stack.push(MathPart { sql, kind })
+            }
+            .Literal(kind, value) => {
+                if value is .Real(n) && !n.is_finite() { fail bsqlite.Error.Mismatch }
+                args.push(value.clone())
+                stack.push(MathPart { sql: "?${args.len()}", kind })
+            }
+            .Pair(op) => {
+                let b = stack.pop() ?? fail bsqlite.Error.Usage
+                let a = stack.pop() ?? fail bsqlite.Error.Usage
+                stack.push(math_binary(a, op, b)?)
+            }
+        }
+    }
+    if stack.len() != 1 { fail bsqlite.Error.Usage }
+    stack.pop() ?? fail bsqlite.Error.Usage
+}
+
+pub fn ArithmeticQuery.infer(q: ArithmeticQuery, value: DbMath)
+    -> MathType fails { bsqlite.Error, DbFunctionError } {
+    let args: Vec<bsqlite.OwnedVal> = []
+    math_render(q, value, mut args)?.kind
+}
+
+priv fn math_store(mut q: ArithmeticQuery, name: str, kind: MathType) {
+    for i in 0..q.kinds.len() {
+        if q.kinds[i].0 == name { q.kinds[i] = (name.clone(), kind); return }
+    }
+    q.kinds.push((name.clone(), kind))
+}
+
+priv fn math_extend(q: ArithmeticQuery, name: str, part: MathPart, args: Vec<bsqlite.OwnedVal>)
+    -> ArithmeticQuery fails { bsqlite.Error } {
+    if name == "id" || name == "pk" || part.kind == .Unknown { fail bsqlite.Error.Usage }
+    let col = db_name(name)?
+    let out = q.clone()
+    out.source.args = args.clone()
+    let terms: Vec<str> = []
+    let real = part.kind == .Real || part.kind == .Decimal
+    let storage: FieldKind = if part.kind == .Text { .Text } else { .Integer }
+    if q.source.names.contains(name) {
+        if q.model is .Some(model) && model.field(name).is_some() { fail bsqlite.Error.Usage }
+        if q.model.is_none() { fail bsqlite.Error.Usage }
+        for i in 0..q.source.names.len() {
+            if q.source.names[i] == name {
+                terms.push("${part.sql} AS $col")
+                out.source.fields[i].kind = storage.clone()
+            } else {
+                let field = db_name(q.source.names[i])?
+                terms.push("s.$field")
+            }
+        }
+        out.source.reals = []
+        for field in q.source.reals { if field != name { out.source.reals.push(field.clone()) } }
+        if real { out.source.reals.push(name.clone()) }
+    } else {
+        summary_register(mut out.source, Field { name: name.clone(), kind: storage, nullable: true }, real)?
+        terms.push("s.*")
+        terms.push("${part.sql} AS $col")
+        if q.source.sources.len() == 1 && !q.source.roots.is_empty() { out.source.roots.push(name.clone()) }
+    }
+    let projection = std.text.join(terms, ", ")
+    out.source.sql = "SELECT $projection FROM (${q.source.sql}) AS s"
+    math_store(mut out, name, part.kind)
+    out
+}
+
+pub fn ArithmeticQuery.annotate(q: ArithmeticQuery, name: str, expr: DbMath)
+    -> ArithmeticQuery fails { bsqlite.Error, DbFunctionError } {
+    let args = q.source.args.clone()
+    let result = math_render(q, expr, mut args)?
+    math_extend(q, name, result, args)?
+}
+
+/// Produce NULL on nonmatching rows and preserve the expression's type.
+pub fn ArithmeticQuery.when(q: ArithmeticQuery, name: str, condition: Q, expr: DbMath)
+    -> ArithmeticQuery fails { bsqlite.Error, DbFunctionError } {
+    let args = q.source.args.clone()
+    let predicate_sql = summary_predicate(q.source, condition, mut args)?
+    let value = math_render(q, expr, mut args)?
+    let part = MathPart { sql: "(CASE WHEN $predicate_sql THEN ${value.sql} END)", kind: value.kind }
+    math_extend(q, name, part, args)?
+}
+
+pub fn ArithmeticQuery.lookup(q: ArithmeticQuery, alias: str, inner: ArithmeticQuery,
+    on: [(str, str)], selected: str, order: [str] = []) -> ArithmeticQuery fails { bsqlite.Error } {
+    let out = q.clone()
+    out.source = q.source.lookup(alias, inner.source, on, selected, order)?
+    math_store(mut out, alias, inner.kind(selected)?)
+    out.model = .None
+    out
+}
+
+pub fn ArithmeticQuery.filter(q: ArithmeticQuery, condition: Q) -> ArithmeticQuery fails { bsqlite.Error } {
+    let out = q.clone()
+    out.source = q.source.filter(condition)?
+    out
+}
+
+pub fn ArithmeticQuery.order_by(q: ArithmeticQuery, keys: [str]) -> ArithmeticQuery fails { bsqlite.Error } {
+    let out = q.clone()
+    out.source = q.source.order_by(keys)?
+    out
+}
+
+pub fn ArithmeticQuery.compare(q: ArithmeticQuery, left: DbMath, op: Lookup, right: DbMath, exclude: bool = false)
+    -> ArithmeticQuery fails { bsqlite.Error, DbFunctionError } {
+    let out = q.clone()
+    let a = math_render(q, left, mut out.source.args)?
+    let b = math_render(q, right, mut out.source.args)?
+    if a.kind != b.kind && !(math_numeric(a.kind) && math_numeric(b.kind)) &&
+        !(math_calendar(a.kind) && math_calendar(b.kind)) {
+        fail bsqlite.Error.Mismatch
+    }
+    let symbol = db_comparison(op)?
+    let predicate = "(${a.sql} $symbol ${b.sql})"
+    let predicate_sql = if exclude { "NOT COALESCE($predicate, 0)" } else { predicate.clone() }
+    out.source.sql = "SELECT s.* FROM (${q.source.sql}) AS s WHERE $predicate_sql"
+    out
+}
+
+pub fn ArithmeticQuery.select(q: ArithmeticQuery, mut db: bsqlite.Database, columns: [str])
+    -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let result = q.source.project(columns)?
+    let terms: Vec<str> = []
+    for (name, desc) in q.source.ordering {
+        let col = db_name(summary_column(q.source, name)?)?
+        let dir = if desc { "DESC" } else { "ASC" }
+        terms.push("s.$col $dir")
+    }
+    if !terms.is_empty() {
+        let order = std.text.join(terms, ", ")
+        result.sql.push(" ORDER BY $order")
+    }
+    result.select(mut db)?
+}
+
+priv fn math_write_check(kind: MathType, value: bsqlite.OwnedVal) -> bool {
+    match value {
+        .Null => true,
+        .Int(n) => {
+            if kind == .Time { return n >= 0 && n < 86400000000 }
+            if kind == .Date { return n % 86400000000 == 0 }
+            if kind == .Positive { return n >= 0 }
+            kind != .Text
+        }
+        .Real(n) => n.is_finite() && (kind == .Real || kind == .Decimal),
+        .Text(_) => kind == .Text,
+        .Blob(_) => false,
+    }
+}
+
+/// Evaluate all assignments against the same snapshot. A storage mismatch
+/// or database error rolls back every change, including inside db_atomic.
+pub fn ArithmeticQuery.update(q: ArithmeticQuery, mut db: bsqlite.Database, assignments: [(str, DbMath)]) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error, DbFunctionError } {
+    let model = q.model ?? fail bsqlite.Error.Usage
+    if assignments.len == 0 { fail bsqlite.Error.Usage }
+    let names: Vec<str> = []
+    let kinds: Vec<MathType> = []
+    let args = q.source.args.clone()
+    let values: Vec<str> = ["s.id"]
+    let terms: Vec<str> = []
+    for (name, expr) in assignments {
+        if name == "id" || names.contains(name) { fail bsqlite.Error.Usage }
+        let field = model.field(name) ?? fail bsqlite.Error.Usage
+        if field.kind != .Integer { fail bsqlite.Error.Mismatch }
+        let target = q.kind(name)?
+        let result = math_render(q, expr, mut args)?
+        if target != result.kind && !(math_numeric(target) && math_numeric(result.kind)) && result.kind != .Null {
+            fail bsqlite.Error.Mismatch
+        }
+        let col = db_name(name)?
+        names.push(name.clone())
+        kinds.push(target)
+        values.push(result.sql.clone())
+        terms.push("$col = ?")
+    }
+    let projection = std.text.join(values, ", ")
+    let statement = "SELECT $projection FROM (${q.source.sql}) AS s"
+    let sets = std.text.join(terms, ", ")
+    let table = db_name(model.table)?
+    let sql = "UPDATE $table SET $sets WHERE id = ?"
+    db_atomic(mut db, |mut tx: bsqlite.Database| -> i64 {
+        let rows = tx.query_params(statement, args)?
+        let changed: i64 = 0
+        for row in rows.rows {
+            let params: Vec<bsqlite.OwnedVal> = []
+            for i in 0..kinds.len() {
+                let cell = row.vals[i + 1]
+                if !math_write_check(kinds[i], cell) { fail bsqlite.Error.Mismatch }
+                params.push(cell.clone())
+            }
+            params.push(row.vals[0].clone())
+            if tx.exec_params(sql, params)? != 1 { fail bsqlite.Error.Usage }
+            changed += 1
+        }
+        changed
+    })?
+}
+

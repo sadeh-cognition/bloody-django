@@ -1,0 +1,101 @@
+namespace briar
+
+pub struct AutocompleteOptions {
+    pub to_field: str = "id",
+    pub text: str,
+    pub extra: Vec<str> = [],
+    pub limit_choices_to: Option<Q> = .None,
+}
+
+priv struct AutocompleteLookup {
+    field: str,
+    target: Model,
+    options: AutocompleteOptions,
+}
+
+/// The target and all visible columns are selected by application code.
+/// A request cannot choose the returned key, label or extra fields.
+pub fn AdminSite.autocomplete(mut site: AdminSite, source: Model, field: str, options: AutocompleteOptions)
+    fails { AdminError } {
+    let foreign = source.field(field) ?? fail AdminError.Configuration("Unknown field.")
+    let .Foreign(table) = foreign.kind else { fail AdminError.Configuration("Expected a foreign key.") }
+    let entry = admin_lookup(site,table) ?? fail AdminError.NotRegistered(table.clone())
+    let model = entry.model.clone()
+    let column = model.field(options.to_field) ?? fail AdminError.Configuration("Unknown result key.")
+    if (options.to_field != "id" && (!column.unique || column.nullable)) || model.field(options.text).is_none() {
+        fail AdminError.Configuration("Expected a unique, non-null result key and a label field.")
+    }
+    if options.extra.len() > 16 || repeated_admin_names(options.extra) { fail AdminError.Configuration("Invalid result fields.") }
+    for name in options.extra {
+        if name == "id" || name == "text" || model.field(name).is_none() { fail AdminError.Configuration("Invalid result field.") }
+    }
+    for i in 0..site.registrations.len() {
+        if site.registrations[i].model != source { continue }
+        for item in site.registrations[i].lookups {
+            if item.field == field { fail AdminError.Configuration("Duplicate autocomplete field.") }
+        }
+        site.registrations[i].lookups.push(AutocompleteLookup { field: field.clone(), target: move model, options: options.clone() })
+        return
+    }
+    fail AdminError.NotRegistered(source.table.clone())
+}
+
+priv fn admin_autocomplete_item(options: AutocompleteOptions, model: Model, row: [str]) -> str {
+    let value = std.json.encode(admin_value(model,row,options.to_field))
+    let label = std.json.encode(admin_value(model,row,options.text))
+    let text = "{\"id\":$value,\"text\":$label"
+    for name in options.extra {
+        text.push(",")
+        text.push(std.json.encode(name))
+        text.push(":")
+        text.push(std.json.encode(admin_value(model,row,name)))
+    }
+    text.push("}")
+    text
+}
+
+pub fn AdminSite.autocomplete_view(site: AdminSite, mut db: bsqlite.Database, actor: User, params: QueryDict)
+    -> http.Response needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !actor.active || !actor.staff || params.getlist("app_label") != [site.app.clone()] {
+        return http.Response.status(403)
+    }
+    for key in ["field_name","model_name","term","page"] {
+        if params.getlist(key).len() > 1 { return http.Response.status(400) }
+    }
+    let table = params.get("model_name") ?? return http.Response.status(403)
+    let name = params.get("field_name") ?? return http.Response.status(403)
+    let source = admin_lookup(site,table) ?? return http.Response.status(403)
+    let rule = for lookup in source.lookups { if lookup.field == name { break lookup.clone() } }
+        else { return http.Response.status(403) }
+    let target = admin_lookup(site,rule.target.table) ?? return http.Response.status(403)
+    if target.model != rule.target || !admin_allowed(mut db,actor,target.model,.View)? ||
+        db_rows(mut db,"SELECT id FROM auth_user WHERE id=? AND is_active=1 AND is_staff=1",[actor.id.clone()])?.is_empty() {
+        return http.Response.status(403)
+    }
+    if target.options.search_fields.is_empty() { return http.Response.status(404) }
+    let page = std.num.parse_u64(params.get("page") ?? "1") ?? return http.Response.status(404)
+    if page < 1 || page > 1000000 { return http.Response.status(404) }
+    let term = params.get("term") ?? ""
+    if term.contains("\0") || term.len() > 4096 { return http.Response.status(400) }
+    let q = admin_ordered_scope(target,actor,target.model.objects())?
+    if rule.options.limit_choices_to is .Some(filter) { q.where_q(filter) }
+    if q.ordering.is_empty() { q.order_by("id",false) }
+    let _ = admin_deterministic_order(mut q)?
+    admin_apply_search(site,target,mut db,actor,mut q,term) catch {
+        bsqlite.Error.ResourceLimit | bsqlite.Error.Mismatch => return http.Response.status(400),
+        e => fail e,
+    }
+    q.offset((page-1)*20)
+    q.limit(21)
+    let rows = q.all(mut db)?
+    if page > 1 && rows.is_empty() { return http.Response.status(404) }
+    let results: Vec<str> = []
+    for i in 0..std.num.min<u64>(20,rows.len()) {
+        results.push(admin_autocomplete_item(rule.options,target.model,rows[i]))
+    }
+    let items = std.text.join(results,",")
+    let more = if rows.len() > 20 { "true" } else { "false" }
+    let body = "{\"results\":[$items],\"pagination\":{\"more\":$more}}"
+    let response = HttpResponse.new(body,200,"application/json") ?? fail bsqlite.Error.Usage
+    response.to_http()
+}
