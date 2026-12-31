@@ -16,6 +16,7 @@ cd "$ROOT/framework"
 blood build --frozen -o polls
 cd "$ROOT"
 python3 scripts/check_accounts.py
+python3 scripts/check_storage.py
 python3 scripts/check_apps.py
 if [[ " $* " == *"--edge"* ]]; then
   python3 scripts/check_deployment.py
@@ -28,8 +29,8 @@ if [[ " $* " == *"--browser"* ]]; then
   uv run --locked --extra browser python browser_smoke.py
 fi
 if [[ " $* " == *"--postgres"* ]]; then
-  python3 ../postgres/test_pg.py --version 16
-  python3 ../postgres/test_pg.py --version 17
+  python3 ../postgres/test_pg.py --upstream --version 16
+  python3 ../postgres/test_pg.py --upstream --version 17
 fi
 if [[ " $* " == *"--load"* ]]; then
   python3 ../scripts/check_load.py --seconds "${BRIAR_LOAD_DURATION:-120}" --report reports/load.json

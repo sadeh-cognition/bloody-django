@@ -1,0 +1,182 @@
+namespace briar
+
+/// A named local store under an application-owned directory. Provide
+/// std.sys.MemFs for an isolated in-memory namespace with identical checks.
+pub struct FileStorage {
+    priv root: str,
+    priv base_url: str,
+    priv allow_overwrite: bool,
+    priv max_bytes: u64,
+}
+
+priv fn file_io_error(issue: std.sys.IoError) -> FileError {
+    match issue.kind {
+        .Exists | .NotDir => .FileExists,
+        .NotFound => .NotFound,
+        .IsDir => .Directory,
+        _ => .Io,
+    }
+}
+
+priv fn storage_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { FileError } {
+    let result = try std.sys.Fs.lstat(path)
+    match result {
+        .Ok(meta) => .Some(meta),
+        .Err(error) if error.kind == .NotFound => .None,
+        .Err(error) => fail file_io_error(error),
+    }
+}
+
+priv fn storage_dir(path: str, create: bool) -> bool needs { std.sys.Fs } fails { FileError } {
+    let found = storage_stat(path)?
+    if found.is_none() && create {
+        let mkdir = try std.sys.Fs.create_dir(path)
+        if mkdir is .Err(error) {
+            if error.kind != .Exists { fail file_io_error(error) }
+        }
+        found = storage_stat(path)?
+    }
+    let .Some(stat) = found else { return false }
+    if stat.kind == .Symlink { fail FileError.Traversal(path.clone()) }
+    if stat.kind != .Dir { fail FileError.FileExists }
+    true
+}
+
+pub fn FileStorage.new(root: str, base_url: str = "", allow_overwrite: bool = false,
+    max_bytes: u64 = 8388608) -> FileStorage needs { std.sys.Fs } fails { FileError } {
+    if !root.starts_with("/") || root.starts_with("//") || root.contains("\\") { fail FileError.InvalidName(root.clone()) }
+    let relative = storage_key(root[1..root.len()].clone(),true)?
+    if relative.is_empty() { fail FileError.InvalidName(root.clone()) }
+    let base = if base_url.is_empty() { "" } else { storage_base_url(base_url)? }
+    let path = "/"
+    for part in relative.split("/") {
+        path = std.path.join(path,part)
+        if !storage_dir(path,true)? { fail FileError.Io }
+    }
+    FileStorage { root: move path, base_url: move base, allow_overwrite, max_bytes }
+}
+
+/// Validate each existing component, including the final entry. The root and
+/// its ancestors must remain private to the application between calls.
+priv fn storage_path(store: FileStorage, key: str, create: bool = false) -> str
+    needs { std.sys.Fs } fails { FileError } {
+    let path = store.root.clone()
+    if !storage_dir(path,create)? { fail FileError.NotFound }
+    let (parent,leaf) = storage_tail(key)
+    for part in parent.split("/") {
+        if part.is_empty() { continue }
+        path = std.path.join(path,part)
+        if !storage_dir(path,create)? { return std.path.join(store.root,key) }
+    }
+    let dest = std.path.join(path,leaf)
+    if storage_stat(dest)? is .Some(meta) {
+        if meta.kind != .File && meta.kind != .Dir { fail FileError.Traversal(key.clone()) }
+        if meta.kind == .File && meta.nlink > 1 { fail FileError.Traversal(key.clone()) }
+    }
+    dest
+}
+
+pub fn FileStorage.path(store: FileStorage, name: str) -> str needs { std.sys.Fs } fails { FileError } {
+    storage_path(store,storage_key(name)?)?
+}
+
+pub fn FileStorage.exists(store: FileStorage, name: str) -> bool needs { std.sys.Fs } fails { FileError } {
+    storage_stat(store.path(name)?)?.is_some()
+}
+
+pub fn FileStorage.url(store: FileStorage, name: Option<str>) -> str fails { FileError } {
+    file_url(store.base_url,name)?
+}
+
+pub fn FileStorage.size(store: FileStorage, name: str) -> u64 needs { std.sys.Fs } fails { FileError } {
+    let .Some(meta) = storage_stat(store.path(name)?)? else { fail FileError.NotFound }
+    if meta.kind == .Dir { fail FileError.Directory }
+    meta.len
+}
+
+pub fn FileStorage.open(store: FileStorage, name: str, text: bool = false) -> ContentFile
+    needs { std.sys.Fs } fails { FileError } {
+    let key = storage_key(name)?
+    if store.size(key)? > store.max_bytes { fail FileError.Limit }
+    let path = storage_path(store,key)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,store.max_bytes) catch { error => fail file_io_error(error) }
+    if text {
+        if !std.bytes.is_valid_utf8(bytes.view_of()) { fail FileError.Encoding }
+    }
+    ContentFile { name: .Some(move key), data: std.bytes.Bytes.into_vec(move bytes),
+        max_bytes: store.max_bytes, text, read_only: true }
+}
+
+/// save() stores the entire file even when its cursor is at EOF. By default
+/// each actual create is exclusive, including after a name collision.
+pub fn FileStorage.save(store: FileStorage, name: Option<str>, content: ContentFile, max_length: u64 = 4096)
+    -> str needs { std.sys.Fs, std.sys.Random } fails { FileError } {
+    if !content.readable() { fail FileError.Closed }
+    if content.size() > store.max_bytes { fail FileError.Limit }
+    let requested = name ?? (content.name.clone() ?? fail FileError.InvalidName(""))
+    let key = storage_key(requested,false,true)?
+    let alternate = !store.allow_overwrite && std.text.char_count(key) > max_length
+    for _ in 0..16 {
+        let suffix = ""
+        if alternate {
+            let token = random_token() catch { _ => fail FileError.Io }
+            suffix.push("_")
+            suffix.push(token[0..7])
+        }
+        let candidate = storage_candidate(key,max_length,suffix)?
+        let path = storage_path(store,candidate,true)?
+        if store.allow_overwrite {
+            std.sys.Fs.write(path,content.data) catch { error => fail file_io_error(error) }
+            return candidate
+        }
+        let saved = try upload_create(path,content.data)
+        if saved is .Ok(_) { return candidate }
+        if saved is .Err(err) {
+            if err.kind != .Exists { fail file_io_error(err) }
+        }
+        alternate = true
+    }
+    fail FileError.FileExists
+}
+
+pub fn FileStorage.listdir(store: FileStorage, name: str = "") -> (Vec<str>,Vec<str>)
+    needs { std.sys.Fs } fails { FileError } {
+    let key = storage_key(name,true)?
+    let path = if key.is_empty() { store.root.clone() } else { storage_path(store,key)? }
+    if !storage_dir(path,false)? { fail FileError.NotFound }
+    let entries = std.sys.Fs.list(path) catch { error => fail file_io_error(error) }
+    let dirs: Vec<str> = []
+    let files: Vec<str> = []
+    for entry in entries {
+        if entry.kind == .File { files.push(entry.name.clone()) }
+        else if entry.kind == .Dir { dirs.push(entry.name.clone()) }
+    }
+    dirs.sort()
+    files.sort()
+    (move dirs,move files)
+}
+
+/// Delete a file or empty directory only. A missing file is already deleted.
+pub fn FileStorage.delete(store: FileStorage, name: Option<str>) needs { std.sys.Fs } fails { FileError } {
+    let .Some(key) = name else { fail FileError.NoName }
+    if key.is_empty() { fail FileError.NoName }
+    let path = store.path(key)?
+    if (try std.sys.Fs.remove(path)) is .Err(error) {
+        if error.kind != .NotFound { fail file_io_error(error) }
+    }
+}
+
+/// Preview a candidate without reserving it. Use the actual key from save().
+pub fn FileStorage.available_name(store: FileStorage, name: str, max_length: u64 = 4096) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { FileError } {
+    let key = storage_key(name)?
+    if store.allow_overwrite { return storage_candidate(key,max_length,"")? }
+    if std.text.char_count(key) <= max_length && !store.exists(key)? { return key }
+    for _ in 0..16 {
+        let token = random_token() catch { _ => fail FileError.Io }
+        let suffix = token[0..7].clone()
+        let candidate = storage_candidate(key,max_length,"_$suffix")?
+        if !store.exists(candidate)? { return candidate }
+    }
+    fail FileError.FileExists
+}

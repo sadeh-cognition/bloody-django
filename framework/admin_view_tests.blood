@@ -1,0 +1,100 @@
+namespace briar
+
+priv fn library_item() -> Model {
+    Model { table: "volumes", fields: [
+        Field { name: "title", kind: .Text, max_length: 80 },
+        Field { name: "author", kind: .Foreign("writers") },
+        Field { name: "topic", kind: .Text },
+        Field { name: "price", kind: .Integer },
+        Field { name: "secret", kind: .Text, default_value: .Some("internal-only") },
+    ] }
+}
+
+priv fn library_admin() -> AdminSite fails { AdminError } {
+    let site = AdminSite.new("library")
+    site.register(library_item(), ModelAdmin {
+        list_display: ["title", "author__name", "price"], list_per_page: 1,
+        list_editable: ["price"], list_filter: ["topic"], search_fields: ["topic", "title"],
+        ordering: ["-price"], fieldsets: [("Book & author", ["title", "author"]), ("Stock", ["topic", "price"])],
+        exclude: ["secret"], readonly_fields: ["topic"], autocomplete_fields: ["author"], save_on_top: true,
+    })?
+    site.register(admin_person("writers"), ModelAdmin { search_fields: ["name"] })?
+    site
+}
+
+priv layer LibraryAdminTestSite(move file: str): Site needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PasswordEngine } {
+    fn patterns() -> Vec<Route> {
+        let routes: Vec<Route> = []
+        admin_patterns(mut routes)
+        routes
+    }
+
+    fn respond(req: WebRequest) -> http.Response {
+        let db = open_database(file) ?? return http.Response.status(500)
+        defer bsqlite.Database.close(move db)
+        let site = library_admin() ?? return http.Response.status(500)
+        site.view(req, mut db) ?? http.Response.status(500)
+    }
+}
+
+priv fn library_fixture(file: str, password: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PasswordEngine }
+    fails { bsqlite.Error } {
+    let db = open_database(file)?
+    defer bsqlite.Database.close(move db)
+    let models = auth_models()
+    models.push(admin_person("writers"))
+    models.push(library_item())
+    db_migrate(mut db, [Migration { version: 1, models: move models }], 1)?
+    let _ = create_user(mut db, "editor", password, .Superuser)?
+    let staff = create_user(mut db, "viewer", password, .Staff)?
+    let _ = grant_user(mut db, staff, "volumes.view")?
+    let _ = admin_person("writers").insert(mut db, [("name", "A & B")])?
+    let _ = library_item().bulk_insert(mut db, [
+        [("title", "One"), ("author", "1"), ("topic", "travel"), ("price", "5")],
+        [("title", "Two <new>"), ("author", "1"), ("topic", "travel"), ("price", "10")],
+    ])?
+}
+
+test "Registered admin applies search, filters, ordering, related columns, inline and restricted writes" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("library-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("library.db")?
+        let password = random_token()?
+        library_fixture(file, password)?
+        provide { LibraryAdminTestSite(file.clone()) } {
+            let client = TestClient.new()?
+            let login = client.get("/admin/login/")?
+            let home = client.submit("/admin/login/", login, [("username","editor"),("password",password.clone())], true)?
+            assert home.body_text()?.contains("/admin/volumes/")
+            let path = "/admin/volumes/"
+            let first = client.get(path)?
+            let html = first.body_text()?
+            assert html.contains("Two &lt;new&gt;") && html.contains("A &amp; B")
+            assert !html.contains("internal-only") && !html.contains(">One<")
+            assert client.get("/admin/volumes/?page=2")?.body_text()?.contains(">One<")
+            assert client.get("/admin/volumes/?q=travel%20one")?.body_text()?.contains(">One<")
+            assert !client.get("/admin/volumes/?filter_topic=other")?.body_text()?.contains("Two")
+            assert client.submit(path, first, [("_row","2"),("price","20"),("secret","no")])?.status == 302
+            let change = "/admin/volumes/2/change/"
+            let form = client.get(change)?
+            let body = form.body_text()?
+            assert body.contains("<legend>Book &amp; author</legend>") && body.contains("<output>travel</output>")
+            assert body.contains("<datalist id=\"suggest_author\">") && body.contains("value=\"20\"")
+            assert !body.contains("internal-only")
+            let submitted = [("title","Updated"),("price","30"),("author","1"),("topic","wrong"),("secret","wrong")]
+            assert client.submit(change, form, submitted)?.status == 302
+            let other = TestClient.new()?
+            let signin = other.get("/admin/login/")?
+            let index = other.submit("/admin/login/", signin, [("username","viewer"),("password",password)], true)?
+            assert !index.body_text()?.contains("/admin/writers/")
+            let read = other.get(path)?
+            assert read.body_text()?.contains("Updated") && !read.body_text()?.contains("A &amp; B")
+            assert other.get(change)?.status == 403
+            assert other.submit(path, index, [("_row","2"),("price","5")])?.status == 403
+        }
+        let db = open_database(file)?
+        defer bsqlite.Database.close(move db)
+        assert library_item().get(mut db, 2)? == .Some(["2", "Updated", "1", "travel", "30", "internal-only"])
+    }
+}

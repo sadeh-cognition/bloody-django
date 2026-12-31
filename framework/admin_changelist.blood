@@ -1,0 +1,154 @@
+namespace briar
+
+priv fn admin_value(model: Model, row: [str], key: str) -> str {
+    if key == "pk" || key == "id" { return row[0].clone() }
+    if key == "__str__" { return "${model.table} #${row[0]}" }
+    for i in 0..model.fields.len() {
+        if key == model.fields[i].name { return row[i+1].clone() }
+    }
+    ""
+}
+
+/// Load a related display column with one query per column on the current
+/// page. Never render attributes from a model this user cannot view.
+priv fn admin_cells(site: AdminSite, mut db: bsqlite.Database, user: User, model: Model, rows: [Vec<str>], key: str)
+    -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let output: Vec<str> = []
+    let path = key.split("__")
+    if path.len() != 2 || model.field(key).is_some() {
+        for row in rows { output.push(admin_value(model, row, key)) }
+        return output
+    }
+    let .Some(field) = model.field(path[0]) else { fail bsqlite.Error.Usage }
+    let .Foreign(table) = field.kind else { fail bsqlite.Error.Usage }
+    let .Some(parent) = admin_lookup(site, table) else { fail bsqlite.Error.Usage }
+    let ids: Vec<i64> = []
+    if user.can(mut db, "$table.view")? {
+        for row in rows {
+            let value = admin_value(model, row, path[0])
+            if !value.is_empty() { ids.push(db_integer(value)?) }
+        }
+    }
+    let related = parent.model.objects().in_bulk(mut db, ids)?
+    for row in rows {
+        let id = std.num.parse_i64(admin_value(model, row, path[0])) ?? 0
+        if id > 0 && (try related.get(id)) is .Ok(target) { output.push(admin_value(parent.model, target, path[1])) }
+        else { output.push("") }
+    }
+    output
+}
+
+priv fn admin_list_edit(req: WebRequest, mut db: bsqlite.Database, user: User, entry: AdminRegistration)
+    -> http.Response needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = entry.model.table.clone()
+    if entry.options.list_editable.is_empty() { return http.Response.status(405) }
+    if !user.can(mut db, "$table.change")? { return http.Response.status(403) }
+    let id = std.num.parse_i64(req.post.get("_row") ?? "") ?? 0
+    if id <= 0 { return http.Response.status(400) }
+    let form = Form.for_fields(entry.model, entry.options.list_editable)
+    form.bind(req.post.pairs)
+    if !form.is_valid() { return http.Response.status(400) }
+    let changed = entry.model.update(mut db, id, form.values()) catch {
+        bsqlite.Error.Constraint => return http.Response.status(400),
+        e => fail e,
+    }
+    if changed == 0 { return http.Response.status(404) }
+    redirect_to("/admin/$table/")
+}
+
+priv fn admin_changelist(req: WebRequest, mut db: bsqlite.Database, user: User, site: AdminSite, entry: AdminRegistration)
+    -> http.Response needs { std.sys.Fs } fails { bsqlite.Error } {
+    if req.method == .Post { return admin_list_edit(req, mut db, user, entry)? }
+    let model = entry.model.clone()
+    let config = entry.options.clone()
+    let table = model.table.clone()
+    let base = "/admin/$table/"
+    let content = ""
+    if user.can(mut db, "$table.add")? { content.push("<a href=\"${base}add/\">Add record</a>") }
+    let q = model.objects()
+    let suffix = ""
+    if !config.search_fields.is_empty() || !config.list_filter.is_empty() {
+        content.push("<form method=\"get\">")
+        if !config.search_fields.is_empty() {
+            let search = req.query.get("q") ?? ""
+            let value = html_escape(search)
+            content.push("<input name=\"q\" aria-label=\"Search\" value=\"$value\">")
+            suffix.push("&amp;q=")
+            std.url.encode_component(mut suffix, search)
+            for word in search.split(" ") {
+                if word.is_empty() { continue }
+                let match_any = Q.empty()
+                for column in config.search_fields { match_any.extend(.Or, Q.compare(column, .IContains, word)) }
+                q.where_q(match_any)
+            }
+        }
+        for field in config.list_filter {
+            let value = req.query.get("filter_$field") ?? ""
+            let safe = html_escape(value)
+            content.push("<label>$field <input name=\"filter_$field\" value=\"$safe\"></label>")
+            if value.is_empty() { continue }
+            let .Some(column) = model.field(field) else { return http.Response.status(400) }
+            if (try db_bound(column.kind, value)).is_err() { return http.Response.status(400) }
+            q.filter(field, .Eq, value)
+            suffix.push("&amp;filter_$field=")
+            std.url.encode_component(mut suffix, value)
+        }
+        content.push("<button>Search</button></form>")
+    }
+    for order in config.ordering {
+        let desc = order.starts_with("-")
+        let name = if desc { order[1..order.len()].clone() } else { order.clone() }
+        q.order_by(admin_column(name), desc)
+    }
+    q.order_by("id", false)
+    let results = q.get_page(mut db, config.list_per_page, req.query.get("page") ?? "1")?
+    let rows = move results.rows
+    let edit = user.can(mut db, "$table.change")?
+    let delete = user.can(mut db, "$table.delete")?
+    let cells: Vec<Vec<str>> = []
+    content.push("<section><table><thead><tr>")
+    for key in config.list_display {
+        let label = if key == "id" || key == "pk" { "ID" } else if key == "__str__" { html_escape(table) } else { html_escape(key.replace("_", " ")) }
+        content.push("<th>$label</th>")
+        cells.push(admin_cells(site, mut db, user, model, rows, key)?)
+    }
+    content.push("<th>Actions</th></tr></thead><tbody>")
+    for i in 0..rows.len() {
+        let id = rows[i][0].clone()
+        content.push("<tr>")
+        for j in 0..cells.len() {
+            let safe = html_escape(cells[j][i])
+            let key = config.list_display[j].clone()
+            if edit && config.list_display_links is .Some(links) && (links.contains(key) || (links.is_empty() && j == 0)) {
+                content.push("<td><a href=\"$base$id/change/\">$safe</a></td>")
+            } else { content.push("<td>$safe</td>") }
+        }
+        content.push("<td>")
+        if edit { content.push("<a href=\"$base$id/change/\">Change</a> ") }
+        if delete { content.push("<a href=\"$base$id/delete/\">Delete</a>") }
+        if edit && !config.list_editable.is_empty() {
+            let fields = "<input type=\"hidden\" name=\"_row\" value=\"$id\">"
+            for key in config.list_editable {
+                let .Some(field) = model.field(key) else { fail bsqlite.Error.Usage }
+                let widget = FormField.from_field(field)
+                let html = widget.render(admin_value(model, rows[i], key))
+                let unique = html.replace("id=\"id_$key\"", "id=\"row_${id}_$key\"")
+                fields.push(unique.replace("for=\"id_$key\"", "for=\"row_${id}_$key\""))
+            }
+            content.push(post_form(req, fields, "Save"))
+        }
+        content.push("</td></tr>")
+    }
+    content.push("</tbody></table></section>")
+    let n = results.range.number
+    if n > 1 {
+        let previous = n - 1
+        content.push("<a href=\"?page=$previous$suffix\">Previous</a> ")
+    }
+    if results.range.has_next() {
+        let next = n + 1
+        content.push("<a href=\"?page=$next$suffix\">Next</a>")
+    }
+    admin_page(req, table.replace("_", " "), content)
+}
+

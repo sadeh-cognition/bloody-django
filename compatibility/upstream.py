@@ -26,6 +26,7 @@ SAMPLE = (
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--postgres-queries", action="store_true", help="Run the PostgreSQL query references inside postgres/test_pg.py")
     parser.add_argument("--ports", action="store_true", help="Audit and run the original tests linked to native ports")
     parser.add_argument("--inventory", type=Path, help="Index Python test definitions in a CSV and exit")
     parser.add_argument("--archive", type=Path, help="Local copy of the exact pinned PyPI sdist")
@@ -34,6 +35,8 @@ def main():
     )
     parser.add_argument("labels", nargs="*", help="Django test labels instead of the default sample")
     options = parser.parse_args()
+    if options.postgres_queries and (options.ports or options.labels or options.full or options.inventory):
+        parser.error("--postgres-queries is a separate upstream test mode")
     if options.ports and (options.labels or options.full or options.inventory):
         parser.error("--ports is a separate upstream test mode")
     if options.inventory and (options.labels or options.full):
@@ -60,6 +63,26 @@ def main():
         root = Path(work) / f"django-{package['version']}"
         if (root / "LICENSE").read_text() != (ROOT / "LICENSE.Django").read_text():
             raise SystemExit("Review the upstream license before continuing")
+        if options.postgres_queries:
+            import os
+            import re
+            from port_status import port_index, runnable
+
+            names = sorted(runnable(n) for n in port_index() if n.startswith(
+                ("queries.test_qs_combinators.", "aggregation.tests.AggregateTestCase.")
+            ))
+            if not names or not os.environ.get("BRIAR_REFERENCE_PORT"):
+                parser.error("Use postgres/test_pg.py --upstream with a disposable test instance")
+            run = subprocess.run(
+                [sys.executable, "tests/runtests.py", "--parallel", "1", "--settings", "pg_reference", *names],
+                cwd=root, env={**os.environ, "PYTHONPATH": str(ROOT)}, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            print(run.stdout[-1800:])
+            if run.returncode or not re.search(rf"Ran {len(names)} tests? in ", run.stdout) or not re.search(r"^OK$", run.stdout, re.M):
+                raise SystemExit("PostgreSQL reference did not pass every requested test")
+            print(f"Passed all {len(names)} original Django query tests on PostgreSQL")
+            return 0
         if options.ports:
             from port_status import check_source
 

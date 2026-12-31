@@ -27,9 +27,9 @@ This run establishes a baseline for Django itself. The [Django test runner](http
 
 ## Native tests on main
 
-[Briar's native report](../compatibility/reports/native.json) records 1,980 passing Blood tests in release mode and the same 1,980 with AddressSanitizer. These include 1,771 named Django ports, 50 partial adaptations and 159 additional tests. Each of the 1,771 named source methods also passed in the pinned Python implementation. No skips occurred in the named Python run. A separate default upstream sample ran 483 Python tests with seven skips.
+[Briar's native report](../compatibility/reports/native.json) records 2,163 passing Blood tests in release mode and the same 2,163 with AddressSanitizer. These include 1,947 named Django ports, 50 partial adaptations and 166 additional tests. Each of the 1,947 named source methods also passed in the pinned Python implementation. No skips occurred in the named Python run. A separate default upstream sample ran 483 Python tests with seven skips.
 
-The [method review](porting.md) and [mapping](../compatibility/reports/port-status.csv) account for all 16,660 static definitions. The strict completeness check still fails on 14,889 unresolved definitions. Applicability has not been determined for all of them.
+The [method review](porting.md) and [mapping](../compatibility/reports/port-status.csv) account for all 16,660 static definitions. The strict completeness check still fails on 14,713 unresolved definitions. Applicability has not been determined for all of them.
 
 ## Blood comparisons
 
@@ -46,15 +46,15 @@ These are 339 comparisons against Django and 69 independent admin checks. They m
 
 An additional browser smoke test passed using Playwright 1.66.1 and Chromium 161.0.8219.4. It covered a missing choice, successful vote, administrator sign-in, generated add and edit forms, sign-out, denial of subsequent admin access and publication of the edited question.
 
-## Linux development build from the initial 0.2.0 archive
+## Linux development build for 0.3.0
 
-The components of `bash scripts/verify.sh --browser --postgres --edge --load` were exercised locally. The build, upstream, application, database and load checks were run in separate processes using copies of the verified sources. The generated Notebook project passed its two native tests, three additional [public API tests](../scripts/consumer_tests.blood) and real HTTP checks for submitting, listing and opening a note, a schema rollback and an upgrade. An offline SQLite backup restored Polls to another file. The harness compared rows, checked foreign keys and integrity, then restarted the server on the restored file. The optional PostgreSQL adapter passed on disposable PostgreSQL 16 and 17 instances. The worker-pool run repeated all 65 Polls comparisons with four workers and 16 concurrent votes.
+The components of `bash scripts/verify.sh --browser --postgres --edge --load` were exercised locally. The build, upstream, application, database and load checks were run in separate processes using copies of the verified sources. The generated Notebook project passed its two native tests, three additional [public API tests](../scripts/consumer_tests.blood) and real HTTP checks for submitting, listing and opening a note, a schema rollback and an upgrade. An offline SQLite backup restored Polls to another file. The harness compared rows, checked foreign keys and integrity, then restarted the server on the restored file. The PostgreSQL adapter and 46 original Django set-operation and aggregation tests passed on disposable PostgreSQL 16 and 17 instances. The five tests skipped by Django on SQLite are counted separately as partial ports in the default report. The storage test verified file permissions, replacement, collision handling, link rejection and cleanup on a private Linux filesystem. The worker-pool run repeated all 65 Polls comparisons with four workers and 16 concurrent votes.
 
-The member account test checked login, denial of administrator access, site and CLI password changes, both session cookies after a credential change, activation, deactivation, logout, denylist enforcement and restart. The [loopback HTTPS test](../scripts/check_deployment.py) exercised Nginx with certificate verification, HSTS, canonical host enforcement, CSRF, secure cookies, rate limiting, a backend outage and recovery of committed data.
+The member account test checked login, denial of administrator access, site and CLI password changes, both session cookies after a credential change, activation, deactivation, logout, denylist enforcement and restart. The [loopback HTTPS test](../scripts/check_deployment.py) exercised Nginx with certificate verification, HSTS, canonical host enforcement, CSRF, secure cookies, rate limiting, liveness, readiness, missing and incompatible database files, a backend outage and recovery of committed data.
 
-The [two-minute mixed workload](../compatibility/reports/load.json) ran six clients against four workers. It checked 26,552 requests, including 3,319 successful votes and 3,319 expected CSRF denials. All 3,319 votes persisted. Integrity checks and restart passed. Median latency was 8.82 ms, p95 was 56.21 ms and p99 was 104.22 ms. Other build and test work ran concurrently on the same host. This was a bounded exercise, without production traffic or fault injection during a transaction.
+The [two-minute mixed workload](../compatibility/reports/load.json) ran six clients against four workers. It checked 14,584 requests, including 1,822 successful votes and 1,822 expected CSRF denials. All 1,822 votes persisted. Integrity checks and restart passed. Median latency was 22.50 ms, p95 was 121.44 ms and p99 was 206.90 ms. Other build and test work ran concurrently on the same host. This was a bounded exercise, without production traffic or fault injection during a transaction.
 
-The Linux x86-64 binary had SHA-256 `7d4e413c9ec850b11c255a6ab0aa9c813ea42fcca852cf4cff32517465b88e65`. The [local timing report](benchmark.json) and workload report identify the same executable.
+The Linux x86-64 binary had SHA-256 `1f00ddae0a592f8ecbd47d344f664d09c8998ec935866803aa51beece84f2ebc`. The [local timing report](benchmark.json) and workload report identify the same executable.
 
 ## Local smoke benchmark
 
@@ -62,8 +62,8 @@ The [benchmark](../compatibility/benchmark.py) used four concurrent clients, 150
 
 | Route | Blood round 1 | Django round 1 | Blood round 2 | Django round 2 |
 | --- | ---: | ---: | ---: | ---: |
-| Poll list | 2.19 | 15.22 | 2.01 | 16.34 |
-| Poll detail | 2.48 | 25.76 | 2.36 | 23.16 |
-| Vote | 48.62 | 16.56 | 48.95 | 17.78 |
+| Poll list | 2.10 | 30.73 | 1.55 | 24.54 |
+| Poll detail | 2.13 | 37.65 | 1.70 | 29.22 |
+| Vote | 226.73 | 63.99 | 412.79 | 85.68 |
 
-Reads were faster on this Blood build, while the median vote was slower in both rounds. Vote throughput varied by round. Blood had a lower 95th-percentile latency for votes in both rounds. Each app recorded every submitted vote in the benchmark. Timings were variable. File-backed writes, connection setup and the cost of synchronous commits merit profiling. The client, native HTTP reactor and Django's threaded WSGI server contribute to these measurements, so these results cannot be generalized to other deployments.
+The timings include connection setup, the client, the native HTTP reactor or Django’s threaded WSGI server, and synchronous database writes. Vote latency varied substantially between rounds. Investigate file-backed writes and contention before using this build for a write-heavy service. The host was shared with other work. These results cannot establish capacity for another environment.

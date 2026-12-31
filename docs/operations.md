@@ -27,6 +27,15 @@ Exit status 1 reports policy findings. Status 2 indicates invalid configuration.
 
 The [systemd unit](../deploy/briar.service) is an uninstalled example. It expects a binary under `/opt/briar/framework`, a protected `/etc/briar/upstream.env`, an already migrated database in the service state directory and a proxy pointing to loopback port 9180. Verify dynamic-user ownership and the support for sandboxing and network restrictions on the target system. `systemd-analyze verify` accepted the example with the executable path redirected to the local build. Supervision through systemd has not been exercised here.
 
+## Polls health checks
+
+Use GET or HEAD with the configured host over the same protected route as application traffic. Both probes return an empty response with `Cache-Control: no-store`. Keep access internal to your monitoring network. Use a modest interval because each readiness check opens a database connection.
+
+- `/health/live/` returns 200 when the server routes requests. It does not open the database.
+- `/health/ready/` returns 200 for a readable Polls database with a supported migration history. It opens the file read-only, compares the recorded snapshots, and checks column resolution for every declared model. A missing file, unavailable database or incompatible schema returns 503. It never creates or migrates the database.
+
+`database_ready(path, history, minimum)` takes the lowest version supported by the running application. Polls supports both published versions. A successful response cannot establish write access, free disk space, index correctness or sustained capacity. The [proxy test](../scripts/check_deployment.py) covers GET, HEAD, method rejection, an absent volume, a wrong schema, a missing column and recovery after restoring a private fixture.
+
 ## Mixed workload
 
 `python3 scripts/check_load.py --seconds 120 --clients 6` creates a disposable database and uses four workers. It alternates page reads, static assets, form requests, valid votes and expected CSRF denials. It checks every response and compares the committed vote count and database integrity after shutdown, then restarts the server. [Recorded results](../compatibility/reports/load.json) include the executable digest. The verification script accepts `BRIAR_LOAD_DURATION` in seconds from 5 through 1800.

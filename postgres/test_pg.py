@@ -15,7 +15,7 @@ def output(*args: str, **kwargs) -> str:
     return subprocess.check_output(args, text=True, **kwargs).strip()
 
 
-def test_db(work: Path, image: str) -> None:
+def test_db(work: Path, image: str, upstream: bool, archive: Path | None) -> None:
     password = secrets.token_hex(24)
     cid = output(
         "docker", "run", "--pull=never", "--rm", "--detach",
@@ -37,6 +37,17 @@ def test_db(work: Path, image: str) -> None:
         address = output("docker", "port", cid, "5432/tcp")
         if not address.startswith("127.0.0.1:"):
             raise RuntimeError("Unexpected bind address")
+        if upstream:
+            cmd = ["uv", "run", "--locked", "--extra", "postgres", "python",
+                   "upstream.py", "--postgres-queries"]
+            if archive:
+                cmd.extend(["--archive", str(archive.resolve())])
+            subprocess.run(cmd, check=True, cwd=HERE.parent / "compatibility", env={
+                **os.environ,
+                "UV_PROJECT_ENVIRONMENT": str(Path.home() / ".cache/briar/pg-reference"),
+                "BRIAR_REFERENCE_PORT": address.split(":")[1],
+                "BRIAR_REFERENCE_PASSWORD": password,
+            })
         url = f"postgres://postgres:{password}@{address}/postgres?sslmode=disable"
         subprocess.run(["blood", "test", "--frozen", "postgres_tests.blood"], cwd=work,
                        env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1", "BRIAR_PG_TEST_URL": url}, check=True)
@@ -47,6 +58,8 @@ def test_db(work: Path, image: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", choices=("16", "17"), default="16")
+    parser.add_argument("--upstream", action="store_true", help="Also run the corresponding original Django queries")
+    parser.add_argument("--archive", type=Path, help="Local copy of the pinned Django sdist")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="briar-postgres-") as tmp:
         work = Path(tmp)
@@ -57,9 +70,8 @@ def main() -> None:
                 shutil.copyfile(path, work / path.name)
         for command in (["pkg", "fetch"], ["check", "--frozen"], ["lint", "--frozen"]):
             subprocess.run(["blood", *command], cwd=work, check=True)
-        test_db(work, f"postgres:{args.version}")
+        test_db(work, f"postgres:{args.version}", args.upstream, args.archive)
 
 
 if __name__ == "__main__":
     main()
-

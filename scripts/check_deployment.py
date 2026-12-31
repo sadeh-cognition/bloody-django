@@ -101,7 +101,7 @@ def check(work):
     for bad in ("", "*.example.com", "user@example.com", "test/path", "example.com:0", "example.com\n"):
         assert subprocess.run(backend, cwd=work, env={**env, "BRIAR_HTTPS_HOST": bad}, timeout=5).returncode == 2
 
-    def request(path, status=200, data=None, headers=None, cleartext=None):
+    def request(path, status=200, data=None, headers=None, cleartext=None, method=None):
         conn = (http.client.HTTPConnection(IP, cleartext, timeout=10) if cleartext else
                 http.client.HTTPSConnection(IP, tls_port, timeout=10, context=tls))
         try:
@@ -109,7 +109,7 @@ def check(work):
             if data is not None:
                 values.setdefault("Content-Type", "application/x-www-form-urlencoded")
             body = urlencode(data) if isinstance(data, dict) else data
-            conn.request("GET" if data is None else "POST", path, body=body, headers=values)
+            conn.request(method or ("GET" if data is None else "POST"), path, body=body, headers=values)
             reply = conn.getresponse()
             text = reply.read().decode()
             assert reply.status == status, (path, status, reply.status)
@@ -128,6 +128,37 @@ def check(work):
             _, headers, _ = request("/polls/?x=a", 308, cleartext=http_port, headers={"Host": "invalid.example"})
             assert headers["Location"] == origin + "/polls/?x=a"
             request("/polls/", 400, headers={"Host": "invalid.example"})
+
+            def probe(name, expected=200):
+                route = f"/health/{name}/"
+                for verb in ("GET", "HEAD"):
+                    payload, headers, jar = request(route, expected, method=verb)
+                    assert not payload and not jar and headers["Cache-Control"] == "no-store"
+
+            for name in ("live", "ready"):
+                probe(name)
+                request(f"/health/{name}/", 405, data={})
+            # Each request closes its own connection. Simulate an absent or
+            # mismatched volume using only this disposable server's test database.
+            saved = work / "saved.db"
+            db.rename(saved)
+            try:
+                probe("ready", 503)
+                assert not db.exists()
+                probe("live")
+                with contextlib.closing(sqlite3.connect(db)) as wrong:
+                    wrong.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+                    wrong.commit()
+                probe("ready", 503)
+                db.unlink()
+                shutil.copyfile(saved, db)
+                with contextlib.closing(sqlite3.connect(db)) as wrong:
+                    wrong.execute("ALTER TABLE polls_choice RENAME COLUMN votes TO broken")
+                    wrong.commit()
+                probe("ready", 503)
+            finally:
+                saved.replace(db)
+            probe("ready")
             request("/polls/", 400, cleartext=app_port, headers={"Host": "invalid.example"})
             _, headers, _ = request("/missing/", 404)
             assert headers["Strict-Transport-Security"] == "max-age=3600"
@@ -173,7 +204,7 @@ def check(work):
         with process(backend, work, app_port, env=env):
             assert "2 votes" in request("/polls/7/results/")[0]
             request("/admin/", headers={"Cookie": "sessionid=" + session.value})
-    print("PASS verified HTTPS, trusted host, security headers, CSRF, secure cookies, rate limits and restart")
+    print("PASS verified live and ready probes, HTTPS, trusted host, security headers, CSRF, secure cookies, rate limits and restart")
 
 
 if __name__ == "__main__":

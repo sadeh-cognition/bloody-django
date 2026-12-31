@@ -1,19 +1,21 @@
 # Django test port review
 
-Briar 0.2.0 targets the behavior of Django 5.2.20 LTS. It remains a development build. The [coverage table](coverage.md) describes the implemented APIs. The [method report](../compatibility/reports/port-status.csv) lists every inventoried source definition with a direct link to Django, the matching Blood file and line if present, and separate Python, release and sanitizer outcomes. The [area summary](../compatibility/reports/port-areas.csv) groups the records by Django test directory.
+Briar 0.3.0 targets the behavior of Django 5.2.20 LTS. It remains a development build. The [coverage table](coverage.md) describes the implemented APIs. The [method report](../compatibility/reports/port-status.csv) lists every inventoried source definition with a direct link to Django, the matching Blood file and line if present, and separate Python, release and sanitizer outcomes. The [area summary](../compatibility/reports/port-areas.csv) groups the records by Django test directory.
 
 ## Reading the evidence
 
 | Classification | Definitions | Evidence required |
 | --- | ---: | --- |
-| Ported | 1,771 | A named Blood adaptation, passing native tests in both configurations and a successful run of the original method under Python. |
+| Ported | 1,947 | A named Blood adaptation, passing native tests in both configurations and a successful run of the original method under Python. |
 | Partial | 50 | A related Blood test passes in both configurations, but some inputs, outputs, provider behavior or diagnostics differ. |
-| Unreviewed | 14,839 | No accepted test port. This includes cases outside the current generators' capabilities, missing features and methods whose applicability still needs review. |
+| Unreviewed | 14,663 | No accepted test port. This includes cases outside the current generators' capabilities, missing features and methods whose applicability still needs review. |
 | Total | 16,660 | Static method definitions across 812 source files in 208 areas. |
 
-**14,889 definitions remain unresolved.** There is no defensible count of all *applicable* methods yet. Methods can be inherited by multiple backends or depend on Python's runtime. The inventory includes them. None have been excluded wholesale. Two areas, `conditional_processing` and `xor_lookups`, have a named case for every inventoried method. This says nothing about untested behavior elsewhere.
+**14,713 definitions remain unresolved.** There is no defensible count of all *applicable* methods yet. Methods can be inherited by multiple backends or depend on Python's runtime. The inventory includes them. None have been excluded wholesale. Two areas, `conditional_processing` and `xor_lookups`, have a named case for every inventoried method. This says nothing about untested behavior elsewhere.
 
 The label on a native method is a reviewable assertion about its scope. The audit verifies the source mapping and execution. It cannot prove that a translation captures every implication of a Python test. A test of equivalent behavior through a Blood API does not imply compatibility with Python imports, subclassing, third-party packages, exceptions or on-disk formats.
+
+Five `queries.test_qs_combinators` ports are partial in the default report. The Django SQLite backend skips them because they require ordering and slicing compound query branches. The optional PostgreSQL job reruns all 46 linked set-operation and aggregation tests on PostgreSQL, including those five, and checks their ordered results through the Blood adapter. Its successes do not increase the SQLite-based count.
 
 ### Examples
 
@@ -25,6 +27,13 @@ The label on a native method is a reviewable assertion about its scope. The audi
 | Queries | 49 | 5 | 493 |
 | Requests | 23 | 0 | 120 |
 | Utilities | 99 | 1 | 595 |
+| Files | 20 | 0 | 45 |
+| File storage | 41 | 0 | 111 |
+| Model admin | 32 | 0 | 187 |
+| Admin checks | 10 | 0 | 58 |
+| Admin registration | 11 | 0 | 19 |
+| Flat pages | 53 | 0 | 54 |
+| Redirects | 9 | 0 | 10 |
 | Middleware | 60 | 0 | 106 |
 | Cache | 51 | 0 | 200 |
 | System checks | 49 | 3 | 205 |
@@ -38,7 +47,7 @@ The label on a native method is a reviewable assertion about its scope. The audi
 | Signing | 14 | 3 | 19 |
 | Signed cookies | 9 | 1 | 12 |
 
-Of the 1,771 methods, 1,065 come from four generators for templates, fields, conditional requests and media headers. The [template audit](../compatibility/reports/template-audit.csv) identifies 354 further methods with unsupported fixtures or assertions and 221 outside the syntax and filter groups. The [upstream manifest](../compatibility/reports/django-ports.json) identifies 98 source methods run via a concrete subclass. Running one backend does not verify every backend. Separate application comparisons, browser checks, property trials and a second run under AddressSanitizer do not increase the method count.
+Of the 1,947 methods, 1,065 come from four generators for templates, fields, conditional requests and media headers. The [template audit](../compatibility/reports/template-audit.csv) identifies 354 further methods with unsupported fixtures or assertions and 221 outside the syntax and filter groups. The [upstream manifest](../compatibility/reports/django-ports.json) identifies 98 source methods run via a concrete subclass. Running one backend does not verify every backend. Separate application comparisons, browser checks, property trials and a second run under AddressSanitizer do not increase the method count.
 
 ## Reproduce the review
 
