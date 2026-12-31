@@ -1,0 +1,216 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum PrefetchError { Invalid(str) }
+
+priv enum PrefetchEdge { Forward(str), Reverse(str, bool), Through(ManyToMany) }
+
+/// A directional edge in the application's relation catalog. Constraints
+/// attached with scoped() apply even to custom queries and nested paths.
+pub struct DbRelation {
+    priv owner: Model,
+    priv target: Model,
+    priv name: str,
+    priv edge: PrefetchEdge,
+    priv scope: Q,
+}
+
+priv fn prefetch_name(name: str) fails { bsqlite.Error } {
+    let _ = db_name(name)?
+    if name.contains("__") { fail bsqlite.Error.Usage }
+}
+
+priv fn prefetch_fk(source: Model, field: str, target: Model) -> Field fails { bsqlite.Error } {
+    let _ = source.create_sql()?
+    let _ = target.create_sql()?
+    let definition = source.field(field) ?? fail bsqlite.Error.Usage
+    if definition.kind != .Foreign(target.table.clone()) { fail bsqlite.Error.Mismatch }
+    definition
+}
+
+pub fn DbRelation.forward(owner: Model, name: str, field: str, target: Model) -> DbRelation
+    fails { bsqlite.Error } {
+    prefetch_name(name)?
+    let _ = prefetch_fk(owner, field, target)?
+    if name != field && owner.field(name).is_some() { fail bsqlite.Error.Usage }
+    DbRelation { owner: owner.clone(), target: target.clone(), name: name.clone(),
+        edge: .Forward(field.clone()), scope: Q.empty() }
+}
+
+pub fn DbRelation.reverse(owner: Model, name: str, child: Model, field: str) -> DbRelation
+    fails { bsqlite.Error } {
+    prefetch_name(name)?
+    let fk = prefetch_fk(child, field, owner)?
+    if owner.field(name).is_some() { fail bsqlite.Error.Usage }
+    DbRelation { owner: owner.clone(), target: child.clone(), name: name.clone(),
+        edge: .Reverse(field.clone(), fk.unique), scope: Q.empty() }
+}
+
+pub fn DbRelation.many(name: str, relation: ManyToMany) -> DbRelation fails { bsqlite.Error } {
+    prefetch_name(name)?
+    if relation.owner.field(name).is_some() { fail bsqlite.Error.Usage }
+    DbRelation { owner: relation.owner.clone(), target: relation.target.clone(), name: name.clone(),
+        edge: .Through(relation.clone()), scope: Q.empty() }
+}
+
+pub fn DbRelation.scoped(relation: DbRelation, condition: Q) -> DbRelation {
+    let copy = relation.clone()
+    copy.scope.extend(.And, condition)
+    copy
+}
+
+priv fn prefetch_single(relation: DbRelation) -> bool {
+    match relation.edge {
+        .Forward(_) => true, .Reverse(_, unique) => unique, .Through(_) => false,
+    }
+}
+
+pub struct Prefetch {
+    pub path: str,
+    pub queryset: Option<QuerySet> = .None,
+    pub to_attr: str = "",
+}
+
+pub fn Prefetch.new(path: str) -> Prefetch { Prefetch { path: path.clone() } }
+
+pub fn Prefetch.using(path: str, query: QuerySet, alias: str = "") -> Prefetch {
+    Prefetch { path: path.clone(), queryset: .Some(query.clone()), to_attr: alias.clone() }
+}
+
+pub struct PrefetchQuery {
+    priv base: QuerySet,
+    priv relations: Vec<DbRelation>,
+    priv lookups: Vec<Prefetch>,
+    priv batch_size: u64 = 500,
+    priv joined: Vec<str> = [],
+}
+
+/// Build a lazy read over a snapshot of the queryset and relation catalog.
+pub fn QuerySet.prefetch_related(base: QuerySet, relations: [DbRelation], lookups: [Prefetch]) -> PrefetchQuery {
+    PrefetchQuery { base: base.clone(), relations: relations.to_vec(), lookups: lookups.to_vec() }
+}
+
+pub fn QuerySet.prefetch_paths(base: QuerySet, relations: [DbRelation], paths: [str]) -> PrefetchQuery {
+    let lookups: Vec<Prefetch> = []
+    for path in paths { lookups.push(Prefetch.new(path)) }
+    base.prefetch_related(relations, lookups)
+}
+
+/// Register a branch and append paths relative to its destination. Scope
+/// rules continue to come from the parent plan's single relation catalog.
+pub fn PrefetchQuery.add_nested(mut plan: PrefetchQuery, branch: Prefetch, children: [Prefetch]) {
+    plan.add(branch)
+    let parts = branch.path.split("__")
+    if !branch.to_attr.is_empty() && !parts.is_empty() {
+        let last = parts.len() - 1
+        parts[last] = branch.to_attr.clone()
+    }
+    let destination = std.text.join(parts, "__")
+    for child in children {
+        let copy = child.clone()
+        copy.path = "${destination}__${child.path}"
+        plan.lookups.push(move copy)
+    }
+}
+
+pub fn PrefetchQuery.add(mut plan: PrefetchQuery, lookup: Prefetch) { plan.lookups.push(lookup.clone()) }
+pub fn PrefetchQuery.clear(mut plan: PrefetchQuery) { plan.lookups = [] }
+pub fn PrefetchQuery.filter(mut plan: PrefetchQuery, condition: Q) { plan.base.where_q(condition) }
+pub fn PrefetchQuery.exclude(mut plan: PrefetchQuery, condition: Q) { plan.base.exclude(condition) }
+pub fn PrefetchQuery.select_related(mut plan: PrefetchQuery, name: str) { plan.joined.push(name.clone()) }
+
+/// Cap the number of unique owner keys bound in each related SELECT.
+pub fn PrefetchQuery.batch(mut plan: PrefetchQuery, size: u64) fails { PrefetchError } {
+    if size == 0 || size > 32766 { fail PrefetchError.Invalid("Batch size must be between 1 and 32766.") }
+    plan.batch_size = size
+}
+
+priv struct PrefetchStep {
+    path: str,
+    parent: Option<u64>,
+    relation: DbRelation,
+    query: QuerySet,
+    joined: bool,
+}
+
+priv fn prefetch_lookup(plan: PrefetchQuery, owner: Model, name: str) -> Option<DbRelation>
+    fails { PrefetchError } {
+    let found: Option<DbRelation> = .None
+    for relation in plan.relations {
+        if relation.owner == owner && relation.name == name {
+            if found.is_some() { fail PrefetchError.Invalid("Duplicate relation '${owner.table}.$name'.") }
+            found = .Some(relation.clone())
+        }
+    }
+    found
+}
+
+priv fn prefetch_step(steps: [PrefetchStep], path: str) -> Option<u64> {
+    for i in 0..steps.len { if steps[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn prefetch_plan(plan: PrefetchQuery) -> Vec<PrefetchStep> fails { PrefetchError } {
+    let steps: Vec<PrefetchStep> = []
+    let all: Vec<Prefetch> = []
+    for name in plan.joined { all.push(Prefetch.new(name)) }
+    all.append_cloned(plan.lookups)
+    for i in 0..all.len() {
+        let join = i < plan.joined.len()
+        let spec = all[i].clone()
+        let path = spec.path.clone()
+        let parts = path.split("__")
+        if path.is_empty() || (join && parts.len() != 1) {
+            fail PrefetchError.Invalid("Expected a non-empty path or a single select_related name.")
+        }
+        let prefix = ""
+        let parent: Option<u64> = .None
+        let owner = plan.base.model.clone()
+        let alias = spec.to_attr.clone()
+        for j in 0..parts.len() {
+            let name = parts[j].clone()
+            let last = j + 1 == parts.len()
+            if last && !alias.is_empty() {
+                if (try prefetch_name(alias)).is_err() { fail PrefetchError.Invalid("Invalid alias '$alias'.") }
+                if owner.field(alias).is_some() || prefetch_lookup(plan, owner, alias)?.is_some() {
+                    fail PrefetchError.Invalid("to_attr=$alias conflicts with a field on the ${owner.table} model.")
+                }
+            }
+            let destination = if last && !alias.is_empty() { "$prefix$alias" } else { "$prefix$name" }
+            if prefetch_step(steps, destination) is .Some(index) {
+                if last && (spec.queryset.is_some() || (!alias.is_empty() && steps[index].relation.name != name)) {
+                    fail PrefetchError.Invalid("'$destination' lookup was already seen with a different queryset. You may need to adjust the ordering of your lookups.")
+                }
+                parent = .Some(index)
+                owner = steps[index].relation.target.clone()
+            } else {
+                let .Some(relation) = prefetch_lookup(plan, owner, name)? else {
+                    if owner.field(name).is_some() {
+                        fail PrefetchError.Invalid("'$path' does not resolve to an item that supports prefetching - this is an invalid parameter to prefetch_related().")
+                    }
+                    fail PrefetchError.Invalid("Cannot find '$name' on ${owner.table} object, '$path' is an invalid parameter to prefetch_related()")
+                }
+                if join && !prefetch_single(relation) { fail PrefetchError.Invalid("select_related requires a single-valued relation.") }
+                let query = relation.target.objects()
+                if last && spec.queryset is .Some(custom) {
+                    if custom.model != relation.target { fail PrefetchError.Invalid("Wrong model for '$path'.") }
+                    query = custom.clone()
+                }
+                query.where_q(relation.scope)
+                if prefetch_single(relation) { query.ordering = [] }
+                else if query.ordering.is_empty() { query.order_by("id", false) }
+                steps.push(PrefetchStep {
+                    path: destination.clone(), parent, relation: relation.clone(), query: move query, joined: join,
+                })
+                parent = .Some(steps.len() - 1)
+                owner = relation.target.clone()
+            }
+            prefix = "${destination}__"
+        }
+    }
+    steps
+}
+
+pub fn PrefetchQuery.validate(plan: PrefetchQuery) fails { PrefetchError } {
+    let _ = prefetch_plan(plan)?
+}

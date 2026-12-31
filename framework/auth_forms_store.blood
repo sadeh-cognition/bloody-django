@@ -1,0 +1,208 @@
+namespace briar
+
+priv fn auth_form_admin(mut db: bsqlite.Database, actor: User) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if actor.is_anonymous() { return false }
+    let sql = "SELECT id FROM auth_user WHERE id=? AND username=? AND is_active=1 AND is_superuser=1"
+    db_rows(mut db,sql,[actor.id.clone(),actor.username.clone()])?.len() == 1
+}
+
+priv fn auth_form_authorize(auth: AuthForm, mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error, AuthFormError } {
+    if auth.mode != .AdminCreate && auth.mode != .AdminPassword { return }
+    let actor = auth.actor ?? fail AuthFormError.NotAuthorized
+    if !auth_form_admin(mut db,actor)? { fail AuthFormError.NotAuthorized }
+}
+
+priv fn auth_form_principal(mut db: bsqlite.Database, user: User) -> (User,str)
+    needs { std.sys.Fs } fails { bsqlite.Error, AuthFormError } {
+    let sql = "SELECT id,username,password,is_staff,is_superuser,is_active FROM auth_user WHERE id=? AND username=?"
+    let rows = db_rows(mut db,sql,[user.id.clone(),user.username.clone()])?
+    if rows.len() != 1 { fail AuthFormError.Stale }
+    (user_from_row(rows[0]),rows[0][2].clone())
+}
+
+priv fn auth_form_duplicate(mut db: bsqlite.Database, username: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !db_rows(mut db,"SELECT id FROM auth_user WHERE username=? COLLATE NOCASE LIMIT 1",[username.clone()])?.is_empty()
+}
+
+priv fn auth_check_login(mut auth: AuthForm, mut db: bsqlite.Database)
+    needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error } {
+    if !auth.fields.is_valid() { return }
+    let name = auth.cleaned("username")
+    let password = auth.cleaned("password")
+    let sql = "SELECT id,username,password,is_staff,is_superuser,is_active FROM auth_user WHERE username=?"
+    let rows = db_rows(mut db,sql,[name])?
+    let valid = false
+    if rows.len() == 1 && rows[0][2].starts_with(r"$argon2id$") {
+        valid = check_password(password,rows[0][2])
+    } else {
+        // Use the ordinary Argon2id cost for absent and disabled credentials.
+        let _ = hash_password(password)
+    }
+    if !valid {
+        let issue = invalid_login_error().issue()
+        auth.fields.add_error("",issue.message,issue.code)
+        return
+    }
+    let user = user_from_row(rows[0])
+    if !user.active {
+        auth.fields.add_error("",auth.options.inactive_message,"inactive")
+        return
+    }
+    if auth.options.login_check is .Some(check) {
+        if check(user) is .Some(issue) {
+            auth.fields.add_error("",issue.message.clone(),issue.code.clone())
+            return
+        }
+    }
+    auth.verified = .Some(move user)
+}
+
+priv fn auth_profile(auth: AuthForm) -> Vec<(str,str)> {
+    let data: Vec<(str,str)> = []
+    if auth.target is .Some(user) { data.push(("username",user.username.clone())) }
+    else {
+        for field in auth.fields.fields {
+            if field.kind != .Text { continue }
+            data.push((field.name.clone(),auth.cleaned(field.name)))
+        }
+    }
+    data
+}
+
+priv fn auth_password_keys(kind: AuthFormKind) -> (str,str) {
+    if kind == .SetPassword || kind == .ChangePassword { return ("new_password1","new_password2") }
+    ("password1","password2")
+}
+
+priv fn auth_requested_password(mut auth: AuthForm) {
+    let (first,second) = auth_password_keys(auth.mode)
+    let candidate = auth.cleaned(first)
+    let confirmation = auth.cleaned(second)
+    auth.disable = auth.cleaned("usable_password") == "false" &&
+        (auth.mode == .AdminCreate || auth.mode == .AdminPassword)
+    auth.changed = auth.disable || (!candidate.is_empty() && !confirmation.is_empty())
+    if auth.disable { return }
+    for key in [first.clone(),second.clone()] {
+        if auth.cleaned(key).is_empty() && !auth.fields.has_error(key) {
+            auth.fields.add_error(key,"This field is required.","required")
+        }
+    }
+    if candidate.is_empty() || confirmation.is_empty() { return }
+    if candidate != confirmation {
+        auth.fields.add_error(second,"The two password fields didn’t match.","password_mismatch")
+        return
+    }
+    if candidate.len() > 4096 {
+        auth.fields.add_error(second,"Use at most 4096 password bytes.","max_length")
+        return
+    }
+    let problems = validate_password(candidate,auth.options.rules,auth_profile(auth))
+    for issue in problems { auth.fields.add_error(second,issue.message,issue.code) }
+    if problems.is_empty() && candidate.len() < 12 {
+        auth.fields.add_error(second,"Use at least 12 password bytes.","password_too_short")
+    }
+}
+
+/// Binding always discards prior login state before resolving the next user.
+/// Password controls remain blank on redisplay even after a validation failure.
+pub fn AuthForm.bind(mut auth: AuthForm, mut db: bsqlite.Database, data: [(str,str)])
+    needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error, AuthFormError } {
+    auth.ready = false
+    auth.saved = false
+    auth.disable = false
+    auth.changed = false
+    auth.verified = .None
+    auth.prior_hash = ""
+    auth.hook_state = Record.new()
+    auth.fields.bind(data)
+    for (name,check) in auth.options.field_checks {
+        if auth.fields.data.fields.lookup(name) is .Some(value) {
+            if check(value) is .Some(issue) { auth.fields.add_error(name,issue.clone(),"invalid") }
+        }
+    }
+    auth_form_authorize(auth,mut db)?
+    if auth.mode == .Login {
+        auth_check_login(mut auth,mut db)?
+        auth.ready = true
+        return
+    }
+    if auth.mode == .Create || auth.mode == .AdminCreate {
+        let username = auth.cleaned("username")
+        if !username.is_empty() {
+            if !valid_username(username) {
+                auth.fields.add_error("username","Enter a valid username. This value may contain only letters, numbers, and @/./+/-/_ characters.","invalid")
+            } else if username.len() > 150 {
+                auth.fields.add_error("username","Use at most 150 username bytes.","max_length")
+            } else if auth_form_duplicate(mut db,username)? {
+                auth.fields.add_error("username",auth.options.duplicate_message,"unique")
+            }
+        }
+    } else {
+        let target = auth.target ?? fail AuthFormError.NotAuthorized
+        let (current,stored) = auth_form_principal(mut db,target)?
+        if auth.mode == .ChangePassword {
+            if !current.active { fail AuthFormError.NotAuthorized }
+            let old = auth.cleaned("old_password")
+            if !old.is_empty() && !check_password(old,stored) {
+                auth.fields.add_error("old_password","Your old password was entered incorrectly. Please enter it again.","password_incorrect")
+            }
+        }
+        auth.prior_hash = stored.clone()
+        auth.target = .Some(current.clone())
+    }
+    auth_requested_password(mut auth)
+    auth.ready = true
+}
+
+priv fn auth_new_user(auth: AuthForm) -> User {
+    User { id: "", username: auth.cleaned("username"), staff: false, superuser: false }
+}
+
+priv fn auth_persist(auth: AuthForm, mut db: bsqlite.Database, candidate: str) -> User
+    needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error, AuthFormError } {
+    auth_form_authorize(auth,mut db)?
+    if auth.mode == .Create || auth.mode == .AdminCreate {
+        let created = auth_new_user(auth)
+        if auth_form_duplicate(mut db,created.username)? { fail AuthFormError.Stale }
+        let id = if auth.disable {
+            user_model().insert(mut db,[("username",created.username.clone()),("password","!")])?
+        } else { create_user(mut db,created.username,candidate,.Member)? }
+        created.id = "$id"
+        return created
+    }
+    let target = auth.target ?? fail AuthFormError.Invalid
+    let (current,stored) = auth_form_principal(mut db,target)?
+    if stored != auth.prior_hash || (auth.mode == .ChangePassword && !current.active) { fail AuthFormError.Stale }
+    let id = std.num.parse_i64(current.id) ?? fail bsqlite.Error.Corrupt
+    if auth.disable {
+        if user_model().update(mut db,id,[("password","!")])? != 1 { fail AuthFormError.Stale }
+        let _ = revoke_sessions(mut db,id)?
+    } else { let _ = reset_password(mut db,id,candidate)? }
+    current
+}
+
+/// Passing false previews a User with no persistent changes. Saving must
+/// own the transaction, so hooks cannot run for a later rolled-back write.
+pub fn AuthForm.save(mut auth: AuthForm, mut db: bsqlite.Database, commit: bool = true) -> User
+    needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error, AuthFormError } {
+    if auth.saved { fail AuthFormError.AlreadySaved }
+    if !auth.is_valid() || auth.mode == .Login { fail AuthFormError.Invalid }
+    if !commit { return auth.target.clone() ?? auth_new_user(auth) }
+    if db.is_in_transaction() { fail AuthFormError.NestedTransaction }
+    let (key,_) = auth_password_keys(auth.mode)
+    let candidate = auth.cleaned(key)
+    let user = db_atomic(mut db,|mut tx: bsqlite.Database| -> User { auth_persist(auth,mut tx,candidate)? })?
+    auth.saved = true
+    if !auth.disable {
+        let state = Record.new()
+        password_changed(candidate,auth.options.rules,auth_profile(auth),mut state)
+        auth.hook_state = move state
+    }
+    auth.verified = .Some(user.clone())
+    auth.prior_hash = ""
+    for field in auth.fields.fields {
+        if field.kind == .Password { let _ = auth.fields.data.fields.remove(field.name) }
+    }
+    user
+}

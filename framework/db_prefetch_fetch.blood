@@ -1,0 +1,98 @@
+namespace briar
+
+priv fn prefetch_collect(mut db: bsqlite.Database, steps: [PrefetchStep], batch_size: u64,
+    mut result: Prefetched) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..steps.len {
+        if steps[i].joined { continue }
+        let cache = result.levels[i].clone()
+        if steps[i].parent is .Some(parent) {
+            prefetch_children(mut db, steps[i], batch_size, result.levels[parent].targets,
+                mut cache, mut result.statements)?
+        } else {
+            prefetch_children(mut db, steps[i], batch_size, result.rows,
+                mut cache, mut result.statements)?
+        }
+        result.levels[i] = move cache
+    }
+}
+
+pub fn PrefetchQuery.fetch(plan: PrefetchQuery, mut db: bsqlite.Database) -> Prefetched
+    needs { std.sys.Fs } fails { PrefetchError, bsqlite.Error } {
+    let steps = prefetch_plan(plan)?
+    let result = Prefetched {}
+    for step in steps { result.levels.push(prefetch_level(step)) }
+    prefetch_root(mut db, plan, steps, mut result)?
+    prefetch_collect(mut db, steps, plan.batch_size, mut result)?
+    result
+}
+
+pub fn PrefetchQuery.get(plan: PrefetchQuery, mut db: bsqlite.Database, condition: Q) -> Prefetched
+    needs { std.sys.Fs } fails { PrefetchError, bsqlite.Error, MatchError } {
+    let copy = plan.clone()
+    copy.filter(condition)
+    if (copy.base.max_rows ?? 2) > 1 { copy.base.limit(2) }
+    let result = copy.fetch(mut db)?
+    if result.rows.is_empty() { fail MatchError.NotFound }
+    if result.rows.len() > 1 { fail MatchError.Multiple }
+    result
+}
+
+pub fn PrefetchQuery.in_bulk(plan: PrefetchQuery, mut db: bsqlite.Database, ids: [i64]) -> Prefetched
+    needs { std.sys.Fs } fails { PrefetchError, bsqlite.Error } {
+    if plan.base.skip_rows > 0 || plan.base.max_rows.is_some() { fail bsqlite.Error.Usage }
+    let copy = plan.clone()
+    let keys: Vec<str> = []
+    for id in ids { keys.push("$id") }
+    if keys.is_empty() { copy.base.limit(0) }
+    else { copy.filter(Q.one_of("id", keys)) }
+    copy.fetch(mut db)?
+}
+
+/// Evaluate just the source queryset. Later pass these records to
+/// prefetch_related_objects to populate relation caches without rereading them.
+pub fn QuerySet.instances(query: QuerySet, mut db: bsqlite.Database) -> Vec<FetchedRow>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ordered = query.clone()
+    if ordered.ordering.is_empty() { ordered.order_by("id", false) }
+    let raw = ordered.select(mut db, prefetch_columns(query.model))?
+    let values = db_strings(raw)?
+    let rows: Vec<FetchedRow> = []
+    for i in 0..values.len() { rows.push(prefetch_row(query.model, raw, values[i], i, 0)?) }
+    rows
+}
+
+/// The caller supplies already authorized rows. No root SELECT is issued.
+/// The returned snapshot remembers this exact plan for subsequent additions.
+pub fn prefetch_related_objects(mut db: bsqlite.Database, model: Model, rows: [FetchedRow],
+    relations: [DbRelation], lookups: [Prefetch]) -> Prefetched
+    needs { std.sys.Fs } fails { PrefetchError, bsqlite.Error } {
+    let plan = model.objects().prefetch_related(relations, lookups)
+    let steps = prefetch_plan(plan)?
+    let result = Prefetched { rows: rows.to_vec(), preloaded: .Some(plan.clone()) }
+    for row in rows { if row.model != model { fail bsqlite.Error.Mismatch } }
+    for step in steps { result.levels.push(prefetch_level(step)) }
+    prefetch_collect(mut db, steps, plan.batch_size, mut result)?
+    result
+}
+
+/// Add previously unseen roots to a preloaded snapshot. Preserve the old
+/// snapshot and return the new one with just this call's query trace.
+pub fn Prefetched.extend_rows(result: Prefetched, mut db: bsqlite.Database, rows: [FetchedRow]) -> Prefetched
+    needs { std.sys.Fs } fails { PrefetchError, bsqlite.Error } {
+    let plan = result.preloaded ?? fail bsqlite.Error.Usage
+    let steps = prefetch_plan(plan)?
+    let expanded = result.clone()
+    expanded.statements = []
+    let known = result.by_id()
+    for row in rows {
+        if row.model != plan.base.model { fail bsqlite.Error.Mismatch }
+        if known.get_view(row.id) is .Some(previous) {
+            if previous != row { fail bsqlite.Error.Mismatch }
+        } else {
+            known.insert(row.id, row.clone())
+            expanded.rows.push(row.clone())
+        }
+    }
+    prefetch_collect(mut db, steps, plan.batch_size, mut expanded)?
+    expanded
+}

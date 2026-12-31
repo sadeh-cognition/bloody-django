@@ -1,0 +1,188 @@
+namespace briar
+
+test "django prefetch_related.tests.PrefetchRelatedTests.test_onetoone_reverse_no_match" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let lib = prefetch_library(mut db)?
+        let year = Model { table: "BookWithYear", fields: [
+            Field { name: "book", kind: .Foreign("Book"), unique: true },
+            Field { name: "published_year", kind: .Integer },
+        ] }
+        year.create(mut db)?
+        let relation = DbRelation.reverse(lib.books, "bookwithyear", year, "book")?
+        let books = lib.books.objects()
+        books.limit(1)
+        let result = books.prefetch_paths([relation], ["bookwithyear"]).fetch(mut db)?
+        assert result.query_count() == 2 && result.rows.len() == 1
+        let absent = result.one(result.rows[0], "bookwithyear") catch {
+            MatchError.NotFound => { result.rows[0].clone() }
+            _ => ?
+        }
+        assert absent.model == lib.books
+        assert result.query_count() == 2
+    }
+}
+
+// The Bio table uses the framework's integer FK instead of Django's
+// non-primary-key string target. Preserve the query-count regression.
+test "related prefetch_related.tests.PrefetchRelatedTests.test_reverse_one_to_one_then_m2m" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let lib = prefetch_library(mut db)?
+        let bio = Model { table: "Bio", fields: [Field { name: "author", kind: .Foreign("Author"), unique: true }] }
+        bio.create(mut db)?
+        let books = ManyToMany.new(bio, lib.books, "bio_books")?
+        books.through().create(mut db)?
+        let plan = lib.authors.objects().prefetch_paths([
+            DbRelation.reverse(lib.authors, "bio", bio, "author")?, DbRelation.many("books", books)?,
+        ], ["bio__books"])
+        plan.select_related("bio")
+        assert plan.fetch(mut db)?.query_count() == 1
+        let _ = bio.insert(mut db, [("author", "1")])?
+        assert plan.fetch(mut db)?.query_count() == 2
+    }
+}
+
+test "prefetch skips empty roots, empty child levels, null foreign keys and zero limits" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let lib = prefetch_library(mut db)?
+        let plan = lib.books.objects().prefetch_paths(lib.catalog, ["authors__books"])
+        let empty = plan.in_bulk(mut db, [])?
+        assert empty.rows.is_empty() && empty.query_count() == 0
+        let no_match = plan.in_bulk(mut db, [100])?
+        assert no_match.rows.is_empty() && no_match.query_count() == 1
+        let loaded = prefetch_related_objects(mut db, lib.books, [], lib.catalog, [Prefetch.new("authors")])?
+        assert loaded.query_count() == 0 && loaded.rows.is_empty()
+        let authors = lib.authors.objects()
+        authors.limit(0)
+        let none = lib.books.objects().prefetch_related(lib.catalog, [
+            Prefetch.using("authors", authors), Prefetch.new("authors__books"),
+        ]).fetch(mut db)?
+        assert none.query_count() == 1 && none.rows.len() == 4
+        for book in none.rows { assert !none.exists(book, "authors")? }
+        let (staff, catalog) = prefetch_staff(mut db)?
+        let only_boss = staff.objects().prefetch_paths(catalog, ["boss__serfs"]).in_bulk(mut db, [1])?
+        assert only_boss.query_count() == 1
+        assert only_boss.rows[0].get("boss")?.is_none()
+        assert only_boss.first(only_boss.rows[0], "boss")?.is_none()
+    }
+}
+
+test "prefetch restricts roots, scoped many-to-many targets, aliases, and descendants before slicing" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let lib = prefetch_library(mut db)?
+        let root = lib.books.objects()
+        root.filter("id", .Lte, "2")
+        root.order_by("id", true)
+        let catalog: Vec<DbRelation> = [
+            DbRelation.many("authors", lib.written)?.scoped(Q.compare("name", .Ne, "Charlotte")),
+            DbRelation.many("books", lib.written.reverse())?.scoped(Q.compare("id", .Gt, "1")),
+        ]
+        let custom = lib.authors.objects()
+        custom.filter("name", .Ne, "Jane")
+        custom.limit(1)
+        let plan = root.prefetch_related(catalog, [Prefetch.new("authors__books")])
+        plan.add_nested(Prefetch.using("authors", custom, "public"), [Prefetch.new("books")])
+        let result = plan.fetch(mut db)?
+        assert result.rows.len() == 2 && result.rows[0].id == 2 && result.rows[1].id == 1
+        assert prefetch_lists(result, "authors")? == [[], [2, 3]]
+        assert prefetch_lists(result, "public")? == [[], [2]]
+        assert prefetch_walk(result, "authors", "authors__books")? == [[], [[], [3]]]
+        assert prefetch_walk(result, "public", "public__books")? == [[], [[]]]
+        assert result.query_count() == 5
+        for statement in result.statements {
+            assert !statement.sql.contains("Charlotte") && !statement.sql.contains("Jane")
+        }
+        assert result.statements[3].sql.contains("ROW_NUMBER() OVER (PARTITION BY")
+        let outsider = lib.books.objects().instances(mut db)?[3]
+        assert (try result.related(outsider, "authors")) is .Err(.Usage)
+    }
+}
+
+test "prefetch scopes apply within joins and never hide an authorized root" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let lib = prefetch_library(mut db)?
+        let catalog: Vec<DbRelation> = [
+            DbRelation.forward(lib.authors, "first_book", "first_book", lib.books)?.scoped(Q.compare("id", .Gt, "1")),
+            DbRelation.many("authors", lib.written)?,
+        ]
+        let authors = lib.authors.objects()
+        authors.filter("name", .Ne, "Emily")
+        authors.order_by("id", true)
+        authors.limit(2)
+        let plan = authors.prefetch_paths(catalog, ["first_book__authors"])
+        let plain = plan.fetch(mut db)?
+        assert plain.query_count() == 3 && prefetch_lists(plain, "first_book")? == [[4], []]
+        plan.select_related("first_book")
+        let joined = plan.fetch(mut db)?
+        assert joined.query_count() == 2 && joined.rows == plain.rows
+        assert prefetch_lists(joined, "first_book")? == [[4], []]
+        assert prefetch_walk(joined, "first_book", "first_book__authors")? == [[[4]], []]
+        assert joined.statements[1].parameter_count == 1
+    }
+}
+
+test "prefetch validates duplicate aliases, ambiguous order and incompatible source models" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let lib = prefetch_neighborhood(mut db)?
+        let root = lib.person.objects()
+        let plan = root.prefetch_paths(lib.catalog, ["houses__rooms"])
+        plan.add(Prefetch.using("houses", lib.house.objects()))
+        assert (try plan.validate()) == .Err(PrefetchError.Invalid(
+            "'houses' lookup was already seen with a different queryset. You may need to adjust the ordering of your lookups."))
+        let alias = Prefetch.using("houses", lib.house.objects(), "houses_lst")
+        let wrong = root.prefetch_related(lib.catalog, [Prefetch.new("houses_lst__rooms"), alias.clone()])
+        assert (try wrong.validate()) == .Err(PrefetchError.Invalid(
+            "Cannot find 'houses_lst' on Person object, 'houses_lst__rooms' is an invalid parameter to prefetch_related()"))
+        let ok = root.prefetch_related(lib.catalog, [Prefetch.new("houses__rooms"), alias])
+        assert ok.fetch(mut db)?.query_count() == 4
+        let mismatch = root.prefetch_related(lib.catalog, [Prefetch.using("houses", lib.room.objects())])
+        assert (try mismatch.validate()) is .Err(.Invalid(_))
+        let duplicate = lib.catalog.clone()
+        duplicate.push(lib.catalog[5].clone())
+        assert (try root.prefetch_paths(duplicate, ["houses"]).validate()) is .Err(.Invalid(_))
+        let many = root.prefetch_paths(lib.catalog, [])
+        many.select_related("houses")
+        assert (try many.validate()) is .Err(.Invalid(_))
+        assert (try many.batch(0)) is .Err(.Invalid(_))
+        assert (try many.batch(32767)) is .Err(.Invalid(_))
+    }
+}
+
+@derive(DBRecord, std.Eq)
+@DBRecord(table: "Reader")
+priv struct PrefetchedReader {
+    priv name: str,
+}
+
+test "prefetch typed rows, overlapping batches and explicit cache lifetime" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let lib = prefetch_library(mut db)?
+        let plan = lib.books.objects().prefetch_paths(lib.catalog, ["read_by"])
+        plan.batch(2)?
+        let before = plan.fetch(mut db)?
+        assert before.query_count() == 3
+        let amy = before.one(before.rows[0], "read_by")?
+        assert prefetched_record<PrefetchedReader>(amy)? == PrefetchedReader { name: "Amy" }
+        assert (try prefetched_record<PrefetchedReader>(before.rows[0])) is .Err(.Mismatch)
+        let _ = lib.readers.update(mut db, 1, [("name", "Amy B")])?
+        assert before.one(before.rows[0], "read_by")?.value("name")? == "Amy"
+        let after = plan.fetch(mut db)?
+        assert after.one(after.rows[0], "read_by")?.value("name")? == "Amy B"
+        let loaded = prefetch_related_objects(mut db, lib.books, before.rows, lib.catalog, [Prefetch.new("read_by")])?
+        assert loaded.extend_rows(mut db, before.rows)?.query_count() == 0
+        assert (try before.ids(before.rows[0], "not_loaded")) is .Err(.Usage)
+    }
+}

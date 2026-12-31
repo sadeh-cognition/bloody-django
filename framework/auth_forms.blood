@@ -1,0 +1,209 @@
+namespace briar
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AuthFormKind { Login, Create, AdminCreate, ChangePassword, SetPassword, AdminPassword }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AuthFormError { Invalid, NotAuthorized, Stale, AlreadySaved, NestedTransaction }
+
+pub struct AuthFormOptions {
+    /// Supply trusted application password validators. The 12–4096 byte
+    /// storage constraints still apply if a custom list is empty.
+    pub rules: Vec<PasswordRule> = [PasswordRule.minimum(12),PasswordRule.numeric()],
+    pub username_label: Option<str> = .None,
+    pub duplicate_message: str = "A user with that username already exists.",
+    pub inactive_message: str = "This account is inactive.",
+    pub login_check: Option<fn(User) -> Option<FormIssue>> = .None,
+    pub field_checks: Vec<(str,fn(str) -> Option<str>)> = [],
+    /// Extra scalar attributes for similarity checks only. Applications
+    /// persist any additional profile values separately.
+    pub profile_fields: Vec<str> = [],
+}
+
+pub struct AuthForm {
+    priv mode: AuthFormKind,
+    priv options: AuthFormOptions,
+    priv fields: Form,
+    priv target: Option<User> = .None,
+    priv actor: Option<User> = .None,
+    priv verified: Option<User> = .None,
+    priv prior_hash: str = "",
+    priv disable: bool = false,
+    priv changed: bool = false,
+    priv ready: bool = false,
+    priv saved: bool = false,
+    priv hook_state: Record,
+}
+
+pub struct LoginError {
+    pub message: str,
+    pub code: str,
+    pub params: Vec<(str,str)>,
+}
+
+pub fn invalid_login_error() -> LoginError {
+    LoginError {
+        message: "Please enter a correct %(username)s and password. Note that both fields may be case-sensitive.",
+        code: "invalid_login", params: [("username","username")],
+    }
+}
+
+pub fn LoginError.issue(error: LoginError) -> FormIssue {
+    FormIssue.format(error.message,error.params,error.code)
+}
+
+priv fn auth_password_field(name: str, label: str, required: bool = true) -> FormField {
+    FormField { name: name.clone(), label: label.clone(), kind: .Password,
+        strip: false, required, max_length: 4096 }
+}
+
+priv fn auth_form_build(kind: AuthFormKind, move options: AuthFormOptions,
+    target: Option<User> = .None, actor: Option<User> = .None, usable: bool = true) -> AuthForm {
+    let fields = Form.new()
+    let create = kind == .Create || kind == .AdminCreate
+    let choice = kind == .AdminCreate || (kind == .AdminPassword && usable)
+    if create || kind == .Login {
+        fields.add(FormField { name: "username", label: options.username_label.clone() ?? "Username", max_length: 150 })
+    }
+    if kind == .Login { fields.add(auth_password_field("password","Password")) }
+    else {
+        if create {
+            let names: Vec<str> = ["username","password1","password2","usable_password","password","old_password"]
+            for name in options.profile_fields {
+                if name.is_empty() || names.contains(name) { continue }
+                fields.add(FormField { name: name.clone(), required: false, max_length: 254 })
+                names.push(name.clone())
+            }
+        }
+        if kind == .ChangePassword { fields.add(auth_password_field("old_password","Old password")) }
+        let prefix = if create || kind == .AdminPassword { "" } else { "new_" }
+        let first = auth_password_field("${prefix}password1",if prefix.is_empty() { "Password" } else { "New password" },!choice)
+        first.help_text = password_validators_help_text_html(options.rules)
+        fields.add(move first)
+        fields.add(auth_password_field("${prefix}password2","Password confirmation",!choice))
+        if choice {
+            let help = if kind == .AdminPassword { "If disabled, the current password for this user will be lost." }
+                else { "Disable password authentication for accounts using an external login." }
+            fields.add(FormField { name: "usable_password", kind: .Select, label: "Password-based authentication",
+                initial: "true", required: false, choices: [("true","Enabled"),("false","Disabled")], help_text: move help })
+        }
+    }
+    AuthForm { mode: kind, fields: move fields, options: move options, target: target.clone(),
+        actor: actor.clone(), hook_state: Record.new() }
+}
+
+pub fn AuthForm.login(move options: AuthFormOptions = AuthFormOptions {}) -> AuthForm {
+    auth_form_build(.Login,move options)
+}
+
+pub fn AuthForm.create(move options: AuthFormOptions = AuthFormOptions {}) -> AuthForm {
+    auth_form_build(.Create,move options)
+}
+
+pub fn AuthForm.admin_create(actor: User, move options: AuthFormOptions = AuthFormOptions {}) -> AuthForm {
+    auth_form_build(.AdminCreate,move options,.None,.Some(actor.clone()))
+}
+
+pub fn AuthForm.change_password(user: User, move options: AuthFormOptions = AuthFormOptions {}) -> AuthForm {
+    auth_form_build(.ChangePassword,move options,.Some(user.clone()))
+}
+
+/// The caller must authorize the target independently, e.g. after checking
+/// a password reset token. This form does not authenticate the old password.
+pub fn AuthForm.set_password(user: User, move options: AuthFormOptions = AuthFormOptions {}) -> AuthForm {
+    auth_form_build(.SetPassword,move options,.Some(user.clone()))
+}
+
+pub fn user_has_password(mut db: bsqlite.Database, user: User) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db_rows(mut db,"SELECT password FROM auth_user WHERE id=?",[user.id.clone()])?
+    rows.len() == 1 && rows[0][0].starts_with(r"$argon2id$")
+}
+
+pub fn AuthForm.admin_password(mut db: bsqlite.Database, actor: User, target: User,
+    move options: AuthFormOptions = AuthFormOptions {}) -> AuthForm needs { std.sys.Fs } fails { bsqlite.Error, AuthFormError } {
+    if !auth_form_admin(mut db,actor)? { fail AuthFormError.NotAuthorized }
+    let usable = user_has_password(mut db,target)?
+    auth_form_build(.AdminPassword,move options,.Some(target.clone()),.Some(actor.clone()),usable)
+}
+
+pub fn AuthForm.field_names(auth: AuthForm) -> Vec<str> {
+    let names: Vec<str> = []
+    for field in auth.fields.fields { names.push(field.name.clone()) }
+    names
+}
+
+pub fn AuthForm.field(auth: AuthForm, name: str) -> Option<FormField> {
+    for field in auth.fields.fields { if name == field.name { return .Some(field.clone()) } }
+    .None
+}
+
+pub fn AuthForm.widget(auth: AuthForm, name: str) -> Option<WidgetField> {
+    let field = auth.field(name) ?? return .None
+    let control = Widget {}
+    if name == "username" {
+        control.attrs = [WidgetAttr { name: "autocapitalize", value: "none" },
+            WidgetAttr { name: "autocomplete", value: "username" },
+            WidgetAttr { name: "maxlength", value: "${field.max_length}" }]
+    } else if field.kind == .Password {
+        control.kind = .Password
+        let current = name == "password" || name == "old_password"
+        control.attrs = [WidgetAttr { name: "autocomplete", value: if current { "current-password" } else { "new-password" } }]
+    } else if field.kind == .Select {
+        control.kind = .Select
+        for (key,label) in field.choices { control.choices.push(WidgetChoice { value: key.clone(), label: label.clone() }) }
+    }
+    let value = if field.kind == .Password { "" }
+        else if auth.fields.bound { auth.fields.raw.get(name) } else { field.initial.clone() }
+    .Some(WidgetField { field: move field, control: move control, value: .Text(move value) })
+}
+
+/// Render controls and escaped errors only. The caller supplies the form
+/// element, action, CSRF token and submit control.
+pub fn AuthForm.render(auth: AuthForm) -> str {
+    let out = auth.fields.error_html("")
+    for field in auth.fields.fields {
+        let widget = auth.widget(field.name) ?? continue
+        out.push("<div>")
+        if !field.label.is_empty() { out.push(widget.label_tag()) }
+        out.push(auth.fields.error_html(field.name))
+        out.push(widget.as_widget())
+        if field.kind == .Password { out.push(field.help_text) }
+        else if !field.help_text.is_empty() { out.push("<p>${html_escape(field.help_text)}</p>") }
+        out.push("</div>")
+    }
+    out
+}
+
+pub fn AuthForm.is_valid(auth: AuthForm) -> bool { auth.ready && auth.fields.is_valid() }
+
+pub fn AuthForm.errors(auth: AuthForm, name: str = "") -> Vec<str> { auth.fields.error_list(name) }
+
+pub fn AuthForm.has_error(auth: AuthForm, name: str, code: str = "") -> bool { auth.fields.has_error(name,code) }
+
+pub fn AuthForm.error_data(auth: AuthForm) -> Map<str,Vec<FormIssue>> { auth.fields.error_json_data() }
+
+pub fn AuthForm.cleaned(auth: AuthForm, name: str) -> str { auth.fields.cleaned(name) }
+
+pub fn AuthForm.user(auth: AuthForm) -> Option<User> {
+    if auth.is_valid() { auth.verified.clone() } else { .None }
+}
+
+pub fn AuthForm.changed_data(auth: AuthForm) -> Vec<str> {
+    if auth.changed { ["password"] } else { [] }
+}
+
+pub fn AuthForm.hook_state(auth: AuthForm) -> Record { auth.hook_state.clone() }
+
+/// Resolve field labels, password help and account status messages from the
+/// application's translation catalog. Call before binding a localized form.
+pub fn AuthForm.localize(mut auth: AuthForm, catalog: Catalog, language: str) {
+    auth.options.inactive_message = catalog.gettext(language,auth.options.inactive_message)
+    auth.options.duplicate_message = catalog.gettext(language,auth.options.duplicate_message)
+    for rule in mut auth.options.rules { rule.help_text = catalog.gettext(language,rule.help_text) }
+    for field in mut auth.fields.fields {
+        field.label = catalog.gettext(language,field.label)
+        if field.kind == .Password && !field.help_text.is_empty() {
+            field.help_text = password_validators_help_text_html(auth.options.rules)
+        }
+    }
+}

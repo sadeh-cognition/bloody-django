@@ -1,0 +1,177 @@
+namespace briar
+
+priv fn prefetch_columns(model: Model) -> Vec<str> {
+    let names: Vec<str> = ["id"]
+    for field in model.fields { names.push(field.name.clone()) }
+    names
+}
+
+priv fn prefetch_order(query: QuerySet, alias: str) -> str fails { bsqlite.Error } {
+    let terms: Vec<str> = []
+    let stable = false
+    for (field, desc) in query.ordering {
+        let name = query.model.column(field)?
+        if field == "id" { stable = true }
+        let direction = if desc { "DESC" } else { "ASC" }
+        terms.push("$alias.$name $direction")
+    }
+    if !stable { terms.push("$alias.id ASC") }
+    std.text.join(terms, ", ")
+}
+
+/// Keep the original root slice inside the derived table. An optional
+/// match must never turn a LEFT JOIN into an inner join, so apply access
+/// restrictions inside each target SELECT.
+priv fn prefetch_root_sql(plan: PrefetchQuery, steps: [PrefetchStep])
+    -> (str, Vec<bsqlite.OwnedVal>) fails { bsqlite.Error } {
+    let root = plan.base.clone()
+    if root.ordering.is_empty() { root.order_by("id", false) }
+    let (select, args) = db_select_sql(root, prefetch_columns(root.model), .SQLite)?
+    if plan.joined.is_empty() { return (move select, move args) }
+    let fields = "src.*"
+    let source = "($select) AS src"
+    for i in 0..steps.len {
+        let step = steps[i].clone()
+        if !step.joined { continue }
+        let table = db_name(step.relation.target.table)?
+        let columns = db_projection(step.relation.target, "target")?
+        let condition = db_conditions(step.query, .SQLite, mut args)?
+        let on = match step.relation.edge {
+            .Forward(key) => "src.${db_name(key)?} = r${i}.id",
+            .Reverse(key, _) => "src.id = r${i}.${db_name(key)?}",
+            .Through(_) => fail bsqlite.Error.Usage,
+        }
+        fields.push(", r${i}.*")
+        source.push(" LEFT JOIN (SELECT $columns FROM $table AS target$condition) AS r$i ON $on")
+    }
+    let order = prefetch_order(root, "src")?
+    ("SELECT $fields FROM $source ORDER BY $order", move args)
+}
+
+priv fn prefetch_related_source(step: PrefetchStep, mut args: Vec<bsqlite.OwnedVal>) -> (str, str)
+    fails { bsqlite.Error } {
+    let table = db_name(step.query.model.table)?
+    let scope = db_conditions(step.query, .SQLite, mut args)?
+    let source = "(SELECT * FROM $table$scope) AS child"
+    let key = match step.relation.edge {
+        .Forward(_) => "child.id",
+        .Reverse(field, _) => "child.${db_name(field)?}",
+        .Through(links) => {
+            let join_table = db_name(links.link.table)?
+            let local = db_name(links.local)?
+            let remote = db_name(links.remote)?
+            let distinct = if step.query.distinct_rows { "DISTINCT " } else { "" }
+            source.push(" JOIN (SELECT $distinct$local, $remote FROM $join_table) AS link ON link.$remote = child.id")
+            "link.$local"
+        }
+    }
+    (move source, move key)
+}
+
+priv fn prefetch_sliced(step: PrefetchStep) -> bool {
+    step.query.max_rows.is_some() || step.query.skip_rows != 0
+}
+
+/// A single IN lookup per batch. A custom child slice applies independently
+/// to every owner via ROW_NUMBER, never as LIMIT on the combined child set.
+priv fn prefetch_related_sql(step: PrefetchStep, keys: [i64]) -> (str, Vec<bsqlite.OwnedVal>)
+    fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = []
+    let (source, key) = prefetch_related_source(step, mut args)?
+    let slots: Vec<str> = []
+    for value in keys {
+        slots.push("?")
+        args.push(.Int(value))
+    }
+    let params = std.text.join(slots, ", ")
+    let projection = db_projection(step.relation.target, "child")?
+    let from = " FROM $source WHERE $key IN ($params)"
+    let select = "SELECT $key AS \"#owner\", $projection"
+    if prefetch_single(step.relation) { return ("$select$from", move args) }
+    let order = prefetch_order(step.query, "child")?
+    if !prefetch_sliced(step) { return ("$select$from ORDER BY $key, $order", move args) }
+    let window = "ROW_NUMBER() OVER (PARTITION BY $key ORDER BY $order)"
+    let start = step.query.skip_rows
+    if start > 9223372036854775807 { fail bsqlite.Error.Usage }
+    let bounds = "\"#position\" > ?"
+    args.push(.Int(start.to_i64()))
+    if step.query.max_rows is .Some(limit) && limit < 9223372036854775807 - start {
+        args.push(.Int((start + limit).to_i64()))
+        bounds.push(" AND \"#position\" <= ?")
+    }
+    let sql = "SELECT * FROM ($select, $window AS \"#position\"$from) AS ranked WHERE $bounds ORDER BY \"#owner\", \"#position\""
+    (move sql, move args)
+}
+
+priv fn prefetch_execute(mut db: bsqlite.Database, mut trace: Vec<PrefetchStatement>,
+    path: str, sql: str, args: [bsqlite.OwnedVal]) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    trace.push(PrefetchStatement { path: path.clone(), sql: sql.clone(), parameter_count: args.len })
+    db.query_params(sql, args)?
+}
+
+priv fn prefetch_owner_key(edge: PrefetchEdge, row: FetchedRow) -> Option<i64> fails { bsqlite.Error } {
+    if edge is .Forward(field) {
+        let .Some(text) = row.get(field)? else { return .None }
+        return .Some(db_integer(text)?)
+    }
+    .Some(row.id)
+}
+
+priv fn prefetch_root(mut db: bsqlite.Database, plan: PrefetchQuery, steps: [PrefetchStep],
+    mut result: Prefetched) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if plan.base.max_rows == .Some(0) { return }
+    let (sql, args) = prefetch_root_sql(plan, steps)?
+    let raw = prefetch_execute(mut db, mut result.statements, "", sql, args)?
+    let rows = db_strings(raw)?
+    for i in 0..rows.len() {
+        let owner = prefetch_row(plan.base.model, raw, rows[i], i, 0)?
+        let offset = plan.base.model.fields.len() + 1
+        for j in 0..steps.len {
+            if !steps[j].joined { continue }
+            let key = prefetch_owner_key(steps[j].relation.edge, owner)?
+            result.levels[j].owner_keys.insert(owner.id, key)
+            let target = steps[j].relation.target.clone()
+            if key is .Some(k) && !result.levels[j].groups.contains(k) && !(raw.cell(i, offset) is .Some(.Null)) {
+                let row = prefetch_row(target, raw, rows[i], i, offset)?
+                prefetch_attach(mut result.levels[j], k, move row)
+            }
+            offset += target.fields.len() + 1
+        }
+        result.rows.push(move owner)
+    }
+}
+
+priv fn prefetch_children(mut db: bsqlite.Database, step: PrefetchStep, batch_size: u64,
+    owners: [FetchedRow], mut cache: PrefetchLevel, mut trace: Vec<PrefetchStatement>)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let keys: Vec<i64> = []
+    for owner in owners {
+        let key = prefetch_owner_key(step.relation.edge, owner)?
+        cache.owner_keys.insert(owner.id, key)
+        if key is .Some(k) && !cache.groups.contains(k) {
+            keys.push(k)
+            cache.groups.insert(k, [])
+        }
+    }
+    if keys.is_empty() || step.query.max_rows == .Some(0) ||
+        (prefetch_single(step.relation) && step.query.skip_rows > 0) { return }
+    let fixed: Vec<bsqlite.OwnedVal> = []
+    let _ = prefetch_related_source(step, mut fixed)?
+    let reserved = fixed.len() + if prefetch_sliced(step) { 2u64 } else { 0u64 }
+    if reserved >= 32766 { fail bsqlite.Error.ResourceLimit }
+    let batch = if batch_size < 32766 - reserved { batch_size } else { 32766 - reserved }
+    let start = 0u64
+    while start < keys.len() {
+        let stop = if batch < keys.len() - start { start + batch } else { keys.len() }
+        let (sql, args) = prefetch_related_sql(step, keys[start..stop])?
+        let raw = prefetch_execute(mut db, mut trace, step.path, sql, args)?
+        let values = db_strings(raw)?
+        for i in 0..values.len() {
+            let owner = db_integer(values[i][0])?
+            let row = prefetch_row(step.relation.target, raw, values[i], i, 1)?
+            prefetch_attach(mut cache, owner, move row)
+        }
+        start = stop
+    }
+}
