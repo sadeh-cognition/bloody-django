@@ -64,6 +64,10 @@ The generated form submits the visible primary keys and editable values as a sin
 
 Use `AdminSite.save_list(mut db,actor,scope,data)?` to apply the same checks to an application-defined queryset. Pass `form-TOTAL_FORMS` and `form-INITIAL_FORMS` with the same count, `form-0-id`, `form-0-<field>` and the corresponding names for each index. The return value contains only changed IDs. Only existing records in the supplied scope can be updated. Custom submissions that omit `form-0-.stamp` and the corresponding stamps for other rows do not detect concurrent changes. A stamp is a conflict check. Authorization always uses the account and database.
 
+## Bulk actions
+
+See [bulk actions](admin-actions.md) for site and model registration, snapshot validation, selection limits and transaction behavior. Existing sites opt in explicitly.
+
 ## Track changes
 
 Follow **History** on the change form or list to open `/admin/<model>/<id>/history/`. Staff with view or change access see the latest 50 events per page, including UTC time, username and the operation. A missing or deleted object returns 404. The dashboard lists the signed-in user's ten latest actions on registered models they can currently view. Admin responses carry private, no-store cache directives.
@@ -76,4 +80,4 @@ Briar creates its private `briar_admin_log` table and two indexes inside the fir
 
 For trusted application code, `site.recent_actions(mut db, user, limit)?` reads visible dashboard events. `admin_log_actions(mut db, actor_id, model, objects, flag, message)?` records up to 4,000 `(id, label)` pairs in a single insert on an initialized database. Use `ADMIN_ADDITION`, `ADMIN_CHANGE` or `ADMIN_DELETION`. Call this low-level API inside the same transaction as the underlying change. The caller must enforce authorization. Plain messages and common Django JSON change messages render in English. See [history tests](../framework/admin_history_tests.blood), [log API tests](../framework/admin_log_tests.blood) and [permission tests](../framework/admin_permissions_tests.blood).
 
-This implementation uses SQLite and the framework's single integer primary key. It has no remote autocomplete endpoint, arbitrary Python callables, model decorators, nested inline editors, many-to-many widgets or bulk actions. Its checks cover supported model options. They do not inspect Python middleware, templates or installed apps.
+This implementation uses SQLite and the framework's single integer primary key. It has no remote autocomplete endpoint, arbitrary Python callables, model decorators, nested inline editors or many-to-many widgets. Its checks cover supported model options. They do not inspect Python middleware, templates or installed apps.

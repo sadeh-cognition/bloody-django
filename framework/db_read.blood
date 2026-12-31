@@ -1,0 +1,131 @@
+namespace briar
+
+/// Return a reusable queryset. Missing members do not participate in IN,
+/// including a list containing only missing values.
+pub fn QuerySet.members(q: QuerySet, column: str, values: [Option<str>]) -> QuerySet fails { bsqlite.Error } {
+    let field = q.model.field(column) ?? fail bsqlite.Error.Usage
+    let entries: Vec<str> = []
+    for value in values {
+        if value is .Some(raw) {
+            let _ = db_bound(field.kind, raw)?
+            entries.push(raw.clone())
+        }
+    }
+    let copy = q.clone()
+    copy.where_q(Q.one_of(column, entries))
+    copy
+}
+
+pub fn QuerySet.range_values(q: QuerySet, column: str, values: [str]) -> QuerySet fails { QueryLookupError } {
+    if values.len != 2 { fail QueryLookupError.Invalid("The 'range' lookup requires exactly two values.") }
+    let copy = q.clone()
+    copy.where_q(Q.between(column, values[0], values[1]))
+    copy
+}
+
+priv fn read_impossible(q: QuerySet) -> bool {
+    if q.max_rows == .Some(0) { return true }
+    // A conservative proof of emptiness. Never discard unknown OR/XOR arms.
+    let stack: Vec<bool> = []
+    for step in q.condition.code {
+        match step {
+            .OneOf(_, values) => { stack.push(values.is_empty()) }
+            .Negate => {
+                let _ = stack.pop() ?? return false
+                stack.push(false)
+            }
+            .Join(op) => {
+                let b = stack.pop() ?? return false
+                let a = stack.pop() ?? return false
+                stack.push(if op == .And { a || b } else { a && b })
+            }
+            _ => { stack.push(false) }
+        }
+    }
+    stack.len() == 1 && stack[0]
+}
+
+pub struct RowIterator {
+    priv model: Model,
+    priv sql: str,
+    priv args: Vec<bsqlite.OwnedVal>,
+    priv empty: bool,
+    priv runs: u64 = 0,
+}
+
+pub fn QuerySet.iterator(q: QuerySet) -> RowIterator fails { bsqlite.Error } {
+    let (sql, args) = db_select_sql(q, prefetch_columns(q.model), .SQLite)?
+    RowIterator { model: q.model.clone(), sql, args, empty: read_impossible(q) }
+}
+
+pub fn RowIterator.executions(stream: RowIterator) -> u64 { stream.runs }
+
+pub fn RowIterator.statement(stream: RowIterator) -> (str, Vec<bsqlite.OwnedVal>) {
+    (stream.sql.clone(), stream.args.clone())
+}
+
+priv fn read_cell_text(value: bsqlite.OwnedVal) -> str fails { bsqlite.Error } {
+    match value {
+        .Null => "",
+        .Int(n) => "$n",
+        .Real(n) => "$n",
+        .Text(bytes) => std.text.from_utf8_slice(bytes) catch { _ => fail bsqlite.Error.Mismatch },
+        .Blob(bytes) => std.enc.hex_str(bytes),
+    }
+}
+
+priv fn read_cursor_row(model: Model, st: bsqlite.Statement) -> FetchedRow fails { bsqlite.Error } {
+    let .Int(id) = st.column(0)? else { fail bsqlite.Error.Mismatch }
+    let row = FetchedRow { id, model: model.clone(), data: [], nulls: [] }
+    for i in 0..model.fields.len()+1 {
+        let value = st.column(i.to_u32())?
+        row.data.push(read_cell_text(value)?)
+        row.nulls.push(value is .Null)
+    }
+    row
+}
+
+priv fn read_cursor_each<T>(stream: RowIterator, mut db: bsqlite.Database, mut st: bsqlite.Statement,
+    mut state: T, visit: |mut T, move FetchedRow| -> Result<bool, bsqlite.Error> from { visit })
+    -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..stream.args.len() { st.bind((i+1).to_u32(), stream.args[i])? }
+    let count: u64 = 0
+    while st.step(mut db)? == .Row {
+        let next = read_cursor_row(stream.model, st)?
+        count += 1
+        match visit(mut state, move next) {
+            .Ok(more) => { if !more { break } }
+            .Err(e) => fail e,
+        }
+    }
+    count
+}
+
+/// Returns the number of delivered rows. False stops early. The owned
+/// callback argument remains valid after the cursor advances or closes.
+pub fn RowIterator.each<T>(mut stream: RowIterator, mut db: bsqlite.Database, mut state: T,
+    visit: |mut T, move FetchedRow| -> Result<bool, bsqlite.Error> from { visit })
+    -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if stream.runs != 0 || stream.empty { return 0 }
+    let st = db.prepare(stream.sql)?
+    stream.runs += 1
+    let count = read_cursor_each(stream, mut db, mut st, mut state, visit) catch {
+        err => {
+            date_close(move st, mut db)?
+            fail err
+        }
+    }
+    date_close(move st, mut db)?
+    count
+}
+
+pub fn RowIterator.collect(mut stream: RowIterator, mut db: bsqlite.Database) -> Vec<FetchedRow>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows: Vec<FetchedRow> = []
+    let _ = stream.each(mut db, mut rows, |mut out: Vec<FetchedRow>, move row: FetchedRow| -> Result<bool, bsqlite.Error> {
+        out.push(move row)
+        .Ok(true)
+    })?
+    rows
+}
+

@@ -1,0 +1,225 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum SiteError { Missing, Invalid(str), ReadOnly(str) }
+
+@derive(std.Eq, std.Show)
+pub struct SiteCheck { pub id: str, pub message: str }
+
+/// Check untyped configuration before mapping it to SiteDirectory.site_id.
+pub fn check_site_id(value: std.json.Value) -> Vec<SiteCheck> {
+    let literal = std.json.encode(value)
+    let parsed: Option<i64> = try std.num.parse_i64(literal)
+    if literal == "null" || parsed.is_some() { return [] }
+    [SiteCheck { id: "sites.E101", message: "The SITE_ID setting must be an integer" }]
+}
+
+@derive(std.Eq, std.Show)
+pub struct SiteRecord {
+    pub id: i64 = 0,
+    pub domain: str,
+    pub name: str,
+}
+
+pub fn SiteRecord.natural_key(site: SiteRecord) -> Vec<str> { [site.domain.clone()] }
+
+pub fn SiteRecord.publication(site: SiteRecord) -> PublicationSites fails { SiteError } {
+    if site.id <= 0 { fail SiteError.Missing }
+    PublicationSites { current_id: site.id }
+}
+
+priv fn site_authority(raw: str) -> str fails { SiteError } {
+    let (domain,port) = split_domain_port(raw)
+    if domain.is_empty() || raw.len() > 253 { fail SiteError.Invalid("Invalid domain name.") }
+    if port.is_empty() { domain } else { "$domain:$port" }
+}
+
+pub fn SiteRecord.full_clean(site: SiteRecord) fails { SiteError } {
+    let _ = site_authority(site.domain)?
+    if site.name.trim().is_empty() || site.name.len() > 128 || site.name.contains("\0") {
+        fail SiteError.Invalid("Invalid site name.")
+    }
+}
+
+pub fn SiteRecord.validate_unique(site: SiteRecord, mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error, SiteError } {
+    let query = publication_site_model().objects()
+    query.filter("domain",.IExact,site_authority(site.domain)?)
+    if site.id != 0 { query.filter("id",.Ne,"${site.id}") }
+    if query.exists(mut db)? { fail SiteError.Invalid("Site with this Domain name already exists.") }
+}
+
+@derive(std.Eq, std.Show)
+pub struct RequestSite { pub domain: str, pub name: str }
+
+pub fn RequestSite.new(request: RequestAuthority, allowed_hosts: [str]) -> RequestSite fails { DisallowedHost } {
+    let host = request.get_host(allowed_hosts)?
+    RequestSite { domain: host.clone(), name: move host }
+}
+
+pub fn RequestSite.to_string(site: RequestSite) -> str { site.domain.clone() }
+
+pub fn RequestSite.save(_site: RequestSite) fails { SiteError } {
+    fail SiteError.ReadOnly("RequestSite cannot be saved.")
+}
+
+pub fn RequestSite.delete(_site: RequestSite) fails { SiteError } {
+    fail SiteError.ReadOnly("RequestSite cannot be deleted.")
+}
+
+@derive(std.Eq, std.Show)
+pub enum CurrentSite { Stored(SiteRecord), Request(RequestSite) }
+
+/// A bounded cache scoped to a single database connection. Set capacity to
+/// zero for uncached reads when other processes may modify the sites table.
+pub struct SiteDirectory {
+    pub site_id: Option<i64> = .Some(1),
+    pub installed: bool = true,
+    pub allowed_hosts: Vec<str> = [],
+    pub capacity: u64 = 0,
+    pub alias: str = "default",
+    priv entries: Vec<(str,SiteRecord)> = [],
+}
+
+pub fn SiteDirectory.new(site_id: Option<i64> = .Some(1), allowed_hosts: [str] = [], capacity: u64 = 0,
+    alias: str = "default", installed: bool = true) -> SiteDirectory {
+    SiteDirectory { site_id, allowed_hosts: allowed_hosts.to_vec(), capacity, alias: alias.clone(), installed }
+}
+
+pub fn SiteDirectory.cached(directory: SiteDirectory) -> Vec<(str,SiteRecord)> { directory.entries.clone() }
+
+pub fn SiteDirectory.clear_cache(mut directory: SiteDirectory) { directory.entries = [] }
+
+pub fn SiteDirectory.invalidate(mut directory: SiteDirectory, id: i64, using: str = "default") {
+    if using != directory.alias { return }
+    let keep: Vec<(str,SiteRecord)> = []
+    for (key,site) in directory.entries {
+        if site.id != id { keep.push((key.clone(),site.clone())) }
+    }
+    directory.entries = move keep
+}
+
+priv fn site_record(row: [str]) -> SiteRecord fails { bsqlite.Error, SiteError } {
+    let id = std.num.parse_i64(row[0]) ?? fail bsqlite.Error.Mismatch
+    let site = SiteRecord { id, domain: row[1].clone(), name: row[2].clone() }
+    site.full_clean()?
+    site
+}
+
+pub fn SiteDirectory.get(directory: SiteDirectory, mut db: bsqlite.Database, id: i64)
+    -> SiteRecord needs { std.sys.Fs } fails { bsqlite.Error, SiteError } {
+    if !directory.installed { fail SiteError.Missing }
+    let row = publication_site_model().get(mut db,id)? ?? fail SiteError.Missing
+    site_record(row)?
+}
+
+priv fn site_by_domain(mut db: bsqlite.Database, host: str)
+    -> Option<SiteRecord> needs { std.sys.Fs } fails { bsqlite.Error, SiteError } {
+    let query = publication_site_model().objects()
+    query.filter("domain",.IExact,host)
+    query.limit(2)
+    let rows = query.all(mut db)?
+    if rows.is_empty() { return .None }
+    if rows.len() > 1 { fail SiteError.Invalid("Ambiguous site domain.") }
+    .Some(site_record(rows[0])?)
+}
+
+pub fn SiteDirectory.get_by_natural_key(directory: SiteDirectory, mut db: bsqlite.Database, domain: str)
+    -> SiteRecord needs { std.sys.Fs } fails { bsqlite.Error, SiteError } {
+    if !directory.installed { fail SiteError.Missing }
+    site_by_domain(mut db,site_authority(domain)?)? ?? fail SiteError.Missing
+}
+
+priv fn site_lookup(mut directory: SiteDirectory, mut db: bsqlite.Database, key: str, id: Option<i64>)
+    -> Option<SiteRecord> needs { std.sys.Fs } fails { bsqlite.Error, SiteError } {
+    if directory.capacity > 0 {
+        for (cached,site) in directory.entries {
+            if cached == key { return .Some(site.clone()) }
+        }
+    }
+    let found = if id is .Some(pk) { directory.get(mut db,pk)? }
+        else { site_by_domain(mut db,key)? ?? return .None }
+    if directory.capacity > 0 {
+        if directory.entries.len() >= directory.capacity { directory.clear_cache() }
+        directory.entries.push((key.clone(),found.clone()))
+    }
+    .Some(move found)
+}
+
+pub fn SiteDirectory.get_current(mut directory: SiteDirectory, mut db: bsqlite.Database,
+    request: RequestAuthority = RequestAuthority {}) -> SiteRecord
+    needs { std.sys.Fs } fails { bsqlite.Error, SiteError, DisallowedHost } {
+    if !directory.installed { fail SiteError.Missing }
+    if directory.site_id is .Some(id) {
+        return site_lookup(mut directory,mut db,"#$id",.Some(id))? ?? fail SiteError.Missing
+    }
+    let raw = request.get_host(directory.allowed_hosts)?
+    let (domain,port) = split_domain_port(raw)
+    if !port.is_empty() {
+        let exact = site_lookup(mut directory,mut db,"$domain:$port",.None)?
+        if exact is .Some(site) { return site.clone() }
+    }
+    site_lookup(mut directory,mut db,domain,.None)? ?? fail SiteError.Missing
+}
+
+pub fn SiteDirectory.resolve(mut directory: SiteDirectory, mut db: bsqlite.Database, request: RequestAuthority)
+    -> CurrentSite needs { std.sys.Fs } fails { bsqlite.Error, SiteError, DisallowedHost } {
+    if !directory.installed { return .Request(RequestSite.new(request,directory.allowed_hosts)?) }
+    .Stored(directory.get_current(mut db,request)?)
+}
+
+pub fn SiteDirectory.save(mut directory: SiteDirectory, mut db: bsqlite.Database, site: SiteRecord)
+    -> SiteRecord needs { std.sys.Fs } fails { bsqlite.Error, SiteError } {
+    if !directory.installed { fail SiteError.Missing }
+    site.full_clean()?
+    site.validate_unique(mut db)?
+    let item = site.clone()
+    item.domain = site_authority(site.domain)?
+    let model = publication_site_model()
+    let values = [("domain",item.domain.clone()),("name",item.name.clone())]
+    if item.id == 0 { item.id = model.insert(mut db,values)? }
+    else if model.update(mut db,item.id,values)? != 1 { fail SiteError.Missing }
+    directory.invalidate(item.id,directory.alias.clone())
+    item
+}
+
+pub fn SiteDirectory.delete(mut directory: SiteDirectory, mut db: bsqlite.Database, id: i64)
+    needs { std.sys.Fs } fails { bsqlite.Error, SiteError } {
+    if !directory.installed { fail SiteError.Missing }
+    let _ = publication_site_model().delete(mut db,id)?
+    directory.invalidate(id,directory.alias.clone())
+}
+
+pub fn SiteDirectory.delete_all(mut directory: SiteDirectory, mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error, SiteError } {
+    if !directory.installed { fail SiteError.Missing }
+    let count = publication_site_model().objects().delete(mut db)?
+    directory.clear_cache()
+    count
+}
+
+/// Run after installing the sites table. A conditional INSERT keeps seeding
+/// atomic. The caller chooses how to display the returned management message.
+pub fn SiteDirectory.create_default(mut directory: SiteDirectory, mut db: bsqlite.Database,
+    verbose: bool = true, allow_migrate: Option<fn(str) -> bool> = .None)
+    -> str needs { std.sys.Fs } fails { bsqlite.Error, SiteError } {
+    if !directory.installed { return "" }
+    if allow_migrate is .Some(permit) && !permit(directory.alias) { return "" }
+    let id = directory.site_id ?? 1
+    if id < 1 { fail SiteError.Invalid("Expected a positive site ID.") }
+    let sql = "INSERT INTO publication_site (id,domain,name) SELECT ?, 'example.com', 'example.com' WHERE NOT EXISTS (SELECT 1 FROM publication_site)"
+    let changed = db.exec_params(sql,[.Int(id)])?
+    if changed == 0 { return "" }
+    directory.clear_cache()
+    if verbose { "Creating example.com" } else { "" }
+}
+
+pub struct SiteRequest { pub request: WebRequest, pub site: CurrentSite }
+
+pub fn SiteDirectory.middleware(mut directory: SiteDirectory, mut db: bsqlite.Database, request: WebRequest,
+    respond: fn(SiteRequest) -> http.Response) -> http.Response
+    needs { std.sys.Fs } fails { bsqlite.Error, SiteError, DisallowedHost } {
+    let authority = RequestAuthority { host: request.header("Host"), secure: request.secure }
+    let current = directory.resolve(mut db,authority)?
+    respond(SiteRequest { request: request.clone(), site: move current })
+}

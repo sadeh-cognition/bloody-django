@@ -1,0 +1,250 @@
+namespace briar
+
+/// Routes for the standard database-backed authentication views. Register
+/// password_reset_routes separately when a recovery worker is available.
+pub fn auth_view_routes() -> Vec<Route> {
+    [route("login","/login/",[.Get,.Post]),route("logout","/logout/",[.Post]),
+        route("password_change","/password_change/",[.Get,.Post]),
+        route("password_change_done","/password_change/done/",[.Get])]
+}
+
+pub enum AuthLocation { Path(str), Named(str), Lazy(LazyUrl), External(str) }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum AuthViewError { UnknownView, InvalidLocation, RedirectLoop }
+
+pub fn AuthViewError.message(error: AuthViewError) -> str {
+    match error {
+        .UnknownView => "Unrecognized authentication view.",
+        .InvalidLocation => "Invalid authentication redirect.",
+        .RedirectLoop => "Redirection loop for authenticated user detected. Check that your LOGIN_REDIRECT_URL doesn't point to a login page.",
+    }
+}
+
+pub struct AuthViews {
+    pub login_url: AuthLocation = .Named("login"),
+    pub login_redirect: AuthLocation = .Path("/accounts/profile/"),
+    pub login_next: Option<AuthLocation> = .None,
+    pub logout_redirect: Option<AuthLocation> = .None,
+    pub logout_next: Option<AuthLocation> = .None,
+    pub password_changed: AuthLocation = .Named("password_change_done"),
+    pub redirect_parameter: str = "next",
+    pub redirect_authenticated: bool = false,
+    pub success_hosts: Vec<str> = [],
+    pub site_name: str = "",
+    pub form_options: AuthFormOptions = AuthFormOptions {},
+    pub login_form: Option<fn(WebRequest) -> AuthForm> = .None,
+    pub login_default: Option<fn(WebRequest) -> AuthLocation> = .None,
+}
+
+pub struct AuthPage {
+    pub response: http.Response,
+    pub site: str = "",
+    pub site_name: str = "",
+    pub next: str = "",
+    pub form: Option<AuthForm> = .None,
+}
+
+priv fn auth_host(req: WebRequest) -> str {
+    if !access_origin(req.origin) { return "" }
+    let start: u64 = if req.origin.starts_with("https://") { 8 } else { 7 }
+    req.origin[start..req.origin.len()].clone()
+}
+
+priv fn auth_location(target: AuthLocation, routes: [Route], secure: bool) -> str fails { AuthViewError } {
+    let path = match target {
+        .Path(value) => value.clone(),
+        .Named(name) => reverse(routes,name,[]) ?? fail AuthViewError.InvalidLocation,
+        .Lazy(link) => link.render(routes) ?? fail AuthViewError.InvalidLocation,
+        .External(url) => {
+            if !url.starts_with("https://") && !url.starts_with("http://") { fail AuthViewError.InvalidLocation }
+            let start: u64 = if url.starts_with("https://") { 8 } else { 7 }
+            let host = url[start..url.len()].clone().split("/")
+            if host.is_empty() || !url_has_allowed_host_and_scheme(url,[host[0].clone()],secure) {
+                fail AuthViewError.InvalidLocation
+            }
+            return iri_to_uri(url)
+        },
+    }
+    if !local_location(path) { fail AuthViewError.InvalidLocation }
+    iri_to_uri(path)
+}
+
+/// Resolve a login URL only when needed. Replace a preexisting redirect field
+/// and retain other parameters without allowing delimiter injection.
+pub fn redirect_to_login(next: str, target: AuthLocation, routes: [Route], parameter: str = "next")
+    -> http.Response fails { AuthViewError } {
+    let url = auth_location(target,routes,false)?
+    let location = url.clone()
+    if !parameter.is_empty() {
+        let hash = url.find("#") ?? url.len()
+        let suffix = url[hash..url.len()].clone()
+        let base = url[0..hash].clone()
+        let cut = base.find("?") ?? base.len()
+        let path = base[0..cut].clone()
+        let args = if cut < base.len() { base[cut+1..base.len()].clone() } else { "" }
+        let params = QueryDict.parse(args,true)
+        params.set(parameter,next) catch { _ => fail AuthViewError.InvalidLocation }
+        location = "$path?${params.urlencode("/")}${suffix}"
+    }
+    if location.len() > 8192 || !http.is_valid_header("Location",location) { fail AuthViewError.InvalidLocation }
+    http.Response.empty(302).with_header("Location",location)
+}
+
+priv fn auth_next(views: AuthViews, req: WebRequest) -> str {
+    if views.redirect_parameter.is_empty() { return "" }
+    let field = views.redirect_parameter.clone()
+    let destination = req.post.get(field) ?? req.query.get(field) ?? ""
+    let hosts = views.success_hosts.clone()
+    let host = auth_host(req)
+    if !host.is_empty() { hosts.push(move host) }
+    if destination.trim() != destination || !url_has_allowed_host_and_scheme(destination,hosts,req.secure) { return "" }
+    iri_to_uri(destination)
+}
+
+priv fn auth_form_page(views: AuthViews, req: WebRequest, move form: AuthForm, heading: str, next: str) -> AuthPage {
+    let field = html_escape(views.redirect_parameter)
+    let hidden = if next.is_empty() { "" } else {
+        "<input type=\"hidden\" name=\"$field\" value=\"${html_escape(next)}\">"
+    }
+    let fields = form.render()
+    let body = post_form(req,"$fields$hidden",heading)
+    let response = add_csrf_cookie(page(200,"<h1>$heading</h1>$body"),req.csrf_secret,req.secure)
+    AuthPage { response: move response, form: .Some(move form), next: next.clone() }
+}
+
+priv fn auth_destination(views: AuthViews, req: WebRequest, routes: [Route], next: str)
+    -> str fails { AuthViewError } {
+    if !next.is_empty() { return next.clone() }
+    if views.login_default is .Some(build) { return auth_location(build(req.clone()),routes,req.secure)? }
+    let location = views.login_next.clone() ?? views.login_redirect.clone()
+    auth_location(location,routes,req.secure)?
+}
+
+/// Compare the credential that was verified before taking the writer lock.
+/// Starting a session with a stale password after a concurrent reset is forbidden.
+priv fn auth_start_verified(form: AuthForm, mut db: bsqlite.Database, previous: str)
+    -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error, AuthFormError } {
+    if form.mode != .Login { fail AuthFormError.Invalid }
+    let user = form.user() ?? fail AuthFormError.Invalid
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> str {
+        let (current,stored) = auth_form_principal(mut tx,user)?
+        if !current.active || stored != form.prior_hash { fail AuthFormError.Stale }
+        start_session(mut tx,current,previous)?
+    })?
+}
+
+priv fn auth_login(views: AuthViews, req: WebRequest, mut db: bsqlite.Database, routes: [Route], key: str)
+    -> AuthPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine }
+    fails { bsqlite.Error, AuthFormError, AuthViewError } {
+    let next = auth_next(views,req)
+    if views.redirect_authenticated && session_user(mut db,key)?.is_some() {
+        let url = auth_destination(views,req,routes,next)?
+        let plain = url.split("?")[0].clone().split("#")[0].clone()
+        if plain == req.path || plain == "${req.origin}${req.path}" { fail AuthViewError.RedirectLoop }
+        return AuthPage { response: http.Response.empty(302).with_header("Location",url) }
+    }
+    let form = if views.login_form is .Some(build) { build(req.clone()).clone() } else { AuthForm.login(views.form_options.clone()) }
+    if form.mode != .Login { fail AuthFormError.Invalid }
+    if req.method == .Post {
+        form.bind(mut db,req.post.entries())?
+        if form.is_valid() {
+            let url = auth_destination(views,req,routes,next)?
+            let csrf = random_token() ?? fail bsqlite.Error.Io
+            let session = auth_start_verified(form,mut db,key)?
+            let redirect = http.Response.empty(302).with_header("Location",url)
+            let response = session_response(move redirect,session,req.secure)
+            return AuthPage { response: add_csrf_cookie(move response,csrf,req.secure) }
+        }
+    }
+    auth_form_page(views,req,move form,"Log in",next)
+}
+
+priv fn auth_logout(views: AuthViews, req: WebRequest, mut db: bsqlite.Database, routes: [Route], key: str)
+    -> AuthPage needs { std.sys.Fs } fails { bsqlite.Error, AuthViewError } {
+    if req.method != .Post { return AuthPage { response: http.Response.status(405).with_header("Allow","POST") } }
+    let next = auth_next(views,req)
+    if !local_location(req.path) { fail AuthViewError.InvalidLocation }
+    let url = req.path.clone()
+    if !next.is_empty() { url = next.clone() }
+    else if views.logout_next is .Some(target) { url = auth_location(target,routes,req.secure)? }
+    else if views.logout_redirect is .Some(target) { url = auth_location(target,routes,req.secure)? }
+    if !http.is_valid_header("Location",url) || url.is_empty() { fail AuthViewError.InvalidLocation }
+    end_session(mut db,key)?
+    let query = req.raw_query ?? req.query.urlencode()
+    let here = if query.is_empty() { req.path.clone() } else { "${req.path}?$query" }
+    let response = if here == url { page(200,"<h1>Logged out</h1>") }
+        else { http.Response.empty(302).with_header("Location",url) }
+    AuthPage { response: session_response(move response,"",req.secure) }
+}
+
+priv fn auth_change(views: AuthViews, req: WebRequest, mut db: bsqlite.Database, routes: [Route], key: str)
+    -> AuthPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine }
+    fails { bsqlite.Error, AuthFormError, AuthViewError } {
+    let .Some(user) = session_user(mut db,key)? else {
+        let query = req.raw_query ?? req.query.urlencode()
+        let next = if query.is_empty() { req.path.clone() } else { "${req.path}?$query" }
+        let url = auth_location(views.login_url,routes,req.secure)?
+        let policy = AccessPolicy { login_url: url, return_origin: req.origin.clone(), redirect_parameter: views.redirect_parameter.clone() }
+        let redirect = access_login_redirect(policy,req) ?? fail AuthViewError.InvalidLocation
+        return AuthPage { response: move redirect, next }
+    }
+    if req.match_info.name == "password_change_done" {
+        return AuthPage { response: page(200,"<h1>Password change successful</h1>") }
+    }
+    let form = AuthForm.change_password(user,views.form_options.clone())
+    if req.method == .Post {
+        form.bind(mut db,req.post.entries())?
+        if form.is_valid() {
+            if db.is_in_transaction() { fail AuthFormError.NestedTransaction }
+            let url = auth_location(views.password_changed,routes,req.secure)?
+            let csrf = random_token() ?? fail bsqlite.Error.Io
+            let password = form.cleaned("new_password1")
+            let replacement = db_atomic(mut db,|mut tx: bsqlite.Database| -> str {
+                let current = session_user(mut tx,key)? ?? fail AuthFormError.Stale
+                if current.id != user.id { fail AuthFormError.Stale }
+                let changed = auth_persist(form,mut tx,password)?
+                start_session(mut tx,changed,"")?
+            })?
+            let state = Record.new()
+            password_changed(password,form.options.rules,auth_profile(form),mut state)
+            let redirect = http.Response.empty(302).with_header("Location",url)
+            let response = session_response(move redirect,replacement,req.secure)
+            return AuthPage { response: add_csrf_cookie(move response,csrf,req.secure) }
+        }
+    }
+    auth_form_page(views,req,move form,"Change password","")
+}
+
+/// Call after Gateway validates the request. Redirect hosts are compared with
+/// the validated request origin and the explicit per-view allowlist.
+pub fn AuthViews.dispatch(views: AuthViews, req: WebRequest, mut db: bsqlite.Database, routes: [Route] = [])
+    -> AuthPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine }
+    fails { bsqlite.Error, AuthFormError, AuthViewError } {
+    let paths = if routes.is_empty() { auth_view_routes() } else { routes.to_vec() }
+    let key = req.cookie("sessionid") ?? ""
+    let name = req.match_info.name.clone()
+    let result = if name == "logout" {
+        auth_logout(views,req,mut db,paths,key)?
+    } else if (req.method != .Get && req.method != .Head && req.method != .Post) ||
+            (name == "password_change_done" && req.method == .Post) {
+        AuthPage { response: http.Response.status(405) }
+    } else if name == "login" {
+        auth_login(views,req,mut db,paths,key)?
+    } else if name == "password_change" || name == "password_change_done" {
+        auth_change(views,req,mut db,paths,key)?
+    } else { fail AuthViewError.UnknownView }
+    result.site = auth_host(req)
+    result.site_name = if views.site_name.is_empty() { result.site.clone() } else { views.site_name.clone() }
+    result.response = result.response.with_header("Cache-Control","private, no-store, max-age=0")
+    result
+}
+
+pub fn logout_then_login(req: WebRequest, mut db: bsqlite.Database, login: AuthLocation = .Named("login"),
+    routes: [Route] = []) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine }
+    fails { bsqlite.Error, AuthFormError, AuthViewError } {
+    let views = AuthViews { logout_next: .Some(login.clone()) }
+    let logout = req.clone()
+    logout.match_info.name = "logout"
+    views.dispatch(logout,mut db,routes)?.response
+}

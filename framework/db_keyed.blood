@@ -1,0 +1,136 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum QueryLookupError { Invalid(str), Unsupported(str) }
+
+/// An index over a snapshot of selected model instances. Keys have the
+/// field's canonical database spelling. SQL NULL is separate from "".
+pub struct KeyedRows {
+    pub rows: Map<str, FetchedRow>,
+    pub null_row: Option<FetchedRow> = .None,
+    pub queries: u64 = 0,
+}
+
+pub fn KeyedRows.get(result: KeyedRows, key: str) -> Option<FetchedRow> { result.rows.get_cloned(key) }
+pub fn KeyedRows.len(result: KeyedRows) -> u64 { result.rows.len() + (if result.null_row.is_some() { 1 } else { 0 }) }
+
+priv fn keyed_unique(mut db: bsqlite.Database, model: Model, field: Field) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if field.name == "id" || field.unique { return true }
+    let table = describe_table(mut db, model.table)?
+    for item in table.indexes {
+        if item.unique && !item.partial && item.columns.len() == 1 && item.columns[0] == field.name { return true }
+    }
+    false
+}
+
+priv fn keyed_fetch(mut db: bsqlite.Database, query: QuerySet, column: str, mut out: KeyedRows)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = query.instances(mut db)?
+    out.queries += 1
+    for row in rows {
+        if row.get(column)? is .Some(key) {
+            if out.rows.get_view(key) is .Some(existing) && existing.id != row.id { fail bsqlite.Error.Mismatch }
+            out.rows.insert(key.clone(), row.clone())
+        } else {
+            if out.null_row is .Some(existing) && existing.id != row.id { fail bsqlite.Error.Mismatch }
+            out.null_row = .Some(row.clone())
+        }
+    }
+}
+
+/// Like Django's in_bulk(field_name=...). A missing list means all matching
+/// rows, while a present empty list skips the SELECT. Existing filters,
+/// including their parameter costs, apply to every batch.
+pub fn QuerySet.keyed(q: QuerySet, mut db: bsqlite.Database, field_name: str = "pk",
+    values: Option<Vec<str>> = .None, max_parameters: u64 = 999) -> KeyedRows
+    needs { std.sys.Fs } fails { bsqlite.Error, QueryLookupError } {
+    if q.skip_rows > 0 || q.max_rows.is_some() {
+        fail QueryLookupError.Invalid("Cannot use 'limit' or 'offset' with in_bulk().")
+    }
+    let name = if field_name == "pk" { "id" } else { field_name.clone() }
+    let field = q.model.field(name) ?? fail bsqlite.Error.Usage
+    if !keyed_unique(mut db, q.model, field)? {
+        fail QueryLookupError.Invalid("in_bulk()'s field_name must be a unique field but '$field_name' isn't.")
+    }
+    let out = KeyedRows { rows: Map.new() }
+    let .Some(keys) = values else { keyed_fetch(mut db, q, name, mut out)?; return out }
+    if keys.is_empty() { return out }
+    let bound: Vec<bsqlite.OwnedVal> = []
+    let _ = db_conditions(q, .SQLite, mut bound)?
+    if max_parameters <= bound.len() { fail bsqlite.Error.Usage }
+    let size = max_parameters - bound.len()
+    let batch: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for raw in keys {
+        let key = if db_bound(field.kind, raw)? is .Int(n) { "$n" } else { raw.clone() }
+        if seen.contains(key) { continue }
+        seen.insert(key.clone(), true)
+        batch.push(move key)
+        if batch.len() == size {
+            let copy = q.clone()
+            copy.where_q(Q.one_of(name, batch))
+            keyed_fetch(mut db, copy, name, mut out)?
+            batch.clear()
+        }
+    }
+    if !batch.is_empty() {
+        let copy = q.clone()
+        copy.where_q(Q.one_of(name, batch))
+        keyed_fetch(mut db, copy, name, mut out)?
+    }
+    out
+}
+
+/// Seek to an adjacent row using the primary key as a deterministic tie
+/// breaker. The anchor need not satisfy the additional filters on q.
+pub fn QuerySet.adjacent(q: QuerySet, mut db: bsqlite.Database, anchor: FetchedRow, column: str,
+    previous: bool = false) -> FetchedRow needs { std.sys.Fs } fails { bsqlite.Error, MatchError } {
+    if anchor.model != q.model { fail bsqlite.Error.Mismatch }
+    if q.skip_rows > 0 || q.max_rows.is_some() || column == "id" { fail bsqlite.Error.Usage }
+    let pivot = anchor.value(column)?
+    let op: Lookup = if previous { .Lt } else { .Gt }
+    let tie = Q.compare(column, .Eq, pivot).and_q(Q.compare("id", op, "${anchor.id}"))
+    let wanted = q.clone()
+    wanted.where_q(Q.compare(column, op, pivot).or_q(tie))
+    wanted.ordering = []
+    wanted.order_by(column, previous)
+    wanted.order_by("id", previous)
+    wanted.limit(1)
+    wanted.instances(mut db)?.get_cloned(0) ?? fail MatchError.NotFound
+}
+
+/// Checked one-column, optionally sliced queryset comparisons. Captures
+/// both database dialects, so this method stays usable by the PG adapter.
+pub fn QuerySet.lookup_query(q: QuerySet, column: str, op: SubqueryOperator, source: QuerySet,
+    selected: [str] = []) -> QuerySet fails { bsqlite.Error, QueryLookupError } {
+    if op == .Exact && source.max_rows != .Some(1) {
+        fail QueryLookupError.Invalid("The QuerySet value for an exact lookup must be limited to one result using slicing.")
+    }
+    if selected.len > 1 {
+        let name = if op == .Exact { "exact" } else { "'in'" }
+        fail QueryLookupError.Invalid("The QuerySet value for the $name lookup must have 1 selected fields (received ${selected.len})")
+    }
+    let name = if selected.len == 0 || selected[0] == "pk" { "id" } else { selected[0].clone() }
+    let out = q.clone()
+    out.filter_query(column, op, source, name)?
+    out
+}
+
+/// Require a one-column projection and apply LIMIT 1 to an explicitly
+/// ordered selection. Useful for comparing to a grouped aggregate.
+pub fn SummaryQuery.match_first(q: SummaryQuery, column: str, source: SummaryQuery)
+    -> SummaryQuery fails { bsqlite.Error, QueryLookupError } {
+    if source.names.len() != 1 {
+        fail QueryLookupError.Invalid("The QuerySet value for the exact lookup must have 1 selected fields (received ${source.names.len()})")
+    }
+    let left = summary_field(q, column)?
+    let right = summary_field(source, source.names[0])?
+    if (left.kind == .Text) != (right.kind == .Text) { fail bsqlite.Error.Mismatch }
+    let field = db_name(left.name)?
+    let out = q.clone()
+    let inner = summary_nested(source, mut out.args)?
+    out.sql = "SELECT * FROM (${q.sql}) AS s WHERE s.$field = (SELECT * FROM ($inner) AS one_row LIMIT 1)"
+    out
+}
+

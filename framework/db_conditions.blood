@@ -1,0 +1,233 @@
+namespace briar
+
+// Boolean SQL expressions over a SummaryQuery. Values are bound in the
+// existing numbered parameter space, including inside nested subqueries.
+priv enum ConditionOp {
+    Compare(DbExpr, Lookup, DbExpr),
+    IsNull(DbExpr, bool),
+    Range(DbExpr, DbExpr, DbExpr),
+    In(DbExpr, Vec<DbExpr>),
+    Where(Q),
+    Flag(str),
+    Join(Connector),
+    Equal,
+    Negate,
+}
+
+pub struct DbCondition { priv steps: Vec<ConditionOp> }
+
+pub fn DbExpr.compare(left: DbExpr, op: Lookup, right: DbExpr) -> DbCondition {
+    DbCondition { steps: [.Compare(left.clone(), op, right.clone())] }
+}
+
+pub fn DbExpr.compare_int(left: DbExpr, op: Lookup, value: i64) -> DbCondition {
+    left.compare(op, DbExpr.number(value))
+}
+
+pub fn DbExpr.is_null(value: DbExpr, expected: bool = true) -> DbCondition {
+    DbCondition { steps: [.IsNull(value.clone(), expected)] }
+}
+
+pub fn DbExpr.in_values(value: DbExpr, choices: [DbExpr]) -> DbCondition {
+    DbCondition { steps: [.In(value.clone(), choices.to_vec())] }
+}
+
+pub fn DbExpr.between(value: DbExpr, lower: DbExpr, upper: DbExpr) -> DbCondition {
+    DbCondition { steps: [.Range(value.clone(), lower.clone(), upper.clone())] }
+}
+
+pub fn DbCondition.where_q(condition: Q) -> DbCondition { DbCondition { steps: [.Where(condition.clone())] } }
+
+/// A previously projected boolean, including a correlated EXISTS annotation.
+pub fn DbCondition.flag(name: str) -> DbCondition { DbCondition { steps: [.Flag(name.clone())] } }
+
+pub fn DbCondition.negate(condition: DbCondition) -> DbCondition {
+    let inverse = condition.clone()
+    inverse.steps.push(.Negate)
+    inverse
+}
+
+priv fn condition_pair(a: DbCondition, b: DbCondition, op: ConditionOp) -> DbCondition {
+    let result = a.clone()
+    result.steps.append_cloned(b.steps)
+    result.steps.push(op.clone())
+    result
+}
+
+pub fn DbCondition.and_also(a: DbCondition, b: DbCondition) -> DbCondition { condition_pair(a, b, .Join(.And)) }
+pub fn DbCondition.or_else(a: DbCondition, b: DbCondition) -> DbCondition { condition_pair(a, b, .Join(.Or)) }
+pub fn DbCondition.xor(a: DbCondition, b: DbCondition) -> DbCondition { condition_pair(a, b, .Join(.Xor)) }
+pub fn DbCondition.equals(a: DbCondition, b: DbCondition) -> DbCondition { condition_pair(a, b, .Equal) }
+
+priv fn condition_types(left: FunctionType, right: FunctionType) -> FunctionType fails { bsqlite.Error } {
+    if left == .Null { return right }
+    if right == .Null || left == right { return left }
+    if left == .Text || right == .Text { fail bsqlite.Error.Mismatch }
+    .Real
+}
+
+priv fn condition_op(op: Lookup, left: FunctionPart, right: FunctionPart) -> str fails { bsqlite.Error } {
+    if left.kind == .Null || right.kind == .Null {
+        if op == .Eq { return "IS" }
+        if op == .Ne { return "IS NOT" }
+        fail bsqlite.Error.Mismatch
+    }
+    let _ = condition_types(left.kind, right.kind)?
+    db_comparison(op)?
+}
+
+priv fn condition_membership(q: SummaryQuery, value: DbExpr, candidates: [DbExpr], mut args: Vec<bsqlite.OwnedVal>)
+    -> str fails { bsqlite.Error, DbFunctionError } {
+    let slots: Vec<str> = []
+    let size = args.len()
+    let lhs = metric_scalar(q, value, q.names, mut args)?
+    for option in candidates {
+        // IN against a literal NULL cannot match and would make NOT IN
+        // unknown for every other row. Drop only literal NULL entries.
+        if option.steps.len() == 1 && option.steps[0] is .Value(.Null) { continue }
+        let rhs = metric_scalar(q, option, q.names, mut args)?
+        let _ = condition_types(lhs.kind, rhs.kind)?
+        slots.push(rhs.sql.clone())
+    }
+    if slots.is_empty() {
+        while args.len() > size { let _ = args.pop() ?? fail bsqlite.Error.Usage }
+        return "(1 = 0)"
+    }
+    let members = std.text.join(slots, ", ")
+    "(${lhs.sql} IN ($members))"
+}
+
+priv fn condition_join(mut stack: Vec<str>, op: Option<Connector>) fails { bsqlite.Error } {
+    let b = stack.pop() ?? fail bsqlite.Error.Usage
+    let a = stack.pop() ?? fail bsqlite.Error.Usage
+    let sql = match op {
+        .Some(.And) => "($a AND $b)",
+        .Some(.Or) => "($a OR $b)",
+        .Some(.Xor) => "(COALESCE($a, 0) <> COALESCE($b, 0))",
+        .None => "($a = $b)",
+    }
+    stack.push(move sql)
+}
+
+priv fn condition_sql(q: SummaryQuery, predicate: DbCondition, mut args: Vec<bsqlite.OwnedVal>)
+    -> str fails { bsqlite.Error, DbFunctionError } {
+    let stack: Vec<str> = []
+    for step in predicate.steps {
+        match step {
+            .Compare(left, lookup, right) => {
+                let lhs = metric_scalar(q, left, q.names, mut args)?
+                if right.steps.len() == 1 && right.steps[0] is .Value(.Null) {
+                    let op = if lookup == .Eq { "IS NULL" } else if lookup == .Ne { "IS NOT NULL" }
+                        else { fail bsqlite.Error.Mismatch }
+                    stack.push("(${lhs.sql} $op)")
+                    continue
+                }
+                let rhs = metric_scalar(q, right, q.names, mut args)?
+                if lookup == .Contains || lookup == .IContains || lookup == .StartsWith || lookup == .IStartsWith ||
+                    lookup == .EndsWith || lookup == .IEndsWith {
+                    if lhs.kind != .Text || rhs.kind != .Text { fail bsqlite.Error.Mismatch }
+                    let safe = "REPLACE(REPLACE(REPLACE(${rhs.sql}, '!', '!!'), '%', '!%'), '_', '!_')"
+                    let start = if lookup == .StartsWith || lookup == .IStartsWith { "" } else { "'%' || " }
+                    let end = if lookup == .EndsWith || lookup == .IEndsWith { "" } else { " || '%'" }
+                    stack.push("(${lhs.sql} LIKE (${start}$safe$end) ESCAPE '!')")
+                    continue
+                }
+                let op = condition_op(lookup, lhs, rhs)?
+                stack.push("(${lhs.sql} $op ${rhs.sql})")
+            }
+            .IsNull(input, flag) => {
+                let part = metric_scalar(q, input, q.names, mut args)?
+                let op = if flag { "IS NULL" } else { "IS NOT NULL" }
+                stack.push("(${part.sql} $op)")
+            }
+            .Range(input, lower, upper) => {
+                let value = metric_scalar(q, input, q.names, mut args)?
+                let a = metric_scalar(q, lower, q.names, mut args)?
+                let b = metric_scalar(q, upper, q.names, mut args)?
+                let _ = condition_op(.Gte, value, a)?
+                let _ = condition_op(.Lte, value, b)?
+                stack.push("(${value.sql} BETWEEN ${a.sql} AND ${b.sql})")
+            }
+            .In(input, candidates) => { stack.push(condition_membership(q, input, candidates, mut args)?) }
+            .Where(condition) => {
+                let expr = summary_predicate(q, condition, mut args)?
+                stack.push("($expr)")
+            }
+            .Flag(name) => {
+                let field = summary_field(q, name)?
+                if field.kind != .Boolean { fail bsqlite.Error.Mismatch }
+                stack.push(db_name(field.name)?)
+            }
+            .Join(op) => { condition_join(mut stack, .Some(op))? }
+            .Equal => { condition_join(mut stack, .None)? }
+            .Negate => {
+                let value = stack.pop() ?? fail bsqlite.Error.Usage
+                stack.push("(NOT COALESCE($value, 0))")
+            }
+        }
+    }
+    if stack.len() != 1 { fail bsqlite.Error.Usage }
+    stack.pop() ?? fail bsqlite.Error.Usage
+}
+
+pub fn SummaryQuery.matching(q: SummaryQuery, predicate: DbCondition)
+    -> SummaryQuery fails { bsqlite.Error, DbFunctionError } {
+    let out = q.clone()
+    let sql = condition_sql(q, predicate, mut out.args)?
+    out.sql = "SELECT * FROM (${q.sql}) AS s WHERE $sql"
+    out
+}
+
+/// Add a boolean output that can be used as a filter, a sort key or an
+/// aggregate input. Calculate row-level annotations before grouping.
+pub fn SummaryQuery.mark(q: SummaryQuery, name: str, predicate: DbCondition)
+    -> SummaryQuery fails { bsqlite.Error, DbFunctionError } {
+    let out = q.clone()
+    let sql = condition_sql(q, predicate, mut out.args)?
+    summary_register(mut out, Field { name: name.clone(), kind: .Boolean, nullable: true })?
+    let alias = db_name(name)?
+    out.sql = "SELECT s.*, $sql AS $alias FROM (${q.sql}) AS s"
+    if out.sources.len() == 1 && !out.roots.is_empty() { out.roots.push(name.clone()) }
+    out
+}
+
+pub fn SummaryQuery.choose(q: SummaryQuery, name: str, predicate: DbCondition, yes: DbExpr, no: DbExpr)
+    -> SummaryQuery fails { bsqlite.Error, DbFunctionError } {
+    let out = q.clone()
+    let sql = condition_sql(q, predicate, mut out.args)?
+    let a = metric_scalar(q, yes, q.names, mut out.args)?
+    let b = metric_scalar(q, no, q.names, mut out.args)?
+    let output = condition_types(a.kind, b.kind)?
+    if output == .Null { fail bsqlite.Error.Mismatch }
+    summary_output(mut out, name, output)?
+    let alias = db_name(name)?
+    out.sql = "SELECT s.*, CASE WHEN $sql THEN ${a.sql} ELSE ${b.sql} END AS $alias FROM (${q.sql}) AS s"
+    if out.sources.len() == 1 && !out.roots.is_empty() { out.roots.push(name.clone()) }
+    out
+}
+
+/// Filter on a named condition without adding the alias to the result.
+/// The expression remains reusable and is evaluated only in the WHERE.
+pub struct ConditionAlias {
+    pub name: str,
+    pub condition: DbCondition,
+}
+
+pub fn SummaryQuery.match_alias(q: SummaryQuery, aliases: [ConditionAlias], key: str, expected: bool = true)
+    -> SummaryQuery fails { bsqlite.Error, DbFunctionError } {
+    let selected: Option<DbCondition> = .None
+    let names = q.names.clone()
+    for entry in aliases {
+        let _ = db_name(entry.name)?
+        if names.contains(entry.name) { fail bsqlite.Error.Usage }
+        names.push(entry.name.clone())
+        if key == entry.name { selected = .Some(entry.condition.clone()) }
+    }
+    let expr = selected ?? fail bsqlite.Error.Usage
+    if expected { return q.matching(expr)? }
+    // A boolean equality test for false excludes SQL NULL. A regular
+    // negation intentionally includes missing values, as in exclude().
+    let no = DbExpr.number(0).compare_int(.Eq, 1)
+    q.matching(expr.equals(no))?
+}
+

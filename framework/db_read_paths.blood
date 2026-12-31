@@ -1,0 +1,206 @@
+namespace briar
+
+/// Dynamic filters for the projection of one SummaryQuery. Register joins
+/// explicitly. A matching real column wins over a lookup suffix.
+pub enum LookupInput {
+    Text(str), Integer(i64), Number(f64), Boolean(bool), Null, Expression(DbExpr), List(Vec<DbExpr>),
+}
+
+@derive(Copy, std.Eq)
+pub enum LookupField { Char, Slug, Date, Time, DateTime, Reverse, Foreign, EmptyAsNull }
+
+pub struct LookupPaths {
+    priv query: SummaryQuery,
+    priv kinds: Vec<(str, LookupField)> = [],
+    priv registered: Vec<(str, str, DbFn)> = [],
+}
+
+pub fn SummaryQuery.paths(q: SummaryQuery) -> LookupPaths { LookupPaths { query: q.clone() } }
+
+pub fn LookupPaths.declare(mut paths: LookupPaths, name: str, kind: LookupField) fails { bsqlite.Error } {
+    let source = summary_field(paths.query, name)?
+    if kind != .Foreign && kind != .Reverse && source.kind != .Text { fail bsqlite.Error.Mismatch }
+    for (field, _) in paths.kinds { if field == name { fail bsqlite.Error.Usage } }
+    paths.kinds.push((name.clone(), kind))
+}
+
+pub fn LookupPaths.transform(mut paths: LookupPaths, field: str, name: str, operation: DbFn)
+    fails { bsqlite.Error, DbFunctionError } {
+    let _ = summary_field(paths.query, field)?
+    let _ = db_name(name)?
+    if name.contains("__") || path_lookup(name).is_some() || name == "in" || name == "range" { fail bsqlite.Error.Usage }
+    db_function_arity(operation, 1)?
+    for (current, key, _) in paths.registered {
+        if current == field && name == key { fail bsqlite.Error.Usage }
+    }
+    paths.registered.push((field.clone(), name.clone(), operation))
+}
+
+priv fn path_lookup(key: str) -> Option<Lookup> {
+    match key {
+        "exact" => .Some(.Eq), "iexact" => .Some(.IExact), "contains" => .Some(.Contains),
+        "icontains" => .Some(.IContains), "startswith" => .Some(.StartsWith), "endswith" => .Some(.EndsWith),
+        "istartswith" => .Some(.IStartsWith), "iendswith" => .Some(.IEndsWith), "isnull" => .Some(.IsNull),
+        _ => db_transform_lookup(key),
+    }
+}
+
+priv fn path_kind(paths: LookupPaths, name: str) -> str fails { bsqlite.Error } {
+    for (field, hint) in paths.kinds {
+        if field == name {
+            return match hint {
+                .Char => "CharField", .Slug => "SlugField", .Date => "DateField", .Time => "TimeField",
+                .DateTime => "DateTimeField", .Reverse => "ManyToOneRel", .Foreign => "ForeignKey",
+                .EmptyAsNull => "TextField",
+            }
+        }
+    }
+    let field = summary_field(paths.query, name)?
+    for (path, _) in paths.query.sources {
+        if !path.is_empty() && path == name && field.name != name { return "ManyToOneRel" }
+    }
+    match field.kind {
+        .Boolean => "BooleanField", .Foreign(_) => "ForeignKey", .Integer => "IntegerField",
+        .Text => if field.max_length == 0 { "TextField" } else { "CharField" },
+    }
+}
+
+// Bounded longest common subsequence score for typos in a lookup token.
+// Only the first unresolved token participates in the recommendations.
+priv fn path_similarity(a: str, b: str) -> u64 {
+    if a.is_empty() || b.is_empty() || a.len() > 128 || b.len() > 128 { return 0 }
+    let row: Vec<u64> = []
+    for _ in 0..b.len()+1 { row.push(0) }
+    for i in 0..a.len() {
+        let diagonal: u64 = 0
+        for j in 0..b.len() {
+            let previous = row[j+1]
+            if a.byte(i) == b.byte(j) { row[j+1] = diagonal+1 }
+            else if row[j] > row[j+1] { row[j+1] = row[j] }
+            diagonal = previous
+        }
+    }
+    200 * row[b.len()] / (a.len()+b.len())
+}
+
+priv fn path_error(paths: LookupPaths, name: str, kind: str, suffix: str) -> QueryLookupError {
+    let choices: Vec<str> = ["exact", "gt", "gte", "lt", "lte", "in", "range", "isnull"]
+    if kind == "CharField" || kind == "TextField" || kind == "SlugField" {
+        choices.append_cloned(["iexact", "contains", "icontains", "startswith", "istartswith", "endswith", "iendswith"])
+    }
+    for (field, key, _) in paths.registered { if field == name { choices.push(key.clone()) } }
+    let query = suffix.split("__")[0].clone()
+    let options: Vec<str> = []
+    for _ in 0..3 {
+        let score: u64 = 59
+        let suggestion = ""
+        for key in choices {
+            if options.contains(key) { continue }
+            let value = path_similarity(query, key)
+            if value > score { score = value; suggestion = key.clone() }
+        }
+        if suggestion.is_empty() { break }
+        options.push(move suggestion)
+    }
+    let maybe = std.text.join(options, " or ")
+    let ending = if options.is_empty() { "." } else { ", perhaps you meant $maybe?" }
+    QueryLookupError.Unsupported("Unsupported lookup '$suffix' for $kind or join on the field not permitted$ending")
+}
+
+priv fn path_source(paths: LookupPaths, path: str) -> (str, str) fails { QueryLookupError } {
+    let available: Vec<str> = []
+    let names = paths.query.names.clone()
+    if names.contains("id") { names.push("pk") }
+    for (prefix, _) in paths.query.sources { if !prefix.is_empty() { names.push(prefix.clone()) } }
+    for field in paths.query.fields {
+        if field.kind is .Foreign(_) && !field.name.ends_with("_id") && !names.contains("${field.name}_id") {
+            names.push("${field.name}_id")
+        }
+    }
+    let found = ""
+    for name in names {
+        if name != "pk" && !name.contains("__") && !available.contains(name) { available.push(name.clone()) }
+        if name.len() > found.len() && (path == name || path.starts_with("${name}__")) { found = name.clone() }
+    }
+    if found.is_empty() {
+        available.sort()
+        let choices = std.text.join(available, ", ")
+        let first = path.split("__")[0].clone()
+        fail QueryLookupError.Invalid("Cannot resolve keyword '$first' into field. Choices are: $choices")
+    }
+    let suffix = if path == found { "exact" } else { path[found.len()+2..path.len()].clone() }
+    if found.ends_with("_id") && !paths.query.names.contains(found) { found = found[0..found.len()-3].clone() }
+    (move found, move suffix)
+}
+
+priv fn path_input(value: LookupInput) -> DbExpr fails { QueryLookupError } {
+    match value {
+        .Text(text) => DbExpr.text(text), .Integer(n) => DbExpr.number(n), .Number(n) => DbExpr.real(n),
+        .Boolean(flag) => DbExpr.number(if flag { 1 } else { 0 }), .Null => DbExpr.null(),
+        .Expression(expr) => expr.clone(), .List(_) => fail QueryLookupError.Invalid("Expected a single lookup value."),
+    }
+}
+
+priv fn path_date(kind: str, name: str) -> Option<str> {
+    let date = kind == "DateTimeField" || kind == "DateField"
+    let clock = kind == "DateTimeField" || kind == "TimeField"
+    if date && name == "year" { return .Some("%Y") }
+    if date && name == "month" { return .Some("%m") }
+    if date && name == "day" { return .Some("%d") }
+    if clock && name == "hour" { return .Some("%H") }
+    if clock && name == "minute" { return .Some("%M") }
+    if clock && name == "second" { return .Some("%S") }
+    .None
+}
+
+pub fn LookupPaths.filter(paths: LookupPaths, path: str, input: LookupInput)
+    -> SummaryQuery fails { bsqlite.Error, DbFunctionError, QueryLookupError } {
+    let (name, suffix) = path_source(paths, path)?
+    let kind = path_kind(paths, name)?
+    let column = summary_column(paths.query, name)?
+    let parts = suffix.split("__")
+    if parts.len() > 32 { fail bsqlite.Error.Usage }
+    let q = paths.query
+    if path_date(kind, parts[0]) is .Some(format) {
+        if parts.len() > 2 { fail path_error(paths, name, kind, suffix) }
+        let op = if parts.len() == 1 { Lookup.Eq } else { path_lookup(parts[1]) ?? fail path_error(paths, name, kind, suffix) }
+        let comparison = db_comparison(op)?
+        let .Integer(n) = input else { fail bsqlite.Error.Mismatch }
+        let col = db_name(column)?
+        let out = q.clone()
+        out.args.push(.Int(n))
+        out.sql = "SELECT * FROM (${q.sql}) AS s WHERE CAST(STRFTIME('$format', s.$col) AS INTEGER) $comparison ?${out.args.len()}"
+        return out
+    }
+    let expr = DbExpr.field(column)
+    let i: u64 = 0
+    while i < parts.len() {
+        let found = for (field, key, operation) in paths.registered {
+            if field == name && key == parts[i] { expr = expr.apply(operation); break true }
+        } else { false }
+        if !found { break }
+        i += 1
+    }
+    if i+1 < parts.len() { fail path_error(paths, name, kind, suffix) }
+    let key = if i == parts.len() { "exact" } else { parts[i].clone() }
+    if key == "in" || key == "range" {
+        let .List(items) = input else { fail QueryLookupError.Invalid("Expected a list of lookup values.") }
+        if key == "in" { return q.matching(expr.in_values(items))? }
+        if items.len() != 2 { fail QueryLookupError.Invalid("The 'range' lookup requires exactly two values.") }
+        return q.matching(expr.between(items[0], items[1]))?
+    }
+    let op = path_lookup(key) ?? fail path_error(paths, name, kind, suffix)
+    if op == .IsNull {
+        let .Boolean(flag) = input else { fail QueryLookupError.Invalid("The QuerySet value for an isnull lookup must be True or False.") }
+        return q.matching(expr.is_null(flag))?
+    }
+    if op == .Eq && input is .Text(text) && text.is_empty() && i == 0 {
+        for (field, hint) in paths.kinds {
+            if field == name && hint == .EmptyAsNull { return q.matching(expr.is_null())? }
+        }
+    }
+    let rhs = path_input(input)?
+    if op == .IExact { return q.matching(expr.apply(.Lower).compare(.Eq, rhs.apply(.Lower)))? }
+    q.matching(expr.compare(op, rhs))?
+}
+

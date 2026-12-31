@@ -1,0 +1,310 @@
+namespace briar
+
+/// Action callbacks run on a bounded snapshot. Return a declarative write
+/// or a response. The framework authorizes and records all model mutations.
+pub struct AdminSelection {
+    pub actor: User,
+    pub model: Model,
+    pub rows: Vec<Vec<str>>,
+    pub params: QueryDict,
+}
+
+pub enum AdminEffect {
+    Update(Vec<(str,str)>),
+    Delete,
+    Respond(http.Response),
+    Done,
+}
+
+pub struct AdminAction {
+    pub name: str,
+    pub description: str = "",
+    pub permissions: Vec<str> = [],
+    pub run: fn(AdminSelection) -> AdminEffect,
+}
+
+priv fn admin_delete_effect(_input: AdminSelection) -> AdminEffect { .Delete }
+
+pub fn delete_selected_action() -> AdminAction {
+    AdminAction { name: "delete_selected", description: "Delete selected %(verbose_name_plural)s",
+        permissions: ["delete"], run: admin_delete_effect }
+}
+
+priv fn admin_action_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 96 { return false }
+    for ch in std.bytes.of_str(key) {
+        if ch != '_' && !std.text.is_ascii_alnum(ch) { return false }
+    }
+    true
+}
+
+pub fn AdminAction.label(action: AdminAction) -> str {
+    if !action.description.is_empty() { return action.description.clone() }
+    let text = action.name.replace("_"," ")
+    if !admin_action_key(action.name) { return "" }
+    let initial = std.text.upper(text[0..1])
+    "$initial${text[1..text.len()]}"
+}
+
+priv fn admin_validate_action(action: AdminAction) fails { AdminError } {
+    if !admin_action_key(action.name) { fail AdminError.Configuration("Invalid action name.") }
+    for key in action.permissions {
+        if !admin_action_key(key) { fail AdminError.Configuration("Invalid action permission.") }
+    }
+}
+
+/// Existing sites do not acquire a new bulk deletion endpoint on upgrade.
+pub fn AdminSite.enable_actions(mut site: AdminSite) {
+    if site.bulk_enabled { return }
+    site.bulk_enabled = true
+    site.global_actions.push(delete_selected_action())
+}
+
+pub fn AdminSite.add_action(mut site: AdminSite, action: AdminAction) fails { AdminError } {
+    admin_validate_action(action)?
+    site.enable_actions()
+    for i in 0..site.global_actions.len() {
+        if site.global_actions[i].name == action.name {
+            site.global_actions[i] = action.clone()
+            return
+        }
+    }
+    site.global_actions.push(action.clone())
+}
+
+pub fn AdminSite.disable_action(mut site: AdminSite, name: str) {
+    let remaining: Vec<AdminAction> = []
+    for action in site.global_actions {
+        if action.name != name { remaining.push(action.clone()) }
+    }
+    site.global_actions = move remaining
+}
+
+/// None disables even global actions on this model. An empty list retains
+/// the site defaults. A local action replaces a site action of the same name.
+pub fn AdminSite.set_actions(mut site: AdminSite, model: Model, actions: Option<Vec<AdminAction>>) fails { AdminError } {
+    if !site.is_registered(model) { fail AdminError.NotRegistered(model.table.clone()) }
+    let names: Vec<str> = []
+    if actions is .Some(items) {
+        for item in items {
+            admin_validate_action(item)?
+            if names.contains(item.name) { fail AdminError.Configuration("Duplicate local action.") }
+            names.push(item.name.clone())
+        }
+    }
+    site.enable_actions()
+    let remaining: Vec<(str,Vec<AdminAction>)> = []
+    for (table,existing) in site.local_actions {
+        if table != model.table { remaining.push((table.clone(),existing.clone())) }
+    }
+    let off: Vec<str> = []
+    for table in site.actions_off { if table != model.table { off.push(table.clone()) } }
+    if actions is .Some(items) { remaining.push((model.table.clone(),items.clone())) }
+    else { off.push(model.table.clone()) }
+    site.local_actions = move remaining
+    site.actions_off = move off
+}
+
+pub fn AdminSite.base_actions(site: AdminSite, model: Model) -> Vec<AdminAction> {
+    let local: Vec<AdminAction> = []
+    let names: Vec<str> = []
+    for (table,items) in site.local_actions {
+        if table == model.table {
+            for item in items { names.push(item.name.clone()); local.push(item.clone()) }
+        }
+    }
+    let results: Vec<AdminAction> = []
+    for item in site.global_actions {
+        if !names.contains(item.name) { results.push(item.clone()) }
+    }
+    results.append_cloned(local)
+    results
+}
+
+pub fn AdminSite.get_actions(site: AdminSite, mut db: bsqlite.Database, actor: User, model: Model,
+    popup: bool = false) -> Vec<AdminAction> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if popup || !site.bulk_enabled || !actor.active || !actor.staff || site.actions_off.contains(model.table) { return [] }
+    let entry = admin_lookup(site,model.table) ?? return []
+    if entry.model != model || db_rows(mut db,"SELECT id FROM auth_user WHERE id=? AND is_staff=1 AND is_active=1",[actor.id.clone()])?.is_empty() { return [] }
+    let results: Vec<AdminAction> = []
+    for item in site.base_actions(model) {
+        let allowed = item.permissions.is_empty()
+        for key in item.permissions {
+            let yes = if key == "view" { admin_allowed(mut db,actor,model,.View)? }
+                else { actor.can(mut db,"${model.table}.$key")? }
+            if yes { allowed = true; break }
+        }
+        if allowed { results.push(item.clone()) }
+    }
+    results
+}
+
+priv fn admin_action_menu(actions: [AdminAction], table: str, total: u64) -> str {
+    let html = "<div class=\"actions\"><label>Action: <select name=\"action\" required><option value=\"\" selected>---------</option>"
+    for action in actions {
+        let name = action.name.clone()
+        let label = html_escape(action.label().replace("%(verbose_name_plural)s","${table}s"))
+        html.push("<option value=\"$name\">$label</option>")
+    }
+    html.push("</select></label><button name=\"index\" value=\"0\">Go</button><span class=\"action-counter\">0 of $total selected</span></div>")
+    html
+}
+
+priv fn admin_action_path(req: WebRequest, entry: AdminRegistration) -> str {
+    let path = "/admin/${entry.model.table}/"
+    let query = req.query.urlencode()
+    if query.is_empty() { return path }
+    "$path?$query"
+}
+
+priv fn admin_action_stamp(action: str, actor: User, table: str, rows: [Vec<str>]) -> str {
+    let serialized = std.json.encode(rows.to_vec())
+    std.enc.hex_str(std.hash.blake3("$action:${actor.id}:$table:$serialized"))
+}
+
+/// Never let SQLite silently cascade a bulk action into another collection.
+/// Unrecognized keys and non-ID targets also require an explicit workflow.
+priv fn admin_action_referenced(mut db: bsqlite.Database, table: str, rows: [Vec<str>]) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let values: Vec<str> = []
+    let placeholders: Vec<str> = []
+    for row in rows { values.push(row[0].clone()); placeholders.push("?") }
+    let args = std.text.join(placeholders,",")
+    for item in db_rows(mut db,"SELECT name FROM sqlite_schema WHERE type='table'",[])? {
+        let source = db_name(item[0])?
+        for ref in db_rows(mut db,"PRAGMA foreign_key_list($source)",[])? {
+            if !std.text.eq_ignore_ascii_case(ref[2],table) { continue }
+            if ref[4] != "id" && !ref[4].is_empty() { return true }
+            let field = db_name(ref[3])?
+            if !db_rows(mut db,"SELECT 1 FROM $source WHERE $field IN ($args) LIMIT 1",values)?.is_empty() { return true }
+        }
+    }
+    false
+}
+
+priv fn admin_action_prompt(req: WebRequest, actor: User, entry: AdminRegistration, action: str, rows: [Vec<str>])
+    -> http.Response {
+    let title = "Delete multiple objects"
+    let table = entry.model.table.clone()
+    let count = rows.len()
+    let stamp = admin_action_stamp(action,actor,table,rows)
+    let html = "<p>Are you sure you want to delete the selected ${html_escape(table)}s?</p>"
+    html.push("<h2>Summary</h2><p>$count selected</p><ul>")
+    for row in rows { html.push("<li>${html_escape(admin_history_label(entry,row))}</li>") }
+    html.push("</ul>")
+    let fields = "<input type=\"hidden\" name=\"action\" value=\"$action\">"
+    fields.push("<input type=\"hidden\" name=\"post\" value=\"yes\">")
+    fields.push("<input type=\"hidden\" name=\"_selection_stamp\" value=\"$stamp\">")
+    for row in rows { fields.push("<input type=\"hidden\" name=\"_selected_action\" value=\"${html_escape(row[0])}\">") }
+    let prompt = req.clone()
+    prompt.path = admin_action_path(req,entry)
+    html.push(post_form(prompt,fields,"Yes, I’m sure"))
+    admin_page(req,title,html)
+}
+
+priv fn admin_action_problem(req: WebRequest, message: str) -> http.Response {
+    admin_page(req,"Action not performed","<p>${html_escape(message)}</p>")
+}
+
+priv fn admin_execute_action(site: AdminSite, req: WebRequest, mut db: bsqlite.Database, actor: User,
+    entry: AdminRegistration, action: AdminAction) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let model = entry.model.clone()
+    let ids = req.post.getlist("_selected_action")
+    let across = req.post.get("select_across") ?? "0"
+    if req.post.getlist("select_across").len() > 1 || (across != "0" && across != "1") {
+        return http.Response.status(400)
+    }
+    if ids.len() > 500 { return http.Response.status(413) }
+    if ids.is_empty() && across != "1" {
+        return admin_action_problem(req,"Items must be selected in order to perform actions on them. No items have been changed.")
+    }
+    let used: Vec<str> = []
+    for value in ids {
+        let n = std.num.parse_i64(value) ?? return http.Response.status(400)
+        if n <= 0 || "$n" != value || used.contains(value) { return http.Response.status(400) }
+        used.push(value.clone())
+    }
+    let q = model.objects()
+    let term = req.query.get("q") ?? ""
+    if term.contains("\0") { return http.Response.status(400) }
+    admin_apply_search(site,entry,mut db,actor,mut q,term)?
+    let _ = admin_apply_filters(mut q,entry.options.list_filter,req.query)?
+    if across == "0" { q.where_q(Q.one_of("id",ids)) }
+    q.order_by("id",false)
+    q.limit(501)
+    let rows = q.all(mut db)?
+    if rows.len() > 500 { return http.Response.status(413) }
+    if rows.is_empty() || (across == "0" && rows.len() != ids.len()) { return http.Response.status(409) }
+    let callback = action.run
+    let selected = AdminSelection { model: model.clone(), rows: rows.clone(), actor: actor.clone(), params: req.query.clone() }
+    let effect = callback(selected)
+    match effect {
+        .Respond(response) => return response.clone(),
+        .Done => {},
+        .Delete => {
+            if !admin_allowed(mut db,actor,model,.Delete)? { return http.Response.status(403) }
+            if admin_action_referenced(mut db,model.table,rows)? { return http.Response.status(409) }
+            if !req.post.contains("post") { return admin_action_prompt(req,actor,entry,action.name,rows) }
+            if req.post.getlist("post") != ["yes"] || across != "0" ||
+                req.post.getlist("_selection_stamp") != [admin_action_stamp(action.name,actor,model.table,rows)] {
+                return http.Response.status(409)
+            }
+            for row in rows {
+                let id = db_integer(row[0])?
+                if admin_mutate(mut db,actor,entry,.Delete(id),[])? != id { fail bsqlite.Error.Constraint }
+            }
+        },
+        .Update(values) => {
+            if req.post.contains("post") { return http.Response.status(400) }
+            if !admin_allowed(mut db,actor,model,.Change)? { return http.Response.status(403) }
+            let allowed = admin_fields(entry.options,model)
+            let fields: Vec<str> = []
+            for (name,_) in values {
+                if name == "id" || !allowed.contains(name) || fields.contains(name) ||
+                    entry.options.exclude.contains(name) || entry.options.readonly_fields.contains(name) {
+                    return http.Response.status(403)
+                }
+                fields.push(name.clone())
+            }
+            if fields.is_empty() { return http.Response.status(400) }
+            let form = Form.for_fields(model,fields)
+            form.bind(values)
+            if !form.is_valid() { return http.Response.status(400) }
+            let changes = form.values()
+            for row in rows {
+                let id = db_integer(row[0])?
+                if admin_mutate(mut db,actor,entry,.Change(id),changes)? != id { fail bsqlite.Error.Constraint }
+            }
+        },
+    }
+    redirect_to(admin_action_path(req,entry))
+}
+
+priv fn admin_action_post(site: AdminSite, req: WebRequest, mut db: bsqlite.Database,
+    actor: User, entry: AdminRegistration) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let names = req.post.getlist("action")
+    let index = req.post.get("index") ?? "0"
+    let pos = std.num.parse_u64(index) ?? return http.Response.status(400)
+    if req.post.getlist("index").len() > 1 || "$pos" != index || names.len() > 2 || pos >= names.len() ||
+        (names.len() > 1 && !req.post.contains("index")) { return http.Response.status(400) }
+    let name = names[pos].clone()
+    if name.is_empty() { return admin_action_problem(req,"No action selected.") }
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> http.Response {
+        let key = req.cookie("sessionid") ?? ""
+        let current = session_user(mut tx,key)? ?? return http.Response.status(403)
+        if !current.staff || current.id != actor.id || !admin_allowed(mut tx,current,entry.model,.View)? {
+            return http.Response.status(403)
+        }
+        let actions = site.get_actions(mut tx,current,entry.model,req.query.contains("_popup"))?
+        for item in actions {
+            if item.name == name { return admin_execute_action(site,req,mut tx,current,entry,item)? }
+        }
+        http.Response.status(403)
+    }) catch {
+        bsqlite.Error.Constraint => return http.Response.status(409),
+        bsqlite.Error.Mismatch | bsqlite.Error.ResourceLimit => return http.Response.status(400),
+        other => fail other,
+    }
+}

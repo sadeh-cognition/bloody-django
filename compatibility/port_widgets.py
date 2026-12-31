@@ -227,14 +227,7 @@ def generate(case):
         case.tearDown()
     if not lines:
         raise ValueError(case.id())
-    # Mapping and generator normalization at the Python constructor boundary
-    # isn't reproduced by a native vector. Keep these out of the named total.
-    adapted = case._testMethodName == "test_choices_constructor_generator" or (
-        type(case).__name__ in ("SelectTest", "RadioSelectTest")
-        and case._testMethodName in ("test_render", "test_choices_optgroup", "test_choices_select_outer",
-                                    "test_choices_select_inner"))
-    label = "related" if adapted else "django"
-    print(f'\ntest "{label} {case.id()}" {{')
+    print(f'\ntest "django {case.id()}" {{')
     for line in lines:
         print("    " + line)
     print("}")
@@ -255,6 +248,13 @@ for path in sorted((root / "tests/forms_tests/widget_tests").glob("test_*.py")):
             for name, method in vars(cls).items():
                 if not name.startswith("test_") or name in (
                     "test_render_as_subwidget", "test_render_check_test", "test_attrs_with_type"
+                ):
+                    continue
+                # These cases need the native mapping and generator constructors.
+                # See forms_choice_widget_tests.blood.
+                if cls.__name__ in ("SelectTest", "RadioSelectTest") and name in (
+                    "test_render", "test_choices_optgroup", "test_choices_select_outer",
+                    "test_choices_select_inner", "test_choices_constructor_generator",
                 ):
                     continue
                 if name in ("test_fieldset", "test_fieldset_with_unhidden_field"):

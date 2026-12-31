@@ -38,7 +38,7 @@ Use `Widget.file()`, `Widget.file([], .Clearable)` or `Widget.file([], .Multiple
 Run from the framework directory.
 
 ```sh
-blood test --frozen --engine native widgets_tests.blood widgets_django_tests.blood
+blood test --frozen --engine native widgets_tests.blood widgets_django_tests.blood forms_choice_widget_tests.blood
 ```
 
-[The generator](../compatibility/port_widgets.py) replays reviewed widget rendering and fieldset methods in Django 5.2.20. It checks the original HTML assertions before emitting static Blood tests with Django's render results. Fieldset fixtures omit only template layout whitespace and are checked with Django's HTML comparison. The ten partial cases cover rendering after Python mappings or generators have already been converted to ordered choices. Native code uses vectors. Arbitrary composite widgets, select-date dropdowns, alternate template backends, custom field subclasses and a complete localization catalog remain outside this API.
+[The generator](../compatibility/port_widgets.py) replays reviewed widget rendering and fieldset methods in Django 5.2.20. It checks the original HTML assertions before emitting static Blood tests with Django's render results. Fieldset fixtures omit only template layout whitespace and are checked with Django's HTML comparison. The [native constructor tests](../framework/forms_choice_widget_tests.blood) exercise [ordered mappings, option groups and generator sources](form-choices.md) directly. See [form presentation](form-presentation.md) for additional controls. Python widget subclasses and alternate template engines remain outside this API.

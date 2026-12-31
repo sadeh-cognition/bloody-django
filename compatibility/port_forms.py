@@ -61,14 +61,15 @@ emailfield_unable_to_set_strip_kwarg generic_ipaddress_invalid_arguments
 urlfield_unable_to_set_strip_kwarg custom_validator_longer_max_length
 floatfield_widget_attrs decimalfield_widget_attrs get_regex
 """.split())
-# These exercise a Python-specific input, constructor, representation or
-# introspection detail for which the Blood test covers only the wire behavior.
-partial = set("""
+# Typed inputs, callable providers and grouped choices are exercised directly
+# by forms_choices_tests.blood and forms_typed_tests.blood.
+skip.update("""
 charfield_1 charfield_2 integerfield_2 choicefield_4 choicefield_mapping
 choicefield_grouped_mapping choicefield_grouped_mapping_inner_dict
 choicefield_callable choicefield_callable_mapping choicefield_callable_grouped_mapping
-multiplechoicefield_3 regexfield_3
+multiplechoicefield_3
 """.split())
+partial = {"regexfield_3"}
 
 
 def q(x):
