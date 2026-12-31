@@ -2,6 +2,8 @@
 
 The [authentication module](../framework/auth.blood) uses SQLite, the existing libsodium password service and server-side sessions. The [group API](../framework/groups.blood) adds permission sets that multiple users can share.
 
+See [authentication backends](backends.md) for a configurable login and permission chain.
+
 ## Set up accounts
 
 Include `auth_models()` in the application's migration snapshots. It includes users, direct permissions, sessions, groups, memberships and group permissions. For an existing application that predates groups, keep all applied snapshots unchanged and add the models returned by `group_models()` in a new revision. See the [database guide](database.md).

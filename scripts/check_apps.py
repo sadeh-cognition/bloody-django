@@ -26,7 +26,7 @@ def command(*args, cwd=FRAMEWORK):
 
 
 @contextlib.contextmanager
-def serve(binary, database):
+def serve(binary, database, *, include_pid=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -45,7 +45,7 @@ def serve(binary, database):
                 time.sleep(0.05)
         else:
             raise TimeoutError("Server failed to start")
-        yield port
+        yield (port, process.pid) if include_pid else port
     finally:
         if process.poll() is None:
             process.terminate()

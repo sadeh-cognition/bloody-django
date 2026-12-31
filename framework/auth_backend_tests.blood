@@ -1,0 +1,401 @@
+namespace briar
+
+// Adapted from tests/auth_tests/test_auth_backends.py in Django 5.2.20.
+// See compatibility/LICENSE.Django.
+priv fn backend_db() -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let models = auth_models()
+    models.push(backend_session_model())
+    let db = open_database(":memory:")?
+    errdefer bsqlite.Database.close(move db)
+    db_migrate(mut db,[Migration { version: 1, models }],1)?
+    db
+}
+
+priv fn backend_principal(mut db: bsqlite.Database, name: str, password: str = "")
+    -> User needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error } {
+    let stored = if password.is_empty() { "!" } else { hash_password(password) ?? fail bsqlite.Error.Io }
+    let _ = user_model().insert(mut db,[("username",name.clone()),("password",stored)])?
+    find_user(mut db,name)? ?? fail bsqlite.Error.NotFound
+}
+
+priv fn row_access(req: PermissionRequest, name: str) -> Authorization {
+    if req.object_id != .Some("TestObj") { return .Abstain }
+    if req.user.username == "test2" || (req.user.is_anonymous() && name == "anon") ||
+        (!req.user.active && name == "inactive") { return .Allow }
+    .Abstain
+}
+
+priv fn row_module(req: PermissionRequest, name: str) -> Authorization {
+    if (req.user.is_anonymous() || req.user.active) && name == "app1" { return .Allow }
+    .Abstain
+}
+
+priv fn row_grants(req: PermissionRequest) -> Vec<str> {
+    if req.object_id.is_none() { return [] }
+    if req.object_id != .Some("TestObj") { return ["none"] }
+    if req.scope == .Groups {
+        if req.groups.contains("test_group") { return ["group_perm"] }
+        return ["none"]
+    }
+    if req.user.is_anonymous() { return ["anon"] }
+    if req.user.username == "test2" { return ["simple","advanced"] }
+    ["simple"]
+}
+
+priv fn row_backends() -> AuthBackends fails { BackendError } {
+    AuthBackends.new([AuthBackend.database(),AuthBackend {
+        name: "app.RowLevel", check: .Some(row_access), module: .Some(row_module), list: .Some(row_grants)
+    }])?
+}
+
+test "django auth_tests.test_auth_backends.RowlevelBackendTest.test_has_perm" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let chain = row_backends()?
+        let first = backend_principal(mut db,"test")?
+        let second = backend_principal(mut db,"test2")?
+        let third = backend_principal(mut db,"test3")?
+        assert !chain.has_perm(mut db,first,"perm",.Some("TestObj"))?
+        assert chain.has_perm(mut db,second,"perm",.Some("TestObj"))?
+        assert !chain.has_perm(mut db,second,"perm")?
+        assert chain.has_perms(mut db,second,["simple","advanced"],.Some("TestObj"))?
+        assert !chain.has_perm(mut db,third,"perm",.Some("TestObj"))?
+        assert !chain.has_perm(mut db,third,"anon",.Some("TestObj"))?
+        assert !chain.has_perms(mut db,third,["simple","advanced"],.Some("TestObj"))?
+    }
+}
+
+test "django auth_tests.test_auth_backends.RowlevelBackendTest.test_get_all_permissions" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let chain = row_backends()?
+        let first = backend_principal(mut db,"test")?
+        let second = backend_principal(mut db,"test2")?
+        assert chain.permissions(mut db,first,.All,.Some("TestObj"))? == ["simple"]
+        assert chain.permissions(mut db,second,.All,.Some("TestObj"))? == ["simple","advanced"]
+        assert chain.permissions(mut db,second)?.is_empty()
+    }
+}
+
+test "django auth_tests.test_auth_backends.RowlevelBackendTest.test_get_group_permissions" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let chain = row_backends()?
+        let user = backend_principal(mut db,"test3")?
+        let group = create_group(mut db,"test_group")?
+        let _ = add_to_group(mut db,std.num.parse_i64(user.id)?,group)?
+        assert chain.permissions(mut db,user,.Groups,.Some("TestObj"))? == ["group_perm"]
+    }
+}
+
+priv fn reject_login(_username: str, _password: str) -> Authentication { .Reject }
+priv fn reject_perm(_req: PermissionRequest, _name: str) -> Authorization { .Deny }
+priv fn blocking_backend() -> AuthBackend {
+    AuthBackend { name: "app.Block", verify: .Some(reject_login), check: .Some(reject_perm), module: .Some(reject_perm) }
+}
+
+priv fn capture_failure(mut entries: Vec<LoginFailure>, _sender: str, event: LoginFailure) -> Result<str,str> {
+    entries.push(event.clone())
+    .Ok("received")
+}
+
+test "django auth_tests.test_auth_backends.PermissionDeniedBackendTest.test_permission_denied" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let _ = backend_principal(mut db,"test","test")?
+        let chain = AuthBackends.new([blocking_backend(),AuthBackend.database()])?
+        let events: Vec<LoginFailure> = []
+        let failed = Signal.new<LoginFailure,Vec<LoginFailure>>()
+        assert failed.connect("listener",capture_failure)
+        assert chain.identify_with_signal(mut db,"test","test",failed,mut events)?.is_none()
+        assert events.len() == 1 && events[0].username == "test" && events[0].password == "********************"
+    }
+}
+
+test "django auth_tests.test_auth_backends.PermissionDeniedBackendTest.test_authenticates" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"test","test")?
+        let chain = AuthBackends.new([AuthBackend.database(),blocking_backend()])?
+        let result = chain.identify(mut db,"test","test")?
+        assert result is .Ok(identity) && identity.user.id == user.id
+    }
+}
+
+test "django auth_tests.test_auth_backends.PermissionDeniedBackendTest.test_has_perm_denied" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"test")?
+        let _ = grant_user(mut db,std.num.parse_i64(user.id)?,"auth.test")?
+        let chain = AuthBackends.new([blocking_backend(),AuthBackend.database()])?
+        assert !chain.has_perm(mut db,user,"auth.test")?
+        assert !chain.has_module_perms(mut db,user,"auth")?
+    }
+}
+
+test "django auth_tests.test_auth_backends.PermissionDeniedBackendTest.test_has_perm" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"test")?
+        let _ = grant_user(mut db,std.num.parse_i64(user.id)?,"auth.test")?
+        let chain = AuthBackends.new([AuthBackend.database(),blocking_backend()])?
+        assert chain.has_perm(mut db,user,"auth.test")?
+        assert chain.has_module_perms(mut db,user,"auth")?
+    }
+}
+
+test "django auth_tests.test_auth_backends.ChangedBackendSettingsTest.test_changed_backend_settings" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let _ = backend_principal(mut db,"test_user","test_password")?
+        let original = AuthBackends.new([AuthBackend.database("auth_tests.test_auth_backends.NewModelBackend")])?
+        let key = original.login(mut db,"test_user","test_password")? ?? ""
+        assert !key.is_empty()
+        let changed = AuthBackends.new([AuthBackend.database()])?
+        assert changed.resume(mut db,key)?.is_none()
+    }
+}
+
+test "django auth_tests.test_auth_backends.ImportedBackendTests.test_backend_path" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let _ = backend_principal(mut db,"username","password")?
+        let path = "auth_tests.backend_alias.ImportedModelBackend"
+        let chain = AuthBackends.new([AuthBackend.database(path)])?
+        let key = chain.login(mut db,"username","password")? ?? ""
+        assert !key.is_empty()
+        assert chain.resume(mut db,key)? is .Some(identity) && identity.backend == path
+    }
+}
+
+test "django auth_tests.test_auth_backends.SelectingBackendTests.test_backend_path_login_without_authenticate_single_backend" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"username","password")?
+        let path = "auth_tests.test_auth_backends.CustomModelBackend"
+        let chain = AuthBackends.new([AuthBackend.database(path)])?
+        let key = chain.start(mut db,user)?
+        assert chain.resume(mut db,key)? is .Some(identity) && identity.backend == path
+    }
+}
+
+test "django auth_tests.test_auth_backends.SelectingBackendTests.test_backend_path_login_without_authenticate_multiple_backends" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"username","password")?
+        let path = "auth_tests.test_auth_backends.CustomModelBackend"
+        let other = "auth_tests.test_auth_backends.OtherModelBackend"
+        let chain = AuthBackends.new([AuthBackend.database(path),AuthBackend.database(other)])?
+        let error = chain.start(mut db,user) catch { BackendError.Ambiguous(msg) => msg.clone(), e => fail e }
+        assert error == "You have multiple authentication backends configured and therefore must provide the `backend` argument or set the `backend` attribute on the user."
+        assert db_rows(mut db,"SELECT id FROM web_session",[])?.is_empty()
+    }
+}
+
+test "django auth_tests.test_auth_backends.SelectingBackendTests.test_backend_path_login_with_explicit_backends" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"username","password")?
+        let path = "auth_tests.test_auth_backends.CustomModelBackend"
+        let other = "auth_tests.test_auth_backends.OtherModelBackend"
+        let chain = AuthBackends.new([AuthBackend.database(path),AuthBackend.database(other)])?
+        let key = chain.start(mut db,user,"",.Some(other.clone()))?
+        assert chain.resume(mut db,key)? is .Some(identity) && identity.backend == other
+    }
+}
+
+test "django auth_tests.test_auth_backends.NoBackendsTest.test_raises_exception" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let _ = backend_principal(mut db,"test","test")?
+        let result = try AuthBackends.new([])
+        let msg = "No authentication backends have been defined. Does AUTHENTICATION_BACKENDS contain anything?"
+        assert result is .Err(.Configuration(text)) && text == msg
+    }
+}
+
+test "django auth_tests.test_auth_backends.AnonymousUserBackendTest.test_has_perm" {
+    provide { std.sys.Host } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let chain = row_backends()?
+        assert !chain.has_perm(mut db,anonymous_user(),"perm",.Some("TestObj"))?
+        assert chain.has_perm(mut db,anonymous_user(),"anon",.Some("TestObj"))?
+    }
+}
+
+test "django auth_tests.test_auth_backends.AnonymousUserBackendTest.test_has_perms" {
+    provide { std.sys.Host } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let chain = row_backends()?
+        assert chain.has_perms(mut db,anonymous_user(),["anon"],.Some("TestObj"))?
+        assert !chain.has_perms(mut db,anonymous_user(),["anon","perm"],.Some("TestObj"))?
+    }
+}
+
+test "django auth_tests.test_auth_backends.AnonymousUserBackendTest.test_has_module_perms" {
+    provide { std.sys.Host } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let chain = row_backends()?
+        assert chain.has_module_perms(mut db,anonymous_user(),"app1")?
+        assert !chain.has_module_perms(mut db,anonymous_user(),"app2")?
+    }
+}
+
+test "django auth_tests.test_auth_backends.AnonymousUserBackendTest.test_get_all_permissions" {
+    provide { std.sys.Host } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let chain = row_backends()?
+        assert chain.permissions(mut db,anonymous_user(),.All,.Some("TestObj"))? == ["anon"]
+    }
+}
+
+test "django auth_tests.test_auth_backends.InActiveUserBackendTest.test_has_perm" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"test")?
+        let _ = db.exec("UPDATE auth_user SET is_active=0")?
+        let chain = row_backends()?
+        assert !chain.has_perm(mut db,user,"perm",.Some("TestObj"))?
+        assert chain.has_perm(mut db,user,"inactive",.Some("TestObj"))?
+    }
+}
+
+test "django auth_tests.test_auth_backends.InActiveUserBackendTest.test_has_module_perms" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"test")?
+        let _ = db.exec("UPDATE auth_user SET is_active=0")?
+        let chain = row_backends()?
+        assert !chain.has_module_perms(mut db,user,"app1")?
+        assert !chain.has_module_perms(mut db,user,"app2")?
+    }
+}
+
+test "backend sessions rotate, preserve application data and stop after account deactivation" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"test","test")?
+        let chain = AuthBackends.new([AuthBackend.database()])?
+        let key = chain.start(mut db,user)?
+        assert set_session_data(mut db,key,"custom state")?
+        assert chain.resume(mut db,key)?.is_some()
+        let other = chain.start(mut db,user,key)?
+        assert chain.resume(mut db,key)?.is_none()
+        assert chain.resume(mut db,other)?.is_some()
+        assert db_rows(mut db,"SELECT count(*) FROM auth_session_backend",[])? == [["1"]]
+        let _ = db.exec("UPDATE auth_user SET is_active=0")?
+        assert chain.resume(mut db,other)?.is_none()
+        end_session(mut db,other)?
+        assert db_rows(mut db,"SELECT id FROM auth_session_backend",[])?.is_empty()
+    }
+}
+
+priv fn simple_grants(req: PermissionRequest) -> Vec<str> {
+    match req.scope {
+        .Direct => ["user_perm"], .Groups => ["group_perm"], .All => ["user_perm","group_perm"]
+    }
+}
+
+priv fn simple_backend() -> AuthBackends fails { BackendError } {
+    AuthBackends.new([AuthBackend { name: "app.SimpleBackend", list: .Some(simple_grants) }])?
+}
+
+test "django auth_tests.test_auth_backends.BaseBackendTest.test_get_user_permissions" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"test")?
+        let chain = simple_backend()?
+        assert chain.permissions(mut db,user,.Direct)? == ["user_perm"]
+    }
+}
+
+test "django auth_tests.test_auth_backends.BaseBackendTest.test_get_group_permissions" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"test")?
+        let chain = simple_backend()?
+        assert chain.permissions(mut db,user,.Groups)? == ["group_perm"]
+    }
+}
+
+test "django auth_tests.test_auth_backends.BaseBackendTest.test_get_all_permissions" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"test")?
+        let chain = simple_backend()?
+        assert chain.permissions(mut db,user)? == ["user_perm","group_perm"]
+    }
+}
+
+test "django auth_tests.test_auth_backends.BaseBackendTest.test_has_perm" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"test")?
+        let chain = simple_backend()?
+        assert chain.has_perm(mut db,user,"user_perm")?
+        assert chain.has_perm(mut db,user,"group_perm")?
+        assert !chain.has_perm(mut db,user,"other_perm",.Some("TestObj"))?
+    }
+}
+
+priv fn backend_test_identity(name: str, _credential: str) -> Authentication {
+    if name == "external" { return .Accept("local") }
+    .Abstain
+}
+
+test "custom backend can resolve a principal but cannot create or reactivate users" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let custom = AuthBackend { name: "example.External", verify: .Some(backend_test_identity) }
+        let chain = AuthBackends.new([custom,AuthBackend.database()])?
+        assert chain.identify(mut db,"external","test")?.is_err()
+        let user = backend_principal(mut db,"local","password")?
+        let key = chain.login(mut db,"external","test")? ?? ""
+        assert chain.resume(mut db,key)? is .Some(found) && found.user.id == user.id && found.backend == "example.External"
+        let result = chain.identify(mut db,"local","password")?
+        assert result is .Ok(other) && other.backend == "briar.ModelBackend"
+        let _ = db.exec("UPDATE auth_user SET is_active=0")?
+        assert chain.identify(mut db,"external","test")?.is_err()
+        assert chain.resume(mut db,key)?.is_none()
+    }
+}
+
+test "a rejected binding leaves the previous session intact and no replacement key" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let chain = AuthBackends.new([AuthBackend.database()])?
+        let user = backend_principal(mut db,"test")?
+        let key = chain.start(mut db,user)?
+        let _ = db.exec("CREATE TRIGGER forbid_insert BEFORE INSERT ON auth_session_backend BEGIN SELECT RAISE(ABORT,'no'); END")?
+        let other: Option<str> = try chain.start(mut db,user,key)
+        assert other.is_none()
+        assert chain.resume(mut db,key)?.is_some()
+        assert db_rows(mut db,"SELECT session_key FROM web_session",[])? == [[key.clone()]]
+    }
+}

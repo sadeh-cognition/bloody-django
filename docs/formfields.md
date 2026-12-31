@@ -1,6 +1,6 @@
 # Field validation and formsets
 
-See [input formats and composite fields](composite-fields.md) for multi-part data and [Form widgets](widgets.md) for individual controls and fieldset rendering. See [Formsets and bulk editing](formsets.md) for management forms, cross-row validation and database-backed updates.
+See [field validators and error messages](validation.md), [input formats and composite fields](composite-fields.md) for multi-part data and [Form widgets](widgets.md) for individual controls and fieldset rendering. See [Formsets and bulk editing](formsets.md) for management forms, cross-row validation and database-backed updates.
 
 Use [FormField](../framework/forms.blood) to declare a field. `validate` returns a typed `Result<FormValue, str>`. The error contains the validation message. `validate_optional(.None)` represents an absent key.
 

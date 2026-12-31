@@ -1,0 +1,215 @@
+namespace briar
+
+/// Trusted configuration. Approval names a local user. Roles and activation
+/// are always read from the database, never taken from the callback.
+@derive(std.Eq, std.Show)
+pub enum Authentication { Abstain, Reject, Accept(str) }
+
+@derive(Copy, std.Eq)
+pub enum Authorization { Abstain, Deny, Allow }
+
+pub struct PermissionRequest {
+    pub user: User,
+    pub groups: Vec<str>,
+    pub object_id: Option<str> = .None,
+    pub scope: PermissionScope = .All,
+}
+
+pub struct AuthBackend {
+    pub name: str,
+    pub model: bool = false,
+    pub verify: Option<fn(str,str) -> Authentication> = .None,
+    pub check: Option<fn(PermissionRequest,str) -> Authorization> = .None,
+    pub module: Option<fn(PermissionRequest,str) -> Authorization> = .None,
+    pub list: Option<fn(PermissionRequest) -> Vec<str>> = .None,
+}
+
+pub fn AuthBackend.database(name: str = "briar.ModelBackend") -> AuthBackend {
+    AuthBackend { name: name.clone(), model: true }
+}
+
+@derive(std.Eq, std.Show)
+pub enum BackendError { Configuration(str), Ambiguous(str), Unknown(str) }
+
+pub struct AuthIdentity { pub user: User, pub backend: str }
+pub struct AuthBackends { priv entries: Vec<AuthBackend> }
+
+pub fn AuthBackends.new(entries: [AuthBackend]) -> AuthBackends fails { BackendError } {
+    if entries.is_empty() {
+        fail BackendError.Configuration("No authentication backends have been defined. Does AUTHENTICATION_BACKENDS contain anything?")
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.name.trim().is_empty() || entry.name.len() > 255 || entry.name.contains("\0") || names.contains(entry.name) {
+            fail BackendError.Configuration("Invalid or duplicate backend name")
+        }
+        if entry.model && (entry.verify.is_some() || entry.check.is_some() || entry.module.is_some() || entry.list.is_some()) {
+            fail BackendError.Configuration("Configure custom callbacks in a separate backend")
+        }
+        names.push(entry.name.clone())
+    }
+    AuthBackends { entries: entries.to_vec() }
+}
+
+pub fn AuthBackends.select_backend(chain: AuthBackends, explicit: Option<str> = .None)
+    -> str fails { BackendError } {
+    if explicit is .Some(name) {
+        for entry in chain.entries {
+            if name == entry.name { return name.clone() }
+        }
+        fail BackendError.Unknown(name.clone())
+    }
+    if chain.entries.len() != 1 {
+        fail BackendError.Ambiguous("You have multiple authentication backends configured and therefore must provide the `backend` argument or set the `backend` attribute on the user.")
+    }
+    chain.entries[0].name.clone()
+}
+
+pub struct LoginFailure {
+    pub username: str,
+    pub password: str = "********************",
+}
+
+pub fn AuthBackends.identify(chain: AuthBackends, mut db: bsqlite.Database, username: str, password: str)
+    -> Result<AuthIdentity,LoginFailure> needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error } {
+    for entry in chain.entries {
+        if entry.model {
+            if authenticate(mut db,username,password)? is .Some(found) {
+                return .Ok(AuthIdentity { user: found.clone(), backend: entry.name.clone() })
+            }
+            continue
+        }
+        let .Some(verify) = entry.verify else { continue }
+        let decision = verify(username,password)
+        if decision is .Reject { break }
+        if decision is .Accept(name) {
+            let .Some(found) = find_user(mut db,name)? else { break }
+            if !found.active { break }
+            return .Ok(AuthIdentity { user: found.clone(), backend: entry.name.clone() })
+        }
+    }
+    .Err(LoginFailure { username: username.clone() })
+}
+
+/// Add this table to the application's migration after the auth models.
+pub fn backend_session_model() -> Model {
+    Model { table: "auth_session_backend", fields: [
+        Field { name: "session_id", kind: .Foreign("web_session"), unique: true },
+        Field { name: "backend", kind: .Text, max_length: 255 },
+    ] }
+}
+
+/// The trusted caller already authenticated the principal. Rotation and the
+/// binding commit together. Session data remains available to the application.
+pub fn AuthBackends.start(chain: AuthBackends, mut db: bsqlite.Database, user: User,
+    previous: str = "", backend: Option<str> = .None) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error, BackendError } {
+    let name = chain.select_backend(backend)?
+    db_atomic(mut db, |mut tx: bsqlite.Database| -> str {
+        let key = start_session(mut tx,user,previous)?
+        let n = db_exec(mut tx,"INSERT INTO auth_session_backend (session_id,backend) SELECT id,? FROM web_session WHERE session_key=?",[name.clone(),key.clone()])?
+        if n != 1 { fail bsqlite.Error.Mismatch }
+        key
+    })?
+}
+
+pub fn AuthBackends.resume(chain: AuthBackends, mut db: bsqlite.Database, key: str)
+    -> Option<AuthIdentity> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !token_valid(key) { return .None }
+    let now = now_seconds()
+    let sql = "SELECT u.id,u.username,'',u.is_staff,u.is_superuser,u.is_active,b.backend FROM web_session s JOIN auth_user u ON s.user_id=u.id JOIN auth_session_backend b ON b.session_id=s.id WHERE s.session_key=? AND s.expires>CAST(? AS INTEGER) AND u.is_active=1"
+    let rows = db_rows(mut db,sql,[key.clone(),"$now"])?
+    if rows.len() != 1 { return .None }
+    for entry in chain.entries {
+        if entry.name == rows[0][6] { return .Some(AuthIdentity { user: user_from_row(rows[0]), backend: entry.name.clone() }) }
+    }
+    .None
+}
+
+priv fn permission_request(mut db: bsqlite.Database, user: User, object_id: Option<str>, scope: PermissionScope)
+    -> Option<PermissionRequest> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if user.is_anonymous() {
+        return .Some(PermissionRequest { user: anonymous_user(), groups: [], object_id: object_id.clone(), scope })
+    }
+    let rows = db_rows(mut db,"SELECT id,username,'',is_staff,is_superuser,is_active FROM auth_user WHERE id=?",[user.id.clone()])?
+    if rows.len() != 1 { return .None }
+    let current = user_from_row(rows[0])
+    let id = std.num.parse_i64(current.id) ?? fail bsqlite.Error.Corrupt
+    .Some(PermissionRequest { user: current, groups: group_names(mut db,id)?, object_id: object_id.clone(), scope })
+}
+
+pub fn AuthBackends.permissions(chain: AuthBackends, mut db: bsqlite.Database, user: User,
+    scope: PermissionScope = .All, object_id: Option<str> = .None)
+    -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(request) = permission_request(mut db,user,object_id,scope)? else { return [] }
+    let result: Vec<str> = []
+    for entry in chain.entries {
+        let values = if entry.model {
+            request.user.permissions(mut db,scope,object_id)?
+        } else if entry.list is .Some(list) { list(request).clone() } else { continue }
+        for item in values {
+            if !result.contains(item) { result.push(item.clone()) }
+        }
+    }
+    result
+}
+
+priv fn backend_check(chain: AuthBackends, mut db: bsqlite.Database, user: User, permission: str,
+    object_id: Option<str>, module: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(request) = permission_request(mut db,user,object_id,.All)? else { return false }
+    if request.user.superuser && request.user.active { return true }
+    for entry in chain.entries {
+        if entry.model {
+            if module {
+                if request.user.has_module_perms(mut db,permission)? { return true }
+            } else if object_id is .Some(obj) {
+                if request.user.can_for(mut db,permission,obj)? { return true }
+            } else if request.user.can(mut db,permission)? { return true }
+            continue
+        }
+        let callback = if module { entry.module } else { entry.check }
+        if callback is .Some(check) {
+            let answer = check(request,permission)
+            if answer == .Deny { return false }
+            if answer == .Allow { return true }
+        } else if !module && entry.list is .Some(list) {
+            let values = list(request)
+            if values.contains(permission) { return true }
+        }
+    }
+    false
+}
+
+pub fn AuthBackends.has_perm(chain: AuthBackends, mut db: bsqlite.Database, user: User, permission: str,
+    object_id: Option<str> = .None) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    backend_check(chain,mut db,user,permission,object_id,false)?
+}
+
+pub fn AuthBackends.has_module_perms(chain: AuthBackends, mut db: bsqlite.Database, user: User, app: str)
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    backend_check(chain,mut db,user,app,.None,true)?
+}
+
+pub fn AuthBackends.has_perms(chain: AuthBackends, mut db: bsqlite.Database, user: User, permissions: [str],
+    object_id: Option<str> = .None) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    for permission in permissions {
+        if !chain.has_perm(mut db,user,permission,object_id)? { return false }
+    }
+    true
+}
+
+pub fn AuthBackends.identify_with_signal<State: std.Storable>(chain: AuthBackends, mut db: bsqlite.Database,
+    username: str, password: str, failed: Signal<LoginFailure,State>, mut state: State)
+    -> Option<AuthIdentity> needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error } {
+    let identity = chain.identify(mut db,username,password)?
+    if identity is .Ok(found) { return .Some(found.clone()) }
+    if identity is .Err(event) { let _ = failed.send_robust("briar.auth",event,mut state) }
+    .None
+}
+
+pub fn AuthBackends.login(chain: AuthBackends, mut db: bsqlite.Database, username: str, password: str,
+    previous: str = "") -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine }
+    fails { bsqlite.Error, BackendError } {
+    let .Ok(identity) = chain.identify(mut db,username,password)? else { return .None }
+    .Some(chain.start(mut db,identity.user,previous,.Some(identity.backend.clone()))?)
+}

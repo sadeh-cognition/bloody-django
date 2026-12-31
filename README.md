@@ -55,7 +55,7 @@ Visit [Notebook](http://127.0.0.1:8000/). The generator requires a new directory
 | Anonymous sessions and notifications after redirects | [Sessions](docs/sessions.md) · [Messages](docs/messages.md) · [Signing and cookies](docs/signing.md) |
 | Application signals and subscriptions | [Signal guide](docs/signals.md) |
 | Flat pages and local redirects | [Optional content apps](docs/flatpages.md) |
-| Authentication, sessions, groups and generated administration | [Permissions](docs/permissions.md) · [Generated admin](docs/admin.md) |
+| Authentication, sessions, groups and generated administration | [Permissions](docs/permissions.md) · [Backends](docs/backends.md) · [Generated admin](docs/admin.md) |
 | Caching, email and persistent tasks | [Services](docs/services.md) · [Local memory cache](docs/cache.md) |
 | Sitemaps, RSS and Atom | [Publishing](docs/publishing.md) |
 | In-process requests and redirects | [Native test client](docs/testing.md) |

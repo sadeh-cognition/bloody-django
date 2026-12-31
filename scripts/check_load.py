@@ -62,6 +62,18 @@ def workload(port, index, stop_at):
     return counts, timings
 
 
+def resource_snapshot(pid):
+    """Observe the server only, excluding the workload driver and database verifier."""
+    root = Path("/proc") / str(pid)
+    status = {}
+    for line in (root / "status").read_text().splitlines():
+        key, _, value = line.partition(":")
+        if key in {"VmRSS", "VmHWM", "Threads"}:
+            status[key] = int(value.split()[0])
+    return {"rss_kib": status["VmRSS"], "peak_rss_kib": status["VmHWM"],
+            "threads": status["Threads"], "open_fds": len(list((root / "fd").iterdir()))}
+
+
 def check(duration, clients):
     os.environ["BRIAR_WORKERS"] = "4"
     binary_hash = hashlib.sha256(POLLS.read_bytes()).hexdigest()
@@ -71,21 +83,31 @@ def check(duration, clients):
         command(POLLS, "seed", db)
         counts = Counter()
         timings = defaultdict(list)
-        with serve(POLLS, db) as port:
+        with serve(POLLS, db, include_pid=True) as (port, pid):
+            baseline = resource_snapshot(pid)
+            observations = [baseline]
             start = time.monotonic()
             with concurrent.futures.ThreadPoolExecutor(max_workers=clients) as pool:
                 tasks = [pool.submit(workload, port, i, start + duration) for i in range(clients)]
+                pending = set(tasks)
+                while pending:
+                    _, pending = concurrent.futures.wait(pending, timeout=1)
+                    observations.append(resource_snapshot(pid))
                 for task in tasks:
                     own_counts, own_times = task.result()
                     counts.update(own_counts)
                     for name, samples in own_times.items():
                         timings[name].extend(samples)
             elapsed = time.monotonic() - start
-        assert counts["writes"] > 0 and counts["denied"] > 0
+            after = resource_snapshot(pid)
+            observations.append(after)
+        assert set(counts) == {"writes", "denied", "results", "static", "forms", "lists"}
+        assert min(counts.values()) > 0
         with contextlib.closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
             assert conn.execute("pragma integrity_check").fetchall() == [("ok",)]
             assert conn.execute("pragma foreign_key_check").fetchall() == []
-            assert conn.execute("SELECT id,votes FROM polls_choice WHERE votes<>0").fetchall() == [(13,counts["writes"])]
+            persisted = conn.execute("SELECT id,votes FROM polls_choice WHERE votes<>0").fetchall()
+            assert persisted == [(13, counts["writes"])]
         with serve(POLLS, db) as port:
             results = send(port, "/polls/7/results/")[1]
             assert f'Yes — {counts["writes"]} vote' in results
@@ -95,6 +117,9 @@ def check(duration, clients):
         assert hashlib.sha256(POLLS.read_bytes()).hexdigest() == binary_hash
         return dict(binary_sha256=binary_hash, workers=4, clients=clients, seconds=round(elapsed, 2),
                     counts=counts, total=len(samples), **summarize(samples), latency_by_operation=latency,
+                    persisted_votes=persisted[0][1], requested_seconds=duration,
+                    resources={"before": baseline, "after": after, "samples": len(observations),
+                               "max": {k: max(x[k] for x in observations) for k in baseline}},
                     restart_and_integrity="passed")
 
 

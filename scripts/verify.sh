@@ -39,4 +39,5 @@ if [[ " $* " == *"--postgres"* ]]; then
 fi
 if [[ " $* " == *"--load"* ]]; then
   python3 ../scripts/check_load.py --seconds "${BRIAR_LOAD_DURATION:-120}" --report reports/load.json
+  python3 ../scripts/test_workload.py
 fi

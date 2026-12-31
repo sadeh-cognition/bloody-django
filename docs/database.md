@@ -2,7 +2,7 @@
 
 The SQLite API lives in `framework/db*.blood` under `namespace briar`. The [typed record test](../framework/db_derive_tests.blood) is a complete example. A Blood application needs a filesystem provider for database operations, plus a clock and random source when opening a connection. Local programs can use `provide { std.sys.Host } { ... }`.
 
-See also [SQLite functions](db_functions.md), [batched writes and upserts](bulk.md) and [named migration dependencies](migrations.md).
+See also [conditional object writes](object_writes.md), [SQLite functions](db_functions.md), [batched writes and upserts](bulk.md) and [named migration dependencies](migrations.md).
 
 ## Define a model
 

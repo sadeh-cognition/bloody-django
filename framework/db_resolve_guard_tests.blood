@@ -1,0 +1,204 @@
+namespace briar
+
+priv fn resolve_thing_manager(mut db: bsqlite.Database) -> DbManager needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tags = resolve_tag(mut db)?
+    let things = resolve_thing(mut db)?
+    let relation = ManyToMany.new(things.model, tags.model, "thing_tags")?
+    relation.through().create(mut db)?
+    relation.ensure_indexes(mut db)?
+    things.manager().with_many("tags", relation)?
+}
+
+test "django get_or_create.tests.InvalidCreateArgumentsTests.test_get_or_create_with_invalid_kwargs" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let manager = resolve_thing_manager(mut db)?
+
+        let failed = manager.get_or_create(mut db, [("name", "a"), ("nonexistent", "b")]) catch {
+            ResolveError.Invalid(reason) => {
+                assert reason == "Cannot resolve keyword 'nonexistent' into field. Choices are: id, name, tags"
+                ResolvedRow { id: -1, row: [], created: false }
+            }
+            err => fail err
+        }
+        assert failed.row.is_empty()
+    }
+}
+
+test "django get_or_create.tests.InvalidCreateArgumentsTests.test_update_or_create_with_invalid_kwargs" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let manager = resolve_thing_manager(mut db)?
+
+        let failed = manager.update_or_create(mut db, [("name", "a"), ("nonexistent", "b")]) catch {
+            ResolveError.Invalid(reason) => {
+                assert reason == "Cannot resolve keyword 'nonexistent' into field. Choices are: id, name, tags"
+                ResolvedRow { id: -1, row: [], created: false }
+            }
+            err => fail err
+        }
+        assert failed.row.is_empty()
+    }
+}
+
+test "django get_or_create.tests.InvalidCreateArgumentsTests.test_multiple_invalid_fields" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let manager = resolve_thing_manager(mut db)?
+
+        let failed = manager.update_or_create(mut db, [("name", "a"), ("nonexistent", "b")], [("invalid", "c")]) catch {
+            ResolveError.Invalid(reason) => {
+                assert reason == "Cannot resolve keyword 'nonexistent' into field. Choices are: id, name, tags"
+                ResolvedRow { id: -1, row: [], created: false }
+            }
+            err => fail err
+        }
+        assert failed.row.is_empty()
+    }
+}
+
+test "named many-to-many lookup restricts matches and rejects direct assignment on creation" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let (tags, relation, thing) = resolve_tags(mut db)?
+        let manager = relation.owner.objects().manager().with_many("tags", relation)?
+        let same_name = relation.owner.insert(mut db, [("name", "a")])?
+        let tag = tags.model.insert(mut db, [("text", "foo")])?
+        let _ = relation.add(mut db, thing, [tag])?
+        let found = manager.get_or_create(mut db, [("name", "a"), ("tags", "$tag")])?
+        assert !found.created && found.id == thing && found.id != same_name
+        let missing: Option<ResolvedRow> = try manager.get_or_create(mut db, [("name", "b"), ("tags", "$tag")])
+        assert missing.is_none() && manager.objects().count(mut db)? == 2
+    }
+}
+
+test "filtered lookups do not accidentally copy predicates into new records" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let model = resolve_thing(mut db)?.model
+        let q = model.objects()
+        q.filter("name", .IExact, "north")
+        let first = q.get_or_create(mut db, [], [("name", "North")])?
+        assert first.created && first.row[1] == "North"
+        let unchanged = q.get_or_create(mut db, [], [("name", "South")])?
+        assert !unchanged.created && unchanged.id == first.id
+        let second = model.objects().get_or_create(mut db, [("name__exact", "South")])?
+        assert second.created && second.row[1] == ""
+    }
+}
+
+test "multiple matches, slices and duplicate keys fail before writing" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let q = resolve_thing(mut db)?
+        let _ = q.model.insert(mut db, [("name", "a")])?
+        let _ = q.model.insert(mut db, [("name", "a")])?
+
+        let failed = q.update_or_create(mut db, [("name", "a")], [("name", "changed")]) catch {
+            MatchError.Multiple => {
+                ResolvedRow { id: -1, row: [], created: false }
+            }
+            err => fail err
+        }
+        assert failed.row.is_empty()
+
+        let duplicate: Option<ResolvedRow> = try q.get_or_create(mut db, [("pk", "3"), ("id", "3")])
+        assert duplicate.is_none()
+        let bad: Option<ResolvedRow> = try q.get_or_create(mut db, [("pk", "3")], [("name", "a"), ("name", "b")])
+        assert bad.is_none()
+        let sliced = q.clone()
+        sliced.limit(1)
+        let limited: Option<ResolvedRow> = try sliced.update_or_create(mut db, [], [("name", "changed")])
+        assert limited.is_none()
+        assert q.values(mut db, ["name"])? == [["a"], ["a"]]
+    }
+}
+
+test "lazy defaults allow SQL null and never run on matched reads" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let model = Model { table: "note", fields: [
+            Field { name: "slug", kind: .Text, unique: true },
+            Field { name: "body", kind: .Text, nullable: true, default_value: .Some("preset") },
+        ] }
+        model.create(mut db)?
+        let key = [("slug", "a")]
+        let manager = model.objects().manager()
+        let inserted = manager.resolve(mut db, .GetOrCreate, key, |_: ResolveStep| -> WriteDefaults {
+            WriteDefaults { values: [("body", .None)] }
+        })?
+        assert inserted.created && manager.objects().select(mut db, ["body"])?.cell(0, 0) is .Some(.Null)
+        let changed = manager.update_or_create(mut db, key, [("body", "saved")])?
+        assert !changed.created && changed.row[2] == "saved"
+        let result = manager.resolve(mut db, .UpdateOrCreate, key, |step: ResolveStep| -> WriteDefaults {
+            assert step is .Update(_)
+            WriteDefaults { values: [("body", .None)] }
+        })?
+        assert !result.created && manager.objects().select(mut db, ["body"])?.cell(0, 0) is .Some(.Null)
+        assert !manager.get_or_create(mut db, key, [("invalid", "unused")])?.created
+    }
+}
+
+test "failed default calculation leaves the outer transaction open" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let q = resolve_people(mut db, true)?
+        let _ = db.exec("BEGIN")?
+        let _ = q.model.insert(mut db, [("first_name", "George"), ("last_name", "Harrison"), ("birthday", "1943-02-25")])?
+        let result = q.manager().resolve(mut db, .UpdateOrCreate, [("first_name", "John")], |step: ResolveStep| -> WriteDefaults {
+            assert step is .Update(_)
+            fail bsqlite.Error.Mismatch
+        }) catch {
+            bsqlite.Error.Mismatch => ResolvedRow { id: -1, row: [], created: false },
+            err => fail err
+        }
+        assert result.id == -1 && db.is_in_transaction()
+        let _ = db.exec("COMMIT")?
+        assert q.count(mut db)? == 2
+        assert q.model.get(mut db, 1)? == .Some(["1", "John", "Lennon", "1940-10-09", "", ""])
+    }
+}
+
+@derive(DBRecord, std.Eq, std.Show)
+priv struct ResolutionTicket {
+    @DBRecord(unique: true)
+    priv code: str,
+    @DBRecord(default_value: "0")
+    priv done: bool,
+}
+
+test "resolved records retain generated keys and decode changes before commit" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        ResolutionTicket.model().create(mut db)?
+        let key = [("code", "AB")]
+        let ticket = resolve_record<ResolutionTicket>(mut db, .GetOrCreate, key)?
+        assert ticket.created && ticket.value == ResolutionTicket { code: "AB", done: false }
+        let updated = resolve_record<ResolutionTicket>(mut db, .UpdateOrCreate, key, [("done", "1")])?
+        assert !updated.created && updated.id == ticket.id && updated.value.done
+        assert updated.row == ["1", "AB", "1"]
+        assert find_record<ResolutionTicket>(mut db, ticket.id)? == .Some(updated.value)
+    }
+}
+
+test "a failed record decode rolls back a write against a mismatched physical schema" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE resolution_ticket(id INTEGER PRIMARY KEY, code TEXT UNIQUE, done INTEGER DEFAULT 2)")?
+        let attempt: Option<ResolvedRecord<ResolutionTicket>> = try resolve_record<ResolutionTicket>(
+            mut db, .GetOrCreate, [("code", "AB")],
+        )
+        assert attempt.is_none()
+        assert ResolutionTicket.model().objects().count(mut db)? == 0
+    }
+}

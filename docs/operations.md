@@ -40,6 +40,8 @@ Use GET or HEAD with the configured host over the same protected route as applic
 
 `python3 scripts/check_load.py --seconds 120 --clients 6` creates a disposable database and uses four workers. It alternates page reads, static assets, form requests, valid votes and expected CSRF denials. It checks every response and compares the committed vote count and database integrity after shutdown, then restarts the server. [Recorded results](../compatibility/reports/load.json) include the executable digest. The verification script accepts `BRIAR_LOAD_DURATION` in seconds from 5 through 1800.
 
+On Linux the driver samples the server process through `/proc` at startup, about once per second and after the last request. The report includes resident memory, the kernel memory high-water mark, open file descriptors and thread counts. These measurements exclude the load driver. A bounded run cannot establish the absence of a slow leak. The package checks the measurements, operation totals and persisted votes.
+
 The workload reports median, 95th and 99th percentile latency for each operation and the full run. Each write must appear exactly once after restart.
 
 ## Restart with outstanding requests

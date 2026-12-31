@@ -4,6 +4,7 @@ import csv
 import gzip
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -47,6 +48,43 @@ def inputs():
     return sorted(files)
 
 
+def check_workload(load, digest):
+    operations = {"denied", "forms", "lists", "results", "static", "writes"}
+
+    def interval(value, lo, hi=None):
+        return (type(value) in (int, float) and math.isfinite(value) and value >= lo
+                and (hi is None or value <= hi))
+
+    def latency(row):
+        values = [row.get(k) for k in ("median_ms", "p95_ms", "p99_ms")]
+        return all(interval(v, 0) for v in values) and values == sorted(values)
+
+    counts = load.get("counts", {})
+    by_operation = load.get("latency_by_operation", {})
+    if (load.get("binary_sha256") != digest or load.get("restart_and_integrity") != "passed"
+            or load.get("workers") != 4 or type(load.get("clients")) is not int
+            or not 1 <= load["clients"] <= 16 or type(load.get("requested_seconds")) is not int
+            or not 5 <= load["requested_seconds"] <= 1800
+            or not interval(load.get("seconds"), load["requested_seconds"])):
+        raise SystemExit("Missing or stale mixed-workload test results for this executable")
+    if (set(counts) != operations or any(type(n) is not int or n <= 0 for n in counts.values())
+            or load.get("total") != sum(counts.values()) or load.get("persisted_votes") != counts["writes"]):
+        raise SystemExit("Workload operation totals or persisted vote count disagree")
+    if set(by_operation) != operations or not latency(load) or not all(map(latency, by_operation.values())):
+        raise SystemExit("Missing or invalid latency measurements")
+    resources = load.get("resources", {})
+    keys = {"rss_kib", "peak_rss_kib", "threads", "open_fds"}
+    if type(resources.get("samples")) is not int or resources["samples"] < 3:
+        raise SystemExit("Missing server resource samples")
+    for phase in ("before", "after", "max"):
+        values = resources.get(phase, {})
+        if set(values) != keys or any(type(v) is not int or v < 1 for v in values.values()):
+            raise SystemExit("Incomplete server resource samples")
+    for key in keys:
+        if max(resources["before"][key], resources["after"][key]) > resources["max"][key]:
+            raise SystemExit("Inconsistent server resource maxima")
+
+
 def check_binary():
     binary = ROOT / "framework/polls"
     with binary.open("rb") as file:
@@ -59,11 +97,7 @@ def check_binary():
     if report["blood_executable_sha256"] != digest:
         raise SystemExit("Rerun the benchmark for the release executable before packaging")
     load = json.loads((ROOT / "compatibility/reports/load.json").read_text())
-    if (load["binary_sha256"] != digest or load["restart_and_integrity"] != "passed"
-            or not load["counts"]["writes"] or load["total"] != sum(load["counts"].values())):
-        raise SystemExit("Missing or stale mixed-workload test results for this executable")
-    if set(load["latency_by_operation"]) != set(load["counts"]):
-        raise SystemExit("Missing per-operation latency results")
+    check_workload(load, digest)
     recovery = json.loads((ROOT / "compatibility/reports/recovery.json").read_text())
     trials = recovery["trials"]
     if (recovery.get("binary_sha256") != digest or recovery.get("restart_readiness_and_integrity") != "passed"

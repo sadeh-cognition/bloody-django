@@ -1,0 +1,275 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum ResolveError { Invalid(str) }
+
+@derive(Copy, std.Eq)
+pub enum ResolveMode { GetOrCreate, UpdateOrCreate }
+
+pub enum ResolveStep { Create, Update(Vec<str>) }
+
+pub struct WriteDefaults {
+    pub values: Vec<(str, Option<str>)> = [],
+}
+
+pub fn WriteDefaults.new(values: [(str, str)]) -> WriteDefaults {
+    let output = WriteDefaults {}
+    for (name, value) in values { output.values.push((name.clone(), .Some(value.clone()))) }
+    output
+}
+
+@derive(std.Eq, std.Show)
+pub struct ResolvedRow {
+    pub id: i64,
+    pub row: Vec<str>,
+    pub created: bool,
+}
+
+pub struct DbManager {
+    priv base: QuerySet,
+    priv parent: Option<(str, i64)> = .None,
+    priv many: Option<(ManyToMany, i64)> = .None,
+    priv through: Vec<(str, str)> = [],
+    priv relations: Vec<(str, ManyToMany)> = [],
+}
+
+pub fn QuerySet.manager(q: QuerySet) -> DbManager { DbManager { base: q.clone() } }
+
+/// A reverse foreign key manager both limits the lookup and supplies
+/// the parent key on creation. A bare filtered QuerySet only limits lookup.
+pub fn Model.child_manager(model: Model, parent: Model, column: str, parent_id: i64) -> DbManager fails { bsqlite.Error } {
+    let base = model.children(parent, column, parent_id)?
+    DbManager { base, parent: .Some((column.clone(), parent_id)) }
+}
+
+/// New targets and their intermediary rows commit or roll back together.
+pub fn ManyToMany.manager(relation: ManyToMany, owner_id: i64, through_defaults: [(str, str)] = [])
+    -> DbManager fails { bsqlite.Error } {
+    let links = relation.link.objects()
+    links.filter(relation.local, .Eq, "$owner_id")
+    let base = relation.target.objects()
+    base.filter_query("id", .In, links, relation.remote)?
+    DbManager { base, many: .Some((relation.clone(), owner_id)), through: through_defaults.to_vec() }
+}
+
+pub fn DbManager.objects(manager: DbManager) -> QuerySet { manager.base.clone() }
+
+/// Register a named many-to-many lookup on this manager. An exact target
+/// ID becomes an IN subquery, without a client-side fetch of link rows.
+pub fn DbManager.with_many(manager: DbManager, name: str, relation: ManyToMany) -> DbManager fails { bsqlite.Error } {
+    let _ = db_name(name)?
+    if relation.owner != manager.base.model || name == "pk" || name.ends_with("__exact") ||
+        manager.base.model.field(name).is_some() { fail bsqlite.Error.Usage }
+    for (key, _) in manager.relations {
+        if key == name { fail bsqlite.Error.Usage }
+    }
+    let out = manager.clone()
+    out.relations.push((name.clone(), relation.clone()))
+    out
+}
+
+priv struct ResolvePlan {
+    search: QuerySet,
+    insert: WriteDefaults,
+    many_assignment: Option<str> = .None,
+}
+
+priv fn resolve_key(manager: DbManager, key: str) -> str from {} fails { ResolveError } {
+    if key == "pk" { return "id" }
+    if manager.base.model.field(key).is_some() { return key.clone() }
+    for (name, _) in manager.relations {
+        if name == key { return key.clone() }
+    }
+    let columns: Vec<str> = ["id"]
+    for field in manager.base.model.fields { columns.push(field.name.clone()) }
+    for (name, _) in manager.relations { columns.push(name.clone()) }
+    columns.sort()
+    let names = std.text.join(columns, ", ")
+    fail ResolveError.Invalid("Cannot resolve keyword '$key' into field. Choices are: $names")
+}
+
+priv fn resolve_scope(manager: DbManager, name: str, value: Option<str>) fails { ResolveError, bsqlite.Error } {
+    if manager.parent is .Some((column, id)) {
+        if column == name {
+            let text = value ?? fail ResolveError.Invalid("A related manager cannot change its parent.")
+            if db_integer(text)? != id { fail ResolveError.Invalid("A related manager cannot change its parent.") }
+        }
+    }
+}
+
+priv fn resolve_plan(manager: DbManager, lookup: [(str, str)]) -> ResolvePlan fails { bsqlite.Error, ResolveError } {
+    let _ = db_writable(manager.base)?
+    let search = manager.base.clone()
+    let many_assignment: Option<str> = .None
+    let insert = WriteDefaults {}
+    let seen: Vec<str> = []
+    for (key, value) in lookup {
+        let exact = key.ends_with("__exact")
+        let name = if exact { resolve_key(manager, key[0..key.len() - 7].clone())? } else { resolve_key(manager, key)? }
+        if seen.contains(name) { fail ResolveError.Invalid("Duplicate lookup field '$name'.") }
+        seen.push(name.clone())
+        let linked = for (alias, relation) in manager.relations {
+            if alias == name {
+                let links = relation.link.objects()
+                links.filter(relation.remote, .Eq, value)
+                search.filter_query("id", .In, links, relation.local)?
+                if !exact { many_assignment = .Some(alias.clone()) }
+                break true
+            }
+        } else { false }
+        if linked { continue }
+        resolve_scope(manager, name, .Some(value.clone()))?
+        search.filter(name, .Eq, value)
+        if !exact { insert.values.push((name.clone(), .Some(value.clone()))) }
+    }
+    if manager.parent is .Some((column, id)) {
+        let supplied = false
+        for (name, _) in insert.values {
+            if column == name { supplied = true }
+        }
+        if !supplied { insert.values.push((column.clone(), .Some("$id"))) }
+    }
+    ResolvePlan { search, insert, many_assignment }
+}
+
+priv fn resolve_defaults(manager: DbManager, initial: WriteDefaults, defaults: WriteDefaults, creating: bool)
+    -> WriteDefaults fails { ResolveError, bsqlite.Error } {
+    let model = manager.base.model.clone()
+    let wrong: Vec<str> = []
+    let seen: Vec<str> = []
+    let result = initial.clone()
+    for (key, value) in defaults.values {
+        let name = if key == "pk" { "id" } else { key.clone() }
+        if name == "id" && !creating { fail ResolveError.Invalid("An update cannot change the primary key.") }
+        if seen.contains(name) { fail ResolveError.Invalid("Duplicate default field '$name'.") }
+        seen.push(name.clone())
+        if model.field(name).is_none() {
+            wrong.push("'$name'")
+            continue
+        }
+        resolve_scope(manager, name, value)?
+        if name == "id" && value.is_none() { fail ResolveError.Invalid("An explicit primary key cannot be null.") }
+        let replaced = for i in 0..result.values.len() {
+            if result.values[i].0 == name {
+                result.values[i] = (name.clone(), value.clone())
+                break true
+            }
+        } else { false }
+        if !replaced { result.values.push((name.clone(), value.clone())) }
+    }
+    if !wrong.is_empty() {
+        wrong.sort()
+        let names = std.text.join(wrong, ", ")
+        fail ResolveError.Invalid("Invalid field name(s) for model ${model.table}: $names.")
+    }
+    result
+}
+
+priv fn resolve_insert(model: Model, mut db: bsqlite.Database, data: WriteDefaults) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if data.values.is_empty() { return model.insert(mut db, [])? }
+    let table = db_name(model.table)?
+    let columns: Vec<str> = []
+    let slots: Vec<str> = []
+    let args: Vec<bsqlite.OwnedVal> = []
+    for (name, value) in data.values {
+        let field = model.field(name) ?? fail bsqlite.Error.Usage
+        columns.push(db_name(name)?)
+        slots.push("?")
+        if value is .Some(text) { args.push(db_bound(field.kind, text)?) }
+        else { args.push(.Null) }
+    }
+    let names = std.text.join(columns, ", ")
+    let params = std.text.join(slots, ", ")
+    if db.exec_params("INSERT INTO $table ($names) VALUES ($params)", args)? != 1 { fail bsqlite.Error.Constraint }
+    db.last_insert_rowid()
+}
+
+/// Resolve at most one matching row under an immediate writer transaction.
+/// The callback runs only on the chosen write path. An existing row in
+/// GetOrCreate mode bypasses defaults entirely, including validation.
+pub fn DbManager.resolve(manager: DbManager, mut db: bsqlite.Database, mode: ResolveMode, lookup: [(str, str)],
+    defaults: |ResolveStep| -> WriteDefaults from { defaults } fails E)
+    -> ResolvedRow needs { std.sys.Fs } fails { bsqlite.Error, ResolveError, MatchError, E } {
+    let plan = resolve_plan(manager, lookup)?
+    db_atomic(mut db, |mut tx: bsqlite.Database| -> ResolvedRow {
+        let model = manager.base.model.clone()
+        let existing = plan.search.one(mut tx) catch { MatchError.NotFound => [], err => fail err }
+        let created = existing.is_empty()
+        let id: i64 = 0
+        if created {
+            if plan.many_assignment is .Some(name) {
+                fail ResolveError.Invalid("Cannot assign '$name' directly. Use a many-to-many manager to create a linked row.")
+            }
+            let values = resolve_defaults(manager, plan.insert, defaults(.Create)?, true)?
+            id = resolve_insert(model, mut tx, values)?
+            if manager.many is .Some((relation, owner)) {
+                let _ = relation.add_with(mut tx, owner, [id], manager.through)?
+            }
+        } else {
+            id = db_integer(existing[0])?
+            if mode == .GetOrCreate { return ResolvedRow { id, row: move existing, created } }
+            let values = resolve_defaults(manager, WriteDefaults {}, defaults(.Update(existing.clone()))?, false)?
+            if values.values.is_empty() { return ResolvedRow { id, row: move existing, created } }
+            let by_id = model.objects()
+            by_id.filter("id", .Eq, "$id")
+            if by_id.update(mut tx, values.values)? != 1 { fail bsqlite.Error.Constraint }
+        }
+        let row = model.get(mut tx, id)? ?? fail bsqlite.Error.NotFound
+        ResolvedRow { id, row, created }
+    })?
+}
+
+pub fn DbManager.get_or_create(manager: DbManager, mut db: bsqlite.Database, lookup: [(str, str)] = [],
+    defaults: [(str, str)] = []) -> ResolvedRow needs { std.sys.Fs } fails { bsqlite.Error, ResolveError, MatchError } {
+    manager.resolve(mut db, .GetOrCreate, lookup, |_: ResolveStep| -> WriteDefaults { WriteDefaults.new(defaults) })?
+}
+
+pub fn DbManager.update_or_create(manager: DbManager, mut db: bsqlite.Database, lookup: [(str, str)] = [],
+    defaults: [(str, str)] = [], create_defaults: Option<Vec<(str, str)>> = .None)
+    -> ResolvedRow needs { std.sys.Fs } fails { bsqlite.Error, ResolveError, MatchError } {
+    manager.resolve(mut db, .UpdateOrCreate, lookup, |step: ResolveStep| -> WriteDefaults {
+        if step is .Create && create_defaults is .Some(values) { return WriteDefaults.new(values) }
+        WriteDefaults.new(defaults)
+    })?
+}
+
+pub fn QuerySet.get_or_create(q: QuerySet, mut db: bsqlite.Database, lookup: [(str, str)] = [], defaults: [(str, str)] = [])
+    -> ResolvedRow needs { std.sys.Fs } fails { bsqlite.Error, ResolveError, MatchError } {
+    q.manager().get_or_create(mut db, lookup, defaults)?
+}
+
+pub fn QuerySet.update_or_create(q: QuerySet, mut db: bsqlite.Database, lookup: [(str, str)] = [],
+    defaults: [(str, str)] = [], create_defaults: Option<Vec<(str, str)>> = .None)
+    -> ResolvedRow needs { std.sys.Fs } fails { bsqlite.Error, ResolveError, MatchError } {
+    q.manager().update_or_create(mut db, lookup, defaults, create_defaults)?
+}
+
+
+pub struct ResolvedRecord<T> {
+    pub id: i64,
+    pub value: T,
+    pub row: Vec<str>,
+    pub created: bool,
+}
+
+/// Decode before committing, including for user-defined record decoders.
+pub fn resolve_record<T: DBRecord>(mut db: bsqlite.Database, mode: ResolveMode, lookup: [(str, str)],
+    defaults: [(str, str)] = [], create_defaults: Option<Vec<(str, str)>> = .None)
+    -> ResolvedRecord<T> needs { std.sys.Fs } fails { bsqlite.Error, ResolveError, MatchError } {
+    if mode == .GetOrCreate && create_defaults.is_some() {
+        fail ResolveError.Invalid("Separate create defaults require UpdateOrCreate.")
+    }
+    let q = T.model().objects()
+    // Keep the transaction callback's return type concrete. The pure
+    // DBRecord decoder is checked inside the savepoint and materializes
+    // the same owned value from those exact cells after release.
+    let verified = db_atomic(mut db, |mut tx: bsqlite.Database| -> ResolvedRow {
+        let result = if mode == .GetOrCreate { q.get_or_create(mut tx, lookup, defaults)? }
+            else { q.update_or_create(mut tx, lookup, defaults, create_defaults)? }
+        let _ = T.decode_record(result.row)?
+        result
+    })?
+    let value = T.decode_record(verified.row)?
+    ResolvedRecord { id: verified.id, value, row: move verified.row, created: verified.created }
+}

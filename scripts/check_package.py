@@ -24,6 +24,7 @@ def main():
             subprocess.run([sys.executable, "scripts/port_report.py"], cwd=root, check=True)
             subprocess.run([sys.executable, "scripts/runtime_report.py", "--check"], cwd=root, check=True)
             subprocess.run([sys.executable, "scripts/check_comparisons.py"], cwd=root, check=True)
+            subprocess.run([sys.executable, "scripts/test_workload.py"], cwd=root, check=True)
             subprocess.run(["./polls", "help"], cwd=root / "framework", check=True)
             subprocess.run([sys.executable, "scripts/check_apps.py", *sys.argv[2:]], cwd=root, check=True)
     print("Verified archive checksum and isolated application startup")
