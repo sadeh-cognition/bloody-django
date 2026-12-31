@@ -1,0 +1,277 @@
+namespace briar
+
+priv struct CaseJoin {
+    prefix: str,
+    query: QuerySet,
+    fields: Vec<str>,
+    source_key: str,
+    target_key: str,
+}
+
+priv enum CaseLayer {
+    Conditional(Case),
+    Comparison(str, Case),
+    Compute(F),
+    Measure(QuerySet, str, Aggregate, str),
+    Member(str, QuerySet, str),
+}
+
+pub struct CaseQuery {
+    priv base: QuerySet,
+    priv joins: Vec<CaseJoin> = [],
+    priv layers: Vec<(str, CaseLayer)> = [],
+    priv condition: Q,
+    priv ordering: Vec<(F, bool)> = [],
+}
+
+pub fn QuerySet.cases(base: QuerySet) -> CaseQuery { CaseQuery { base: base.clone(), condition: Q.empty() } }
+
+pub fn CaseQuery.annotate(mut q: CaseQuery, name: str, expr: Case) {
+    q.layers.push((name.clone(), .Conditional(expr.clone())))
+}
+
+pub fn CaseQuery.compute(mut q: CaseQuery, name: str, expr: F) {
+    q.layers.push((name.clone(), .Compute(expr.clone())))
+}
+
+/// Independent per-parent scalar aggregates avoid multiplying child rows
+/// when unrelated reverse relationships feed the same expression.
+pub fn CaseQuery.related_measure(mut q: CaseQuery, name: str, children: QuerySet, foreign_key: str,
+    op: Aggregate, column: str) {
+    q.layers.push((name.clone(), .Measure(children.clone(), foreign_key.clone(), op, column.clone())))
+}
+
+pub fn CaseQuery.member(mut q: CaseQuery, name: str, column: str, subset: QuerySet, selected: str) {
+    q.layers.push((name.clone(), .Member(column.clone(), subset.clone(), selected.clone())))
+}
+
+pub fn CaseQuery.filter(mut q: CaseQuery, condition: Q) { q.condition.extend(.And, condition) }
+pub fn CaseQuery.exclude(mut q: CaseQuery, condition: Q) { q.filter(condition.negate()) }
+
+/// Add a column OP CASE ... predicate and omit its intermediate result
+/// from the requested projection.
+pub fn CaseQuery.filter_case(mut q: CaseQuery, column: str, op: Lookup, expr: Case) {
+    let names: Vec<str> = []
+    for field in q.base.model.fields { names.push(std.text.ascii_lower_str(field.name)) }
+    for (name, _) in q.layers { names.push(std.text.ascii_lower_str(name)) }
+    let i = q.layers.len()
+    while names.contains("__case_filter_$i") { i += 1 }
+    let alias = "__case_filter_$i"
+    q.layers.push((alias.clone(), .Comparison(column.clone(), expr.clone())))
+    q.filter(Q.expression(column, op, F.field(alias)))
+}
+
+pub fn CaseQuery.order_by(mut q: CaseQuery, field: str, descending: bool = false) {
+    q.order_by_f(F.field(field), descending)
+}
+
+pub fn CaseQuery.order_by_f(mut q: CaseQuery, expr: F, descending: bool = false) {
+    q.ordering.push((expr.clone(), descending))
+}
+
+priv fn case_check_fk(owner: Model, key: str, target: Model) fails { bsqlite.Error } {
+    let field = owner.field(key) ?? fail bsqlite.Error.Usage
+    if field.kind != .Foreign(target.table.clone()) { fail bsqlite.Error.Mismatch }
+}
+
+priv fn case_unsliced(query: QuerySet) fails { bsqlite.Error } {
+    if query.skip_rows != 0 || query.max_rows.is_some() || query.distinct_rows { fail bsqlite.Error.Usage }
+}
+
+/// Expose fields as prefix__column. Apply target predicates within the join
+/// so a parent lacking a visible match survives with NULL related columns.
+pub fn CaseQuery.join_parent(mut q: CaseQuery, prefix: str, target: QuerySet, fk: str, fields: [str])
+    fails { bsqlite.Error } {
+    case_unsliced(target)?
+    case_check_fk(q.base.model, fk, target.model)?
+    q.joins.push(CaseJoin { prefix: prefix.clone(), query: target.clone(), fields: fields.to_vec(),
+        source_key: fk.clone(), target_key: "id" })
+}
+
+/// Each matching child yields a row. A parent without any matches still
+/// yields one row. Group by the parent ID to summarize the matching children.
+pub fn CaseQuery.join_children(mut q: CaseQuery, prefix: str, children: QuerySet, fk: str, fields: [str])
+    fails { bsqlite.Error } {
+    case_unsliced(children)?
+    case_check_fk(children.model, fk, q.base.model)?
+    q.joins.push(CaseJoin { prefix: prefix.clone(), query: children.clone(), fields: fields.to_vec(),
+        source_key: "id", target_key: fk.clone() })
+}
+
+priv struct CasePlan {
+    model: Model,
+    sql: str,
+    args: Vec<bsqlite.OwnedVal>,
+}
+
+priv fn case_register(mut model: Model, name: str, kind: FieldKind) -> str fails { bsqlite.Error } {
+    let alias = db_name(name)?
+    let folded = std.text.ascii_lower_str(name)
+    if folded == "id" { fail bsqlite.Error.Usage }
+    for field in model.fields {
+        if std.text.ascii_lower_str(field.name) == folded { fail bsqlite.Error.Usage }
+    }
+    model.fields.push(Field { name: name.clone(), kind: kind.clone(), nullable: true })
+    alias
+}
+
+priv fn case_source(q: CaseQuery) -> CasePlan fails { bsqlite.Error } {
+    let model = q.base.model.clone()
+    let args: Vec<bsqlite.OwnedVal> = []
+    let table = db_name(model.table)?
+    let conditions = db_conditions(q.base, .SQLite, mut args)?
+    let fields = db_projection(model, "src")?
+    let source = if conditions.is_empty() { "$table AS src" } else { "(SELECT * FROM $table$conditions) AS src" }
+    let seen: Vec<str> = []
+    for i in 0..q.joins.len() {
+        let join = q.joins[i].clone()
+        let _ = db_name(join.prefix)?
+        let lower = std.text.ascii_lower_str(join.prefix)
+        if seen.contains(lower) || join.fields.is_empty() { fail bsqlite.Error.Usage }
+        seen.push(move lower)
+        let other = db_name(join.query.model.table)?
+        let cond = db_conditions(join.query, .SQLite, mut args)?
+        let left = q.base.model.column(join.source_key)?
+        let right = join.query.model.column(join.target_key)?
+        source.push(" LEFT JOIN (SELECT * FROM $other$cond) AS rel$i ON src.$left = rel$i.$right")
+        for field in join.fields {
+            let item = join.query.model.field(field) ?? fail bsqlite.Error.Usage
+            let col = db_name(field)?
+            let alias = case_register(mut model, "${join.prefix}__$field", item.kind)?
+            fields.push(", rel$i.$col AS $alias")
+        }
+    }
+    CasePlan { model: move model, sql: "SELECT $fields FROM $source", args: move args }
+}
+
+priv fn case_measure(model: Model, op: Aggregate, column: str, distinct: bool)
+    -> (str, FieldKind) fails { bsqlite.Error } {
+    let function = match op {
+        .Count => "COUNT", .Sum => "SUM", .Minimum => "MIN", .Maximum => "MAX", .Average => "AVG",
+    }
+    if column == "*" {
+        if op != .Count || distinct { fail bsqlite.Error.Usage }
+        return ("COUNT(*)", .Integer)
+    }
+    let field = model.field(column) ?? fail bsqlite.Error.Usage
+    if (op == .Sum || op == .Average) && field.kind == .Text { fail bsqlite.Error.Mismatch }
+    let arg = db_name(column)?
+    let modifier = if distinct { "DISTINCT " } else { "" }
+    let kind = if op == .Minimum || op == .Maximum { field.kind.clone() } else { FieldKind.Integer }
+    ("$function($modifier$arg)", move kind)
+}
+
+priv fn case_layer(model: Model, layer: CaseLayer, mut args: Vec<bsqlite.OwnedVal>)
+    -> (str, FieldKind) fails { bsqlite.Error, CaseError } {
+    match layer {
+        .Conditional(expression) => case_compile(model, expression, mut args)?,
+        .Comparison(column, expression) => {
+            let field = model.field(column) ?? fail bsqlite.Error.Usage
+            let (sql, kind) = case_compile(model, expression, mut args)?
+            if case_type(field.kind) != case_type(kind) { fail bsqlite.Error.Mismatch }
+            (move sql, field.kind.clone())
+        }
+        .Compute(expr) => db_expression(model, expr, mut args)?,
+        .Measure(target, fk, op, column) => {
+            case_unsliced(target)?
+            case_check_fk(target.model, fk, model)?
+            // Model fields have no real-number codec for subsequent comparisons.
+            if op == .Average { fail bsqlite.Error.Unsupported }
+            let table = db_name(target.model.table)?
+            let key = target.model.column(fk)?
+            let (measure, kind) = case_measure(target.model, op, column, false)?
+            let condition = db_conditions(target, .SQLite, mut args)?
+            let connector = if condition.is_empty() { " WHERE " } else { " AND " }
+            let sql = "(SELECT $measure FROM $table AS related$condition${connector}related.$key = src.id)"
+            (move sql, move kind)
+        }
+        .Member(column, subset, selected) => {
+            let lhs = model.field(column) ?? fail bsqlite.Error.Usage
+            let rhs = subset.model.field(selected) ?? fail bsqlite.Error.Usage
+            if case_type(lhs.kind) != case_type(rhs.kind) { fail bsqlite.Error.Mismatch }
+            let name = db_name(column)?
+            let (query, params) = db_select_sql(subset, [selected.clone()], .SQLite)?
+            args.append_cloned(params)
+            ("($name IN ($query))", .Boolean)
+        }
+    }
+}
+
+/// Each annotation can reference earlier ones. Its parameters precede the
+/// parameters in its source SELECT. Always work on a fresh plan.
+priv fn case_plan(q: CaseQuery) -> CasePlan fails { bsqlite.Error, CaseError } {
+    let plan = case_source(q)?
+    for (name, layer) in q.layers {
+        let params: Vec<bsqlite.OwnedVal> = []
+        let (term, kind) = case_layer(plan.model, layer, mut params)?
+        let alias = case_register(mut plan.model, name, kind)?
+        plan.sql = "SELECT src.*, $term AS $alias FROM (${plan.sql}) AS src"
+        params.append_cloned(plan.args)
+        plan.args = move params
+    }
+    plan
+}
+
+priv fn case_tail(q: CaseQuery, model: Model, mut args: Vec<bsqlite.OwnedVal>) -> str fails { bsqlite.Error } {
+    let tail = model.objects()
+    tail.where_q(q.condition)
+    if q.ordering.is_empty() { tail.ordering = q.base.ordering.clone() }
+    let suffix = db_suffix(tail, .SQLite, mut args)?
+    if !q.ordering.is_empty() {
+        let terms: Vec<str> = []
+        for (expr, desc) in q.ordering {
+            let (field, _) = db_expression(model, expr, mut args)?
+            let direction = if desc { "DESC" } else { "ASC" }
+            terms.push("$field $direction")
+        }
+        suffix.push(" ORDER BY ")
+        suffix.push(std.text.join(terms, ", "))
+    }
+    let slice = model.objects()
+    slice.skip_rows = q.base.skip_rows
+    slice.max_rows = q.base.max_rows
+    suffix.push(db_suffix(slice, .SQLite, mut args)?)
+    suffix
+}
+
+priv fn case_projection(q: CaseQuery, mut plan: CasePlan, columns: [str]) -> str fails { bsqlite.Error } {
+    let names: Vec<str> = []
+    for name in columns { names.push(plan.model.column(name)?) }
+    let fields = if names.is_empty() { "*" } else { std.text.join(names, ", ") }
+    let suffix = case_tail(q, plan.model, mut plan.args)?
+    let distinct = if q.base.distinct_rows { "DISTINCT " } else { "" }
+    "SELECT $distinct$fields FROM (${plan.sql}) AS annotated$suffix"
+}
+
+pub fn CaseQuery.statement(q: CaseQuery, columns: [str]) -> (str, Vec<bsqlite.OwnedVal>)
+    fails { bsqlite.Error, CaseError } {
+    if columns.len == 0 { fail bsqlite.Error.Usage }
+    let plan = case_plan(q)?
+    let sql = case_projection(q, mut plan, columns)?
+    (move sql, move plan.args)
+}
+
+pub fn CaseQuery.select(q: CaseQuery, mut db: bsqlite.Database, columns: [str]) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { bsqlite.Error, CaseError } {
+    let (sql, args) = q.statement(columns)?
+    db.query_params(sql, args)?
+}
+
+pub fn CaseQuery.values(q: CaseQuery, mut db: bsqlite.Database, columns: [str]) -> Vec<Vec<str>>
+    needs { std.sys.Fs } fails { bsqlite.Error, CaseError } {
+    db_strings(q.select(mut db, columns)?)?
+}
+
+/// Constrain an outer query with a single selected conditional expression.
+pub fn CaseQuery.select_in(q: CaseQuery, mut db: bsqlite.Database, selected: str, outer: QuerySet,
+    field: str, columns: [str]) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error, CaseError } {
+    let plan = case_plan(q)?
+    let lhs = outer.model.field(field) ?? fail bsqlite.Error.Usage
+    let rhs = plan.model.field(selected) ?? fail bsqlite.Error.Usage
+    if case_type(lhs.kind) != case_type(rhs.kind) { fail bsqlite.Error.Mismatch }
+    let sql = case_projection(q, mut plan, [selected.clone()])?
+    let col = db_name(field)?
+    let copy = outer.clone()
+    copy.subqueries.push(SubqueryPart { sqlite: "$col IN ($sql)", postgres: "", args: move plan.args })
+    copy.select(mut db, columns)?
+}

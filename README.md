@@ -49,13 +49,13 @@ Visit [Notebook](http://127.0.0.1:8000/). The generator requires a new directory
 | Area | Start here |
 | --- | --- |
 | Requests, ordered URL patterns, middleware and worker threads | [Web guide](docs/web.md) · [Date archives](docs/archives.md) · [Polls source](framework/polls.blood) |
-| Typed model definitions, query building, transactions, SQLite and PostgreSQL | [Database and migrations](docs/database.md) · [Related rows](docs/prefetch.md) · [Window expressions](docs/window.md) · [Named migrations](docs/migrations.md) · [Bulk writes](docs/bulk.md) |
+| Typed model definitions, query building, transactions, SQLite and PostgreSQL | [Database and migrations](docs/database.md) · [Related rows](docs/prefetch.md) · [Conditional SQL](docs/case.md) · [Window expressions](docs/window.md) · [Named migrations](docs/migrations.md) · [Bulk writes](docs/bulk.md) |
 | Escaping, templates, forms, uploads, static assets, localization and messages | [Rendering guide](docs/templates.md) · [File storage](docs/files.md) · [Private uploads](docs/uploads.md) · [Text and HTML](docs/utilities.md) · [Dates, time zones and numbers](docs/utils.md) |
 | Widget validation, pagination and translated formatting | [Form fields](docs/formfields.md) · [Widgets](docs/widgets.md) · [Form presentation](docs/form-presentation.md) · [Formsets](docs/formsets.md) · [Paginator](docs/pagination.md) · [Humanize](docs/humanize.md) |
 | Anonymous sessions and notifications after redirects | [Sessions](docs/sessions.md) · [Messages](docs/messages.md) · [Signing and cookies](docs/signing.md) |
 | Application signals and subscriptions | [Signal guide](docs/signals.md) |
 | Flat pages and local redirects | [Optional content apps](docs/flatpages.md) |
-| Authentication, sessions, groups and generated administration | [Account forms](docs/auth-forms.md) · [Permissions](docs/permissions.md) · [Backends](docs/backends.md) · [Generated admin](docs/admin.md) |
+| Authentication, sessions, groups and generated administration | [Account forms](docs/auth-forms.md) · [Password recovery](docs/auth-recovery.md) · [Permissions](docs/permissions.md) · [Backends](docs/backends.md) · [Generated admin](docs/admin.md) |
 | Caching, email and persistent tasks | [Services](docs/services.md) · [MIME mail](docs/mail.md) · [Local memory cache](docs/cache.md) |
 | Sitemaps, RSS and Atom | [Publishing](docs/publishing.md) |
 | In-process requests and redirects | [Native test client](docs/testing.md) |

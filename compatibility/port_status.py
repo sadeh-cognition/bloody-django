@@ -156,6 +156,9 @@ def check_source(root, version):
         optimizer = subprocess.check_output([sys.executable, HOME / "port_optimizer.py", root], text=True)
         if optimizer.strip() != (FRAMEWORK / "migration_optimizer_django_tests.blood").read_text().strip():
             raise ValueError("Regenerated optimizer tests differ from checked-in assertions")
+        autodetector = subprocess.check_output([sys.executable, HOME / "port_autodetector.py", root], text=True)
+        if autodetector.strip() != (FRAMEWORK / "migration_autodetector_django_tests.blood").read_text().strip():
+            raise ValueError("Regenerated migration autodetector tests differ from checked-in assertions")
         labels = sorted(n for n, (k, _, _) in port_index().items() if k == "django")
         if len(set(map(runnable, labels))) != len(labels):
             raise ValueError("Multiple source labels resolved to the same runnable method")

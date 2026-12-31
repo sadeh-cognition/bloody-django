@@ -1,0 +1,164 @@
+namespace briar
+
+priv fn case_invalid(q: CaseQuery) -> bool {
+    let invalid: Option<(str, Vec<bsqlite.OwnedVal>)> = try q.statement(["id"])
+    invalid.is_none()
+}
+
+test "case first match wins and repeated compilation keeps literals in placeholder order" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let data = case_fixture(mut db)?
+        let root = data.model.objects()
+        root.filter("id", .Lt, "5")
+        let first = Case { default_value: .Text("left over") }
+        first.when(Q.compare("integer", .Eq, "2"), .Text("O'Brien"))?
+        first.when(Q.compare("integer", .Lte, "3"), .Text("other"))?
+        let copy = Case.reconstruct(first.deconstruct())?
+        assert copy == first && copy.fingerprint() == first.fingerprint()
+        let q = root.cases()
+        q.annotate("result", copy)
+        q.compute("size", F.field("result").length().calc(.Add, F.number(1)))
+        q.filter(Q.compare("size", .Gt, "6"))
+        q.order_by_f(F.field("id").calc(.Add, F.number(2)), true)
+        let fields: Vec<str> = ["id", "result", "size"]
+        let (sql, params) = q.statement(fields)?
+        let (again, bound) = q.statement(fields)?
+        assert sql == again && params.len() == 9 && bound.len() == 9
+        assert !sql.contains("O'Brien") && !sql.contains("left over")
+        case_assert(q.select(mut db, fields)?, [["4", "O'Brien", "8"], ["2", "O'Brien", "8"]])?
+        let totals = q.summarize(mut db, [], [
+            CaseMeasure { name: "count", op: .Count, column: "result", distinct: true },
+            CaseMeasure { name: "high", op: .Sum, column: "size", filter: .Some(Q.compare("id", .Gt, "3")) },
+        ])?
+        case_assert(totals, [["1", "8"]])?
+    }
+}
+
+test "conditional updates read pre-update values and roll back all changes on constraint failure" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let data = case_fixture(mut db)?
+        let root = data.model.objects()
+        root.order_by("id", false)
+        let original = root.all(mut db)?
+        let change = Case { default_value: .Integer(90) }
+        let incomplete = Case {}
+        incomplete.when(Q.compare("id", .Lt, "6"), .Text("changed"))?
+        let failed: Option<i64> = try root.update_cases(mut db, [("integer", change), ("string", incomplete)])
+        assert failed.is_none() && root.all(mut db)? == original
+        let single = root.clone()
+        single.filter("id", .Eq, "2")
+        let first = Case { default_value: .Expr(F.field("integer2")) }
+        let second = Case { default_value: .Expr(F.field("integer")) }
+        assert single.update_cases(mut db, [("integer", first), ("integer2", second)])? == 1
+        case_assert(single.select(mut db, ["integer", "integer2"])?, [["3", "2"]])?
+        let after = root.all(mut db)?
+        root.limit(2)
+        let refused: Option<i64> = try root.update_cases(mut db, [("integer", Case { default_value: .Integer(0) })])
+        assert refused.is_none() && data.model.objects().all(mut db)? == after
+    }
+}
+
+test "case parent and child scopes preserve unmatched rows through joins and scalar aggregates" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let data = case_fixture(mut db)?
+        let root = data.model.objects()
+        root.filter("id", .Lte, "3")
+        let visible = data.children.objects()
+        visible.filter("integer", .Eq, "4")
+        let q = root.cases()
+        q.join_children("child", visible, "fk", ["integer"])?
+        q.related_measure("total", visible, "fk", .Count, "*")
+        let expr = Case { default_value: .Text("visible") }
+        expr.when(Q.compare("child__integer", .IsNull, "1"), .Text("none"))?
+        q.annotate("status", expr)
+        q.order_by("id")
+        case_assert(q.select(mut db, ["id", "child__integer", "total", "status"])?, [
+            ["1", "NULL", "0", "none"], ["2", "NULL", "0", "none"], ["3", "4", "1", "visible"],
+        ])?
+        let children = data.children.objects()
+        children.filter("fk", .Lte, "2")
+        let joined = children.cases()
+        let parent = data.model.objects()
+        parent.filter("id", .Eq, "1")
+        joined.join_parent("article", parent, "fk", ["string"])?
+        joined.order_by("id")
+        case_assert(joined.select(mut db, ["fk", "article__string"])?, [
+            ["1", "1"], ["2", "NULL"], ["2", "NULL"],
+        ])?
+        joined.filter_case("fk", .Eq, Case { default_value: .Integer(1) })
+        case_assert(joined.select(mut db, ["fk"])?, [["1"]])?
+    }
+}
+
+test "case type errors and invalid references are rejected before writes" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let data = case_fixture(mut db)?
+        let root = data.model.objects()
+        let before = root.all(mut db)?
+        let text = Case { default_value: .Text("changed") }
+        let mixed = text.clone()
+        mixed.when(Q.compare("id", .Eq, "1"), .Integer(1))?
+        let mixed_update: Option<i64> = try root.update_cases(mut db, [("string", mixed)])
+        let wrong: Option<i64> = try root.update_cases(mut db, [("integer", text.clone())])
+        let repeated: Option<i64> = try root.update_cases(mut db, [("string", text.clone()), ("string", text.clone())])
+        let key: Option<i64> = try root.update_cases(mut db, [("id", Case { default_value: .Integer(10) })])
+        assert mixed_update.is_none() && wrong.is_none() && repeated.is_none() && key.is_none()
+        assert root.all(mut db)? == before
+        for invalid in ["Integer", "ID", "bad alias", ""] {
+            let q = root.cases()
+            q.annotate(invalid, text)
+            assert case_invalid(q)
+        }
+        let duplicate = root.cases()
+        duplicate.annotate("choice", text)
+        duplicate.compute("CHOICE", F.field("integer"))
+        assert case_invalid(duplicate)
+        let absent = root.cases()
+        absent.annotate("result", Case { default_value: .Expr(F.field("missing")) })
+        assert case_invalid(absent)
+        let untyped = root.cases()
+        untyped.annotate("result", Case {})
+        assert case_invalid(untyped)
+    }
+}
+
+test "case empty aggregates preserve null and sliced input is applied before grouping" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let data = case_fixture(mut db)?
+        let root = data.model.objects()
+        root.filter("integer", .Gt, "10")
+        let no_rows = root.cases()
+        let measures: Vec<CaseMeasure> = [
+            CaseMeasure { name: "n", op: .Count, column: "*" },
+            CaseMeasure { name: "total", op: .Sum, column: "integer" },
+        ]
+        case_assert(no_rows.summarize(mut db, [], measures)?, [["0", "NULL"]])?
+        assert no_rows.summarize(mut db, ["string"], measures)?.rows.is_empty()
+        let page = data.model.objects()
+        page.order_by("id", true)
+        page.offset(1)
+        page.limit(3)
+        let q = page.cases()
+        let bucket = Case { default_value: .Text("other") }
+        bucket.when(Q.compare("integer", .Eq, "3"), .Text("top"))?
+        q.annotate("bucket", bucket)
+        case_assert(q.summarize(mut db, ["bucket"], measures)?, [["other", "1", "2"], ["top", "2", "6"]])?
+    }
+}
+
+test "case duration precision and subsecond clock literals" {
+    assert (try CaseValue.duration(std.time.Duration { ns: 1 })) is .Err(.Invalid(_))
+    assert CaseValue.duration(std.time.Duration { ns: -3000 })? == .Integer(-3)
+    let stamp = std.time.TimeOfDay { hour: 1, minute: 2, second: 3, nano: 321 }
+    assert CaseValue.clock(stamp) == .Text("01:02:03.000000321")
+}

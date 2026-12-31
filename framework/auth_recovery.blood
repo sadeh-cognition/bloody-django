@@ -1,0 +1,182 @@
+namespace briar
+
+/// Opt-in recovery contacts. Only an authorized, independently verified
+/// enrollment flow may write this table. It is not part of auth_models().
+pub fn recovery_model() -> Model {
+    Model { table: "auth_recovery", fields: [
+        Field { name: "user_id", kind: .Foreign("auth_user"), unique: true },
+        Field { name: "email", kind: .Text, max_length: 254 },
+        Field { name: "revision", kind: .Text, max_length: 32 },
+    ]}
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RecoveryError { InvalidEmail, InvalidDomain, InvalidTimeout, InvalidForm, NestedTransaction }
+
+/// Replacing even the same verified address invalidates all older links.
+pub fn set_verified_recovery_email(mut db: bsqlite.Database, user_id: i64, email: str)
+    needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, RecoveryError } {
+    if email != email.trim() || !mail_header(email) { fail RecoveryError.InvalidEmail }
+    let normalized = normalize_email(email)
+    if normalized.len() > 254 || !form_email(normalized) || (try mail_scalar(normalized)).is_err() {
+        fail RecoveryError.InvalidEmail
+    }
+    let revision = random_token() ?? fail bsqlite.Error.Io
+    let _ = db_atomic(mut db,|mut tx: bsqlite.Database| -> i64 {
+        let _ = db_exec(mut tx,"DELETE FROM auth_recovery WHERE user_id=?",["$user_id"])?
+        recovery_model().insert(mut tx,[("user_id","$user_id"),("email",normalized.clone()),("revision",revision.clone())])?
+    })?
+}
+
+pub fn remove_recovery_email(mut db: bsqlite.Database, user_id: i64) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_exec(mut db,"DELETE FROM auth_recovery WHERE user_id=?",["$user_id"])? == 1
+}
+
+/// Call after a successful login or another event that should invalidate
+/// outstanding recovery links without changing the address or password.
+pub fn revoke_recovery_links(mut db: bsqlite.Database, user_id: i64) -> bool
+    needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let revision = random_token() ?? fail bsqlite.Error.Io
+    db_exec(mut db,"UPDATE auth_recovery SET revision=? WHERE user_id=?",[move revision,"$user_id"])? == 1
+}
+
+priv struct RecoveryState {
+    user: User,
+    encoded: str,
+    address: str,
+    revision: str,
+}
+
+priv fn recovery_state(row: [str]) -> Option<RecoveryState> {
+    if row[5] != "1" || !row[2].starts_with(r"$argon2id$") || !token_valid(row[7]) { return .None }
+    if !form_email(row[6]) || (try mail_scalar(row[6])).is_err() { return .None }
+    .Some(RecoveryState { user: user_from_row(row), encoded: row[2].clone(), address: row[6].clone(), revision: row[7].clone() })
+}
+
+priv fn recovery_select() -> str {
+    "SELECT u.id,u.username,u.password,u.is_staff,u.is_superuser,u.is_active,r.email,r.revision FROM auth_user u JOIN auth_recovery r ON r.user_id=u.id"
+}
+
+priv fn recovery_find(mut db: bsqlite.Database, uid: str) -> Option<RecoveryState>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if uid.is_empty() || uid.len() > 19 { return .None }
+    let id = std.num.parse_i64(uid) ?? return .None
+    if id <= 0 || "$id" != uid { return .None }
+    let query = recovery_select()
+    let rows = db_rows(mut db,"$query WHERE u.id=?",[uid.clone()])?
+    if rows.len() != 1 { return .None }
+    recovery_state(rows[0])
+}
+
+pub struct PasswordResetTokens {
+    priv signer: Signer,
+    priv lifetime: i64,
+}
+
+/// All keys must contain at least 32 bytes. Only the primary key issues
+/// new links. Fallback keys are for time-bounded rotation.
+pub fn PasswordResetTokens.new(key: [u8], timeout: i64 = 259200, fallbacks: [Vec<u8>] = [])
+    -> PasswordResetTokens needs { SignatureProvider, PasswordEngine } fails { SigningError, RecoveryError } {
+    if timeout <= 0 { fail RecoveryError.InvalidTimeout }
+    if key.len() < 32 { fail SigningError.InvalidKey }
+    for k in fallbacks { if k.len() < 32 { fail SigningError.InvalidKey } }
+    let signer = Signer.new(key,"briar.auth.password_reset.v1",":",fallbacks)?
+    PasswordResetTokens { signer: move signer, lifetime: timeout }
+}
+
+// The credential, revision and contact stay on the server. Signer includes
+// the full credential so a successful password reset invalidates all links.
+priv fn recovery_payload(state: RecoveryState, stamp: str) -> str {
+    "$stamp:${state.user.id}:${state.revision}:${state.encoded.len()}:${state.encoded}:${state.address}"
+}
+
+priv fn recovery_issue(tokens: PasswordResetTokens, state: RecoveryState, now: i64) -> str
+    needs { SignatureProvider } fails { SigningError } {
+    if now < 0 { fail SigningError.Encoding }
+    let stamp = b62_encode(now)
+    let mac = tokens.signer.signature(recovery_payload(state,stamp))?
+    "$stamp-$mac"
+}
+
+pub fn PasswordResetTokens.issue_at(tokens: PasswordResetTokens, mut db: bsqlite.Database, uid: str, now: i64)
+    -> Option<str> needs { std.sys.Fs, SignatureProvider } fails { bsqlite.Error, SigningError } {
+    let state = recovery_find(mut db,uid)? ?? return .None
+    .Some(recovery_issue(tokens,state,now)?)
+}
+
+pub fn PasswordResetTokens.issue(tokens: PasswordResetTokens, mut db: bsqlite.Database, uid: str)
+    -> Option<str> needs { std.sys.Fs, std.sys.Clock, SignatureProvider } fails { bsqlite.Error, SigningError } {
+    tokens.issue_at(mut db,uid,now_seconds())?
+}
+
+priv fn recovery_verify(tokens: PasswordResetTokens, state: RecoveryState, token: str, now: i64)
+    -> bool needs { SignatureProvider, PasswordEngine } fails { SigningError } {
+    if token.len() < 45 || token.len() > 55 || now < 0 { return false }
+    let index = token.len()-44
+    if token.byte(index) != '-' { return false }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if !(std.text.is_ascii_alnum(b) || (i > index && (b == '-' || b == '_')) || i == index) { return false }
+    }
+    let stamp = token[0..index].clone()
+    let issued = b62_decode(stamp) ?? return false
+    if issued < 0 || issued > now || now-issued > tokens.lifetime || b62_encode(issued) != stamp { return false }
+    let payload = recovery_payload(state,stamp)
+    let supplied = token[index+1..token.len()].clone()
+    let _ = tokens.signer.unsign("$payload:$supplied") catch {
+        SigningError.BadSignature => return false,
+        e => fail e
+    }
+    true
+}
+
+pub fn PasswordResetTokens.check_at(tokens: PasswordResetTokens, mut db: bsqlite.Database, uid: str, token: str, now: i64)
+    -> bool needs { std.sys.Fs, SignatureProvider, PasswordEngine } fails { bsqlite.Error, SigningError } {
+    let state = recovery_find(mut db,uid)? ?? return false
+    recovery_verify(tokens,state,token,now)?
+}
+
+/// Informational only. confirm() repeats this check inside the writer transaction.
+pub fn PasswordResetTokens.check(tokens: PasswordResetTokens, mut db: bsqlite.Database, uid: str, token: str)
+    -> bool needs { std.sys.Fs, std.sys.Clock, SignatureProvider, PasswordEngine } fails { bsqlite.Error, SigningError } {
+    tokens.check_at(mut db,uid,token,now_seconds())?
+}
+
+pub enum ResetOutcome { Rejected, Invalid(AuthForm), Changed(User,Record) }
+
+/// A bad or spent link returns Rejected. Invalid passwords return a form for
+/// redisplay without consuming the link. Only a committed change invokes hooks.
+pub fn PasswordResetTokens.confirm(tokens: PasswordResetTokens, mut db: bsqlite.Database,
+    uid: str, token: str, data: [(str,str)], move options: AuthFormOptions = AuthFormOptions {})
+    -> ResetOutcome needs { std.sys.Fs, std.sys.Clock, SignatureProvider, PasswordEngine }
+    fails { bsqlite.Error, AuthFormError, SigningError, RecoveryError } {
+    if db.is_in_transaction() { fail RecoveryError.NestedTransaction }
+    let state = recovery_find(mut db,uid)? ?? return .Rejected
+    if !recovery_verify(tokens,state,token,now_seconds())? { return .Rejected }
+    let form = AuthForm.set_password(state.user,move options)
+    form.bind(mut db,data)?
+    if !form.is_valid() { return .Invalid(move form) }
+    recovery_commit(tokens,mut db,uid,token,form)?
+}
+
+// Run the second verification under BEGIN IMMEDIATE. Even when two requests
+// have both completed the initial validation, only one can change the password.
+priv fn recovery_commit(tokens: PasswordResetTokens, mut db: bsqlite.Database,
+    uid: str, token: str, form: AuthForm) -> ResetOutcome
+    needs { std.sys.Fs, std.sys.Clock, SignatureProvider, PasswordEngine }
+    fails { bsqlite.Error, AuthFormError, SigningError, RecoveryError } {
+    if db.is_in_transaction() { fail RecoveryError.NestedTransaction }
+    if !form.is_valid() || form.mode != .SetPassword { fail RecoveryError.InvalidForm }
+    let target = form.target ?? fail RecoveryError.InvalidForm
+    if target.id != uid { return .Rejected }
+    let password = form.cleaned("new_password1")
+    let result = db_atomic(mut db,|mut tx: bsqlite.Database| -> Option<User> {
+        if !tokens.check(mut tx,uid,token)? { return .None }
+        .Some(auth_persist(form,mut tx,password)?)
+    })?
+    let user = result ?? return .Rejected
+    let hooks = Record.new()
+    password_changed(password,form.options.rules,auth_profile(form),mut hooks)
+    .Changed(user.clone(),move hooks)
+}

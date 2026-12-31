@@ -62,3 +62,19 @@ assert optimized.operations[0].fields[0].column.name == "title"
 The optimizer combines pairs until a pass makes no change. It checks intervening model and field references, including foreign keys and through models. Mark custom SQL, data transforms and other unknown effects as `.Barrier`. Only use `.Elidable` for operations you can discard. The optimizer preserves expressions as metadata. It has no access to live rows, cannot evaluate custom behavior and does not rewrite a migration ledger. Inspect reductions before using them to replace any historical steps.
 
 `suggest_migration_name(operations,initial,now)` uses a supplied UTC timestamp for automatic names. Supply a separate numeric prefix for versioned filenames. `migration_number(name)` reads this prefix or the last numbered suffix of a squashed migration. Check for collisions before writing.
+
+## Detecting and reviewing snapshot differences
+
+Call `next.changes_after(previous,"catalog")?` for a logical comparison of two complete `Migration` snapshots. It uses explicit table and column rename hints and reports index changes, removals and one-time fills. Use `review_after` to also require a plan in both directions. The review does no database I/O.
+
+```blood
+let review = next.review_after(previous,"catalog",std.sys.Clock.wall(),.SQLite)?
+for sql in review.forward { std.sys.Stdio.println(sql) }
+for sql in review.backward { std.sys.Stdio.println(sql) }
+```
+
+This returns a suggested name without a version prefix. Use the actual snapshot for execution. A removal may appear in a logical comparison even if the SQL planner rejects it. A successful preview does not guarantee that the current rows satisfy new constraints.
+
+For comparisons of richer model definitions, pass two lists of `.CreateModel` records to `detect_changes(before,after,Detection { app: "catalog" })?`. Include the complete state of a single app. The detector compares field definitions, model options, managers, table comments, column groups, indexes and constraints. Use canonical strings for extra metadata such as field attributes and expression definitions. The detector treats those values as opaque. The `rename_fields` and `rename_models` switches opt into structural matching. If there are multiple candidates, supply explicit `columns` or `tables` instead. Review every proposed rename.
+
+Django's multi-app dependency splitting, Python model discovery, proxy conversions, interactive questions and custom field deconstruction are outside this API. Logical changes can describe more operations than the SQLite or PostgreSQL executors can apply.

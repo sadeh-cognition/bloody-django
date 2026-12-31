@@ -1,0 +1,194 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum CaseError { Invalid(str) }
+
+/// A literal is always a parameter. Use Expr(F.field(...)) to reference a
+/// column. Booleans are distinct from integers during type inference.
+@derive(std.Eq, std.Json)
+pub enum CaseValue { Null, Integer(i64), Text(str), Boolean(bool), Expr(F) }
+
+pub fn CaseValue.date(date: std.time.Date) -> CaseValue { .Text(std.time.format_date(date)) }
+pub fn CaseValue.instant(time: std.time.Timestamp) -> CaseValue { .Text(std.time.format_rfc3339(time)) }
+
+pub fn CaseValue.uuid(value: std.Uuid) -> CaseValue { .Text(value.text()) }
+
+/// Durations are stored as signed microseconds, as in SQLite's Django backend.
+pub fn CaseValue.duration(value: std.time.Duration) -> CaseValue fails { CaseError } {
+    if value.ns % 1000 != 0 { fail CaseError.Invalid("Duration precision exceeds one microsecond.") }
+    .Integer(value.ns / 1000)
+}
+
+pub fn CaseValue.clock(time: std.time.TimeOfDay) -> CaseValue {
+    let hour = case_two_digits(time.hour.to_u64())
+    let minute = case_two_digits(time.minute.to_u64())
+    let second = case_two_digits(time.second.to_u64())
+    let value = "$hour:$minute:$second"
+    if time.nano > 0 {
+        let n = 1000000000u64 + time.nano.to_u64()
+        let digits = "$n"
+        value.push(".${digits[1..digits.len()]}")
+    }
+    .Text(move value)
+}
+
+priv fn case_two_digits(value: u64) -> str { if value < 10 { "0$value" } else { "$value" } }
+
+@derive(std.Eq, std.Json)
+pub struct When {
+    pub condition: Q,
+    pub then: CaseValue,
+}
+
+pub fn When.new(condition: Q, then: CaseValue) -> When fails { CaseError } {
+    if condition.is_empty() { fail CaseError.Invalid("An empty Q() can't be used as a When() condition.") }
+    When { condition: condition.clone(), then: then.clone() }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum CaseType { Infer, Integer, Text, Boolean }
+
+/// Evaluates WHEN branches in order. With no match the default is NULL.
+@derive(std.Eq, std.Json)
+pub struct Case {
+    pub branches: Vec<When> = [],
+    pub default_value: CaseValue = .Null,
+    pub output: CaseType = .Infer,
+}
+
+pub fn Case.when(mut expr: Case, condition: Q, then: CaseValue) fails { CaseError } {
+    expr.branches.push(When.new(condition, then)?)
+}
+
+pub fn Case.otherwise(mut expr: Case, value: CaseValue) { expr.default_value = value.clone() }
+
+pub fn Case.deconstruct(expr: Case) -> str { std.json.encode(expr) }
+
+/// Structural fingerprint, including branch order and any explicit type.
+pub fn Case.fingerprint(expr: Case) -> str {
+    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(expr.deconstruct())))
+}
+
+pub fn Case.reconstruct(encoded: str) -> Case fails { CaseError } {
+    let expr = std.json.decode<Case>(encoded) ?? fail CaseError.Invalid("Invalid Case definition.")
+    for branch in expr.branches {
+        if branch.condition.is_empty() { fail CaseError.Invalid("An empty Q() can't be used as a When() condition.") }
+    }
+    expr
+}
+
+priv fn case_type(kind: FieldKind) -> CaseType {
+    match kind { .Boolean => .Boolean, .Text => .Text, _ => .Integer }
+}
+
+priv fn case_field(kind: CaseType) -> FieldKind fails { CaseError } {
+    match kind {
+        .Integer => .Integer, .Text => .Text, .Boolean => .Boolean,
+        .Infer => fail CaseError.Invalid("Cannot resolve expression type, unknown output_field"),
+    }
+}
+
+priv fn case_value(model: Model, value: CaseValue, mut args: Vec<bsqlite.OwnedVal>)
+    -> (str, CaseType) fails { bsqlite.Error } {
+    match value {
+        .Null => ("NULL", .Infer),
+        .Integer(n) => {
+            args.push(.Int(n))
+            ("?", .Integer)
+        }
+        .Boolean(b) => {
+            args.push(.Int(if b { 1 } else { 0 }))
+            ("?", .Boolean)
+        }
+        .Text(text) => {
+            args.push(.Text(std.bytes.of_str(text)))
+            ("?", .Text)
+        }
+        .Expr(expr) => {
+            let (sql, kind) = db_expression(model, expr, mut args)?
+            (move sql, case_type(kind))
+        }
+    }
+}
+
+priv fn case_merge(current: CaseType, next: CaseType) -> CaseType fails { CaseError } {
+    if current == .Infer { return next }
+    if next == .Infer || next == current { return current }
+    fail CaseError.Invalid("Every non-null Case result must have the same type.")
+}
+
+priv fn case_compile(model: Model, expr: Case, mut args: Vec<bsqlite.OwnedVal>)
+    -> (str, FieldKind) fails { bsqlite.Error, CaseError } {
+    let kind = expr.output
+    let sql = "CASE"
+    for branch in expr.branches {
+        if branch.condition.is_empty() { fail CaseError.Invalid("An empty Q() can't be used as a When() condition.") }
+        let predicate = db_compile_q(model, branch.condition, .SQLite, mut args)?
+        let (value, ty) = case_value(model, branch.then, mut args)?
+        kind = case_merge(kind, ty)?
+        sql.push(" WHEN $predicate THEN $value")
+    }
+    let (fallback, ty) = case_value(model, expr.default_value, mut args)?
+    let field = case_field(case_merge(kind, ty)?)?
+    if expr.branches.is_empty() { return (move fallback, move field) }
+    sql.push(" ELSE $fallback END")
+    (move sql, move field)
+}
+
+priv fn case_join_ref(model: Model, column: str) -> bool {
+    column.contains("__") && model.field(column).is_none()
+}
+
+priv fn case_join_expr(model: Model, expr: F) -> bool {
+    for step in expr.code {
+        if step is .Column(name) && case_join_ref(model, name) { return true }
+    }
+    false
+}
+
+priv fn case_join_value(model: Model, value: CaseValue) -> bool {
+    value is .Expr(expr) && case_join_expr(model, expr)
+}
+
+priv fn case_joined(model: Model, expr: Case) -> bool {
+    if case_join_value(model, expr.default_value) { return true }
+    for branch in expr.branches {
+        if case_join_value(model, branch.then) { return true }
+        for token in branch.condition.code {
+            let joined = match token {
+                .Compare(p) => case_join_ref(model, p.column),
+                .CompareF(name, _, rhs) => case_join_ref(model, name) || case_join_expr(model, rhs),
+                .OneOf(name, _) | .Between(name, _, _) => case_join_ref(model, name),
+                _ => false,
+            }
+            if joined { return true }
+        }
+    }
+    false
+}
+
+/// Apply multiple conditional assignments atomically. Every expression
+/// reads the row before the update, including fields also being assigned.
+pub fn QuerySet.update_cases(query: QuerySet, mut db: bsqlite.Database, updates: [(str, Case)]) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error, CaseError } {
+    let table = db_writable(query)?
+    if updates.len == 0 { fail bsqlite.Error.Usage }
+    let args: Vec<bsqlite.OwnedVal> = []
+    let names: Vec<str> = []
+    let assignments: Vec<str> = []
+    for (name, expr) in updates {
+        if name == "id" || names.contains(name) { fail bsqlite.Error.Usage }
+        names.push(name.clone())
+        let field = query.model.field(name) ?? fail bsqlite.Error.Usage
+        let col = db_name(name)?
+        if case_joined(query.model, expr) {
+            fail CaseError.Invalid("Joined field references are not permitted in this query")
+        }
+        let (sql, kind) = case_compile(query.model, expr, mut args)?
+        if kind != case_field(case_type(field.kind))? { fail bsqlite.Error.Mismatch }
+        assignments.push("$col = $sql")
+    }
+    let terms = std.text.join(assignments, ", ")
+    let conditions = db_conditions(query, .SQLite, mut args)?
+    db.exec_params("UPDATE $table SET $terms$conditions", args)?
+}

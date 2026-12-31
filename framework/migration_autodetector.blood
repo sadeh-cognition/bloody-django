@@ -1,0 +1,378 @@
+namespace briar
+
+/// Compare the complete model definitions of one app. Structural renames are
+/// opt-in. No tentative match is allowed to change a stored schema.
+pub struct Detection {
+    pub app: str,
+    pub rename_fields: bool = false,
+    pub rename_models: bool = false,
+    pub tables: Vec<RenameTable> = [],
+    pub columns: Vec<RenameField> = [],
+}
+
+priv fn definition_at(defs: [SchemaChange], name: str) -> Option<u64> {
+    for i in 0..defs.len {
+        if migration_eq(defs[i].model,name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn definition_column(fields: [MigrationField], name: str) -> Option<u64> {
+    for i in 0..fields.len {
+        if fields[i].column.name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn check_definitions(defs: [SchemaChange]) fails { GraphError } {
+    for i in 0..defs.len {
+        let m = defs[i].clone()
+        if m.kind != .CreateModel || m.model.is_empty() { fail GraphError.Invalid(m.model.clone()) }
+        if definition_at(defs[0..i],m.model).is_some() { fail GraphError.Duplicate(m.model.clone()) }
+        for j in 0..m.fields.len() {
+            let name = m.fields[j].column.name.clone()
+            if name.is_empty() || definition_column(m.fields[0..j],name).is_some() { fail GraphError.Invalid(name) }
+        }
+        let names: Vec<str> = []
+        for key in m.options.indexes {
+            if key.name.is_empty() || names.contains(key.name) { fail GraphError.Invalid(key.name.clone()) }
+            names.push(key.name.clone())
+        }
+        for key in m.options.constraints {
+            if key.name.is_empty() || names.contains(key.name) { fail GraphError.Invalid(key.name.clone()) }
+            names.push(key.name.clone())
+        }
+    }
+}
+
+priv fn same_definition(a: MigrationField, b: MigrationField) -> bool {
+    let candidate = a.clone()
+    candidate.column.name = b.column.name.clone()
+    candidate == b
+}
+
+priv fn matching_model(a: SchemaChange, b: SchemaChange, renamed: bool) -> bool {
+    if a.fields.len() != b.fields.len() || a.options.bases != b.options.bases { return false }
+    let used: Vec<u64> = []
+    for field in a.fields {
+        let matched = for j in 0..b.fields.len() {
+            if used.contains(j) { continue }
+            if !renamed && field.column.name != b.fields[j].column.name { continue }
+            if !same_definition(field,b.fields[j]) { continue }
+            used.push(j)
+            break true
+        } else { false }
+        if !matched { return false }
+    }
+    true
+}
+
+priv fn detect_table_renames(mut old: Vec<SchemaChange>, new: [SchemaChange], config: Detection)
+    -> Vec<SchemaChange> fails { GraphError } {
+    let renames = config.tables.clone()
+    if config.rename_models && renames.is_empty() {
+        for m in old {
+            if definition_at(new,m.model).is_some() { continue }
+            let candidates: Vec<str> = []
+            for n in new {
+                if definition_at(old,n.model).is_none() && matching_model(m,n,config.rename_fields) {
+                    candidates.push(n.model.clone())
+                }
+            }
+            if candidates.len() > 1 { fail GraphError.Inconsistent(m.model.clone()) }
+            if candidates.len() == 1 { renames.push(RenameTable { old: m.model.clone(), new: candidates[0].clone() }) }
+        }
+    }
+    let operations: Vec<SchemaChange> = []
+    for rename in renames {
+        let .Some(i) = definition_at(old,rename.old) else { fail GraphError.Missing(rename.old.clone()) }
+        if definition_at(new,rename.new).is_none() || definition_at(old,rename.new).is_some() {
+            fail GraphError.Invalid(rename.new.clone())
+        }
+        operations.push(SchemaChange { kind: .RenameModel, model: old[i].model.clone(), target: rename.new.clone() })
+        old[i].model = rename.new.clone()
+        for j in 0..old.len() {
+            for k in 0..old[j].fields.len() {
+                if old[j].fields[k].column.kind is .Foreign(to) {
+                    if to != "self" && migration_ref(to,old[j],rename.old,config.app) {
+                        let dest = if to.contains(".") { "${config.app}.${rename.new}" } else { rename.new.clone() }
+                        old[j].fields[k].column.kind = .Foreign(dest)
+                    }
+                }
+            }
+        }
+    }
+    operations
+}
+
+priv fn detect_column_renames(mut old: SchemaChange, new: SchemaChange, config: Detection)
+    -> Vec<SchemaChange> fails { GraphError } {
+    let result: Vec<SchemaChange> = []
+    let renames: Vec<RenameField> = []
+    for pair in config.columns {
+        if migration_eq(pair.table,new.model) { renames.push(pair.clone()) }
+    }
+    if config.rename_fields && renames.is_empty() {
+        for field in old.fields {
+            if definition_column(new.fields,field.column.name).is_some() { continue }
+            let candidates: Vec<str> = []
+            for next in new.fields {
+                if definition_column(old.fields,next.column.name).is_none() && same_definition(field,next) {
+                    candidates.push(next.column.name.clone())
+                }
+            }
+            if candidates.len() > 1 { fail GraphError.Inconsistent(field.column.name.clone()) }
+            if candidates.len() == 1 {
+                renames.push(RenameField { table: new.model.clone(), old: field.column.name.clone(), new: candidates[0].clone() })
+            }
+        }
+    }
+    for pair in renames {
+        let .Some(i) = definition_column(old.fields,pair.old) else { fail GraphError.Missing(pair.old.clone()) }
+        if definition_column(new.fields,pair.new).is_none() || definition_column(old.fields,pair.new).is_some() {
+            fail GraphError.Invalid(pair.new.clone())
+        }
+        old.fields[i].column.name = pair.new.clone()
+        result.push(SchemaChange { kind: .RenameField, model: std.text.lower(new.model), name: pair.old.clone(), target: pair.new.clone() })
+        for j in 0..old.options.indexes.len() {
+            for k in 0..old.options.indexes[j].fields.len() {
+                let name = old.options.indexes[j].fields[k].clone()
+                if name == pair.old { old.options.indexes[j].fields[k] = pair.new.clone() }
+                if name == "-${pair.old}" { old.options.indexes[j].fields[k] = "-${pair.new}" }
+            }
+        }
+    }
+    result
+}
+
+priv fn changed_key(key: MigrationKeySpec, keys: [MigrationKeySpec]) -> Option<u64> {
+    for i in 0..keys.len { if key.name == keys[i].name { return .Some(i) } }
+    .None
+}
+
+priv fn collect_keys(mut early: Vec<SchemaChange>, mut late: Vec<SchemaChange>,
+    model: str, old: [MigrationKeySpec], new: [MigrationKeySpec], indexes: bool) {
+    let matched: Vec<u64> = []
+    for item in old {
+        if changed_key(item,new) is .Some(i) && new[i] == item { continue }
+        if indexes && changed_key(item,new).is_none() {
+            let candidates: Vec<u64> = []
+            for i in 0..new.len {
+                if matched.contains(i) || changed_key(new[i],old).is_some() { continue }
+                let candidate = new[i].clone()
+                candidate.name = item.name.clone()
+                if item == candidate { candidates.push(i) }
+            }
+            if candidates.len() == 1 {
+                let i = candidates[0]
+                early.push(SchemaChange { kind: .RenameIndex, model: model.clone(), name: item.name.clone(), target: new[i].name.clone() })
+                matched.push(i)
+                continue
+            }
+        }
+        if !indexes && changed_key(item,new) is .Some(i) {
+            let previous = item.clone()
+            previous.message = new[i].message.clone()
+            previous.code = new[i].code.clone()
+            if previous == new[i] {
+                late.push(SchemaChange { kind: .AlterConstraint, model: model.clone(), name: item.name.clone(),
+                    options: MigrationOptions { constraints: [new[i].clone()] } })
+                matched.push(i)
+                continue
+            }
+        }
+        let kind: ChangeKind = if indexes { .RemoveIndex } else { .RemoveConstraint }
+        early.push(SchemaChange { kind, model: model.clone(), name: item.name.clone() })
+    }
+    for i in 0..new.len {
+        if matched.contains(i) { continue }
+        if changed_key(new[i],old) is .Some(j) && old[j] == new[i] { continue }
+        let op = SchemaChange { kind: .AddIndex, model: model.clone(), name: new[i].name.clone() }
+        if indexes { op.options.indexes.push(new[i].clone()) }
+        else { op.kind = .AddConstraint; op.options.constraints.push(new[i].clone()) }
+        late.push(move op)
+    }
+}
+
+priv fn collect_groups(mut early: Vec<SchemaChange>, mut late: Vec<SchemaChange>,
+    model: str, old: [Vec<str>], new: [Vec<str>], indexes: bool) {
+    let common: Vec<Vec<str>> = []
+    for group in new {
+        for item in old {
+            if item == group { common.push(item.clone()); break }
+        }
+    }
+    let kind: ChangeKind = if indexes { .AlterIndexTogether } else { .AlterUniqueTogether }
+    if common.len() < old.len {
+        let op = SchemaChange { kind, model: model.clone() }
+        if indexes { op.options.index_together = common.clone() } else { op.options.together = common.clone() }
+        early.push(move op)
+    }
+    if common.len() < new.len {
+        let op = SchemaChange { kind, model: model.clone() }
+        if indexes { op.options.index_together = new.to_vec() } else { op.options.together = new.to_vec() }
+        late.push(move op)
+    }
+}
+
+priv fn changed_metadata(options: MigrationOptions) -> Vec<(str,str)> {
+    let result: Vec<(str,str)> = []
+    for pair in options.metadata {
+        if pair.0 != "proxy" { result.push(pair.clone()) }
+    }
+    result.sort_by { a,b => std.Ord.cmp(a.0,b.0) }
+    result
+}
+
+priv fn is_many(field: MigrationField) -> bool { field.field_type == "ManyToManyField" }
+
+priv fn collect_field_changes(mut result: Vec<SchemaChange>, model: str, old: [MigrationField], new: [MigrationField]) {
+    let removed: Vec<SchemaChange> = []
+    let added: Vec<SchemaChange> = []
+    let altered: Vec<SchemaChange> = []
+    for field in old {
+        let name = field.column.name.clone()
+        if definition_column(new,name) is .Some(i) {
+            if is_many(field) == is_many(new[i]) { continue }
+        }
+        removed.push(SchemaChange { kind: .RemoveField, model: model.clone(), name })
+    }
+    for field in new {
+        let name = field.column.name.clone()
+        if definition_column(old,name) is .Some(i) {
+            if field == old[i] { continue }
+            if is_many(field) == is_many(old[i]) {
+                altered.push(SchemaChange { kind: .AlterField, model: model.clone(), name, fields: [field.clone()] })
+                continue
+            }
+        }
+        let preserve = field.column.nullable || field.column.default_value.is_some() || is_many(field) ||
+            field.db_default || (field.blank && field.column.kind == .Text)
+        let added_field = field.clone()
+        if !preserve && !field.field_type.is_empty() && field.column.kind is .Foreign(to) {
+            added_field.column.kind = .Foreign(std.text.lower(to))
+        }
+        added.push(SchemaChange { kind: .AddField, model: model.clone(), name,
+            fields: [move added_field], preserve_default: preserve })
+    }
+    removed.sort_by { a,b => std.Ord.cmp(a.name,b.name) }
+    added.sort_by { a,b => std.Ord.cmp(a.name,b.name) }
+    altered.sort_by { a,b => std.Ord.cmp(a.name,b.name) }
+    result.append_move(move removed)
+    result.append_move(move added)
+    result.append_move(move altered)
+}
+
+priv fn collect_model_changes(mut result: Vec<SchemaChange>, mut old: SchemaChange, new: SchemaChange, config: Detection)
+    fails { GraphError } {
+    let model = std.text.lower(new.model)
+    let before = old.options.clone()
+    let after = new.options.clone()
+    if before.bases != after.bases { fail GraphError.Invalid("Changing model bases is unsupported") }
+    if changed_metadata(before) != changed_metadata(after) {
+        result.push(SchemaChange { kind: .AlterModelOptions, model: model.clone(),
+            options: MigrationOptions { metadata: changed_metadata(after) } })
+    }
+    if before.managers != after.managers {
+        result.push(SchemaChange { kind: .AlterModelManagers, model: model.clone(),
+            options: MigrationOptions { managers: after.managers.clone() } })
+    }
+    if before.table_comment != after.table_comment {
+        result.push(SchemaChange { kind: .AlterModelTableComment, model: model.clone(),
+            options: MigrationOptions { table_comment: after.table_comment.clone() } })
+    }
+    let renames = detect_column_renames(mut old,new,config)?
+    let late: Vec<SchemaChange> = []
+    collect_keys(mut result,mut late,model,old.options.indexes,after.indexes,true)
+    collect_keys(mut result,mut late,model,before.constraints,after.constraints,false)
+    result.append_move(move renames)
+    collect_groups(mut result,mut late,model,before.together,after.together,false)
+    collect_groups(mut result,mut late,model,before.index_together,after.index_together,true)
+    if before.order_field != after.order_field && after.order_field.is_empty() {
+        result.push(SchemaChange { kind: .AlterOrderWithRespectTo, model: model.clone() })
+    }
+    collect_field_changes(mut result,model,old.fields,new.fields)
+    if before.order_field != after.order_field && !after.order_field.is_empty() {
+        result.push(SchemaChange { kind: .AlterOrderWithRespectTo, model: model.clone(),
+            options: MigrationOptions { order_field: after.order_field.clone() } })
+    }
+    result.append_move(move late)
+    if before.table != after.table {
+        result.push(SchemaChange { kind: .AlterModelTable, model: model.clone(),
+            options: MigrationOptions { table: after.table.clone() } })
+    }
+}
+
+/// Return logical differences. Rendering executable SQL remains the job of
+/// Migration.plan_after(), which can reject unsupported or destructive steps.
+pub fn detect_changes(before: [SchemaChange], after: [SchemaChange], config: Detection)
+    -> Vec<SchemaChange> fails { GraphError } {
+    if config.app.is_empty() { fail GraphError.Invalid("Missing app label") }
+    check_definitions(before)?
+    check_definitions(after)?
+    let old = before.to_vec()
+    let result = detect_table_renames(mut old,after,config)?
+    for column in config.columns {
+        if definition_at(old,column.table).is_none() || definition_at(after,column.table).is_none() {
+            fail GraphError.Missing(column.table.clone())
+        }
+    }
+    let dropping: Vec<SchemaChange> = []
+    let deferred: Vec<SchemaChange> = []
+    for model in old {
+        if definition_at(after,model.model).is_none() { dropping.push(model.clone()) }
+    }
+    dropping.sort_by { a,b => std.Ord.cmp(a.model,b.model) }
+    for model in after {
+        if definition_at(old,model.model).is_none() {
+            // Django initially defers relation fields. Once they are safe to
+            // fold into creation, they follow the local fields in the snapshot.
+            let create = model.clone()
+            let relations: Vec<MigrationField> = []
+            create.fields = []
+            for field in model.fields {
+                if !field.through.is_empty() {
+                    deferred.push(SchemaChange { kind: .AddField, model: std.text.lower(model.model),
+                        name: field.column.name.clone(), fields: [field.clone()] })
+                } else if field.column.kind is .Foreign(_) { relations.push(field.clone()) }
+                else { create.fields.push(field.clone()) }
+            }
+            create.fields.append_move(move relations)
+            result.push(move create)
+        }
+    }
+    for model in after {
+        if definition_at(old,model.model) is .Some(i) {
+            collect_model_changes(mut result,mut old[i],model,config)?
+        }
+    }
+    result.append_move(move deferred)
+    if !dropping.is_empty() {
+        // Remove links before their targets, including explicit m2m tables.
+        // If a relation turns into a scalar, defer the replacement column.
+        let sorted: Vec<SchemaChange> = []
+        let replacements: Vec<SchemaChange> = []
+        for op in result {
+            if op.kind == .AddField && replaces_removed(op,sorted) { replacements.push(op.clone()) }
+            else { sorted.push(op.clone()) }
+        }
+        for owner in dropping {
+            for field in owner.fields {
+                if field.column.kind is .Foreign(_) {
+                    sorted.push(SchemaChange { kind: .RemoveField, model: std.text.lower(owner.model), name: field.column.name.clone() })
+                }
+            }
+        }
+        for owner in dropping { sorted.push(SchemaChange { kind: .DeleteModel, model: owner.model.clone() }) }
+        sorted.append_move(move replacements)
+        result = move sorted
+    }
+    optimize_changes(result,.Some(config.app.clone()))?.operations
+}
+
+priv fn replaces_removed(op: SchemaChange, earlier: [SchemaChange]) -> bool {
+    for previous in earlier {
+        if previous.kind == .RemoveField && op.model == previous.model && op.name == previous.name { return true }
+    }
+    false
+}

@@ -1,0 +1,102 @@
+namespace briar
+
+pub struct PasswordResetForm { priv fields: Form }
+
+pub fn PasswordResetForm.new() -> PasswordResetForm {
+    let fields = Form.new()
+    fields.add(FormField { name: "email", label: "Email", kind: .Email, max_length: 254 })
+    PasswordResetForm { fields: move fields }
+}
+
+/// Binding deliberately does not resolve an account or disclose eligibility.
+pub fn PasswordResetForm.bind(mut form: PasswordResetForm, data: [(str,str)]) { form.fields.bind(data) }
+
+pub fn PasswordResetForm.email(form: PasswordResetForm) -> str { form.fields.cleaned("email") }
+pub fn PasswordResetForm.is_valid(form: PasswordResetForm) -> bool { form.fields.is_valid() }
+pub fn PasswordResetForm.errors(form: PasswordResetForm) -> Vec<str> { form.fields.error_list("email") }
+
+pub fn PasswordResetForm.widget(form: PasswordResetForm) -> WidgetField {
+    let control = Widget { kind: .Email, attrs: [WidgetAttr { name: "autocomplete", value: "email" }] }
+    WidgetField { field: form.fields.fields[0].clone(), control: move control, value: .Text(form.fields.raw.get("email")) }
+}
+
+pub struct RecoveryMessage {
+    pub domain: str,
+    pub recipient: str,
+    pub sender: str,
+    pub url: str,
+    pub user: User,
+}
+
+/// Set these from trusted deployment configuration. Never use a request
+/// Host header to construct links or expose generated email to a client.
+pub struct RecoveryMail {
+    pub domain: str,
+    pub sender: str,
+    pub subject: str = "Password reset on {domain}",
+    pub html: bool = false,
+    pub compose: Option<fn(RecoveryMessage) -> EmailMessage> = .None,
+}
+
+priv fn recovery_mail_config(config: RecoveryMail) fails { RecoveryError } {
+    let domain = config.domain.clone()
+    if domain.len() > 253 || !form_email("postmaster@$domain") { fail RecoveryError.InvalidDomain }
+    for i in 0..domain.len() {
+        let c = domain.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '.') { fail RecoveryError.InvalidDomain }
+    }
+    if !form_email(config.sender) || (try mail_scalar(config.sender)).is_err() { fail RecoveryError.InvalidEmail }
+}
+
+priv fn recovery_compose(config: RecoveryMail, message: RecoveryMessage) -> EmailMessage fails { EmailError } {
+    if config.compose is .Some(build) { let custom = build(message.clone()); return custom.clone() }
+    let subject = config.subject.replace("{domain}",message.domain)
+    let email = EmailMessage.new(subject,.Some(message.url.clone()),message.sender,[message.recipient.clone()])
+    if config.html {
+        let body = "<html><a href=\"${html_escape(message.url)}\">Link</a></html>"
+        email.attach_alternative(.Some(.Text(move body)),.Some("text/html"))?
+    }
+    email
+}
+
+/// Produce one message per eligible account for delivery by a trusted
+/// background worker. Send only to the stored verified address. Bound the
+/// work per address and order consistently even for shared mailboxes.
+pub fn PasswordResetForm.messages(form: PasswordResetForm, mut db: bsqlite.Database,
+    tokens: PasswordResetTokens, config: RecoveryMail) -> Vec<EmailMessage>
+    needs { std.sys.Fs, std.sys.Clock, SignatureProvider } fails { bsqlite.Error, SigningError, RecoveryError, EmailError } {
+    if !form.is_valid() { fail RecoveryError.InvalidForm }
+    recovery_mail_config(config)?
+    let messages: Vec<EmailMessage> = []
+    let submitted = normalize_email(form.email())
+    let query = recovery_select()
+    let sql = "$query WHERE r.email=? COLLATE NOCASE AND u.is_active=1 ORDER BY u.id LIMIT 100"
+    let rows = db_rows(mut db,sql,[submitted.clone()])?
+    let now = now_seconds()
+    for row in rows {
+        let state = recovery_state(row) ?? continue
+        if !std.text.eq_ignore_ascii_case(state.address,submitted) { continue }
+        let token = recovery_issue(tokens,state,now)?
+        let url = "https://${config.domain}/reset/${state.user.id}/$token/"
+        let context = RecoveryMessage { domain: config.domain.clone(), recipient: state.address.clone(),
+            sender: config.sender.clone(), url: move url, user: state.user.clone() }
+        messages.push(recovery_compose(config,context)?)
+    }
+    messages
+}
+
+/// Test and local development outbox. Propagate transport failures to a
+/// trusted worker rather than exposing account information to a browser.
+pub fn PasswordResetForm.save(form: PasswordResetForm, mut db: bsqlite.Database,
+    tokens: PasswordResetTokens, config: RecoveryMail, mut box: MailOutbox)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, SignatureProvider }
+    fails { bsqlite.Error, SigningError, RecoveryError, EmailError } {
+    for message in form.messages(mut db,tokens,config)? { let _ = box.send(message)? }
+}
+
+pub fn PasswordResetForm.send(form: PasswordResetForm, mut db: bsqlite.Database,
+    tokens: PasswordResetTokens, config: RecoveryMail)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, SignatureProvider, EnvelopeMail }
+    fails { bsqlite.Error, SigningError, RecoveryError, EmailError } {
+    for message in form.messages(mut db,tokens,config)? { let _ = message.send()? }
+}
