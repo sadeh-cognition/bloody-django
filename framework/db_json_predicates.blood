@@ -1,0 +1,159 @@
+namespace briar
+
+priv enum JsonCondition {
+    Compare(DbJson, Lookup, DbJson), Missing(DbJson, bool), Text(DbJson, Lookup, str),
+    Truth(bool), And, Or, Not,
+}
+
+pub struct JsonPredicate { priv code: Vec<JsonCondition> }
+
+pub fn DbJson.compare(expr: DbJson, op: Lookup, other: DbJson) -> JsonPredicate {
+    JsonPredicate { code: [.Compare(expr.clone(), op, other.clone())] }
+}
+
+pub fn DbJson.equals(expr: DbJson, other: DbJson) -> JsonPredicate { expr.compare(.Eq, other) }
+
+pub fn DbJson.match_text(expr: DbJson, op: Lookup, value: str) -> JsonPredicate {
+    JsonPredicate { code: [.Text(expr.clone(), op, value.clone())] }
+}
+
+/// True when a path is missing or its source document is SQL NULL.
+/// A present JSON null is a value and therefore isn't missing.
+pub fn DbJson.is_null(expr: DbJson, missing: bool = true) -> JsonPredicate {
+    JsonPredicate { code: [.Missing(expr.clone(), missing)] }
+}
+
+pub fn DbJson.has_key(expr: DbJson, key: str) -> JsonPredicate { expr.key(key).is_null(false) }
+
+pub fn JsonPredicate.and_q(left: JsonPredicate, right: JsonPredicate) -> JsonPredicate {
+    let out = left.clone()
+    out.code.append_cloned(right.code)
+    out.code.push(.And)
+    out
+}
+
+pub fn JsonPredicate.or_q(left: JsonPredicate, right: JsonPredicate) -> JsonPredicate {
+    let out = left.clone()
+    out.code.append_cloned(right.code)
+    out.code.push(.Or)
+    out
+}
+
+pub fn JsonPredicate.negate(condition: JsonPredicate) -> JsonPredicate {
+    let out = condition.clone()
+    out.code.push(.Not)
+    out
+}
+
+pub fn DbJson.has_keys(expr: DbJson, names: [str]) -> JsonPredicate {
+    let out = JsonPredicate { code: [.Truth(true)] }
+    for name in names {
+        out.code.append_cloned(expr.has_key(name).code)
+        out.code.push(.And)
+    }
+    out
+}
+
+pub fn DbJson.has_any_keys(expr: DbJson, names: [str]) -> JsonPredicate {
+    let out = JsonPredicate { code: [.Truth(false)] }
+    for name in names {
+        out.code.append_cloned(expr.has_key(name).code)
+        out.code.push(.Or)
+    }
+    out
+}
+
+pub fn DbJson.one_of(expr: DbJson, options: [DbJson]) -> JsonPredicate {
+    let out = JsonPredicate { code: [.Truth(false)] }
+    for item in options {
+        out.code.append_cloned(expr.equals(item).code)
+        out.code.push(.Or)
+    }
+    out
+}
+
+pub fn DbJson.contains_json(_expr: DbJson, _item: DbJson) -> JsonPredicate fails { DbJsonError } {
+    fail DbJsonError.Unsupported("contains lookup is not supported on this database backend.")
+}
+
+pub fn DbJson.contained_by(_expr: DbJson, _item: DbJson) -> JsonPredicate fails { DbJsonError } {
+    fail DbJsonError.Unsupported("contained_by lookup is not supported on this database backend.")
+}
+
+priv fn db_json_text_test(source: str, op: Lookup, param: str) -> str fails { bsqlite.Error } {
+    let fold = op == .IExact || op == .IContains || op == .IStartsWith || op == .IEndsWith
+    let value = "CAST(JSON_EXTRACT($source, '$') AS TEXT)"
+    let lhs = if fold { "LOWER($value)" } else { value }
+    let rhs = if fold { "LOWER($param)" } else { param.clone() }
+    match op {
+        .Eq | .IExact => "$lhs = $rhs",
+        .Contains | .IContains => "INSTR($lhs, $rhs) > 0",
+        .StartsWith | .IStartsWith => "INSTR($lhs, $rhs) = 1",
+        .EndsWith | .IEndsWith => "SUBSTR($lhs, LENGTH($lhs) - LENGTH($rhs) + 1) = $rhs",
+        _ => fail bsqlite.Error.Usage,
+    }
+}
+
+// SQL NULL source documents participate in negation like other nullable model
+// fields. A missing path inside a non-null document keeps SQL's unknown truth.
+priv fn db_json_guard(expr: DbJson, predicate: str) -> str fails { bsqlite.Error } {
+    if !expr.code.is_empty() && expr.code[0] is .Column(name) {
+        for i in 1..expr.code.len() {
+            if expr.code[i] is .Path(_) || expr.code[i] is .Cast { continue }
+            return "($predicate)"
+        }
+        let field = db_name(name)?
+        return "(($predicate) AND $field IS NOT NULL)"
+    }
+    "($predicate)"
+}
+
+priv fn db_json_condition(model: Model, condition: JsonPredicate, mut args: Vec<bsqlite.OwnedVal>)
+    -> str fails { bsqlite.Error } {
+    let stack: Vec<str> = []
+    for step in condition.code {
+        match step {
+            .Truth(flag) => { stack.push(if flag { "1" } else { "0" }) }
+            .Compare(lhs, op, rhs) => {
+                let left = db_json_compile(model, lhs, mut args)?
+                let right = db_json_compile(model, rhs, mut args)?
+                let comparison = db_comparison(op)?
+                let both_numbers = "(JSON_TYPE($left) IN ('integer','real') AND JSON_TYPE($right) IN ('integer','real'))"
+                // Decode scalar strings before comparison so escaped and
+                // unescaped Unicode denote the same string. Never coerce true
+                // and false to 1 and 0 during exact comparisons.
+                let both_strings = "(JSON_TYPE($left) = 'text' AND JSON_TYPE($right) = 'text')"
+                let scalar = "JSON_EXTRACT($left, '$') $comparison JSON_EXTRACT($right, '$')"
+                let predicate = if op == .Eq || op == .Ne {
+                    "CASE WHEN $both_numbers OR $both_strings THEN ($scalar) ELSE ($left $comparison $right) END"
+                } else { scalar }
+                // Exact JSON null comparisons use SQL unknown for a missing
+                // source too. Excluding JSON null requires a present path.
+                if op == .Eq && rhs.code.len() == 1 && rhs.code[0] is .Literal(raw) && raw.trim() == "null" {
+                    stack.push("($predicate)")
+                } else { stack.push(db_json_guard(lhs, predicate)?) }
+            }
+            .Text(expr, op, value) => {
+                let sql = db_json_compile(model, expr, mut args)?
+                let param = db_json_param(mut args, value)
+                stack.push(db_json_guard(expr, db_json_text_test(sql, op, param)?)?)
+            }
+            .Missing(expr, missing) => {
+                let sql = db_json_compile(model, expr, mut args)?
+                stack.push(if missing { "($sql IS NULL)" } else { "($sql IS NOT NULL)" })
+            }
+            .Not => {
+                let value = stack.pop() ?? fail bsqlite.Error.Usage
+                stack.push("(NOT ($value))")
+            }
+            .And | .Or => {
+                let right = stack.pop() ?? fail bsqlite.Error.Usage
+                let left = stack.pop() ?? fail bsqlite.Error.Usage
+                let join = if step is .And { "AND" } else { "OR" }
+                stack.push("($left $join $right)")
+            }
+        }
+    }
+    if stack.len() != 1 { fail bsqlite.Error.Usage }
+    stack.pop() ?? fail bsqlite.Error.Usage
+}

@@ -1,0 +1,193 @@
+namespace briar
+
+/// Build a new table with JSON validity checks on the specified text fields.
+pub fn Model.json_create_sql(m: Model, columns: [str]) -> str fails { bsqlite.Error } {
+    if columns.len == 0 { fail bsqlite.Error.Usage }
+    let sql = m.create_sql()?
+    let ddl = sql[0..sql.len()-1].clone()
+    let seen: Vec<str> = []
+    for name in columns {
+        let field = m.field(name) ?? fail bsqlite.Error.Usage
+        if field.kind != .Text { fail bsqlite.Error.Mismatch }
+        if seen.contains(name) { fail bsqlite.Error.Usage }
+        seen.push(name.clone())
+        let column = db_name(name)?
+        ddl.push(", CHECK ($column IS NULL OR (TYPEOF($column) = 'text' AND JSON_VALID($column)))")
+    }
+    ddl.push(")")
+    ddl
+}
+
+pub fn Model.create_json(m: Model, mut db: bsqlite.Database, columns: [str])
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(m.json_create_sql(columns)?)?
+}
+
+pub struct JsonQuery {
+    priv base: QuerySet,
+    priv fields: Vec<(str, DbJson)> = [],
+    priv predicates: Vec<JsonPredicate> = [],
+    priv orders: Vec<(DbJson, bool)> = [],
+}
+
+pub fn QuerySet.json(q: QuerySet, fields: [(str, DbJson)] = []) -> JsonQuery {
+    JsonQuery { base: q.clone(), fields: fields.to_vec() }
+}
+
+pub fn JsonQuery.annotate(mut q: JsonQuery, name: str, expr: DbJson) {
+    q.fields.push((name.clone(), expr.clone()))
+}
+
+pub fn JsonQuery.filter(mut q: JsonQuery, predicate: JsonPredicate) { q.predicates.push(predicate.clone()) }
+pub fn JsonQuery.exclude(mut q: JsonQuery, predicate: JsonPredicate) { q.predicates.push(predicate.negate()) }
+
+pub fn JsonQuery.order_by(mut q: JsonQuery, expr: DbJson, descending: bool = false) {
+    q.orders.push((expr.clone(), descending))
+}
+
+priv fn db_json_where(q: JsonQuery, model: Model, mut args: Vec<bsqlite.OwnedVal>) -> str fails { bsqlite.Error } {
+    let conditions = db_conditions(q.base, .SQLite, mut args)?
+    for predicate in q.predicates {
+        let sql = db_json_condition(model, predicate, mut args)?
+        if conditions.is_empty() { conditions.push(" WHERE ") } else { conditions.push(" AND ") }
+        conditions.push("($sql)")
+    }
+    conditions
+}
+
+pub fn JsonQuery.statement(q: JsonQuery, columns: [str]) -> (str, Vec<bsqlite.OwnedVal>) fails { bsqlite.Error } {
+    if columns.len == 0 { fail bsqlite.Error.Usage }
+    let args: Vec<bsqlite.OwnedVal> = []
+    let model = q.base.model.clone()
+    let table = db_name(model.table)?
+    let source = "$table AS db_json_rows"
+    let seen: Vec<str> = ["id"]
+    for field in model.fields { seen.push(std.text.ascii_lower_str(field.name)) }
+    // A separate projection level lets later expressions use earlier aliases.
+    // Numbered parameters keep bindings stable across the nested SELECTs.
+    for (name, value) in q.fields {
+        let folded = std.text.ascii_lower_str(name)
+        if seen.contains(folded) { fail bsqlite.Error.Usage }
+        seen.push(move folded)
+        let col = db_name(name)?
+        let compiled = db_json_compile(model, value, mut args)?
+        source = "(SELECT *, $compiled AS $col FROM $source) AS db_json_rows"
+        model.fields.push(Field { name: name.clone(), kind: .Text, nullable: true })
+    }
+    let names: Vec<str> = []
+    for name in columns { names.push(model.column(name)?) }
+    let projection = std.text.join(names, ", ")
+    let suffix = db_json_where(q, model, mut args)?
+    let tail = model.objects()
+    if q.orders.is_empty() { tail.ordering = q.base.ordering.clone() }
+    else {
+        let parts: Vec<str> = []
+        for (expr, desc) in q.orders {
+            let term = db_json_compile(model, expr, mut args)?
+            let direction = if desc { "DESC" } else { "ASC" }
+            parts.push("JSON_EXTRACT($term, '$') $direction")
+        }
+        let order = std.text.join(parts, ", ")
+        suffix.push(" ORDER BY $order")
+    }
+    tail.skip_rows = q.base.skip_rows
+    tail.max_rows = q.base.max_rows
+    suffix.push(db_suffix(tail, .SQLite, mut args)?)
+    let distinct = if q.base.distinct_rows { "DISTINCT " } else { "" }
+    ("SELECT $distinct$projection FROM $source$suffix", move args)
+}
+
+pub fn JsonQuery.select(q: JsonQuery, mut db: bsqlite.Database, columns: [str]) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (sql, args) = q.statement(columns)?
+    db.query_params(sql, args)?
+}
+
+pub fn JsonQuery.values(q: JsonQuery, mut db: bsqlite.Database, columns: [str]) -> Vec<Vec<str>>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_strings(q.select(mut db, columns)?)?
+}
+
+/// Distinguish SQL NULL or an absent path (None) from JSON null (Some(Null)).
+pub fn JsonQuery.read(q: JsonQuery, mut db: bsqlite.Database, name: str) -> Vec<Option<std.json.Value>>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let data = q.select(mut db, [name.clone()])?
+    let out: Vec<Option<std.json.Value>> = []
+    for row in data.rows {
+        match row.vals[0] {
+            .Null => { out.push(.None) }
+            .Text(bytes) => {
+                let text = std.text.from_utf8_slice(bytes) catch { _ => fail bsqlite.Error.Mismatch }
+                let value = std.json.decode<std.json.Value>(text) ?? fail bsqlite.Error.Mismatch
+                out.push(.Some(move value))
+            }
+            _ => fail bsqlite.Error.Mismatch,
+        }
+    }
+    out
+}
+
+pub fn JsonQuery.count(q: JsonQuery, mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (sql, args) = q.statement(["id"])?
+    let result = db.query_params("SELECT COUNT(*) FROM ($sql) AS counted", args)?
+    let .Some(.Int(n)) = result.cell(0,0) else { fail bsqlite.Error.Mismatch }
+    n
+}
+
+/// Count nonmissing values per JSON key. A missing group has count zero.
+pub fn JsonQuery.group_counts(q: JsonQuery, mut db: bsqlite.Database, column: str) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if q.base.max_rows.is_some() || q.base.skip_rows != 0 || q.base.distinct_rows { fail bsqlite.Error.Usage }
+    let (sql, args) = q.statement([column.clone()])?
+    let col = db_name(column)?
+    db.query_params("SELECT $col, COUNT($col) AS n FROM ($sql) AS grouped GROUP BY $col ORDER BY n, $col", args)?
+}
+
+/// One statement updates every matching row. update() only accepts concrete
+/// columns, so a filter cannot accidentally depend on an unavailable alias.
+pub fn JsonQuery.update(q: JsonQuery, mut db: bsqlite.Database, name: str, value: DbJson) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !q.fields.is_empty() { fail bsqlite.Error.Usage }
+    let table = db_writable(q.base)?
+    let field = q.base.model.field(name) ?? fail bsqlite.Error.Usage
+    if field.kind != .Text { fail bsqlite.Error.Mismatch }
+    let col = db_name(name)?
+    let args: Vec<bsqlite.OwnedVal> = []
+    let sql = db_json_compile(q.base.model, value, mut args)?
+    let conditions = db_json_where(q, q.base.model, mut args)?
+    db.exec_params("UPDATE $table AS db_json_rows SET $col = $sql$conditions", args)?
+}
+
+/// Django's ordinary deserialized view maps SQL NULL and JSON null to
+/// the same value. Use read() if the distinction matters to the caller.
+pub fn JsonQuery.decoded(q: JsonQuery, mut db: bsqlite.Database, name: str) -> Vec<std.json.Value>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let result: Vec<std.json.Value> = []
+    let rows = q.read(mut db, name)?
+    for row in rows {
+        if row is .Some(value) { result.push(value.clone()) }
+        else { result.push(.Null) }
+    }
+    result
+}
+
+/// Use a JSON-filtered ID subquery while preserving the outer QuerySet's
+/// independent scope, order and slice. Both levels run in one SQLite read.
+pub fn QuerySet.matching_json(q: QuerySet, mut db: bsqlite.Database, column: str, inner: JsonQuery, columns: [str])
+    -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let field = q.model.field(column) ?? fail bsqlite.Error.Usage
+    let same = column == "id" && q.model.table == inner.base.model.table
+    if !same && field.kind != .Foreign(inner.base.model.table.clone()) { fail bsqlite.Error.Mismatch }
+    if columns.len == 0 { fail bsqlite.Error.Usage }
+    let table = db_name(q.model.table)?
+    let name = db_name(column)?
+    let names: Vec<str> = []
+    for key in columns { names.push(q.model.column(key)?) }
+    let projection = std.text.join(names, ", ")
+    let (subquery, args) = inner.statement(["id"])?
+    let source = "(SELECT * FROM $table WHERE $name IN ($subquery)) AS matched"
+    let suffix = db_suffix(q, .SQLite, mut args)?
+    let distinct = if q.distinct_rows { "DISTINCT " } else { "" }
+    db.query_params("SELECT $distinct$projection FROM $source$suffix", args)?
+}

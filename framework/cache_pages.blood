@@ -1,0 +1,275 @@
+namespace briar
+
+/// Keep the same policy for both halves of a request. Caching is opt-in.
+/// Apply to public, read-only views after login and permission checks.
+pub struct PagePolicy {
+    pub key_prefix: str = "",
+    pub timeout: u64 = 600,
+    pub page_timeout: Option<u64> = .None,
+    pub language: bool = true,
+    pub time_zone: str = "",
+}
+
+priv struct StoredPage {
+    key: str,
+    vary: Vec<str>,
+    fingerprint: str,
+    response: http.Response,
+    head: bool,
+    stored: u64,
+    expires: u64,
+    size: u64,
+}
+
+pub struct PageCache {
+    priv pages: Vec<StoredPage> = [],
+    priv capacity: u64,
+    priv byte_limit: u64,
+    priv bytes: u64 = 0,
+}
+
+pub fn PageCache.new(capacity: u64 = 128, byte_limit: u64 = 16777216) -> PageCache {
+    PageCache { capacity, byte_limit }
+}
+
+pub fn PageCache.clear(mut cache: PageCache) { cache.pages = []; cache.bytes = 0 }
+pub fn PageCache.len(cache: PageCache) -> u64 { cache.pages.len() }
+pub fn PageCache.size(cache: PageCache) -> u64 { cache.bytes }
+
+priv fn page_directive(raw: str, name: str) -> Option<str> {
+    for directive in raw.split(",") {
+        let eq = directive.find("=") ?? directive.len()
+        if std.text.eq_ignore_ascii_case(directive[0..eq].trim(),name) {
+            if eq == directive.len() { return .Some("") }
+            return .Some(directive[eq+1..directive.len()].trim())
+        }
+    }
+    .None
+}
+
+priv fn page_uncacheable(raw: str) -> bool {
+    page_directive(raw,"private").is_some() || page_directive(raw,"no-store").is_some() ||
+        page_directive(raw,"no-cache").is_some()
+}
+
+pub fn get_max_age(response: http.Response) -> Option<u64> {
+    let value = page_directive(combined_fields(response,"Cache-Control"),"max-age") ?? return .None
+    let seconds: Option<u64> = try std.num.parse_u64(value)
+    seconds
+}
+
+/// Include all instances to avoid ambiguity when a header is repeated.
+/// The length prefix separates an absent header, an empty header and any
+/// number of adjacent values, regardless of punctuation in their contents.
+priv fn page_header_values(request: WebRequest, names: [str]) -> str {
+    let material = ""
+    if names.len == 0 { return material }
+    let raw = std.text.from_utf8_lossy(request.raw_headers)
+    for line in raw.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        let key = std.text.ascii_lower_str(line[0..colon].clone())
+        for name in names {
+            if name == key {
+                let value = line[colon+1..line.len()].trim()
+                material.push("${key.len()}:$key${value.len()}:$value")
+                break
+            }
+        }
+    }
+    std.enc.hex_str(std.hash.blake3(material))
+}
+
+priv fn page_request_allowed(request: WebRequest) -> bool {
+    if request.method != .Get && request.method != .Head { return false }
+    if !request.cookies.is_empty() || !request.if_none_match.is_empty() || !request.body.is_empty() { return false }
+    let raw = std.text.from_utf8_slice(request.raw_headers) ?? return false
+    for line in raw.split("\r\n") {
+        if line.is_empty() { continue }
+        let colon = line.find(":") ?? return false
+        let key = std.text.ascii_lower_str(line[0..colon].clone())
+        if !http.is_valid_header(key,line[colon+1..line.len()]) { return false }
+        match key {
+            "cookie" | "authorization" | "proxy-authorization" | "range" | "if-range" |
+            "if-none-match" | "if-match" | "if-unmodified-since" | "if-modified-since" => return false,
+            "cache-control" | "pragma" => {
+                let cc = line[colon+1..line.len()].trim()
+                if page_uncacheable(cc) || page_directive(cc,"max-age") == .Some("0") { return false }
+            },
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn page_resource(request: WebRequest, policy: PagePolicy) -> str {
+    let variant = if policy.language { request.language.clone() } else { "" }
+    let query = request.raw_query.clone() ?? request.query.urlencode()
+    let host = page_header_values(request,["host"])
+    let fields: Vec<str> = [policy.key_prefix.clone(),host,request.origin.clone(),request.path.clone(),
+        query,variant.clone(),policy.time_zone.clone(),request.match_info.name.clone(),"${request.secure}"]
+    let digest = std.enc.hex_str(std.hash.blake3(std.json.encode(fields)))
+    "${digest}.${variant}.${policy.time_zone}"
+}
+
+priv fn page_vary(response: http.Response, localized: bool) -> Option<Vec<str>> {
+    let names: Vec<str> = []
+    let all = combined_fields(response,"Vary")
+    if all.is_empty() { return .Some(move names) }
+    for raw in all.split(",") {
+        let name = std.text.ascii_lower_str(raw.trim())
+        if name == "*" || !http.is_valid_header(name,"ok") || names.len() >= 32 { return .None }
+        if localized && name == "accept-language" { continue }
+        if !names.contains(name) { names.push(move name) }
+    }
+    names.sort_by { a,b => std.Ord.cmp(a,b) }
+    .Some(move names)
+}
+
+priv fn page_evict(mut cache: PageCache, key: str, head: bool, vary: [str], fingerprint: str, now: u64) {
+    let kept: Vec<StoredPage> = []
+    let pages = std.mem.replace(mut cache.pages,[])
+    while !pages.is_empty() {
+        let item = pages.pop() ?? break
+        if item.expires <= now || (item.key == key && (item.vary != vary.to_vec() ||
+            (item.fingerprint == fingerprint && (item.head == head || !head)))) {
+            cache.bytes -= item.size
+            continue
+        }
+        kept.push(move item)
+    }
+    while kept.len() >= cache.capacity || cache.bytes > cache.byte_limit {
+        let expired = kept.pop() ?? break
+        cache.bytes -= expired.size
+    }
+    while !kept.is_empty() { cache.pages.push(kept.pop() ?? break) }
+}
+
+pub fn PageCache.fetch(mut cache: PageCache, request: WebRequest, policy: PagePolicy = PagePolicy {})
+    -> Option<http.Response> needs { std.sys.Clock } {
+    if !page_request_allowed(request) || policy.page_timeout == .Some(0) { return .None }
+    let now = std.sys.Clock.now()
+    let key = page_resource(request,policy)
+    for head in [false,true] {
+        if head && request.method != .Head { break }
+        for i in 0..cache.pages.len() {
+            if cache.pages[i].head != head || cache.pages[i].key != key || cache.pages[i].expires <= now { continue }
+            if cache.pages[i].fingerprint != page_header_values(request,cache.pages[i].vary) { continue }
+            let age = (now-cache.pages[i].stored)/1000000000
+            return .Some(cache.pages[i].response.clone().with_header("Age","$age"))
+        }
+    }
+    .None
+}
+
+priv fn page_headers(move r: http.Response, timeout: u64, now: std.time.Timestamp) -> http.Response {
+    if r.header("Expires").is_none() {
+        let delta = std.time.Duration { ns: (timeout*1000000000).to_i64() }
+        let expires = std.time.add(now,delta) ?? return r
+        r = r.with_header("Expires",http.format_date(expires))
+    }
+    let directives: Vec<str> = []
+    for entry in combined_fields(r,"Cache-Control").split(",") {
+        let raw = entry.trim()
+        if !raw.is_empty() && page_directive(raw,"max-age").is_none() { directives.push(raw.clone()) }
+    }
+    let max_age = std.num.min<u64>(timeout,get_max_age(r) ?? timeout)
+    directives.push("max-age=$max_age")
+    r.with_header("Cache-Control",std.text.join(directives,", "))
+}
+
+pub fn PageCache.store(mut cache: PageCache, request: WebRequest, move response: http.Response,
+    policy: PagePolicy = PagePolicy {}) -> http.Response needs { std.sys.Clock } {
+    let now = std.time.Timestamp { ns: std.sys.Clock.wall().ns }
+    cache.store_at(request,move response,policy,now)
+}
+
+/// Explicit wall time for Expires. Entry lifetime uses monotonic time only.
+pub fn PageCache.store_at(mut cache: PageCache, request: WebRequest, move response: http.Response,
+    policy: PagePolicy, now: std.time.Timestamp) -> http.Response needs { std.sys.Clock } {
+    if request.method != .Get && request.method != .Head { return response }
+    if response.status != 200 && response.status != 304 { return response }
+    let control = combined_fields(response,"Cache-Control")
+    if page_uncacheable(control) || response.header("Set-Cookie").is_some() { return response }
+    let auth = request.header("Authorization") ?? ""
+    if !auth.is_empty() && page_directive(control,"public").is_none() {
+        response = patch_vary_headers(move response,["Authorization"])
+    }
+    // Never serve personalized requests from a shared page store.
+    if !page_request_allowed(request) { return response }
+    let .Some(vary) = page_vary(response,policy.language) else { return response }
+    let age = get_max_age(response)
+    if age.is_none() && page_directive(control,"max-age").is_some() { return response }
+    let timeout = policy.page_timeout ?? (age ?? policy.timeout)
+    if timeout > 9223372036 || (timeout == 0 && age == .Some(0)) { return response }
+    let reply = page_headers(move response,timeout,now)
+    if timeout == 0 || reply.status != 200 || cache.capacity == 0 || reply.header("Age").is_some() { return reply }
+    if reply.body is .SizedEmpty(_) { return reply }
+    let size = reply.body.len()+reply.content_type.len()+reply.headers.len()*2+request.language.len()+policy.time_zone.len()+256
+    if size > cache.byte_limit || cache.bytes > std.u64.MAX-size { return reply }
+    let stored = std.sys.Clock.now()
+    let key = page_resource(request,policy)
+    let fingerprint = page_header_values(request,vary)
+    let expires = cache_deadline(.Seconds(timeout),.None,stored) ?? return reply
+    cache.bytes += size
+    page_evict(mut cache,key,request.method == .Head,vary,fingerprint,stored)
+    cache.pages.push(StoredPage { key, vary, fingerprint, response: reply.clone(),
+        head: request.method == .Head, stored, expires, size })
+    reply
+}
+
+/// The key format is local to Briar. The digest covers host, URL, scheme,
+/// route and prefix. A second digest covers the fields named in Vary.
+pub fn PagePolicy.key_for(policy: PagePolicy, request: WebRequest, reply: http.Response) -> Option<str> {
+    if !page_request_allowed(request) { return .None }
+    let names = page_vary(reply,policy.language) ?? return .None
+    let verb = if request.method == .Head { "HEAD" } else { "GET" }
+    .Some("$verb.${page_resource(request,policy)}.${page_header_values(request,names)}")
+}
+
+/// Convenience for pure view functions. Views requiring additional services
+/// can instead call fetch and store around their own handler.
+pub fn PageCache.dispatch(mut cache: PageCache, request: WebRequest, policy: PagePolicy,
+    view: fn(WebRequest) -> http.Response) -> http.Response needs { std.sys.Clock } {
+    if cache.fetch(request,policy) is .Some(found) { return found.clone() }
+    cache.store(request,view(request),policy)
+}
+
+pub fn PageCache.get_cache_key(mut cache: PageCache, request: WebRequest, policy: PagePolicy = PagePolicy {})
+    -> Option<str> needs { std.sys.Clock } {
+    let found = cache.fetch(request,policy) ?? return .None
+    policy.key_for(request,found)
+}
+
+/// A blank value represents a flag. Pass directives in the order to apply
+/// them. An unqualified no-cache takes precedence over any list of fields.
+pub fn patch_cache_control(move reply: http.Response, updates: [(str,str)]) -> http.Response fails { ResponseError } {
+    let directives: Vec<str> = []
+    for field in combined_fields(reply,"Cache-Control").split(",") {
+        let term = field.trim()
+        if !term.is_empty() { directives.push(term.clone()) }
+    }
+    for (name,value) in updates {
+        let key = std.text.ascii_lower_str(name.replace("_","-"))
+        if !http.is_valid_header(key,value) || value.contains(",") { fail ResponseError.BadHeader }
+        let current = if value.is_empty() { key.clone() } else { "$key=$value" }
+        let kept: Vec<str> = []
+        for field in directives {
+            let at = field.find("=") ?? field.len()
+            let prior = std.text.ascii_lower_str(field[0..at].trim())
+            if (prior == "public" && key == "private") || (prior == "private" && key == "public") { continue }
+            if prior != key { kept.push(field.clone()); continue }
+            if key == "no-cache" {
+                if at == field.len() { current = "no-cache" }
+                else if current != "no-cache" && current != field { kept.push(field.clone()) }
+            }
+            if key == "max-age" {
+                let older = std.num.parse_u64(page_directive(field,"max-age") ?? "") ?? fail ResponseError.BadHeader
+                let newer = std.num.parse_u64(value) ?? fail ResponseError.BadHeader
+                if older < newer { current = "max-age=$older" }
+            }
+        }
+        kept.push(move current)
+        directives = move kept
+    }
+    reply.with_header("Cache-Control",std.text.join(directives,", "))
+}

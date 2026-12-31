@@ -1,0 +1,223 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum DbJsonError { Invalid(str), Unsupported(str) }
+
+priv enum DbJsonStep {
+    Scalar(DbExpr), Column(str), Literal(str), Array(u64), Object(Vec<str>),
+    Path(str), Cast, Integer, ArrayLength, Set(str), Remove(str), Related(str, Model, str),
+}
+
+/// A JSON-valued SQLite expression. A normal field becomes a JSON scalar.
+/// Use column() to read a complete JSON document stored in a text field.
+pub struct DbJson { priv code: Vec<DbJsonStep> }
+
+pub fn DbJson.column(name: str) -> DbJson { DbJson { code: [.Column(name.clone())] } }
+/// Read a document from a referenced row without multiplying the outer rows.
+/// The "id" link is allowed only for a subquery against the same table.
+pub fn DbJson.related(link: str, target: Model, field: str) -> DbJson {
+    DbJson { code: [.Related(link.clone(), target.clone(), field.clone())] }
+}
+
+pub fn DbJson.scalar(expr: DbExpr) -> DbJson { DbJson { code: [.Scalar(expr.clone())] } }
+pub fn DbJson.field(name: str) -> DbJson { DbJson.scalar(DbExpr.field(name)) }
+pub fn DbJson.text(value: str) -> DbJson { DbJson.scalar(DbExpr.text(value)) }
+pub fn DbJson.number(value: i64) -> DbJson { DbJson.scalar(DbExpr.number(value)) }
+pub fn DbJson.real(value: f64) -> DbJson { DbJson.scalar(DbExpr.real(value)) }
+pub fn DbJson.boolean(value: bool) -> DbJson { DbJson { code: [.Literal(if value { "true" } else { "false" })] } }
+pub fn DbJson.null() -> DbJson { DbJson { code: [.Literal("null")] } }
+
+pub fn DbJson.parse(encoded: str) -> DbJson fails { DbJsonError } {
+    let _ = std.json.decode<std.json.Value>(encoded) ?? fail DbJsonError.Invalid("Enter a valid JSON.")
+    DbJson { code: [.Literal(encoded.clone())] }
+}
+
+pub fn DbJson.array(values: [DbJson] = []) -> DbJson {
+    let code: Vec<DbJsonStep> = []
+    for value in values { code.append_cloned(value.code) }
+    code.push(.Array(values.len))
+    DbJson { code: move code }
+}
+
+pub fn DbJson.object(fields: [(str, DbJson)] = []) -> DbJson {
+    let code: Vec<DbJsonStep> = []
+    let names: Vec<str> = []
+    for (name, value) in fields {
+        names.push(name.clone())
+        code.append_cloned(value.code)
+    }
+    code.push(.Object(move names))
+    DbJson { code: move code }
+}
+
+priv fn db_json_path(expr: DbJson, path: str) -> DbJson {
+    let out = expr.clone()
+    out.code.push(.Path(path.clone()))
+    out
+}
+
+/// Explicit keys retain numeric spelling, dots and punctuation.
+pub fn DbJson.key(expr: DbJson, name: str) -> DbJson {
+    let quoted = std.json.encode(name)
+    db_json_path(expr, "$.$quoted")
+}
+
+pub fn DbJson.index(expr: DbJson, index: u64) -> DbJson { db_json_path(expr, "$[$index]") }
+
+/// A Django-style double-underscore path. Use key() for literal numeric keys.
+pub fn DbJson.lookup(path: str) -> DbJson fails { DbJsonError } {
+    let parts = path.split("__")
+    if parts.len() < 2 || parts[0].is_empty() {
+        fail DbJsonError.Invalid("Lookup must contain key or index transforms.")
+    }
+    let out = DbJson.column(parts[0])
+    for i in 1..parts.len() {
+        let n: Option<u64> = try std.num.parse_u64(parts[i])
+        if n is .Some(index) { out = out.index(index) }
+        else { out = out.key(parts[i]) }
+    }
+    out
+}
+
+pub fn DbJson.cast(expr: DbJson) -> DbJson {
+    let out = expr.clone()
+    out.code.push(.Cast)
+    out
+}
+
+pub fn DbJson.as_integer(expr: DbJson) -> DbJson {
+    let out = expr.clone()
+    out.code.push(.Integer)
+    out
+}
+
+pub fn DbJson.array_length(expr: DbJson) -> DbJson {
+    let out = expr.clone()
+    out.code.push(.ArrayLength)
+    out
+}
+
+priv fn db_json_set(expr: DbJson, path: str, value: DbJson) -> DbJson {
+    let out = expr.clone()
+    out.code.append_cloned(value.code)
+    out.code.push(.Set(path.clone()))
+    out
+}
+
+pub fn DbJson.set(expr: DbJson, name: str, value: DbJson) -> DbJson {
+    let key = std.json.encode(name)
+    db_json_set(expr, "$.$key", value)
+}
+
+pub fn DbJson.set_index(expr: DbJson, index: u64, value: DbJson) -> DbJson {
+    db_json_set(expr, "$[$index]", value)
+}
+
+pub fn DbJson.append(expr: DbJson, value: DbJson) -> DbJson {
+    db_json_set(expr, "$[#]", value)
+}
+
+pub fn DbJson.remove(expr: DbJson, name: str) -> DbJson {
+    let out = expr.clone()
+    let key = std.json.encode(name)
+    out.code.push(.Remove("$.$key"))
+    out
+}
+
+priv fn db_json_param(mut args: Vec<bsqlite.OwnedVal>, text: str) -> str {
+    args.push(.Text(std.bytes.of_str(text)))
+    "?${args.len()}"
+}
+
+priv fn db_json_constructor(mut stack: Vec<str>, count: u64, labels: Option<Vec<str>>, mut args: Vec<bsqlite.OwnedVal>)
+    -> str fails { bsqlite.Error } {
+    if count > stack.len() { fail bsqlite.Error.Usage }
+    let items: Vec<str> = []
+    let start = stack.len()-count
+    for i in 0..count {
+        if labels is .Some(names) {
+            for j in 0..i { if names[j] == names[i] { fail bsqlite.Error.Usage } }
+            items.push(db_json_param(mut args, names[i]))
+        }
+        let value = stack[start+i]
+        items.push("JSON($value)")
+    }
+    for _ in 0..count { let _ = stack.pop() ?? fail bsqlite.Error.Usage }
+    let values = std.text.join(items, ", ")
+    if labels.is_some() { "JSON_OBJECT($values)" } else { "JSON_ARRAY($values)" }
+}
+
+priv fn db_json_compile(model: Model, expr: DbJson, mut args: Vec<bsqlite.OwnedVal>) -> str fails { bsqlite.Error } {
+    let stack: Vec<str> = []
+    for step in expr.code {
+        match step {
+            .Scalar(value) => {
+                let part = db_function_compile(model, value, mut args) catch {
+                    DbFunctionError.Invalid(_) => fail bsqlite.Error.Mismatch,
+                    err => fail err,
+                }
+                stack.push("JSON_QUOTE(${part.sql})")
+            }
+            .Column(name) => {
+                let field = model.field(name) ?? fail bsqlite.Error.Usage
+                if field.kind != .Text { fail bsqlite.Error.Mismatch }
+                let col = db_name(name)?
+                stack.push("JSON($col)")
+            }
+            .Related(link, target, name) => {
+                let fk = model.field(link) ?? fail bsqlite.Error.Usage
+                let field = target.field(name) ?? fail bsqlite.Error.Usage
+                let same = link == "id" && model.table == target.table
+                if !same && fk.kind != .Foreign(target.table.clone()) { fail bsqlite.Error.Mismatch }
+                if field.kind != .Text { fail bsqlite.Error.Mismatch }
+                let table = db_name(target.table)?
+                let remote = db_name(name)?
+                let local = db_name(link)?
+                stack.push("(SELECT JSON(ref.$remote) FROM $table AS ref WHERE ref.id = db_json_rows.$local)")
+            }
+            .Literal(text) => {
+                let param = db_json_param(mut args, text)
+                stack.push("JSON($param)")
+            }
+            .Array(n) => {
+                let sql = db_json_constructor(mut stack, n, .None, mut args)?
+                stack.push(move sql)
+            }
+            .Object(labels) => {
+                let sql = db_json_constructor(mut stack, labels.len(), .Some(labels.clone()), mut args)?
+                stack.push(move sql)
+            }
+            .Path(path) => {
+                let value = stack.pop() ?? fail bsqlite.Error.Usage
+                let param = db_json_param(mut args, path)
+                // -> preserves JSON true, false and null. Absent paths are SQL NULL.
+                stack.push("($value -> $param)")
+            }
+            .Cast => {
+                let value = stack.pop() ?? fail bsqlite.Error.Usage
+                stack.push("JSON($value)")
+            }
+            .Integer => {
+                let value = stack.pop() ?? fail bsqlite.Error.Usage
+                stack.push("CAST(CAST(JSON_EXTRACT($value, '$') AS INTEGER) AS TEXT)")
+            }
+            .ArrayLength => {
+                let value = stack.pop() ?? fail bsqlite.Error.Usage
+                stack.push("CAST(JSON_ARRAY_LENGTH($value) AS TEXT)")
+            }
+            .Set(path) => {
+                let item = stack.pop() ?? fail bsqlite.Error.Usage
+                let value = stack.pop() ?? fail bsqlite.Error.Usage
+                let param = db_json_param(mut args, path)
+                stack.push("JSON_SET($value, $param, JSON($item))")
+            }
+            .Remove(path) => {
+                let value = stack.pop() ?? fail bsqlite.Error.Usage
+                let param = db_json_param(mut args, path)
+                stack.push("JSON_REMOVE($value, $param)")
+            }
+        }
+    }
+    if stack.len() != 1 { fail bsqlite.Error.Usage }
+    stack.pop() ?? fail bsqlite.Error.Usage
+}

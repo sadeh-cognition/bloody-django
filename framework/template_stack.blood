@@ -1,0 +1,269 @@
+namespace briar
+
+/// Values passed to context processors and stacked contexts. Ordinary text
+/// autoescapes. Safe is reserved for trusted, already escaped fragments.
+@derive(std.Eq, std.Show)
+pub enum ContextValue {
+    Null,
+    Boolean(bool),
+    Integer(i64),
+    Text(str),
+    Safe(str),
+    /// An opaque application reference. Only its supplied public caption
+    /// is visible in templates. Equality also takes the identity into account.
+    Reference(str,str),
+    Mapping(Vec<(str,ContextValue)>),
+    List(Vec<ContextValue>),
+}
+
+@derive(std.Eq, std.Show)
+pub enum ContextError {
+    EmptyStack,
+    Missing(str),
+    Processor(str),
+    Depth,
+}
+
+pub struct ContextProcessor {
+    pub name: str,
+    pub process: fn(WebRequest) -> Option<Vec<(str,ContextValue)>>,
+}
+
+/// A snapshot of named values. The last occurrence of a key wins.
+pub struct ContextLayer {
+    priv values: Map<str,ContextValue> = Map.new(),
+}
+
+pub fn ContextLayer.new(pairs: [(str,ContextValue)] = []) -> ContextLayer {
+    let layer = ContextLayer {}
+    for (name,value) in pairs { layer.set(name,value) }
+    layer
+}
+
+pub fn ContextLayer.len(layer: ContextLayer) -> u64 { layer.values.len() }
+pub fn ContextLayer.keys(layer: ContextLayer) -> Vec<str> { layer.values.keys() }
+pub fn ContextLayer.get(layer: ContextLayer, key: str) -> Option<ContextValue> { layer.values.lookup(key) }
+pub fn ContextLayer.contains(layer: ContextLayer, key: str) -> bool { layer.values.contains(key) }
+
+pub fn ContextLayer.set(mut layer: ContextLayer, key: str, value: ContextValue) {
+    let _ = layer.values.insert(key.clone(),value.clone())
+}
+
+pub fn ContextLayer.merge(mut layer: ContextLayer, add: ContextLayer) {
+    for name in add.values.keys() {
+        let value = add.values.lookup(name) ?? continue
+        let _ = layer.values.insert(name.clone(),move value)
+    }
+}
+
+priv fn context_matches(left: ContextValue, right: ContextValue) -> bool {
+    if left is .Mapping(a) && right is .Mapping(b) {
+        return ContextLayer.new(a).same(ContextLayer.new(b))
+    }
+    if left is .List(a) && right is .List(b) {
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() { if !context_matches(a[i],b[i]) { return false } }
+        return true
+    }
+    left == right
+}
+
+pub fn ContextLayer.same(layer: ContextLayer, other: ContextLayer) -> bool {
+    if layer.len() != other.len() { return false }
+    for key in layer.keys() {
+        let a = layer.get(key) ?? return false
+        let b = other.get(key) ?? return false
+        if !context_matches(a,b) { return false }
+    }
+    true
+}
+
+pub struct ContextStack {
+    priv layers: Vec<ContextLayer>,
+    priv local: bool = false,
+    priv request: Option<WebRequest> = .None,
+    priv processors: Vec<ContextProcessor> = [],
+    priv processor_index: Option<u64> = .None,
+}
+
+pub fn ContextStack.new(initial: [(str,ContextValue)] = []) -> ContextStack {
+    let builtins = ContextLayer.new([("True",.Boolean(true)),("False",.Boolean(false)),("None",.Null)])
+    let stack = ContextStack { layers: [move builtins] }
+    if !initial.is_empty() { stack.layers.push(ContextLayer.new(initial)) }
+    stack
+}
+
+/// A RenderContext exposes only the current frame to the rendering node.
+pub fn ContextStack.render_context(initial: [(str,ContextValue)] = []) -> ContextStack {
+    let stack = ContextStack.new(initial)
+    stack.local = true
+    stack
+}
+
+/// RequestContext preserves separate layers for defaults, initial data,
+/// processors, and later assignments. Processor values exist only while bound.
+pub fn ContextStack.for_request(request: WebRequest, initial: [(str,ContextValue)] = [],
+        processors: [ContextProcessor] = []) -> ContextStack {
+    let stack = ContextStack.new()
+    stack.request = .Some(request.clone())
+    stack.processors = processors.to_vec()
+    stack.layers.push(ContextLayer.new(initial))
+    stack.processor_index = .Some(stack.layers.len())
+    stack.layers.push(ContextLayer {})
+    stack.layers.push(ContextLayer {})
+    stack
+}
+
+pub fn ContextStack.is_request(stack: ContextStack) -> bool { stack.request.is_some() }
+pub fn ContextStack.depth(stack: ContextStack) -> u64 { stack.layers.len() }
+pub fn ContextStack.dicts(stack: ContextStack) -> Vec<ContextLayer> { stack.layers.clone() }
+
+pub fn ContextStack.fresh(stack: ContextStack, initial: [(str,ContextValue)] = []) -> ContextStack {
+    let result = ContextStack.new(initial)
+    result.local = stack.local
+    result.request = stack.request.clone()
+    result
+}
+
+pub fn ContextStack.fresh_from(stack: ContextStack, other: ContextStack) -> ContextStack {
+    let result = stack.fresh()
+    for i in 1..other.layers.len() { result.layers.push(other.layers[i].clone()) }
+    result
+}
+
+pub fn ContextStack.get(stack: ContextStack, name: str, fallback: Option<ContextValue> = .None) -> Option<ContextValue> {
+    let index = stack.layers.len()
+    while index > 0 {
+        index -= 1
+        if stack.layers[index].get(name) is .Some(value) { return .Some(value.clone()) }
+        if stack.local { break }
+    }
+    fallback.clone()
+}
+
+pub fn ContextStack.contains(stack: ContextStack, name: str) -> bool { stack.get(name).is_some() }
+
+pub fn ContextStack.require(stack: ContextStack, name: str) -> ContextValue fails { ContextError } {
+    stack.get(name) ?? fail ContextError.Missing(name.clone())
+}
+
+pub fn ContextStack.set(mut stack: ContextStack, name: str, value: ContextValue) {
+    let top = stack.layers.len()-1
+    stack.layers[top].set(name,value)
+}
+
+pub fn ContextStack.setdefault(mut stack: ContextStack, name: str, value: ContextValue = .Null) -> ContextValue {
+    if stack.get(name) is .Some(existing) { return existing.clone() }
+    stack.set(name,value)
+    value.clone()
+}
+
+/// Assign in the nearest existing layer, or in the current layer for new keys.
+pub fn ContextStack.set_upward(mut stack: ContextStack, name: str, value: ContextValue) {
+    let i = stack.layers.len()
+    while i > 0 {
+        i -= 1
+        if stack.layers[i].contains(name) { stack.layers[i].set(name,value); return }
+    }
+    stack.set(name,value)
+}
+
+pub fn ContextStack.push(mut stack: ContextStack, values: [(str,ContextValue)] = []) -> ContextLayer {
+    let layer = ContextLayer.new(values)
+    stack.layers.push(layer.clone())
+    layer
+}
+
+pub fn ContextStack.update(mut stack: ContextStack, values: [(str,ContextValue)]) -> ContextLayer {
+    stack.push(values)
+}
+
+pub fn ContextStack.push_context(mut stack: ContextStack, other: ContextStack) -> ContextLayer {
+    let layer = ContextLayer {}
+    for i in 1..other.layers.len() { layer.merge(other.layers[i]) }
+    stack.layers.push(layer.clone())
+    layer
+}
+
+pub fn ContextStack.update_context(mut stack: ContextStack, other: ContextStack) -> ContextLayer {
+    let top = other.layers[other.layers.len()-1].clone()
+    stack.layers.push(top.clone())
+    top
+}
+
+pub fn ContextStack.pop(mut stack: ContextStack) -> ContextLayer fails { ContextError } {
+    let bottom = if stack.processor_index is .Some(index) { index+1 } else { 1u64 }
+    if stack.layers.len() <= bottom { fail ContextError.EmptyStack }
+    stack.layers.pop() ?? fail ContextError.EmptyStack
+}
+
+/// Isolated scopes can be dropped on any control path without mutating the parent.
+pub fn ContextStack.pushed(stack: ContextStack, values: [(str,ContextValue)] = []) -> ContextStack {
+    let child = stack.clone()
+    let _ = child.push(values)
+    child
+}
+
+pub fn ContextStack.updated(stack: ContextStack, values: [(str,ContextValue)]) -> ContextStack {
+    let child = stack.clone()
+    let _ = child.update(values)
+    child
+}
+
+pub fn ContextStack.pushed_context(stack: ContextStack, other: ContextStack) -> ContextStack {
+    let child = stack.clone()
+    let _ = child.push_context(other)
+    child
+}
+
+pub fn ContextStack.updated_context(stack: ContextStack, other: ContextStack) -> ContextStack {
+    let child = stack.clone()
+    let _ = child.update_context(other)
+    child
+}
+
+pub fn ContextStack.flatten(stack: ContextStack) -> ContextLayer {
+    let result = ContextLayer {}
+    for layer in stack.layers { result.merge(layer) }
+    result
+}
+
+pub fn ContextStack.keys(stack: ContextStack) -> Vec<str> {
+    if stack.local { return stack.layers[stack.layers.len()-1].keys() }
+    stack.flatten().keys()
+}
+
+pub fn ContextStack.same(stack: ContextStack, other: ContextStack) -> bool {
+    stack.flatten().same(other.flatten())
+}
+
+priv fn context_request_fields(req: WebRequest) -> Option<Vec<(str,ContextValue)>> {
+    .Some([("request",.Mapping([("path",.Text(req.path.clone())),("language",.Text(req.language.clone())),
+        ("is_secure",.Boolean(req.secure))]))])
+}
+
+/// Exposes public request attributes only. The request body, raw headers and
+/// cookies are never added to the template context by this processor.
+pub fn ContextProcessor.request() -> ContextProcessor {
+    ContextProcessor { name: "request", process: context_request_fields }
+}
+
+pub fn ContextStack.bound_layer(stack: ContextStack) -> ContextLayer fails { ContextError } {
+    if stack.local { return stack.layers[stack.layers.len()-1].clone() }
+    if stack.processor_index.is_none() { return stack.flatten() }
+    let result = ContextLayer {}
+    for i in 0..stack.layers.len() {
+        if stack.processor_index == .Some(i) && stack.request is .Some(request) {
+            if !request.csrf_token.is_empty() { result.set("csrf_token",.Text(request.csrf_token.clone())) }
+            for processor in stack.processors {
+                let call = processor.process
+                let .Some(add) = call(request) else {
+                    fail ContextError.Processor("Context processor ${processor.name} didn't return a dictionary.")
+                }
+                result.merge(ContextLayer.new(add))
+            }
+        }
+        result.merge(stack.layers[i])
+    }
+    result
+}

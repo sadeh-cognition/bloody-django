@@ -1,0 +1,320 @@
+namespace briar
+
+/// A shared cache table on an application-owned SQLite connection. Expiry
+/// uses UTC wall time so another process can read entries after restart.
+pub struct DatabaseCache {
+    priv quoted: str,
+    priv table: str,
+    pub max_entries: u64 = 300,
+    pub cull_frequency: u64 = 3,
+    pub prefix: str = "",
+    pub default_version: i64 = 1,
+    pub default_timeout: Option<u64> = .Some(300),
+    pub value_limit: u64 = 1048576,
+    pub record_sql: bool = false,
+    priv statements: Vec<str> = [],
+}
+
+pub fn DatabaseCache.new(table: str = "briar_cache", prefix: str = "") -> DatabaseCache fails { bsqlite.Error } {
+    if table.trim().is_empty() || table.len() > 128 || std.text.ascii_lower_str(table).starts_with("sqlite_") {
+        fail bsqlite.Error.Usage
+    }
+    for i in 0..table.len() {
+        let c = table.byte(i)
+        if c != '_' && c != ' ' && !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) {
+            fail bsqlite.Error.Usage
+        }
+    }
+    DatabaseCache { quoted: "\"$table\"", table: table.clone(), prefix: prefix.clone() }
+}
+
+pub fn DatabaseCache.create_sql(c: DatabaseCache) -> str {
+    "CREATE TABLE IF NOT EXISTS ${c.quoted} (\"cache_key\" TEXT PRIMARY KEY NOT NULL, \"value\" TEXT NOT NULL, \"expires\" INTEGER NOT NULL)"
+}
+
+pub fn DatabaseCache.install(c: DatabaseCache, mut db: bsqlite.Database, dry_run: bool = false)
+    -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = c.create_sql()
+    if dry_run { return sql }
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> str {
+        let exists = !db_rows(mut tx,"SELECT name FROM sqlite_schema WHERE lower(name)=lower(?)",[c.table.clone()])?.is_empty()
+        let _ = tx.exec(sql)?
+        let columns = db_rows(mut tx,"PRAGMA table_info(${c.quoted})",[])?
+        if columns.len() != 3 || columns[0][1] != "cache_key" || columns[0][5] != "1" ||
+            columns[1][1] != "value" || columns[2][1] != "expires" ||
+            columns[0][2] != "TEXT" || columns[1][2] != "TEXT" || columns[2][2] != "INTEGER" ||
+            columns[0][3] != "1" || columns[1][3] != "1" || columns[2][3] != "1" { fail bsqlite.Error.Mismatch }
+        if exists { return "Cache table '${c.table}' already exists.\n" }
+        "Cache table '${c.table}' created.\n"
+    })?
+}
+
+priv fn DatabaseCache.trace(mut c: DatabaseCache, sql: str) {
+    // Store placeholders only. Do not retain cache keys or user data.
+    if c.record_sql && c.statements.len() < 1024 { c.statements.push(sql.clone()) }
+}
+
+pub fn DatabaseCache.take_queries(mut c: DatabaseCache) -> Vec<str> {
+    std.mem.replace(mut c.statements,[])
+}
+
+pub fn DatabaseCache.make_key(c: DatabaseCache, key: str, version: Option<i64> = .None) -> str {
+    let v = version ?? c.default_version
+    "${c.prefix}:$v:$key"
+}
+
+priv fn cache_wall_ns() -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    if now <= 0 { return 0 }
+    now.to_u64()
+}
+
+priv fn DatabaseCache.deadline(c: DatabaseCache, timeout: CacheTimeout, now: u64) -> u64 {
+    let limit = std.i64.MAX.to_u64()
+    std.num.min<u64>(cache_deadline(timeout,c.default_timeout,now) ?? limit,limit)
+}
+
+priv fn cache_store_text(value: CacheValue) -> str {
+    match value {
+        .Null => "n",
+        .Boolean(v) => if v { "t" } else { "f" },
+        .Integer(i) => "i$i",
+        .Text(text) => "s${std.json.encode(text)}",
+        .Json(text) => "j${std.json.encode(text)}",
+        .Binary(bytes) => "b${urlsafe_base64_encode(bytes)}",
+    }
+}
+
+priv fn cache_load_text(raw: str) -> CacheValue fails { bsqlite.Error } {
+    if raw == "n" { return .Null }
+    if raw == "t" { return .Boolean(true) }
+    if raw == "f" { return .Boolean(false) }
+    if raw.is_empty() || raw.byte(0) >= 128 { fail bsqlite.Error.Corrupt }
+    let rest = raw[1..raw.len()].clone()
+    match raw.byte(0) {
+        'i' => .Integer(std.num.parse_i64(rest) ?? fail bsqlite.Error.Corrupt),
+        's' => .Text(std.json.decode<str>(rest) ?? fail bsqlite.Error.Corrupt),
+        'j' => .Json(std.json.decode<str>(rest) ?? fail bsqlite.Error.Corrupt),
+        'b' => .Binary(urlsafe_base64_decode(rest) ?? fail bsqlite.Error.Corrupt),
+        _ => fail bsqlite.Error.Corrupt,
+    }
+}
+
+priv fn cache_parameters(count: u64) -> str {
+    let marks: Vec<str> = []
+    for i in 0..count { marks.push("?") }
+    std.text.join(marks,",")
+}
+
+priv fn DatabaseCache.delete_keys(mut c: DatabaseCache, mut db: bsqlite.Database, keys: [str], expired: Option<u64>)
+    -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if keys.len == 0 { return 0 }
+    let placeholders = cache_parameters(keys.len)
+    let sql = "DELETE FROM ${c.quoted} WHERE \"cache_key\" IN ($placeholders)"
+    let params = keys.to_vec()
+    if expired is .Some(now) {
+        // A concurrent replacement must survive delayed expiry cleanup.
+        sql.push(" AND \"expires\"<=CAST(? AS INTEGER)")
+        params.push("$now")
+    }
+    c.trace(sql)
+    db_exec(mut db,sql,params)?
+}
+
+/// Batch reads use one SELECT per 500 names. Delete stale values only if
+/// their deadline still precedes this read, even when another writer races.
+pub fn DatabaseCache.get_many(mut c: DatabaseCache, mut db: bsqlite.Database, keys: [str], version: Option<i64> = .None)
+    -> Map<str,CacheValue> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let result: Map<str,CacheValue> = Map.new()
+    let now = cache_wall_ns()
+    let start = 0u64
+    while start < keys.len {
+        let end = std.num.min<u64>(start+500,keys.len)
+        let names: Vec<str> = []
+        let plain: Map<str,str> = Map.new()
+        for i in start..end {
+            let item = c.make_key(keys[i],version)
+            plain.insert(item.clone(),keys[i].clone())
+            names.push(move item)
+        }
+        let marks = cache_parameters(names.len())
+        let sql = "SELECT \"cache_key\",\"value\",\"expires\" FROM ${c.quoted} WHERE \"cache_key\" IN ($marks)"
+        c.trace(sql)
+        let rows = db_rows(mut db,sql,names)?
+        let expired: Vec<str> = []
+        for row in rows {
+            let key = plain.get_cloned(row[0]) ?? fail bsqlite.Error.Corrupt
+            let deadline = std.num.parse_u64(row[2]) ?? fail bsqlite.Error.Corrupt
+            if deadline <= now { expired.push(row[0].clone()); continue }
+            if row[1].len() > c.value_limit { fail bsqlite.Error.ResourceLimit }
+            result.insert(move key,cache_load_text(row[1])?)
+        }
+        let _ = c.delete_keys(mut db,expired,.Some(now))?
+        start = end
+    }
+    result
+}
+
+pub fn DatabaseCache.get(mut c: DatabaseCache, mut db: bsqlite.Database, key: str, version: Option<i64> = .None)
+    -> Option<CacheValue> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    c.get_many(mut db,[key.clone()],version)?.get_cloned(key)
+}
+
+pub fn DatabaseCache.has_key(mut c: DatabaseCache, mut db: bsqlite.Database, key: str, version: Option<i64> = .None)
+    -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = cache_wall_ns()
+    let sql = "SELECT 1 FROM ${c.quoted} WHERE \"cache_key\"=? AND \"expires\">CAST(? AS INTEGER)"
+    c.trace(sql)
+    !db_rows(mut db,sql,[c.make_key(key,version),"$now"])?.is_empty()
+}
+
+pub fn DatabaseCache.delete_many(mut c: DatabaseCache, mut db: bsqlite.Database, keys: [str], version: Option<i64> = .None)
+    -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let changed = 0i64
+    let at = 0u64
+    while at < keys.len {
+        let end = std.num.min<u64>(at+500,keys.len)
+        let names: Vec<str> = []
+        for i in at..end { names.push(c.make_key(keys[i],version)) }
+        changed += c.delete_keys(mut db,names,.None)?
+        at = end
+    }
+    changed
+}
+
+pub fn DatabaseCache.delete(mut c: DatabaseCache, mut db: bsqlite.Database, key: str, version: Option<i64> = .None)
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    c.delete_many(mut db,[key.clone()],version)? == 1
+}
+
+pub fn DatabaseCache.clear(mut c: DatabaseCache, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "DELETE FROM ${c.quoted}"
+    c.trace(sql)
+    let _ = db.exec(sql)?
+}
+
+priv fn DatabaseCache.cull(mut c: DatabaseCache, mut db: bsqlite.Database, now: u64)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let count_sql = "SELECT COUNT(*) FROM ${c.quoted}"
+    c.trace(count_sql)
+    let rows = db_rows(mut db,count_sql,[])?
+    let count = std.num.parse_u64(rows[0][0]) ?? fail bsqlite.Error.Corrupt
+    if count <= c.max_entries { return }
+    if c.cull_frequency == 0 { c.clear(mut db)?; return }
+    let cleanup = "DELETE FROM ${c.quoted} WHERE \"expires\"<=CAST(? AS INTEGER)"
+    c.trace(cleanup)
+    let removed = db_exec(mut db,cleanup,["$now"])?
+    let remaining = count - removed.to_u64()
+    if remaining <= c.max_entries { return }
+    let limit = std.num.max<u64>(1,remaining/c.cull_frequency)
+    let evict = "DELETE FROM ${c.quoted} WHERE \"cache_key\" IN (SELECT \"cache_key\" FROM ${c.quoted} ORDER BY \"cache_key\" LIMIT $limit)"
+    c.trace(evict)
+    let _ = db.exec(evict)?
+}
+
+priv fn DatabaseCache.write(mut c: DatabaseCache, mut db: bsqlite.Database, key: str, value: CacheValue,
+    now: u64, expiry: u64, version: Option<i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let text = cache_store_text(value)
+    if text.len() > c.value_limit { fail bsqlite.Error.ResourceLimit }
+    c.cull(mut db,now)?
+    let sql = "INSERT INTO ${c.quoted} (\"cache_key\",\"value\",\"expires\") VALUES (?,?,?) ON CONFLICT (\"cache_key\") DO UPDATE SET \"value\"=excluded.\"value\",\"expires\"=excluded.\"expires\""
+    c.trace(sql)
+    let _ = db_exec(mut db,sql,[c.make_key(key,version),move text,"$expiry"])?
+}
+
+// Only copy settings into transaction callbacks. Merge the SQL trace once
+// the transaction or nested savepoint actually commits.
+priv fn DatabaseCache.worker(c: DatabaseCache) -> DatabaseCache {
+    DatabaseCache { quoted: c.quoted.clone(), table: c.table.clone(), max_entries: c.max_entries,
+        cull_frequency: c.cull_frequency, prefix: c.prefix.clone(), default_version: c.default_version,
+        default_timeout: c.default_timeout, value_limit: c.value_limit, record_sql: c.record_sql }
+}
+
+pub fn DatabaseCache.set_many(mut c: DatabaseCache, mut db: bsqlite.Database, entries: [(str,CacheValue)],
+    timeout: CacheTimeout = .Default, version: Option<i64> = .None)
+    -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if entries.len == 0 { return [] }
+    let trace = db_atomic(mut db,|mut tx: bsqlite.Database| -> Vec<str> {
+        let local = c.worker()
+        let now = cache_wall_ns()
+        let expiry = local.deadline(timeout,now)
+        for (key,value) in entries { local.write(mut tx,key,value,now,expiry,version)? }
+        local.take_queries()
+    })?
+    for sql in trace { c.trace(sql) }
+    []
+}
+
+pub fn DatabaseCache.set(mut c: DatabaseCache, mut db: bsqlite.Database, key: str, value: CacheValue,
+    timeout: CacheTimeout = .Default, version: Option<i64> = .None)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = c.set_many(mut db,[(key.clone(),value.clone())],timeout,version)?
+}
+
+priv fn DatabaseCache.insert_absent(mut c: DatabaseCache, mut db: bsqlite.Database, key: str,
+    value: CacheValue, timeout: CacheTimeout, version: Option<i64>)
+    -> Option<CacheValue> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let (existing,trace) = db_atomic(mut db,|mut tx: bsqlite.Database| -> (Option<CacheValue>,Vec<str>) {
+        let local = c.worker()
+        let found = local.get(mut tx,key,version)?
+        if found.is_none() {
+            let now = cache_wall_ns()
+            let expiry = local.deadline(timeout,now)
+            local.write(mut tx,key,value,now,expiry,version)?
+        }
+        (move found,local.take_queries())
+    })?
+    for sql in trace { c.trace(sql) }
+    existing
+}
+
+pub fn DatabaseCache.add(mut c: DatabaseCache, mut db: bsqlite.Database, key: str, value: CacheValue,
+    timeout: CacheTimeout = .Default, version: Option<i64> = .None)
+    -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    c.insert_absent(mut db,key,value,timeout,version)?.is_none()
+}
+
+pub fn DatabaseCache.get_or_set(mut c: DatabaseCache, mut db: bsqlite.Database, key: str, value: CacheValue,
+    timeout: CacheTimeout = .Default, version: Option<i64> = .None)
+    -> CacheValue needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    c.insert_absent(mut db,key,value,timeout,version)? ?? value.clone()
+}
+
+pub fn DatabaseCache.touch(mut c: DatabaseCache, mut db: bsqlite.Database, key: str,
+    timeout: CacheTimeout = .Default, version: Option<i64> = .None)
+    -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = cache_wall_ns()
+    let deadline = c.deadline(timeout,now)
+    let sql = "UPDATE ${c.quoted} SET \"expires\"=? WHERE \"cache_key\"=? AND \"expires\">CAST(? AS INTEGER)"
+    c.trace(sql)
+    db_exec(mut db,sql,["$deadline",c.make_key(key,version),"$now"])? == 1
+}
+
+priv fn DatabaseCache.adjust(mut c: DatabaseCache, mut db: bsqlite.Database, key: str,
+    delta: i64, version: Option<i64>, subtract: bool)
+    -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CacheError } {
+    let (result,trace) = db_atomic(mut db,|mut tx: bsqlite.Database| -> (i64,Vec<str>) {
+        let local = c.worker()
+        let hit = local.get(mut tx,key,version)? ?? fail CacheError.Missing
+        let .Integer(n) = hit else { fail CacheError.NotInteger }
+        let next = if subtract { n.checked_sub(delta) ?? fail CacheError.Overflow } else { n.checked_add(delta) ?? fail CacheError.Overflow }
+        let text = cache_store_text(.Integer(next))
+        if text.len() > local.value_limit { fail bsqlite.Error.ResourceLimit }
+        let sql = "UPDATE ${local.quoted} SET \"value\"=? WHERE \"cache_key\"=?"
+        local.trace(sql)
+        let _ = db_exec(mut tx,sql,[move text,local.make_key(key,version)])?
+        (next,local.take_queries())
+    })?
+    for sql in trace { c.trace(sql) }
+    result
+}
+
+pub fn DatabaseCache.incr(mut c: DatabaseCache, mut db: bsqlite.Database, key: str, delta: i64 = 1,
+    version: Option<i64> = .None) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CacheError } {
+    c.adjust(mut db,key,delta,version,false)?
+}
+
+pub fn DatabaseCache.decr(mut c: DatabaseCache, mut db: bsqlite.Database, key: str, delta: i64 = 1,
+    version: Option<i64> = .None) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, CacheError } {
+    c.adjust(mut db,key,delta,version,true)?
+}
