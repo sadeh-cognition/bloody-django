@@ -6,12 +6,12 @@ Briar 0.2.0 targets the behavior of Django 5.2.20 LTS. It remains a development 
 
 | Classification | Definitions | Evidence required |
 | --- | ---: | --- |
-| Ported | 1,267 | A named Blood adaptation, passing native tests in both configurations and a successful run of the original method under Python. |
-| Partial | 40 | A related Blood test passes in both configurations, but some inputs, outputs, provider behavior or diagnostics differ. |
-| Unreviewed | 15,353 | No accepted test port. This includes cases outside the current generators' capabilities, missing features and methods whose applicability still needs review. |
+| Ported | 1,290 | A named Blood adaptation, passing native tests in both configurations and a successful run of the original method under Python. |
+| Partial | 45 | A related Blood test passes in both configurations, but some inputs, outputs, provider behavior or diagnostics differ. |
+| Unreviewed | 15,325 | No accepted test port. This includes cases outside the current generators' capabilities, missing features and methods whose applicability still needs review. |
 | Total | 16,660 | Static method definitions across 812 source files in 208 areas. |
 
-**15,393 definitions remain unresolved.** There is no defensible count of all *applicable* methods yet. Methods can be inherited by multiple backends or depend on Python's runtime. The inventory includes them. None have been excluded wholesale. Two areas, `conditional_processing` and `xor_lookups`, have a named case for every inventoried method. This says nothing about untested behavior elsewhere.
+**15,370 definitions remain unresolved.** There is no defensible count of all *applicable* methods yet. Methods can be inherited by multiple backends or depend on Python's runtime. The inventory includes them. None have been excluded wholesale. Two areas, `conditional_processing` and `xor_lookups`, have a named case for every inventoried method. This says nothing about untested behavior elsewhere.
 
 The label on a native method is a reviewable assertion about its scope. The audit verifies the source mapping and execution. It cannot prove that a translation captures every implication of a Python test. A test of equivalent behavior through a Blood API does not imply compatibility with Python imports, subclassing, third-party packages, exceptions or on-disk formats.
 
@@ -24,14 +24,14 @@ The label on a native method is a reviewable assertion about its scope. The audi
 | Middleware | 60 | 0 | 106 |
 | Cache | 51 | 0 | 200 |
 | System checks | 49 | 3 | 205 |
-| Sessions | 47 | 4 | 126 |
+| Sessions | 47 | 5 | 126 |
 | Authentication | 35 | 8 | 687 |
 | Messages | 26 | 6 | 62 |
 | URL patterns | 25 | 0 | 40 |
 | Conditional responses | 24 | 0 | 24 |
 | Pagination | 21 | 2 | 23 |
 
-Of the 1,267 methods, 815 come from three generators for templates, fields and conditional requests. The [template audit](../compatibility/reports/template-audit.csv) identifies 525 further methods with unsupported fixtures or assertions and 242 outside the syntax and filter groups. The [upstream manifest](../compatibility/reports/django-ports.json) identifies 98 source methods run via a concrete subclass. Running one backend does not verify every backend. Separate application comparisons, browser checks, property trials and a second run under AddressSanitizer do not increase the method count.
+Of the 1,290 methods, 815 come from three generators for templates, fields and conditional requests. The [template audit](../compatibility/reports/template-audit.csv) identifies 525 further methods with unsupported fixtures or assertions and 242 outside the syntax and filter groups. The [upstream manifest](../compatibility/reports/django-ports.json) identifies 98 source methods run via a concrete subclass. Running one backend does not verify every backend. Separate application comparisons, browser checks, property trials and a second run under AddressSanitizer do not increase the method count.
 
 ## Reproduce the review
 

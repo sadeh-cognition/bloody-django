@@ -1,0 +1,136 @@
+namespace briar
+
+priv const B62_DIGITS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+pub fn b62_encode(number: i64) -> str {
+    if number == 0 { return "0" }
+    let n: u64 = if number < 0 { (-(number+1)).to_u64()+1 } else { number.to_u64() }
+    let result = ""
+    while n > 0 {
+        let i = n % 62
+        let digit = B62_DIGITS[i..i+1].clone()
+        result = "$digit$result"
+        n = n / 62
+    }
+    if number < 0 { "-$result" } else { result }
+}
+
+pub fn b62_decode(text: str) -> i64 fails { SigningError } {
+    let negative = text.starts_with("-")
+    let start: u64 = if negative { 1 } else { 0 }
+    if text.len() <= start || text.len() > start+11 { fail SigningError.Encoding }
+    let n: i64 = 0
+    for i in start..text.len() {
+        if !std.text.is_ascii_alnum(text.byte(i)) { fail SigningError.Encoding }
+        let d = B62_DIGITS.find(text[i..i+1]) ?? fail SigningError.Encoding
+        let scaled = n.checked_mul(62) ?? fail SigningError.Encoding
+        n = scaled.checked_add(if negative { -d.to_i64() } else { d.to_i64() }) ?? fail SigningError.Encoding
+    }
+    n
+}
+
+pub struct TimestampSigner { priv signer: Signer }
+
+pub fn TimestampSigner.new(key: [u8], salt: str = "django.core.signing.TimestampSigner", sep: str = ":",
+        fallbacks: [Vec<u8>] = [], algorithm: str = "sha256") -> TimestampSigner
+        needs { PasswordEngine, SignatureProvider } fails { SigningError } {
+    TimestampSigner { signer: Signer.new(key,salt,sep,fallbacks,algorithm)? }
+}
+
+pub fn TimestampSigner.sign_at(s: TimestampSigner, value: str, now: i64) -> str
+        needs { SignatureProvider } fails { SigningError } {
+    let stamp = b62_encode(now)
+    let sep = s.signer.separator.clone()
+    s.signer.sign("$value$sep$stamp")?
+}
+
+pub fn TimestampSigner.sign(s: TimestampSigner, value: str) -> str
+        needs { std.sys.Clock, SignatureProvider } fails { SigningError } {
+    s.sign_at(value, now_seconds())?
+}
+
+pub fn TimestampSigner.unsign_at(s: TimestampSigner, token: str, now: i64, max_age: Option<i64> = .None) -> str
+        needs { PasswordEngine, SignatureProvider } fails { SigningError } {
+    let verified = s.signer.unsign(token)?
+    let cut = verified.rfind(s.signer.separator) ?? fail SigningError.BadSignature
+    let time = b62_decode(verified[cut+s.signer.separator.len()..verified.len()]) ?? fail SigningError.BadSignature
+    let age = now.checked_sub(time) ?? fail SigningError.Expired
+    if max_age is .Some(limit) && age > limit { fail SigningError.Expired }
+    verified[0..cut].clone()
+}
+
+pub fn TimestampSigner.unsign(s: TimestampSigner, token: str, max_age: Option<i64> = .None) -> str
+        needs { std.sys.Clock, PasswordEngine, SignatureProvider } fails { SigningError } {
+    s.unsign_at(token,now_seconds(),max_age)?
+}
+
+priv fn unicode_unit(mut out: str, code: u32) {
+    let hex = "0123456789abcdef"
+    out.push("\\u")
+    for factor in [4096u32,256,16,1] {
+        let i = ((code/factor)%16).to_u64()
+        out.push(hex[i..i+1])
+    }
+}
+
+// Django's JSONSerializer encodes ASCII escapes before converting to Latin-1.
+priv fn signing_json<T: std.Json>(value: T) -> str fails { SigningError } {
+    let json = std.json.encode(value)
+    if json.len() > 1048576 { fail SigningError.TooLarge }
+    let out = ""
+    for c in json.chars() {
+        let n: u32 = c
+        if n < 127 { out.push_char(c) }
+        else if n < 65536 { unicode_unit(mut out,n) }
+        else {
+            let code = n-65536
+            unicode_unit(mut out,55296 + code/1024)
+            unicode_unit(mut out,56320 + code%1024)
+        }
+        if out.len() > 1048576 { fail SigningError.TooLarge }
+    }
+    out
+}
+
+priv fn signed_payload<T: std.Json>(value: T, compress: bool) -> str fails { SigningError } {
+    let json = signing_json(value)?
+    if compress {
+        let data = std.compress.deflate.deflate_zlib(json)
+        if data.len()+1 < json.len() { return ".${std.enc.base64_str(data,.UrlNoPad)}" }
+    }
+    std.enc.base64_str(json,.UrlNoPad)
+}
+
+priv fn verified_json<T: std.Json>(payload: str) -> T fails { SigningError } {
+    if payload.len() > 1398103 { fail SigningError.TooLarge }
+    let compressed = payload.starts_with(".")
+    let first: u64 = if compressed { 1 } else { 0 }
+    let bytes = std.enc.base64_decode_vec(payload[first..payload.len()],.UrlNoPad) ?? fail SigningError.Encoding
+    let raw = if compressed {
+        let options = std.compress.deflate.Options { max_out: 1048576 }
+        std.compress.deflate.inflate_zlib(bytes,options) ?? fail SigningError.Encoding
+    } else { move bytes }
+    if raw.len() > 1048576 { fail SigningError.TooLarge }
+    let text = std.text.from_utf8_slice(raw) ?? fail SigningError.Encoding
+    std.json.decode<T>(text) ?? fail SigningError.Encoding
+}
+
+pub fn Signer.sign_object<T: std.Json>(s: Signer, value: T, compress: bool = false) -> str
+        needs { SignatureProvider } fails { SigningError } {
+    s.sign(signed_payload(value,compress)?)?
+}
+
+pub fn Signer.unsign_object<T: std.Json>(s: Signer, token: str) -> T
+        needs { PasswordEngine, SignatureProvider } fails { SigningError } {
+    verified_json<T>(s.unsign(token)?)?
+}
+
+pub fn TimestampSigner.dumps<T: std.Json>(s: TimestampSigner, value: T, compress: bool = false) -> str
+        needs { std.sys.Clock, SignatureProvider } fails { SigningError } {
+    s.sign(signed_payload(value,compress)?)?
+}
+
+pub fn TimestampSigner.loads<T: std.Json>(s: TimestampSigner, token: str, max_age: Option<i64> = .None) -> T
+        needs { std.sys.Clock, PasswordEngine, SignatureProvider } fails { SigningError } {
+    verified_json<T>(s.unsign(token,max_age)?)?
+}

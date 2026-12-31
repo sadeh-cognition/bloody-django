@@ -2,6 +2,8 @@
 
 The [session API](../framework/session.blood) keeps per-visitor state in SQLite. A visitor receives a random identifier in a cookie. Values stay on the server. These sessions have no user or permission attached. Applications can use them alongside the [authenticated sessions](permissions.md) that power member accounts and the admin.
 
+For small, non-sensitive preferences, see the optional [signed cookie store](signing.md#cookies-and-client-held-sessions). It has a separate cookie format and no server-side revocation.
+
 ## Installation
 
 Add `briar.session_model()` to the next complete migration snapshot and apply it. The model creates a separate `briar_session` table. The default cookie name is also `briar_session`. Reserve `sessionid` for authentication when using both systems.

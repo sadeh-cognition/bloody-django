@@ -1,0 +1,101 @@
+namespace briar
+
+// The caller supplies independent keys per environment, and separate salts per purpose.
+@derive(std.Eq, std.Show, Copy)
+pub enum SigningError { BadSignature, Expired, InvalidKey, UnsafeSeparator, InvalidAlgorithm, Encoding, TooLarge, Provider, Missing, Cookie }
+
+pub shareable extern service SignatureProvider {
+    fn sha256(@ptr mut out: [u8], @ptr data: [u8], length: u64) -> i32 = "crypto_hash_sha256"
+    fn mac256(@ptr mut out: [u8], @ptr data: [u8], length: u64, @ptr key: [u8]) -> i32 = "crypto_auth_hmacsha256"
+    fn sha512(@ptr mut out: [u8], @ptr data: [u8], length: u64) -> i32 = "crypto_hash_sha512"
+    fn size() -> u64 = "crypto_auth_hmacsha512_statebytes"
+    fn start(@ptr mut state: [u64], @ptr key: [u8], length: u64) -> i32 = "crypto_auth_hmacsha512_init"
+    fn update(@ptr mut state: [u64], @ptr data: [u8], length: u64) -> i32 = "crypto_auth_hmacsha512_update"
+    fn finish(@ptr mut state: [u64], @ptr mut out: [u8]) -> i32 = "crypto_auth_hmacsha512_final"
+    fn wipe(@ptr mut data: [u8], length: u64) = "sodium_memzero"
+}
+
+pub struct Signer {
+    priv keys: Vec<Vec<u8>>,
+    priv separator: str,
+}
+
+priv fn derive_key(key: [u8], salt: str, algorithm: str) -> Vec<u8>
+    needs { SignatureProvider } fails { SigningError } {
+    if key.is_empty() { fail SigningError.InvalidKey }
+    let source = std.bytes.of_str(salt)
+    for b in key { source.push(b) }
+    let n = source.len()
+    let width: u64 = if algorithm == "sha256" { 32 } else { 64 }
+    let digest: Vec<u8> = Vec.filled(width,0)
+    let code = if width == 32 {
+        SignatureProvider.sha256(mut digest.items.slice_mut(0,width),source,n)
+    } else { SignatureProvider.sha512(mut digest.items.slice_mut(0,width),source,n) }
+    SignatureProvider.wipe(mut source.items.slice_mut(0,n),n)
+    if code != 0 { fail SigningError.Provider }
+    digest
+}
+
+pub fn Signer.new(key: [u8], salt: str = "django.core.signing.Signer", sep: str = ":",
+        fallbacks: [Vec<u8>] = [], algorithm: str = "sha256") -> Signer
+        needs { PasswordEngine, SignatureProvider } fails { SigningError } {
+    if algorithm != "sha256" && algorithm != "sha512" { fail SigningError.InvalidAlgorithm }
+    let safe = false
+    for b in std.bytes.of_str(sep) {
+        if !(b >= 'A' && b <= 'z' || std.text.is_ascii_digit(b) || b == '-' || b == '=') { safe = true }
+    }
+    if !safe { fail SigningError.UnsafeSeparator }
+    if PasswordEngine.init() < 0 { fail SigningError.Provider }
+    {
+        let domain = salt.clone()
+        domain.push("signer")
+        let keys: Vec<Vec<u8>> = [derive_key(key,domain,algorithm)?]
+        for other in fallbacks { keys.push(derive_key(other,domain,algorithm)?) }
+        Signer { keys: move keys, separator: sep.clone() }
+    }
+}
+
+priv fn mac_value(value: str, key: [u8]) -> str needs { SignatureProvider } fails { SigningError } {
+    let n = key.len()
+    let buf: Vec<u8> = Vec.filled(n,0)
+    if n == 32 {
+        if SignatureProvider.mac256(mut buf.items.slice_mut(0,n), value, value.len(), key) != 0 { fail SigningError.Provider }
+    } else {
+        // libsodium's single-call SHA-512 MAC takes a 32-byte key. Django uses
+        // all 64 bytes, so initialize the variable-length API with aligned storage.
+        let size = SignatureProvider.size()
+        if n != 64 || size == 0 || size > 4096 { fail SigningError.Provider }
+        let count = (size + 7)/8
+        let state: Vec<u64> = Vec.filled(count,0)
+        if SignatureProvider.start(mut state.items.slice_mut(0,count),key,n) != 0 ||
+            SignatureProvider.update(mut state.items.slice_mut(0,count),value,value.len()) != 0 ||
+            SignatureProvider.finish(mut state.items.slice_mut(0,count),mut buf.items.slice_mut(0,n)) != 0 {
+            fail SigningError.Provider
+        }
+    }
+    std.enc.base64_str(buf,.UrlNoPad)
+}
+
+pub fn Signer.signature(s: Signer, value: str) -> str needs { SignatureProvider } fails { SigningError } {
+    mac_value(value,s.keys[0])?
+}
+
+pub fn Signer.sign(s: Signer, value: str) -> str needs { SignatureProvider } fails { SigningError } {
+    let mac = s.signature(value)?
+    "$value${s.separator}$mac"
+}
+
+pub fn Signer.unsign(s: Signer, token: str) -> str needs { PasswordEngine, SignatureProvider } fails { SigningError } {
+    let cut = token.rfind(s.separator) ?? fail SigningError.BadSignature
+    let value = token[0..cut].clone()
+    let supplied = token[cut+s.separator.len()..token.len()].clone()
+    {
+        for key in s.keys {
+            let expected = mac_value(value,key)?
+            if expected.len() == supplied.len() && PasswordEngine.compare(supplied,expected,expected.len()) == 0 {
+                return value.clone()
+            }
+        }
+    }
+    fail SigningError.BadSignature
+}
