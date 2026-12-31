@@ -144,9 +144,10 @@ def check_comparisons(directory, binary_sha256, source_sha256):
 
 def check_reports(binary_sha256):
     sys.path.insert(0, str(ROOT / "scripts"))
-    from port_report import audit, table
+    from port_report import audit, table, verify_document
 
     areas = audit()
+    verify_document(areas)
     with (ROOT / "compatibility/reports/port-areas.csv").open(encoding="utf-8") as file:
         summary = list(csv.reader(file))[1:]
     if summary != [list(map(str, row)) for row in table(areas)]:

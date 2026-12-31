@@ -71,13 +71,57 @@ def table(areas):
                counts["unreviewed"], total - counts["ported"])
 
 
+def coverage_markdown(areas):
+    """Derive area rows and labels from the same verified data as the CSV."""
+    rows = [r for r in table(areas) if r[2] or r[3] or r[4]]
+    lines = [
+        "### Areas with native adaptations",
+        "",
+        "These names match the upstream test directories. The [full CSV](../compatibility/reports/port-areas.csv) "
+        "also includes areas with no adaptations. Partial tests count toward the remaining total.",
+        "",
+        "| Django area | Named ports | Partial | Remaining | Source definitions |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for area, total, ported, partial, _, _, remaining in rows:
+        lines.append(f"| `{area}` | {ported:,} | {partial:,} | {remaining:,} | {total:,} |")
+    return "\n".join(lines)
+
+
+def coverage_document(text, areas):
+    start = "### Areas with native adaptations\n"
+    end = "\n\nOf the "
+    if text.count(start) != 1:
+        raise ValueError("Missing or repeated coverage table heading")
+    before, _, previous = text.partition(start)
+    _, marker, after = previous.partition(end)
+    if not marker:
+        raise ValueError("Missing text below coverage table")
+    return before + coverage_markdown(areas) + marker + after
+
+
+def verify_document(areas, *, write=False, path=ROOT / "docs/porting.md"):
+    text = path.read_text(encoding="utf-8")
+    expected = coverage_document(text, areas)
+    if text == expected:
+        return
+    if not write:
+        raise ValueError("Stale coverage table. Run python3 scripts/port_report.py --write-doc")
+    path.write_text(expected, encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--csv", type=Path, help="Write one row per Django test area")
     parser.add_argument("--area", help="Limit terminal output to a single area")
     parser.add_argument("--require-complete", action="store_true", help="Fail for any unresolved method in scope")
+    docs = parser.add_mutually_exclusive_group()
+    docs.add_argument("--check-doc", action="store_true", help="Reject stale or duplicated coverage table rows")
+    docs.add_argument("--write-doc", action="store_true", help="Rebuild the Markdown coverage table")
     args = parser.parse_args()
     areas = audit()
+    if args.check_doc or args.write_doc:
+        verify_document(areas, write=args.write_doc)
     if args.csv:
         with args.csv.open("w", newline="", encoding="utf-8") as file:
             output = csv.writer(file, lineterminator="\n")

@@ -27,281 +27,97 @@ The original scan found 16,660 definitions beginning with `test_`. The wider uni
 
 The [area breakdown](../compatibility/reports/runtime-areas.csv) counts inherited methods once per source. Examples of passing Python cases awaiting a full port include 616 in migrations, 419 in authentication, 54 in forms and 97 in templates. To list exact labels and source links, run `python3 scripts/runtime_report.py --area migrations --missing`.
 
-### Examples
+### Areas with native adaptations
 
-| Area | Named ports | Partial | Source definitions |
-| --- | ---: | ---: | ---: |
-| Templates | 1,328 | 7 | 1,441 |
-| Forms | 740 | 21 | 822 |
-| Migrations | 166 | 0 | 784 |
-| Bulk create | 33 | 2 | 52 |
-| Field defaults | 3 | 1 | 17 |
-| Generic views | 192 | 2 | 217 |
-| Database functions | 280 | 1 | 317 |
-| Get or create | 40 | 0 | 49 |
-| Update | 10 | 0 | 30 |
-| Dates | 6 | 0 | 7 |
-| Datetimes | 7 | 0 | 7 |
-| Ordering | 6 | 0 | 34 |
-| Earliest and latest | 9 | 0 | 9 |
-| Introspection | 19 | 0 | 21 |
-| Window expressions | 57 | 2 | 75 |
-| Mail | 67 | 1 | 137 |
-| Prefetch related | 53 | 2 | 121 |
-| Conditional expressions | 86 | 0 | 89 |
-| HTTP wrappers | 72 | 1 | 84 |
-| HTTP responses | 55 | 0 | 55 |
-| Model fields | 82 | 1 | 402 |
-| URL reversing | 60 | 0 | 116 |
-| Constraints | 51 | 1 | 103 |
-| Invalid models | 14 | 0 | 307 |
-| Static files | 61 | 3 | 133 |
-| Internationalization | 72 | 0 | 239 |
-| Admin ordering | 10 | 0 | 10 |
-| Admin change lists | 24 | 2 | 92 |
-| Model forms | 96 | 1 | 185 |
-| Aggregation | 84 | 0 | 140 |
-| Test client | 79 | 3 | 118 |
-| Test client | 79 | 3 | 118 |
-| Test utilities | 94 | 0 | 209 |
-| Test client | 79 | 3 | 118 |
-| CSRF | 79 | 0 | 79 |
-| Test client | 79 | 3 | 118 |
-| Humanize | 15 | 0 | 15 |
-| Inline formsets | 12 | 1 | 13 |
-| Transaction hooks | 19 | 0 | 21 |
-| OR lookups | 11 | 0 | 11 |
-| String lookups | 4 | 0 | 4 |
-| Test client | 79 | 3 | 118 |
-| Lookups | 70 | 1 | 101 |
-| Sites | 27 | 0 | 27 |
-| Test client | 79 | 3 | 118 |
-| Expressions | 84 | 0 | 209 |
-| Absolute URLs | 3 | 0 | 3 |
-| Middleware | 97 | 0 | 106 |
-| Request handlers | 5 | 0 | 38 |
-| Deferred fields | 25 | 0 | 36 |
-| Partial updates | 6 | 0 | 20 |
-| Basic model operations | 36 | 0 | 82 |
-| Deferred field regressions | 7 | 0 | 18 |
-| Annotations | 73 | 0 | 91 |
-| Admin inlines | 9 | 0 | 88 |
-| Test client | 79 | 3 | 118 |
-| Middleware | 97 | 0 | 106 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client | 79 | 3 | 118 |
-| Middleware | 97 | 0 | 106 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client | 79 | 3 | 118 |
-| Expressions | 84 | 0 | 209 |
-| Absolute URLs | 3 | 0 | 3 |
-| Middleware | 97 | 0 | 106 |
-| Request handlers | 5 | 0 | 38 |
-| Deferred fields | 25 | 0 | 36 |
-| Partial updates | 6 | 0 | 20 |
-| Basic model operations | 36 | 0 | 82 |
-| Deferred field regressions | 7 | 0 | 18 |
-| Annotations | 73 | 0 | 91 |
-| Admin inlines | 9 | 0 | 88 |
-| Test client | 79 | 3 | 118 |
-| Middleware | 97 | 0 | 106 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client | 79 | 3 | 118 |
-| Middleware | 97 | 0 | 106 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client | 79 | 3 | 118 |
-| Lookups | 70 | 1 | 101 |
-| Sites | 27 | 0 | 27 |
-| Test client | 79 | 3 | 118 |
-| Expressions | 84 | 0 | 209 |
-| Absolute URLs | 3 | 0 | 3 |
-| Middleware | 97 | 0 | 106 |
-| Request handlers | 5 | 0 | 38 |
-| Deferred fields | 25 | 0 | 36 |
-| Partial updates | 6 | 0 | 20 |
-| Basic model operations | 36 | 0 | 82 |
-| Deferred field regressions | 7 | 0 | 18 |
-| Annotations | 73 | 0 | 91 |
-| Admin inlines | 9 | 0 | 88 |
-| Test client | 79 | 3 | 118 |
-| Middleware | 97 | 0 | 106 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client | 79 | 3 | 118 |
-| Middleware | 97 | 0 | 106 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client | 79 | 3 | 118 |
-| Expressions | 84 | 0 | 209 |
-| Absolute URLs | 3 | 0 | 3 |
-| Middleware | 97 | 0 | 106 |
-| Request handlers | 5 | 0 | 38 |
-| Deferred fields | 25 | 0 | 36 |
-| Partial updates | 6 | 0 | 20 |
-| Basic model operations | 36 | 0 | 82 |
-| Deferred field regressions | 7 | 0 | 18 |
-| Annotations | 73 | 0 | 91 |
-| Admin inlines | 9 | 0 | 88 |
-| Test client | 79 | 3 | 118 |
-| Middleware | 97 | 0 | 106 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client | 79 | 3 | 118 |
-| Middleware | 97 | 0 | 106 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client | 79 | 3 | 118 |
-| Humanize | 15 | 0 | 15 |
-| Inline formsets | 12 | 1 | 13 |
-| Transaction hooks | 19 | 0 | 21 |
-| OR lookups | 11 | 0 | 11 |
-| String lookups | 4 | 0 | 4 |
-| Test client | 79 | 3 | 118 |
-| Lookups | 70 | 1 | 101 |
-| Sites | 27 | 0 | 27 |
-| Test client | 79 | 3 | 118 |
-| Expressions | 84 | 0 | 209 |
-| Absolute URLs | 3 | 0 | 3 |
-| Middleware | 97 | 0 | 106 |
-| Request handlers | 5 | 0 | 38 |
-| Deferred fields | 25 | 0 | 36 |
-| Partial updates | 6 | 0 | 20 |
-| Basic model operations | 36 | 0 | 82 |
-| Deferred field regressions | 7 | 0 | 18 |
-| Annotations | 73 | 0 | 91 |
-| Admin inlines | 9 | 0 | 88 |
-| Test client | 79 | 3 | 118 |
-| Middleware | 97 | 0 | 106 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client | 79 | 3 | 118 |
-| Middleware | 97 | 0 | 106 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client | 79 | 3 | 118 |
-| Expressions | 84 | 0 | 209 |
-| Absolute URLs | 3 | 0 | 3 |
-| Middleware | 97 | 0 | 106 |
-| Request handlers | 5 | 0 | 38 |
-| Deferred fields | 25 | 0 | 36 |
-| Partial updates | 6 | 0 | 20 |
-| Basic model operations | 36 | 0 | 82 |
-| Deferred field regressions | 7 | 0 | 18 |
-| Annotations | 73 | 0 | 91 |
-| Admin inlines | 9 | 0 | 88 |
-| Test client | 79 | 3 | 118 |
-| Middleware | 97 | 0 | 106 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client | 79 | 3 | 118 |
-| Middleware | 97 | 0 | 106 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client | 79 | 3 | 118 |
-| Lookups | 70 | 1 | 101 |
-| Sites | 27 | 0 | 27 |
-| Test client | 79 | 3 | 118 |
-| Expressions | 84 | 0 | 209 |
-| Absolute URLs | 3 | 0 | 3 |
-| Middleware | 97 | 0 | 106 |
-| Request handlers | 5 | 0 | 38 |
-| Deferred fields | 25 | 0 | 36 |
-| Partial updates | 6 | 0 | 20 |
-| Basic model operations | 36 | 0 | 82 |
-| Deferred field regressions | 7 | 0 | 18 |
-| Annotations | 73 | 0 | 91 |
-| Admin inlines | 9 | 0 | 88 |
-| Test client | 79 | 3 | 118 |
-| Middleware | 97 | 0 | 106 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client | 79 | 3 | 118 |
-| Middleware | 97 | 0 | 106 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client | 79 | 3 | 118 |
-| Expressions | 84 | 0 | 209 |
-| Absolute URLs | 3 | 0 | 3 |
-| Middleware | 97 | 0 | 106 |
-| Request handlers | 5 | 0 | 38 |
-| Deferred fields | 25 | 0 | 36 |
-| Partial updates | 6 | 0 | 20 |
-| Basic model operations | 36 | 0 | 82 |
-| Deferred field regressions | 7 | 0 | 18 |
-| Annotations | 73 | 0 | 91 |
-| Admin inlines | 9 | 0 | 88 |
-| Test client | 79 | 3 | 118 |
-| Middleware | 97 | 0 | 106 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client | 79 | 3 | 118 |
-| Middleware | 97 | 0 | 106 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Test client regressions | 84 | 0 | 97 |
-| Model formsets | 45 | 0 | 81 |
-| Queries | 70 | 7 | 493 |
-| Requests | 97 | 1 | 120 |
-| Utilities | 340 | 4 | 597 |
-| Files | 20 | 0 | 45 |
-| File uploads | 18 | 0 | 40 |
-| Sitemaps | 50 | 1 | 51 |
-| Syndication | 32 | 0 | 35 |
-| Admin views | 41 | 9 | 471 |
-| Admin utilities | 6 | 0 | 52 |
-| File storage | 41 | 0 | 111 |
-| Model admin | 70 | 0 | 187 |
-| Admin checks | 10 | 0 | 58 |
-| Admin registration | 11 | 0 | 19 |
-| Flat pages | 54 | 0 | 54 |
-| Redirects | 10 | 0 | 10 |
-| Middleware | 97 | 0 | 106 |
-| Validators | 13 | 2 | 15 |
-| Cache | 102 | 1 | 200 |
-| System checks | 63 | 3 | 205 |
-| Sessions | 51 | 5 | 126 |
-| Authentication | 253 | 21 | 687 |
-| Messages | 26 | 6 | 62 |
-| URL patterns | 25 | 0 | 40 |
-| Conditional responses | 24 | 0 | 24 |
-| Pagination | 21 | 2 | 23 |
-| Schema | 91 | 0 | 220 |
-| Signing | 14 | 3 | 19 |
-| Signed cookies | 9 | 1 | 12 |
+These names match the upstream test directories. The [full CSV](../compatibility/reports/port-areas.csv) also includes areas with no adaptations. Partial tests count toward the remaining total.
+
+| Django area | Named ports | Partial | Remaining | Source definitions |
+| --- | ---: | ---: | ---: | ---: |
+| `absolute_url_overrides` | 3 | 0 | 0 | 3 |
+| `admin_changelist` | 24 | 2 | 68 | 92 |
+| `admin_checks` | 10 | 0 | 48 | 58 |
+| `admin_inlines` | 9 | 0 | 79 | 88 |
+| `admin_ordering` | 10 | 0 | 0 | 10 |
+| `admin_registration` | 11 | 0 | 8 | 19 |
+| `admin_utils` | 6 | 0 | 46 | 52 |
+| `admin_views` | 41 | 9 | 430 | 471 |
+| `aggregation` | 84 | 0 | 56 | 140 |
+| `annotations` | 73 | 0 | 18 | 91 |
+| `auth_tests` | 253 | 21 | 434 | 687 |
+| `basic` | 36 | 0 | 46 | 82 |
+| `bulk_create` | 33 | 2 | 19 | 52 |
+| `cache` | 102 | 1 | 98 | 200 |
+| `check_framework` | 63 | 3 | 142 | 205 |
+| `conditional_processing` | 24 | 0 | 0 | 24 |
+| `constraints` | 51 | 1 | 52 | 103 |
+| `csrf_tests` | 79 | 0 | 0 | 79 |
+| `dates` | 6 | 0 | 1 | 7 |
+| `datetimes` | 7 | 0 | 0 | 7 |
+| `db_functions` | 280 | 1 | 37 | 317 |
+| `defer` | 25 | 0 | 11 | 36 |
+| `defer_regress` | 7 | 0 | 11 | 18 |
+| `expressions` | 84 | 0 | 125 | 209 |
+| `expressions_case` | 86 | 0 | 3 | 89 |
+| `expressions_window` | 57 | 2 | 18 | 75 |
+| `field_defaults` | 3 | 1 | 14 | 17 |
+| `file_storage` | 41 | 0 | 70 | 111 |
+| `file_uploads` | 18 | 0 | 22 | 40 |
+| `files` | 20 | 0 | 25 | 45 |
+| `flatpages_tests` | 54 | 0 | 0 | 54 |
+| `forms_tests` | 740 | 21 | 82 | 822 |
+| `generic_views` | 192 | 2 | 25 | 217 |
+| `get_earliest_or_latest` | 9 | 0 | 0 | 9 |
+| `get_or_create` | 40 | 0 | 9 | 49 |
+| `handlers` | 5 | 0 | 33 | 38 |
+| `httpwrappers` | 72 | 1 | 12 | 84 |
+| `humanize_tests` | 15 | 0 | 0 | 15 |
+| `i18n` | 72 | 0 | 167 | 239 |
+| `indexes` | 3 | 0 | 28 | 31 |
+| `inline_formsets` | 12 | 1 | 1 | 13 |
+| `introspection` | 19 | 0 | 2 | 21 |
+| `invalid_models_tests` | 14 | 0 | 293 | 307 |
+| `lookup` | 70 | 1 | 31 | 101 |
+| `mail` | 67 | 1 | 70 | 137 |
+| `messages_tests` | 26 | 6 | 36 | 62 |
+| `middleware` | 97 | 0 | 9 | 106 |
+| `middleware_exceptions` | 18 | 0 | 15 | 33 |
+| `migrations` | 166 | 0 | 618 | 784 |
+| `model_fields` | 82 | 1 | 320 | 402 |
+| `model_forms` | 96 | 1 | 89 | 185 |
+| `model_formsets` | 45 | 0 | 36 | 81 |
+| `model_formsets_regress` | 6 | 1 | 16 | 22 |
+| `modeladmin` | 70 | 0 | 117 | 187 |
+| `or_lookups` | 11 | 0 | 0 | 11 |
+| `ordering` | 6 | 0 | 28 | 34 |
+| `pagination` | 21 | 2 | 2 | 23 |
+| `prefetch_related` | 53 | 2 | 68 | 121 |
+| `queries` | 70 | 7 | 423 | 493 |
+| `redirects_tests` | 10 | 0 | 0 | 10 |
+| `requests_tests` | 97 | 1 | 23 | 120 |
+| `responses` | 55 | 0 | 0 | 55 |
+| `schema` | 91 | 0 | 129 | 220 |
+| `sessions_tests` | 51 | 5 | 75 | 126 |
+| `signed_cookies_tests` | 9 | 1 | 3 | 12 |
+| `signing` | 14 | 3 | 5 | 19 |
+| `sitemaps_tests` | 50 | 1 | 1 | 51 |
+| `sites_tests` | 27 | 0 | 0 | 27 |
+| `staticfiles_tests` | 61 | 3 | 72 | 133 |
+| `string_lookup` | 4 | 0 | 0 | 4 |
+| `syndication_tests` | 32 | 0 | 3 | 35 |
+| `template_tests` | 1,328 | 7 | 113 | 1,441 |
+| `test_client` | 79 | 3 | 39 | 118 |
+| `test_client_regress` | 84 | 0 | 13 | 97 |
+| `test_exceptions` | 4 | 1 | 1 | 5 |
+| `test_utils` | 94 | 0 | 115 | 209 |
+| `transaction_hooks` | 19 | 0 | 2 | 21 |
+| `transactions` | 17 | 2 | 23 | 40 |
+| `update` | 10 | 0 | 20 | 30 |
+| `update_only_fields` | 6 | 0 | 14 | 20 |
+| `urlpatterns` | 25 | 0 | 15 | 40 |
+| `urlpatterns_reverse` | 60 | 0 | 56 | 116 |
+| `utils_tests` | 340 | 4 | 257 | 597 |
+| `validators` | 13 | 2 | 2 | 15 |
+| `xor_lookups` | 7 | 0 | 0 | 7 |
 
 Of the 6,284 methods, 1,731 come from nine generators for templates, form fields, input formats, widgets, conditional requests, HTTP utilities, migration graphs, operation detection and optimization. The generator-specific [template audit](../compatibility/reports/template-audit.csv) identifies 31 further methods with unsupported fixtures or assertions and 182 outside the selected groups. The audit covers the generator alone. Handwritten tests also cover some of those methods. The [upstream manifest](../compatibility/reports/django-ports.json) identifies 161 source methods run via a concrete subclass. Running one backend does not verify every backend. Separate application comparisons, browser checks, property trials and a second run under AddressSanitizer do not increase the method count.
 
@@ -310,13 +126,15 @@ Of the 6,284 methods, 1,731 come from nine generators for templates, form fields
 Follow the [compatibility instructions](../compatibility/README.md#run-the-named-blood-ports) to rebuild the evidence. Run these commands from the project root to inspect the existing reports.
 
 ```sh
-python3 scripts/port_report.py
+python3 scripts/port_report.py --check-doc
 python3 scripts/port_report.py --area conditional_processing --require-complete
 python3 scripts/port_report.py --area forms_tests
 python3 scripts/port_report.py --require-complete
 ```
 
-The last command intentionally exits unsuccessfully while any definition is unresolved. The report checker compares source fingerprints, inventory lengths and hashes, individual labels, file locations, statuses and summary counts. It cannot substitute for executing the native binaries. The release packaging script checks this consistency but allows incomplete development archives.
+After verifying a new set of ports, run `python3 scripts/port_report.py --write-doc` to regenerate the area table from the same data as the CSV. Verification and packaging reject changed, missing or repeated rows.
+
+The last command in the example intentionally exits unsuccessfully while any definition is unresolved. The report checker compares source fingerprints, inventory lengths and hashes, individual labels, file locations, statuses and summary counts. It cannot substitute for executing the native binaries. The release packaging script checks this consistency but allows incomplete development archives.
 
 ## Remaining work in priority order
 
