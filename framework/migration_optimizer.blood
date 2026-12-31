@@ -1,0 +1,138 @@
+namespace briar
+
+pub struct OptimizedChanges {
+    pub operations: Vec<SchemaChange>,
+    pub iterations: u64,
+}
+
+priv fn can_cross(first: SchemaChange, next: SchemaChange, app: str) -> bool {
+    if first.kind == .Barrier || next.kind == .Barrier { return false }
+    if field_change(first.kind) {
+        if next.references_field(first.model,first.name,app) { return false }
+        return first.kind != .RenameField || !next.references_field(first.model,first.target,app)
+    }
+    if first.kind == .RenameModel { return !next.references_model(first.target,app) }
+    if (first.kind == .AlterUniqueTogether && next.kind == .AlterIndexTogether) ||
+        (first.kind == .AlterIndexTogether && next.kind == .AlterUniqueTogether) { return true }
+    !next.references_model(first.model,app)
+}
+
+priv fn reduce_fields(a: SchemaChange, b: SchemaChange) -> Option<Vec<SchemaChange>> {
+    if a.kind == .RemoveField && b.kind == .DeleteModel { return .Some([b.clone()]) }
+    if a.kind == .RenameField && b.kind == .RenameField && migration_eq(a.target,b.name) {
+        let combined = a.clone()
+        combined.target = b.target.clone()
+        return .Some([move combined])
+    }
+    if !migration_eq(a.name,b.name) || (a.kind != .AddField && a.kind != .AlterField) { return .None }
+    if b.kind == .RemoveField {
+        if a.kind == .AddField { return .Some([]) }
+        return .Some([b.clone()])
+    }
+    if b.kind == .AlterField {
+        let replace = b.clone()
+        replace.kind = a.kind
+        return .Some([move replace])
+    }
+    if b.kind == .RenameField && a.fields.len() == 1 {
+        let renamed = a.clone()
+        renamed.name = b.target.clone()
+        renamed.fields[0].column.name = b.target.clone()
+        if a.kind == .AddField { return .Some([move renamed]) }
+        if a.fields[0].db_column.is_empty() { return .Some([b.clone(),move renamed]) }
+    }
+    .None
+}
+
+priv fn reduce_change(a: SchemaChange, b: SchemaChange) -> Option<Vec<SchemaChange>> {
+    if a.kind == .Elidable { return .Some([b.clone()]) }
+    if b.kind == .Elidable { return .Some([a.clone()]) }
+    if a.kind == .Barrier || b.kind == .Barrier { return .None }
+    if a.kind == .RenameModel && b.kind == .RenameModel && migration_eq(a.target,b.model) {
+        let out = a.clone()
+        out.target = b.target.clone()
+        return .Some([move out])
+    }
+    if !migration_eq(a.model,b.model) { return .None }
+    if a.kind == .CreateModel {
+        if b.kind == .DeleteModel { return .Some([]) }
+        let combined = a.clone()
+        if update_model_state(mut combined,b) { return .Some([move combined]) }
+        return .None
+    }
+    if change_options(a.kind) && (a.kind == b.kind || b.kind == .DeleteModel) { return .Some([b.clone()]) }
+    if field_change(a.kind) { return reduce_fields(a,b) }
+    if a.kind == .RenameIndex && b.kind == .RenameIndex && !b.name.is_empty() && a.target == b.name {
+        let result = a.clone()
+        result.target = b.target.clone()
+        return .Some([move result])
+    }
+    if a.name != b.name { return .None }
+    if a.kind == .AddIndex {
+        if b.kind == .RemoveIndex { return .Some([]) }
+        if b.kind == .RenameIndex && !b.name.is_empty() && a.options.indexes.len() == 1 {
+            let renamed = a.clone()
+            renamed.name = b.target.clone()
+            renamed.options.indexes[0].name = b.target.clone()
+            return .Some([move renamed])
+        }
+    }
+    if a.kind == .AddConstraint || a.kind == .AlterConstraint {
+        if b.kind == .RemoveConstraint {
+            if a.kind == .AddConstraint { return .Some([]) }
+            return .Some([b.clone()])
+        }
+        if b.kind == .AlterConstraint {
+            let result = b.clone()
+            result.kind = a.kind
+            return .Some([move result])
+        }
+    }
+    .None
+}
+
+priv fn change_append(mut out: Vec<SchemaChange>, ops: [SchemaChange]) {
+    for op in ops { out.push(op.clone()) }
+}
+
+/// Merge one pair per pass. Moving the first operation to the right is
+/// preferable. If a dependency blocks it, try moving the second one left.
+priv fn optimized_once(ops: [SchemaChange], app: str) -> Option<Vec<SchemaChange>> {
+    for i in 0..ops.len {
+        let right = true
+        for j in i+1..ops.len {
+            if reduce_change(ops[i],ops[j]) is .Some(merged) {
+                let allowed = true
+                if !right {
+                    for k in i+1..j {
+                        if !can_cross(ops[k],ops[j],app) { allowed = false; break }
+                    }
+                }
+                if !allowed { break }
+                let result: Vec<SchemaChange> = []
+                change_append(mut result,ops[0..i])
+                if right { change_append(mut result,ops[i+1..j]) }
+                change_append(mut result,merged)
+                if !right { change_append(mut result,ops[i+1..j]) }
+                change_append(mut result,ops[j+1..ops.len])
+                return .Some(move result)
+            }
+            if !can_cross(ops[i],ops[j],app) { right = false }
+            if ops[j].kind == .Barrier { break }
+        }
+    }
+    .None
+}
+
+/// Optimize a draft from one app. The input and historical ledgers are
+/// immutable. Keep all data-dependent work behind a Barrier operation.
+pub fn optimize_changes(ops: [SchemaChange], app_label: Option<str>) -> OptimizedChanges fails { GraphError } {
+    let app = app_label.clone() ?? fail GraphError.Invalid("app_label must be a str.")
+    let result = ops.to_vec()
+    let iterations = 1u64
+    while optimized_once(result,app) is .Some(next) {
+        result = next.clone()
+        iterations += 1
+    }
+    OptimizedChanges { operations: move result, iterations }
+}

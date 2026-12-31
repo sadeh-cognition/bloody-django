@@ -1,0 +1,210 @@
+namespace briar
+
+/// Operations describe changes to a model state. This is separate from the
+/// SQL plan, which has to account for existing rows and backend capabilities.
+@derive(Copy, std.Eq, std.Show)
+pub enum ChangeKind {
+    CreateModel, DeleteModel, RenameModel, AlterModelTable, AlterModelTableComment,
+    AlterModelManagers, AlterModelOptions, AlterUniqueTogether, AlterIndexTogether,
+    AlterOrderWithRespectTo, AddField, RemoveField, AlterField, RenameField,
+    AddIndex, RemoveIndex, RenameIndex, AddConstraint, RemoveConstraint, AlterConstraint,
+    Barrier, Elidable
+}
+
+@derive(std.Eq)
+pub struct MigrationField {
+    pub column: Field,
+    pub field_type: str = "",
+    pub attributes: str = "",
+    pub through: str = "",
+    pub through_fields: Vec<str> = [],
+    pub from_fields: Vec<str> = [],
+    pub to_fields: Vec<str> = [],
+    pub db_column: str = "",
+}
+
+/// Opaque expressions are preserved, never interpolated into SQL.
+@derive(std.Eq)
+pub struct MigrationKeySpec {
+    pub name: str,
+    pub fields: Vec<str> = [],
+    pub expression: str = "",
+    pub condition: str = "",
+    pub message: str = "",
+    pub unique: bool = false,
+}
+
+@derive(std.Eq)
+pub struct MigrationOptions {
+    pub table: str = "",
+    pub table_comment: str = "",
+    pub metadata: Vec<(str,str)> = [],
+    pub bases: Vec<str> = [],
+    pub managers: Vec<(str,str)> = [],
+    pub order_field: str = "",
+    pub together: Vec<Vec<str>> = [],
+    pub index_together: Vec<Vec<str>> = [],
+    pub indexes: Vec<MigrationKeySpec> = [],
+    pub constraints: Vec<MigrationKeySpec> = [],
+}
+
+@derive(std.Eq)
+pub struct SchemaChange {
+    pub kind: ChangeKind,
+    pub model: str,
+    pub name: str = "",
+    pub target: str = "",
+    pub fields: Vec<MigrationField> = [],
+    pub options: MigrationOptions = MigrationOptions {},
+    pub old_fields: Vec<str> = [],
+    pub preserve_default: bool = true,
+}
+
+pub fn SchemaChange.create(m: Model) -> SchemaChange {
+    let result = SchemaChange { kind: .CreateModel, model: m.table.clone() }
+    for field in m.fields { result.fields.push(MigrationField { column: field.clone() }) }
+    result
+}
+
+pub fn SchemaChange.field(kind: ChangeKind, model: str, column: Field) -> SchemaChange {
+    SchemaChange { kind, model: model.clone(), name: column.name.clone(), fields: [MigrationField { column: column.clone() }] }
+}
+
+priv fn migration_eq(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a,b) }
+
+priv fn migration_ref(ref_name: str, owner: SchemaChange, model: str, app: str) -> bool {
+    if ref_name.is_empty() { return false }
+    if ref_name == "self" { return migration_eq(owner.model,model) }
+    if (try ref_name.find(".")) is .Ok(i) {
+        return ref_name[0..i] == app && migration_eq(ref_name[i+1..ref_name.len()],model)
+    }
+    migration_eq(ref_name,model)
+}
+
+priv fn field_change(kind: ChangeKind) -> bool {
+    kind == .AddField || kind == .RemoveField || kind == .RenameField || kind == .AlterField
+}
+
+pub fn SchemaChange.references_model(op: SchemaChange, model: str, app: str) -> bool {
+    if op.kind == .Barrier || op.kind == .DeleteModel || migration_eq(op.model,model) { return true }
+    if op.kind == .RenameModel && migration_eq(op.target,model) { return true }
+    for base in op.options.bases { if migration_ref(base,op,model,app) { return true } }
+    for f in op.fields {
+        if f.column.kind is .Foreign(to) && migration_ref(to,op,model,app) { return true }
+        if migration_ref(f.through,op,model,app) { return true }
+    }
+    false
+}
+
+pub fn SchemaChange.references_field(op: SchemaChange, model: str, name: str, app: str) -> bool {
+    if !field_change(op.kind) { return op.references_model(model,app) }
+    let local = migration_eq(op.model,model)
+    if local && migration_eq(op.name,name) { return true }
+    if op.kind == .RenameField && local && migration_eq(op.target,name) { return true }
+    for f in op.fields {
+        if local && f.from_fields.contains(name) { return true }
+        if f.column.kind is .Foreign(to) && migration_ref(to,op,model,app) {
+            if f.to_fields.is_empty() || f.to_fields.contains(name) { return true }
+        }
+        if migration_ref(f.through,op,model,app) {
+            if f.through_fields.is_empty() || f.through_fields.contains(name) { return true }
+        }
+    }
+    false
+}
+
+/// Field lists on table options follow renames and removals. Lists retain
+/// their original order, including multi-column uniqueness constraints.
+priv fn change_groups(groups: [Vec<str>], old: str, new: str) -> Vec<Vec<str>> {
+    let result: Vec<Vec<str>> = []
+    for group in groups {
+        let terms: Vec<str> = []
+        for term in group {
+            if term != old { terms.push(term.clone()) }
+            else if !new.is_empty() { terms.push(new.clone()) }
+        }
+        if !terms.is_empty() { result.push(move terms) }
+    }
+    result
+}
+
+priv fn change_keys(keys: [MigrationKeySpec], name: str) -> Vec<MigrationKeySpec> {
+    let result: Vec<MigrationKeySpec> = []
+    for key in keys { if key.name != name { result.push(key.clone()) } }
+    result
+}
+
+priv fn change_options(kind: ChangeKind) -> bool {
+    match kind {
+        .AlterModelOptions | .AlterModelManagers | .AlterModelTable | .AlterModelTableComment |
+        .AlterUniqueTogether | .AlterIndexTogether | .AlterOrderWithRespectTo => true,
+        _ => false
+    }
+}
+
+priv fn update_change_keys(mut keys: Vec<MigrationKeySpec>, op: SchemaChange) -> bool {
+    if op.kind == .RemoveConstraint || op.kind == .RemoveIndex {
+        let updated = change_keys(keys,op.name)
+        if updated.len() == keys.len() { return false }
+        keys = move updated
+        return true
+    }
+    let values = if op.kind == .AddIndex { op.options.indexes.clone() } else { op.options.constraints.clone() }
+    if values.len() != 1 { return false }
+    for item in keys {
+        if item.name == values[0].name { return false }
+    }
+    keys.push(values[0].clone())
+    true
+}
+
+priv fn update_model_fields(mut model: SchemaChange, op: SchemaChange) -> bool {
+    if (op.kind == .AddField || op.kind == .AlterField) && op.fields.len() != 1 { return false }
+    let fields: Vec<MigrationField> = []
+    let found = false
+    for field in model.fields {
+        if field.column.name != op.name {
+            if op.kind == .RenameField && field.column.name == op.target { return false }
+            fields.push(field.clone())
+            continue
+        }
+        if found { return false }
+        found = true
+        if op.kind == .AlterField { fields.push(op.fields[0].clone()) }
+        if op.kind == .RenameField {
+            let item = field.clone()
+            item.column.name = op.target.clone()
+            fields.push(move item)
+        }
+    }
+    if op.kind == .AddField {
+        if found { return false }
+        fields.push(op.fields[0].clone())
+    } else if !found { return false }
+    if op.kind == .RenameField || op.kind == .RemoveField {
+        let new = if op.kind == .RenameField { op.target.clone() } else { "" }
+        if model.options.order_field == op.name { model.options.order_field = new.clone() }
+        model.options.together = change_groups(model.options.together,op.name,new)
+        model.options.index_together = change_groups(model.options.index_together,op.name,new)
+    }
+    model.fields = move fields
+    true
+}
+
+priv fn update_model_state(mut m: SchemaChange, op: SchemaChange) -> bool {
+    if field_change(op.kind) { return update_model_fields(mut m,op) }
+    match op.kind {
+        .RenameModel => { m.model = op.target.clone() },
+        .AlterModelOptions => { m.options.metadata = op.options.metadata.clone() },
+        .AlterModelManagers => { m.options.managers = op.options.managers.clone() },
+        .AlterModelTable => { m.options.table = op.options.table.clone() },
+        .AlterModelTableComment => { m.options.table_comment = op.options.table_comment.clone() },
+        .AlterUniqueTogether => { m.options.together = op.options.together.clone() },
+        .AlterIndexTogether => { m.options.index_together = op.options.index_together.clone() },
+        .AlterOrderWithRespectTo => { m.options.order_field = op.options.order_field.clone() },
+        .AddIndex | .RemoveIndex => { return update_change_keys(mut m.options.indexes,op) },
+        .AddConstraint | .RemoveConstraint => { return update_change_keys(mut m.options.constraints,op) },
+        _ => return false,
+    }
+    true
+}

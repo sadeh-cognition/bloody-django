@@ -43,3 +43,22 @@ Include the full immutable history on every call. Declare a dependency on each r
 - Keep table and index ownership within an app. Both ends of a table rename must belong to consecutive snapshots of that app. Conflicting targets are rejected before DDL. When a migration is needed, the executor checks the current column names against the ledger before modifying tables. Use a single migration system for each set of tables. The Polls CLI continues to use the numbered snapshots and ledger described in the database guide. There is no automatic conversion from a numbered ledger or Django's migration table.
 - The standalone graph supports branches, joins, replacement nodes, consistency checks, prefix lookup and iterative forward and backward plans. The SQLite snapshot executor requires a single chain per app and one direction per call. It rejects competing versions. Resolve branch conflicts in the source history before applying it.
 - Schema changes have the same limits as numbered snapshots. This API has no arbitrary Python data migrations, automatic squashing, schema drift repair or PostgreSQL execution.
+
+## Planning operations
+
+Use `SchemaChange` to review changes within one app before creating a snapshot. For example, an added field followed by a rename can be folded into the model creation.
+
+```blood
+let draft = [
+    briar.SchemaChange.create(briar.Model { table: "book", fields: [] }),
+    briar.SchemaChange.field(.AddField,"book",briar.Field { name: "name", kind: .Text }),
+    briar.SchemaChange { kind: .RenameField, model: "book", name: "name", target: "title" }
+]
+let optimized = briar.optimize_changes(draft,.Some("library"))?
+assert optimized.operations.len() == 1
+assert optimized.operations[0].fields[0].column.name == "title"
+```
+
+The optimizer combines pairs until a pass makes no change. It checks intervening model and field references, including foreign keys and through models. Mark custom SQL, data transforms and other unknown effects as `.Barrier`. Only use `.Elidable` for operations you can discard. The optimizer preserves expressions as metadata. It has no access to live rows, cannot evaluate custom behavior and does not rewrite a migration ledger. Inspect reductions before using them to replace any historical steps.
+
+`suggest_migration_name(operations,initial,now)` uses a supplied UTC timestamp for automatic names. Supply a separate numeric prefix for versioned filenames. `migration_number(name)` reads this prefix or the last numbered suffix of a squashed migration. Check for collisions before writing.
