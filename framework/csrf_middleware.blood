@@ -1,0 +1,325 @@
+namespace briar
+
+/// Host must come from the request authority, and secure transport settings
+/// from the server. An adapter may supply the trusted external port explicitly.
+pub struct CsrfSubmission {
+    pub method: http.Method,
+    pub host: str,
+    pub origin: Option<str> = .None,
+    pub referer: Option<str> = .None,
+    pub external_port: Option<str> = .None,
+    pub post_token: str = "",
+    pub header_token: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CsrfRejection {
+    pub reason: str,
+}
+
+pub fn CsrfRejection.response(issue: CsrfRejection, debug: bool = false) -> http.Response {
+    if debug {
+        let detail = html_escape(issue.reason)
+        return page(403,"<h1>Forbidden</h1><p>CSRF verification failed. Request aborted.</p><pre>$detail</pre>")
+    }
+    page(403,"<h1>Forbidden</h1><p>CSRF verification failed. Request aborted.</p>")
+}
+
+priv fn csrf_reject(move reason: str) -> CsrfRejection { CsrfRejection { reason: move reason } }
+
+priv fn csrf_safe_method(method: http.Method) -> bool {
+    method == .Get || method == .Head || method == .Options || method == .Trace
+}
+
+pub fn CsrfSubmission.origin_verified(input: CsrfSubmission, settings: Settings) -> bool {
+    let .Some(value) = input.origin else { return false }
+    let authority = if check_host(settings,input.host) { input.host.clone() } else { "" }
+    trusted_source(settings,authority,value)
+}
+
+priv fn csrf_referer_host(value: str) -> str fails { CsrfRejection } {
+    let malformed = "Referer checking failed - Referer is malformed."
+    let scheme = value.find("://") ?? fail csrf_reject(malformed.clone())
+    let start = scheme+3
+    let end = start
+    while end < value.len() {
+        let c = value.byte(end)
+        if c == '/' || c == '?' || c == '#' { break }
+        end += 1
+    }
+    if end == start || scheme == 0 || value.contains("\\") || value.contains("\n") || value.contains("\r") {
+        fail csrf_reject(malformed.clone())
+    }
+    let host = value[start..end].clone()
+    if !std.text.eq_ignore_ascii_case(value[0..scheme],"https") {
+        fail csrf_reject("Referer checking failed - Referer is insecure while host is secure.")
+    }
+    if !valid_authority(host) { fail csrf_reject(move malformed) }
+    host
+}
+
+pub fn CsrfSubmission.check_source(input: CsrfSubmission, settings: Settings, domain: str = "") fails { CsrfRejection } {
+    if input.origin is .Some(origin) {
+        if !input.origin_verified(settings) {
+            fail csrf_reject("Origin checking failed - $origin does not match any trusted origins.")
+        }
+        return
+    }
+    if settings.scheme != "https" { return }
+    input.check_referer(settings,domain)?
+}
+
+pub fn CsrfSubmission.check_referer(input: CsrfSubmission, settings: Settings, domain: str = "") fails { CsrfRejection } {
+    let .Some(value) = input.referer else { fail csrf_reject("Referer checking failed - no Referer.") }
+    let host = csrf_referer_host(value)?
+    // Require HTTPS above. Referer trust uses the configured host patterns
+    // including port, while Origin trust additionally checks the scheme.
+    let trusted = CsrfOrigins.new(settings.trusted_origins)
+    for exact in trusted.exact {
+        let parts = exact.split("://")
+        if is_same_domain(host,parts[1]) { return }
+    }
+    for pair in trusted.patterns { if is_same_domain(host,pair.1) { return } }
+    if domain.is_empty() && check_host(settings,input.host) && is_same_domain(host,input.host) { return }
+    if !domain.is_empty() {
+        let port = input.external_port ?? split_domain_port(input.host).1
+        let expected = if port.is_empty() || port == "443" || port == "80" { domain.clone() } else { "$domain:$port" }
+        if is_same_domain(host,expected) { return }
+    }
+    fail csrf_reject("Referer checking failed - $value does not match any trusted origins.")
+}
+
+priv fn csrf_check_token(input: CsrfSubmission, secret: str, header: str)
+    needs { PasswordEngine } fails { CsrfRejection } {
+    let source = "POST"
+    let posted = if input.method == .Post { input.post_token.clone() } else { "" }
+    if posted.is_empty() {
+        posted = input.header_token.clone() ?? fail csrf_reject("CSRF token missing.")
+        let name = display_header_name(header)
+        source = "the '$name' HTTP header"
+    }
+    let valid = csrf_verify(secret,posted) catch {
+        issue => {
+            let why = issue.reason()
+            fail csrf_reject("CSRF token from $source $why.")
+        }
+    }
+    if !valid { fail csrf_reject("CSRF token from $source incorrect.") }
+}
+
+/// Verify a previously validated authority, transport source and submitted
+/// token. The live gateway uses the same checks as a custom adapter.
+pub fn CsrfSubmission.verify(input: CsrfSubmission, settings: Settings, stored: Option<str>, domain: str = "")
+    needs { PasswordEngine } fails { CsrfRejection } {
+    if csrf_safe_method(input.method) { return }
+    input.check_source(settings,domain)?
+    let .Some(value) = stored else { fail csrf_reject("CSRF cookie not set.") }
+    let secret = csrf_secret(value) catch {
+        issue => { let why = issue.reason(); fail csrf_reject("CSRF cookie $why.") }
+    }
+    csrf_check_token(input,secret,settings.csrf_header)?
+}
+
+pub struct CsrfCookieOptions {
+    pub name: str = "csrftoken",
+    pub path: str = "/",
+    pub domain: str = "",
+    pub http_only: bool = false,
+    pub secure: bool = false,
+    pub same_site: str = "Lax",
+    pub age: Option<i64> = .Some(31449600),
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CsrfStoreError { WrongStore, MissingSession, InvalidCookie, Randomness }
+
+/// One guard per request. Preserve the presented secret for checking even
+/// when a view subsequently rotates the outgoing value.
+pub struct CsrfGuard {
+    priv initial: Option<str>,
+    priv session: bool = false,
+    priv state: CsrfState = CsrfState {},
+}
+
+pub fn CsrfGuard.from_cookie(raw: Option<str>) -> CsrfGuard needs { std.sys.Random } fails { CsrfStoreError } {
+    let guard = CsrfGuard { initial: raw.clone() }
+    if raw is .Some(value) {
+        if (try csrf_secret(value)) is .Ok(secret) { guard.state.secret = move secret }
+        else { guard.state.rotate() catch { _ => fail CsrfStoreError.Randomness } }
+    }
+    guard
+}
+
+pub fn CsrfGuard.from_session(mut session: Session) -> CsrfGuard needs { std.sys.Random } fails { CsrfStoreError } {
+    let current: Option<str> = .None
+    if session.get("_csrftoken") is .Some(.Text(value)) { current = .Some(value.clone()) }
+    let guard = CsrfGuard.from_cookie(current)?
+    guard.session = true
+    guard
+}
+
+pub fn CsrfGuard.verify(guard: CsrfGuard, input: CsrfSubmission, settings: Settings, domain: str = "")
+    needs { PasswordEngine } fails { CsrfRejection } {
+    input.verify(settings,guard.initial,domain)?
+}
+
+pub fn CsrfGuard.token(mut guard: CsrfGuard) -> str needs { std.sys.Random } fails { CsrfError } {
+    guard.state.token()?
+}
+
+pub fn CsrfGuard.rotate(mut guard: CsrfGuard) needs { std.sys.Random } fails { CsrfError } {
+    guard.state.rotate()?
+}
+
+pub fn CsrfGuard.finish_cookie(mut guard: CsrfGuard, move response: http.Response,
+    options: CsrfCookieOptions = CsrfCookieOptions {}) -> http.Response
+    needs { std.sys.Clock } fails { CsrfStoreError } {
+    if guard.session { fail CsrfStoreError.WrongStore }
+    if !guard.state.update { return move response }
+    let jar = ResponseCookies.new()
+    let item = ResponseCookie { name: options.name.clone(), value: guard.state.secret.clone(),
+        secure: options.secure, path: options.path.clone(), domain: options.domain.clone(),
+        http_only: options.http_only, max_age: options.age, same_site: options.same_site.clone() }
+    jar.set_cookie(move item) catch { _ => fail CsrfStoreError.InvalidCookie }
+    let result = jar.apply(patch_vary_headers(move response,["Cookie"])) catch { _ => fail CsrfStoreError.InvalidCookie }
+    guard.state.update = false
+    result
+}
+
+pub fn CsrfGuard.finish_session(mut guard: CsrfGuard, mut session: Session) fails { CsrfStoreError } {
+    if !guard.session { fail CsrfStoreError.WrongStore }
+    if !guard.state.update { return }
+    if session.get("_csrftoken") != .Some(.Text(guard.state.secret.clone())) {
+        session.set("_csrftoken",.Text(guard.state.secret.clone()))
+    }
+    guard.state.update = false
+}
+
+/// A request-local warning record. Sinks should avoid retaining full URLs
+/// when paths, query strings or referer values contain private information.
+pub struct CsrfWarning {
+    pub logger: str = "django.security.csrf",
+    pub status: u16 = 403,
+    pub level: str = "WARNING",
+    pub message: str,
+}
+
+priv fn csrf_log_value(raw: str) -> str {
+    raw.replace("\r","\\r").replace("\n","\\n").replace("\t","\\t").replace("\0","\\0")
+}
+
+pub fn CsrfRejection.warning(issue: CsrfRejection, path: str = "") -> CsrfWarning {
+    let details = csrf_log_value(issue.reason)
+    let target = csrf_log_value(path)
+    CsrfWarning { message: "Forbidden ($details): $target" }
+}
+
+pub fn CsrfSubmission.check(input: CsrfSubmission, settings: Settings, stored: Option<str>,
+    mut warnings: Vec<CsrfWarning>, path: str = "", debug: bool = false, domain: str = "")
+    -> Option<http.Response> needs { PasswordEngine } {
+    input.verify(settings,stored,domain) catch {
+        issue => {
+            warnings.push(issue.warning(path))
+            return .Some(issue.response(debug))
+        }
+    }
+    .None
+}
+
+/// A policy for adapters that own the whole request lifecycle. The live
+/// gateway always verifies unsafe methods before handing control to Site.
+@derive(Copy, std.Eq, std.Show)
+pub enum CsrfViewPolicy { Protect, ProtectAndEnsureCookie, TokenOnly, EnsureCookie, Exempt }
+
+pub fn CsrfGuard.process_view(mut guard: CsrfGuard, input: CsrfSubmission, settings: Settings,
+    policy: CsrfViewPolicy = .Protect, domain: str = "")
+    needs { std.sys.Random, PasswordEngine } fails { CsrfError, CsrfRejection } {
+    if policy == .Protect || policy == .ProtectAndEnsureCookie {
+        guard.verify(input,settings,domain)?
+    }
+    if policy == .EnsureCookie || policy == .ProtectAndEnsureCookie {
+        let _ = guard.token()?
+    }
+}
+
+/// Supply a masked token each time a template needs one. Do not call for
+/// pages that never reference the token if they should remain cacheable.
+pub fn CsrfGuard.context(mut guard: CsrfGuard, mut ctx: Context) needs { std.sys.Random } fails { CsrfError } {
+    ctx.set("csrf_token",guard.token()?)
+}
+
+/// An input adapter must distinguish a disconnected request from an
+/// unrelated I/O error. Only an unreadable POST may fall back to a header.
+@derive(std.Eq, std.Show)
+pub enum CsrfReadError { UnreadablePost, Io(str) }
+
+pub fn CsrfSubmission.with_post_reader(input: CsrfSubmission, read: fn() -> Result<QueryDict,CsrfReadError>)
+    -> CsrfSubmission fails { CsrfReadError } {
+    let checked = input.clone()
+    if input.method == .Post {
+        checked.post_token = match read() {
+            .Ok(fields) => fields.get("csrfmiddlewaretoken") ?? "",
+            .Err(.UnreadablePost) => "",
+            .Err(.Io(details)) => fail CsrfReadError.Io(details.clone()),
+        }
+    }
+    checked
+}
+
+pub fn CsrfStoreError.message(issue: CsrfStoreError) -> str {
+    match issue {
+        .MissingSession => "CSRF_USE_SESSIONS is enabled, but request.session is not set. SessionMiddleware must appear before CsrfViewMiddleware in MIDDLEWARE.",
+        .WrongStore => "CSRF guard must finish with its original storage type.",
+        .InvalidCookie => "Invalid CSRF cookie configuration.",
+        .Randomness => "CSRF token generation failed.",
+    }
+}
+
+/// Keep session ownership in the adapter, including its access flag.
+pub struct CsrfRequestStore {
+    pub use_sessions: bool = false,
+    pub session: Option<Session> = .None,
+    pub cookie: Option<str> = .None,
+}
+
+pub fn CsrfRequestStore.begin(mut store: CsrfRequestStore) -> CsrfGuard
+    needs { std.sys.Random } fails { CsrfStoreError } {
+    if !store.use_sessions { return CsrfGuard.from_cookie(store.cookie)? }
+    let .Some(s) = store.session else { fail CsrfStoreError.MissingSession }
+    let current = s.clone()
+    let guard = CsrfGuard.from_session(mut current)?
+    store.session = .Some(move current)
+    guard
+}
+
+pub fn CsrfRequestStore.finish(mut store: CsrfRequestStore, mut guard: CsrfGuard,
+    move response: http.Response, options: CsrfCookieOptions = CsrfCookieOptions {})
+    -> http.Response needs { std.sys.Clock } fails { CsrfStoreError } {
+    if !store.use_sessions { return guard.finish_cookie(move response,options)? }
+    let .Some(s) = store.session else { fail CsrfStoreError.MissingSession }
+    let current = s.clone()
+    guard.finish_session(mut current)?
+    store.session = .Some(move current)
+    move response
+}
+
+/// The template renderer is pure. Render without requesting a secret first.
+/// A token lookup restarts the isolated render with one masked token. Publish
+/// the new guard state only on success, never on a failed or unused render.
+pub fn CsrfGuard.render(mut guard: CsrfGuard, source: str, ctx: Context) -> str
+    needs { std.sys.Random } fails { CsrfError, TemplateError } {
+    let local = ctx.clone()
+    local.defer_csrf = true
+    let preview = render_template(source,local) catch {
+        TemplateError.CsrfRequired => {
+            local.defer_csrf = false
+            let candidate = guard.clone()
+            candidate.context(mut local)?
+            let output = render_template(source,local)?
+            guard = move candidate
+            return output
+        },
+        reason => fail reason
+    }
+    preview
+}

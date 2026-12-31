@@ -1,0 +1,138 @@
+namespace briar
+
+// SQLite doesn't enumerate dependencies from views or trigger bodies.
+// Fail closed when a dependency mentions the changed table as a complete
+// identifier. A matching SQL string literal can also require manual review.
+priv fn editor_mentions(sql: str, table: str) -> bool {
+    let source = std.text.ascii_lower_str(sql)
+    let target = std.text.ascii_lower_str(table)
+    let i: u64 = 0
+    while i < source.len() {
+        let start = i
+        while i < source.len() {
+            let b = source.byte(i)
+            if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '_' { break }
+            i += 1
+        }
+        if i > start && source[start..i] == target { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn editor_preflight(mut db: bsqlite.Database, change: EditorChange) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if change.source is .Some(ddl) {
+        editor_catalog(mut db, ddl)?
+        if change.destructive {
+            let dependencies = db_rows(mut db, "SELECT tbl_name, sql FROM sqlite_schema WHERE type IN ('view','trigger')", [])?
+            for dep in dependencies {
+                if std.text.eq_ignore_ascii_case(dep[0], ddl.table) || editor_mentions(dep[1], ddl.table) {
+                    fail bsqlite.Error.Unsupported
+                }
+            }
+        }
+    }
+    if change.rebuild {
+        let collision = db_rows(mut db, "SELECT name FROM sqlite_schema WHERE lower(name) = ?", [REBUILD_TABLE])?
+        if !collision.is_empty() { fail bsqlite.Error.Usage }
+    }
+    for check in change.checks {
+        if !db.query(check)?.rows.is_empty() { fail bsqlite.Error.Mismatch }
+    }
+}
+
+// PRAGMA foreign_key_check detects dangling rows. Also check the target
+// tables themselves so an empty child cannot outlive a removed parent.
+priv fn editor_check_relations(mut db: bsqlite.Database, changes: [EditorChange]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tables = table_names(mut db)?
+    let removed: Vec<str> = []
+    let changed: Vec<str> = []
+    for change in changes {
+        if change.result is .Some(after) { changed.push(after.table.clone()) }
+        else if change.source is .Some(before) { removed.push(std.text.ascii_lower_str(before.table)) }
+    }
+    let installed: Vec<str> = []
+    for table in tables { installed.push(std.text.ascii_lower_str(table)) }
+    for table in tables {
+        if removed.is_empty() && !changed.contains(table) { continue }
+        let name = table.replace("\"", "\"\"")
+        for key in db_rows(mut db, "PRAGMA foreign_key_list(\"$name\")", [])? {
+            let parent = std.text.ascii_lower_str(key[2])
+            if (changed.contains(table) || removed.contains(parent)) && !installed.contains(parent) {
+                fail bsqlite.Error.Constraint
+            }
+        }
+    }
+    if !db.query("PRAGMA foreign_key_check")?.rows.is_empty() { fail bsqlite.Error.Constraint }
+}
+
+priv fn editor_run(mut db: bsqlite.Database, changes: [EditorChange]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // A callback that ended its transaction must never leave the structural
+    // statements running individually in autocommit mode.
+    if !db.is_in_transaction() { fail bsqlite.Error.Usage }
+    for change in changes {
+        if !change.rebuild { continue }
+        // SQLite can rewrite a dangling foreign-key reference during a
+        // table rename, even in an empty external table. Never adopt it.
+        for table in table_names(mut db)? {
+            let name = table.replace("\"", "\"\"")
+            for key in db_rows(mut db, "PRAGMA foreign_key_list(\"$name\")", [])? {
+                if std.text.eq_ignore_ascii_case(key[2], REBUILD_TABLE) { fail bsqlite.Error.Unsupported }
+            }
+        }
+        break
+    }
+    for change in changes {
+        editor_preflight(mut db, change)?
+        for sql in change.statements { let _ = db.exec(sql)? }
+        for sql in change.deferred { let _ = db.exec(sql)? }
+        if change.result is .Some(ddl) { editor_catalog(mut db, ddl)? }
+    }
+    editor_check_relations(mut db, changes)?
+}
+
+/// Execute a batch in order and verify the resulting foreign keys before
+/// committing. Rebuilds and deletions require a dedicated connection and
+/// an outermost transaction to prevent implicit DELETE CASCADE side effects.
+pub fn apply_schema(mut db: bsqlite.Database, plans: [SchemaEditor])
+    needs { std.sys.Fs } fails { bsqlite.Error, ConstraintError } {
+    if plans.len == 0 { return }
+    apply_schema_with(mut db, plans, |mut _tx: bsqlite.Database| {})?
+}
+
+/// Run one transactional data preparation step before changing the schema.
+/// The callback must not perform transaction control or connection setup.
+pub fn apply_schema_with(mut db: bsqlite.Database, plans: [SchemaEditor],
+    prepare: |mut bsqlite.Database| -> () from { prepare } fails E)
+    needs { std.sys.Fs } fails { bsqlite.Error, ConstraintError, E } {
+    let changes: Vec<EditorChange> = []
+    let suspend = false
+    for plan in plans {
+        let change = editor_compile(plan)?
+        if change.rebuild || (change.source.is_some() && change.result.is_none()) { suspend = true }
+        changes.push(move change)
+    }
+    if !suspend {
+        db_atomic(mut db, |mut tx: bsqlite.Database| { prepare(mut tx)?; editor_run(mut tx, changes)? })?
+        return
+    }
+    if db.is_in_transaction() { fail bsqlite.Error.Usage }
+    let enabled = db_rows(mut db, "PRAGMA foreign_keys", [])? == [["1"]]
+    if enabled { let _ = db.exec("PRAGMA foreign_keys = OFF")? }
+    errdefer {
+        if enabled { let _ = try db.exec("PRAGMA foreign_keys = ON") }
+    }
+    if db_rows(mut db, "PRAGMA foreign_keys", [])? != [["0"]] { fail bsqlite.Error.Unsupported }
+    db.transaction_immediate(|mut tx: bsqlite.Database| { prepare(mut tx)?; editor_run(mut tx, changes)? })?
+    if enabled { let _ = db.exec("PRAGMA foreign_keys = ON")? }
+}
+
+pub fn SchemaEditor.apply(plan: SchemaEditor, mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error, ConstraintError } {
+    apply_schema(mut db, [plan.clone()])?
+}
+
+pub fn SchemaTable.create(table: SchemaTable, mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error, ConstraintError } {
+    SchemaEditor.create(table).apply(mut db)?
+}

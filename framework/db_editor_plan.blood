@@ -1,0 +1,185 @@
+namespace briar
+
+priv struct EditorChange {
+    source: Option<EditorDDL> = .None,
+    result: Option<EditorDDL> = .None,
+    checks: Vec<str> = [],
+    statements: Vec<str> = [],
+    deferred: Vec<str> = [],
+    destructive: bool = false,
+    rebuild: bool = false,
+}
+
+priv fn editor_same_mapping(plan: SchemaEditor) -> bool {
+    for i in 0..plan.copy.len() {
+        let field = plan.target.schema.model.fields[i]
+        if plan.copy[i].from_name != .Some(field.name.clone()) || plan.copy[i].fill.is_some() { return false }
+    }
+    true
+}
+
+// A direct alter is safe only when it generates the exact declared
+// definition and the existing rows need no conversion or one-time fill.
+priv fn editor_direct(plan: SchemaEditor, initial: SchemaTable, old: EditorDDL, next: EditorDDL)
+    -> Option<str> fails { bsqlite.Error } {
+    let a = initial.model()
+    let b = plan.target.model()
+    let table = db_name(a.table)?
+    let original = old.sql[0].clone()
+    let target = next.sql[0].clone()
+    if a.fields.len()+1 == b.fields.len() {
+        let i = a.fields.len()
+        let field = b.fields[i].clone()
+        if plan.copy[i].from_name.is_some() || plan.copy[i].fill.is_some() || field.unique { return .None }
+        if !field.nullable || field.default_value.is_some() { return .None }
+        for j in 0..i {
+            if plan.copy[j].from_name != .Some(a.fields[j].name.clone()) || plan.copy[j].fill.is_some() {
+                return .None
+            }
+        }
+        let definition = editor_column(plan.target, field)?
+        let prefix = original[0..original.len()-1].clone()
+        if "$prefix, $definition)" == target { return .Some("ALTER TABLE $table ADD COLUMN $definition") }
+    }
+    if a.fields.len() == b.fields.len()+1 && editor_same_mapping(plan) {
+        let missing: Option<Field> = .None
+        for field in a.fields {
+            if b.field(field.name).is_none() {
+                if field.unique || field.kind is .Foreign(_) || missing.is_some() { return .None }
+                missing = .Some(field.clone())
+            }
+        }
+        if missing is .Some(field) {
+            let removed = editor_column(initial, field)?
+            // Comparing the complete target also rules out simultaneous
+            // changes to table CHECKs and generated expressions.
+            if original.replace(", $removed", "") == target {
+                let col = db_name(field.name)?
+                return .Some("ALTER TABLE $table DROP COLUMN $col")
+            }
+        }
+    }
+    .None
+}
+
+priv fn editor_copy_value(old: Field, target: Field, fill: Option<str>, mut checks: Vec<str>)
+    -> str fails { bsqlite.Error } {
+    let col = db_name(old.name)?
+    let value = col.clone()
+    if old.kind == .Text && target.kind != .Text {
+        let invalid = "TYPEOF($col) <> 'text' OR CAST(CAST($col AS INTEGER) AS TEXT) COLLATE BINARY <> $col"
+        checks.push("($col IS NOT NULL AND ($invalid))")
+        value = "CAST($col AS INTEGER)"
+    } else if old.kind == .Text {
+        checks.push("($col IS NOT NULL AND TYPEOF($col) <> 'text')")
+    } else {
+        checks.push("($col IS NOT NULL AND TYPEOF($col) <> 'integer')")
+        if target.kind == .Text { value = "CAST($col AS TEXT)" }
+    }
+    if old.nullable && !target.nullable {
+        let replacement = if fill.is_some() { fill.clone() } else { target.default_value.clone() }
+        if replacement is .Some(raw) {
+            let default = db_fill_literal(target, raw)?
+            value = "COALESCE($value, $default)"
+        }
+    } else if fill.is_some() { fail bsqlite.Error.Usage }
+    value
+}
+
+priv fn editor_rebuild(plan: SchemaEditor, initial: SchemaTable, next: EditorDDL, mut change: EditorChange)
+    fails { bsqlite.Error } {
+    let a = initial.model()
+    let b = plan.target.model()
+    let name = a.table.clone()
+    let table = db_name(name)?
+    let shadow = db_name(REBUILD_TABLE)?
+    let dest: Vec<str> = ["id"]
+    let sources: Vec<str> = ["id"]
+    // Test several storage types in one table scan without exceeding the
+    // expression depth limit of the SQL compiler on wider models.
+    let checks: Vec<str> = []
+    for i in 0..b.fields.len() {
+        let field = b.fields[i]
+        let origin = plan.copy[i]
+        if origin.from_name is .Some(original) {
+            let prior = a.field(original) ?? fail bsqlite.Error.Usage
+            sources.push(editor_copy_value(prior, field, origin.fill, mut checks)?)
+            if checks.len() == 16 {
+                let predicate = std.text.join(checks, " OR ")
+                change.checks.push("SELECT 1 FROM $table WHERE $predicate LIMIT 1")
+                checks.clear()
+            }
+        } else if origin.fill is .Some(value) {
+            sources.push(db_fill_literal(field, value)?)
+        } else { continue }
+        dest.push(db_name(field.name)?)
+    }
+    if !checks.is_empty() {
+        let predicate = std.text.join(checks, " OR ")
+        change.checks.push("SELECT 1 FROM $table WHERE $predicate LIMIT 1")
+    }
+    let columns = std.text.join(dest, ", ")
+    let values = std.text.join(sources, ", ")
+    let header = "CREATE TABLE $table"
+    let suffix = next.sql[0][header.len()..next.sql[0].len()].clone()
+    change.statements.push("CREATE TABLE $shadow$suffix")
+    change.statements.push("INSERT INTO sqlite_sequence (name, seq) SELECT '$REBUILD_TABLE', seq FROM sqlite_sequence WHERE name = '$name'")
+    change.statements.push("INSERT INTO $shadow ($columns) SELECT $values FROM $table")
+    change.statements.push("DROP TABLE $table")
+    change.statements.push("ALTER TABLE $shadow RENAME TO $table")
+    change.rebuild = true
+    change.destructive = true
+}
+
+priv fn editor_compile(plan: SchemaEditor) -> EditorChange fails { bsqlite.Error, ConstraintError } {
+    let change = EditorChange {}
+    if plan.deleted {
+        if plan.before is .Some(initial) {
+            change.source = .Some(editor_ddl(initial)?)
+            let table = db_name(initial.schema.model.table)?
+            change.statements.push("DROP TABLE $table")
+            change.destructive = true
+        }
+        return change
+    }
+    let next = editor_ddl(plan.target)?
+    change.result = .Some(next.clone())
+    let .Some(initial) = plan.before else {
+        change.statements.push(next.sql[0].clone())
+        for i in 1..next.sql.len() { change.deferred.push(next.sql[i].clone()) }
+        return change
+    }
+    let old = editor_ddl(initial)?
+    change.source = .Some(old.clone())
+    if old.table != next.table { fail bsqlite.Error.Usage }
+    let changed = old.sql[0] != next.sql[0] || !editor_same_mapping(plan)
+    let direct: Option<str> = if changed { editor_direct(plan, initial, old, next)? } else { .None }
+    let rebuild = changed && direct.is_none()
+    for i in 0..old.indexes.len() {
+        if !rebuild && next.sql.contains(old.sql[i+1]) { continue }
+        let name = db_name(old.indexes[i])?
+        change.statements.push("DROP INDEX $name")
+    }
+    if direct is .Some(sql) {
+        change.destructive = sql.contains(" DROP COLUMN ")
+        change.statements.push(sql.clone())
+    } else if rebuild { editor_rebuild(plan, initial, next, mut change)? }
+    for i in 1..next.sql.len() {
+        if rebuild || !old.sql.contains(next.sql[i]) { change.deferred.push(next.sql[i].clone()) }
+    }
+    change
+}
+
+/// Preview structural statements including deferred index creation.
+/// Data validation, catalog checks and transaction control run at apply().
+pub fn SchemaEditor.statements(plan: SchemaEditor) -> Vec<str> fails { bsqlite.Error, ConstraintError } {
+    let change = editor_compile(plan)?
+    let sql = change.statements.clone()
+    sql.append_cloned(change.deferred)
+    sql
+}
+
+pub fn SchemaEditor.deferred_sql(plan: SchemaEditor) -> Vec<str> fails { bsqlite.Error, ConstraintError } {
+    editor_compile(plan)?.deferred
+}
+

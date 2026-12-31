@@ -1,0 +1,276 @@
+namespace briar
+
+pub struct ModelFormMixin {
+    pub fields: ModelFields = .Unspecified,
+    pub form_class: Option<ModelFormOptions> = .None,
+    pub initial: Vec<(str,str)> = [],
+    pub prefix: Option<str> = .None,
+    pub view_name: str = "EditView",
+    /// Request-local initialization hook. Called before preparing or binding.
+    pub setup_form: Option<fn(mut ModelForm,mut Context)> = .None,
+}
+
+pub fn ModelFormMixin.get_form_kwargs(view: ModelFormMixin, req: WebRequest, instance: Option<Record> = .None)
+    -> FormArguments fails { ViewError } {
+    let source = FormMixin { prefix: view.prefix.clone() }
+    for (name,value) in view.initial { source.initial.push((name.clone(),.Text(value.clone()))) }
+    let args = source.get_form_kwargs(req)?
+    args.instance = instance.clone()
+    args
+}
+
+priv fn edit_model_options(view: ModelFormMixin) -> ModelFormOptions fails { ViewError } {
+    if view.fields != .Unspecified && view.form_class.is_some() {
+        fail ViewError.Configuration("Specifying both 'fields' and 'form_class' is not permitted.")
+    }
+    if view.fields == .Unspecified && view.form_class.is_none() {
+        let name = view.view_name.clone()
+        fail ViewError.Configuration("Using ModelFormMixin (base class of $name) without the 'fields' attribute is prohibited.")
+    }
+    let options = view.form_class.clone() ?? ModelFormOptions { fields: view.fields.clone() }
+    if view.prefix is .Some(prefix) { options.prefix = prefix.clone() }
+    options
+}
+
+pub fn ModelFormMixin.get_form_class(view: ModelFormMixin, queryset: QuerySet) -> ModelForm
+    fails { ViewError, ModelFormError } {
+    ModelForm.new(queryset.model,edit_model_options(view)?)?
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum EditAction { Create, Update, Delete }
+
+/// One immutable descriptor can serve multiple requests. Pass the caller's
+/// authorized query on each dispatch. No posted parameter selects an owner.
+pub struct EditView {
+    pub action: EditAction,
+    pub forms: ModelFormMixin = ModelFormMixin {},
+    pub confirmation: Option<FormMixin> = .None,
+    pub render_options: FormRenderOptions = FormRenderOptions {},
+    pub app_label: str = "",
+    pub template_name: str = "",
+    pub template_suffix: str = "",
+    pub context_name: str = "",
+    pub columns: Vec<str> = [],
+    pub pk_argument: str = "pk",
+    pub object_id: Option<i64> = .None,
+    pub success_url: str = "",
+    pub absolute_url: Option<fn(Record) -> Option<str>> = .None,
+    pub policy: Option<AccessPolicy> = .None,
+    pub protect_writes_only: bool = false,
+    /// Server-supplied values for excluded columns on new rows, e.g. tenant ID.
+    pub create_values: Vec<(str,str)> = [],
+}
+
+pub struct EditContext {
+    pub view: EditView,
+    pub form: PresentedForm,
+    pub model_form: Option<ModelForm> = .None,
+    pub template_name: str,
+    priv object_name: str,
+    priv object: Option<Record> = .None,
+}
+
+pub fn EditContext.get_object(ctx: EditContext, name: str = "object") -> Option<Record> {
+    if name != "object" && name != ctx.object_name { return .None }
+    ctx.object.clone()
+}
+
+pub struct EditResult {
+    pub response: http.Response,
+    pub context: Option<EditContext> = .None,
+}
+
+pub fn EditView.methods(view: EditView) -> Vec<http.Method> {
+    if view.action != .Delete { return [.Get,.Post,.Put,.Options] }
+    if view.confirmation.is_some() { return [.Get,.Post,.Options] }
+    [.Get,.Post,.Delete,.Options]
+}
+
+priv fn edit_template(view: EditView, model: Model) -> str {
+    let suffix = if !view.template_suffix.is_empty() { view.template_suffix.clone() }
+        else if view.action == .Delete { "_confirm_delete" } else { "_form" }
+    generic_template(ViewTemplate { name: view.template_name.clone(), app: view.app_label.clone(),
+        model: model.table.clone(), suffix: move suffix })
+}
+
+/// Context and redirect placeholders share a restrictive column projection.
+/// Querying a model must not automatically expose all of its columns.
+priv fn edit_projection(view: EditView, model: Model, row: [str]) -> Record fails { ViewError } {
+    let object = Record.new()
+    object.set("id",row[0])
+    object.set("pk",row[0])
+    for key in view.columns {
+        if key == "pk" || key == "id" { continue }
+        if model.field(key).is_none() { fail ViewError.BadParameter(key.clone()) }
+        for i in 0..model.fields.len() {
+            if model.fields[i].name == key { object.set(key,row[i+1]) }
+        }
+    }
+    object
+}
+
+priv fn edit_expose(mut ctx: Context, key: str, object: Record) {
+    ctx.set(key,object.get("id"))
+    for name in object.fields.keys() { ctx.set("$key.$name",object.get(name)) }
+}
+
+priv fn edit_interpolate(url: str, object: Record) -> str fails { ViewError } {
+    let out = ""
+    let i: u64 = 0
+    while i < url.len() {
+        let start = url.find_from("{",i) ?? url.len()
+        let literal = url[i..start].clone()
+        if literal.contains("}") { fail ViewError.BadParameter("Malformed redirect pattern.") }
+        out.push(literal)
+        if start == url.len() { break }
+        let end = url.find_from("}",start+1) ?? fail ViewError.BadParameter("Malformed redirect pattern.")
+        let key = url[start+1..end].clone()
+        let value = object.fields.lookup(key) ?? fail ViewError.BadParameter(key.clone())
+        if value == "." || value == ".." { fail ViewError.UnsafeLocation }
+        out.push(uri_quote_bytes(std.bytes.of_str(value),""))
+        i = end+1
+    }
+    edit_redirect_url(out)?
+}
+
+pub fn EditView.get_success_url(view: EditView, object: Record) -> str fails { ViewError } {
+    if !view.success_url.is_empty() { return edit_interpolate(view.success_url,object)? }
+    if view.action == .Delete { fail ViewError.Configuration("No URL to redirect to. Provide a success_url.") }
+    if view.absolute_url is .Some(resolve_url) {
+        if resolve_url(object.clone()) is .Some(target) { return edit_redirect_url(target)? }
+    }
+    fail ViewError.Configuration("No URL to redirect to.  Either provide a url or define a get_absolute_url method on the Model.")
+}
+
+priv fn edit_save(view: EditView, mut db: bsqlite.Database, scope: QuerySet, form: ModelForm)
+    -> str needs { std.sys.Fs } fails { ViewError, ModelFormError, bsqlite.Error } {
+    let draft = form.construct_instance()?
+    if view.action == .Create {
+        for (key,value) in view.create_values {
+            if key == "id" || draft.definition.writable.contains(key) || form.model.field(key).is_none() ||
+                form.field(key).is_some() { fail ViewError.Configuration("Invalid server-supplied field '$key'.") }
+            draft.definition.writable.push(key.clone())
+            draft.data.set(key,value)
+        }
+    }
+    db_atomic(mut db, |mut tx: bsqlite.Database| -> str {
+        let pending = draft.clone()
+        let id = pending.save_all(mut tx)?
+        let check = scope.clone()
+        check.filter("id",.Eq,"$id")
+        let row = check.first(mut tx)? ?? fail ModelFormError.Stale
+        view.get_success_url(edit_projection(view,scope.model,row)?)?
+    })?
+}
+
+priv fn edit_delete(view: EditView, mut db: bsqlite.Database, scoped: QuerySet, original: [str])
+    -> str needs { std.sys.Fs } fails { ViewError, ModelFormError, bsqlite.Error } {
+    let url = view.get_success_url(edit_projection(view,scoped.model,original)?)?
+    let id = db_integer(original[0])?
+    db_atomic(mut db, |mut tx: bsqlite.Database| {
+        let row = scoped.first(mut tx)? ?? fail ModelFormError.Stale
+        if row != original || scoped.model.delete(mut tx,id)? != 1 { fail ModelFormError.Stale }
+    })?
+    url
+}
+
+priv fn edit_presented(model: ModelForm) -> PresentedForm {
+    let cleaned: Map<str,FormValue> = Map.new()
+    if model.fields.bound {
+        for (name,value) in model.fields.values() { cleaned.insert(name.clone(),.Text(value.clone())) }
+        for member in model.members {
+            let name = member.spec.name.clone()
+            if !model.fields.has_error(name) { cleaned.insert(name.clone(),model_many_widget(model.fields.cleaned_list(name))) }
+        }
+    }
+    PresentedForm { name: model.config.name.clone(), prefix: model.config.prefix.clone(),
+        fields: model.bound_fields(), bound: model.fields.bound, non_field_errors: model.fields.error_list(""),
+        uploads: Map.new(), cleaned: move cleaned }
+}
+
+priv fn edit_page(view: EditView, req: WebRequest, model: Model, engine: Templates, move ctx: Context,
+    move form: PresentedForm, move object: Option<Record>, move bound_model: Option<ModelForm>) -> EditResult
+    fails { ViewError, TemplateError } {
+    let name = edit_template(view,model)
+    let alias = if view.context_name.is_empty() { model.table.clone() } else { view.context_name.clone() }
+    if object is .Some(record) {
+        edit_expose(mut ctx,"object",record)
+        if alias != "object" { edit_expose(mut ctx,alias,record) }
+    }
+    let action = match view.action { .Create => "CreateView", .Update => "UpdateView", .Delete => "DeleteView" }
+    ctx.set("view.name",action)
+    let response = edit_render(req,engine,move ctx,name,form,view.render_options)?
+    let context = EditContext { view: view.clone(), form: move form, model_form: move bound_model,
+        template_name: move name, object_name: move alias, object: move object }
+    EditResult { response: move response, context: .Some(move context) }
+}
+
+/// Supply the current session principal for a configured policy. Call via
+/// Gateway, which validates the host, request origin and CSRF token first.
+pub fn EditView.dispatch(view: EditView, req: WebRequest, mut db: bsqlite.Database, scope: QuerySet,
+    engine: Templates, move ctx: Context, principal: Option<User> = .None)
+    -> EditResult needs { std.sys.Fs }
+    fails { ViewError, TemplateError, AccessError, PresentationError, ModelFormError, bsqlite.Error } {
+    if edit_method(view.methods(),req.method) is .Some(reply) { return EditResult { response: reply.clone() } }
+    let writing = req.method == .Post || req.method == .Put || req.method == .Delete
+    if view.policy is .Some(policy) {
+        if writing || !view.protect_writes_only {
+            let user = principal.clone() ?? anonymous_user()
+            let decision = policy.authorize(mut db,req,user) catch {
+                AccessError.Denied(_) => return EditResult { response: http.Response.status(403) },
+                err => fail err,
+            }
+            if decision is .Redirect(denied) { return EditResult { response: denied.clone() } }
+        }
+    }
+    if scope.max_rows.is_some() || scope.skip_rows != 0 || scope.distinct_rows {
+        fail ViewError.Configuration("Use an unsliced model query.")
+    }
+    let pk: i64 = 0
+    if view.action != .Create {
+        if view.object_id is .Some(id) { pk = id }
+        else {
+            let raw = req.match_info.args.get(view.pk_argument) ?? return EditResult { response: http.Response.status(404) }
+            pk = db_integer(raw) ?? return EditResult { response: http.Response.status(404) }
+        }
+    }
+    if view.action == .Delete {
+        let scoped = scope.clone()
+        scoped.filter("id",.Eq,"$pk")
+        let row = scoped.first(mut db)? ?? return EditResult { response: http.Response.status(404) }
+        let confirm = view.confirmation.clone() ?? FormMixin { form_class: .Some(FormPresentation.new()) }
+        let form = confirm.get_form(req)?
+        if req.method == .Delete || form.is_valid() {
+            let url = edit_delete(view,mut db,scoped,row)?
+            return EditResult { response: redirect_to(url) }
+        }
+        let object = edit_projection(view,scope.model,row)?
+        return edit_page(view,req,scope.model,engine,move ctx,move form,.Some(move object),.None)?
+    }
+    let options = edit_model_options(view.forms)?
+    let form = if view.action == .Create { ModelForm.new(scope.model,options)? }
+        else {
+            ModelForm.edit(mut db,scope,pk,options) catch {
+                bsqlite.Error.NotFound => return EditResult { response: http.Response.status(404) },
+                err => fail err,
+            }
+        }
+    let object: Option<Record> = .None
+    if view.action == .Update { object = .Some(edit_projection(view,scope.model,form.original)?) }
+    form.initial(view.forms.initial)?
+    if view.forms.setup_form is .Some(prepare) { prepare(mut form,mut ctx) }
+    let args = view.forms.get_form_kwargs(req,object) catch {
+        ViewError.BadParameter(_) => return EditResult { response: http.Response.status(400) },
+        err => fail err,
+    }
+    if args.data is .Some(data) {
+        form.bind(mut db,data.pairs)?
+        if form.is_valid() {
+            let url = edit_save(view,mut db,scope,form)?
+            return EditResult { response: redirect_to(url) }
+        }
+    } else { form.prepare(mut db)? }
+    let display = edit_presented(form)
+    edit_page(view,req,scope.model,engine,move ctx,move display,move object,.Some(move form))?
+}

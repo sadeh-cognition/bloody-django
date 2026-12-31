@@ -1,0 +1,142 @@
+namespace briar
+
+/// One object list with two possible names. Template and application code
+/// use the same selected records and pagination metadata.
+pub struct ListContext {
+    pub view: ListView,
+    pub template_name: str,
+    pub object_list: Vec<Record> = [],
+    pub paginator: Option<Paginator> = .None,
+    pub page_obj: Option<PageRange> = .None,
+    pub is_paginated: bool = false,
+    priv alias: str,
+}
+
+pub fn ListContext.has_list(ctx: ListContext, name: str) -> bool {
+    name == "object_list" || (!ctx.alias.is_empty() && ctx.alias == name)
+}
+
+pub fn ListContext.rows(ctx: ListContext, name: str = "object_list") -> Option<Vec<Record>> {
+    if !ctx.has_list(name) { return .None }
+    .Some(ctx.object_list.clone())
+}
+
+pub struct ListResult {
+    pub response: http.Response,
+    pub reason: str = "",
+    pub context: Option<ListContext> = .None,
+}
+
+priv fn list_begin(view: ListView, model: str) -> ListContext {
+    let alias = if !view.context_name.is_empty() { view.context_name.clone() }
+        else if !model.is_empty() { "${model}_list" } else { "" }
+    let template_name = generic_template(ViewTemplate { name: view.template.clone(), app: view.app_label.clone(),
+        model: model.clone(), suffix: view.template_suffix.clone() })
+    ListContext { view: view.clone(), template_name: move template_name, alias: move alias }
+}
+
+priv fn list_page(mut list: ListContext, req: WebRequest, count: u64) -> Option<str> {
+    let view = list.view.clone()
+    if view.paginate_by == 0 { return .None }
+    let (size,orphans) = if view.pagination is .Some(configure) { configure(view.paginate_by,view.orphans) }
+        else { (view.paginate_by,view.orphans) }
+    let p = if view.paginator_factory is .Some(factory) {
+        factory(count,size,orphans,view.allow_empty) ?? return .Some("Invalid paginator.")
+    } else { Paginator.new(count,size,orphans,view.allow_empty) ?? return .Some("Invalid page size.") }
+    if p.count != count { return .Some("Invalid paginator count.") }
+    let number = req.match_info.args.get(view.page_parameter) ?? req.query.get(view.page_parameter) ?? "1"
+    let page: PageNumber = if number == "last" { .Natural(p.num_pages) } else { .Text(number.clone()) }
+    let bounds = p.page(page) catch {
+        PageFailure { message, .. } => return .Some("Invalid page ($number): $message"),
+    }
+    if bounds.end > count || bounds.start > bounds.end { return .Some("Invalid paginator range.") }
+    list.is_paginated = p.num_pages > 1
+    list.paginator = .Some(move p)
+    list.page_obj = .Some(bounds)
+    .None
+}
+
+priv fn list_reply(move list: ListContext, engine: Templates, move ctx: Context) -> ListResult {
+    if list.object_list.is_empty() && !list.view.allow_empty { return ListResult { response: http.Response.status(404) } }
+    ctx.set("is_paginated",if list.is_paginated { "1" } else { "" })
+    ctx.set("view.name","ListView")
+    if list.paginator is .Some(p) { ctx.set("paginator.count","${p.count}"); ctx.set("paginator.num_pages","${p.num_pages}") }
+    if list.page_obj is .Some(p) {
+        ctx.set("page_obj.number","${p.number}")
+        ctx.set("page_obj.start_index","${p.start_index()}")
+        ctx.set("page_obj.end_index","${p.end_index()}")
+        ctx.set("page_obj.has_next",if p.has_next() { "1" } else { "" })
+        ctx.set("page_obj.has_previous",if p.has_previous() { "1" } else { "" })
+        if p.has_next() { ctx.set("page_obj.next_page_number","${p.number+1}") }
+        if p.has_previous() { ctx.set("page_obj.previous_page_number","${p.number-1}") }
+    }
+    let alias = !list.alias.is_empty() && list.alias != "object_list"
+    ctx.set("object_list","")
+    if alias { ctx.set(list.alias,"") }
+    for item in list.object_list {
+        if alias { ctx.append(list.alias,item.clone()) }
+        ctx.append("object_list",item.clone())
+    }
+    let response = engine.response(list.template_name,ctx)
+    ListResult { response: move response, context: .Some(move list) }
+}
+
+priv fn list_method(req: WebRequest) -> Option<ListResult> {
+    if req.method == .Options {
+        return .Some(ListResult { response: http.Response.empty(200).with_header("Allow","GET, HEAD, OPTIONS") })
+    }
+    if req.method != .Get && req.method != .Head {
+        return .Some(ListResult { response: http.Response.wrong_method("GET, HEAD, OPTIONS") })
+    }
+    .None
+}
+
+/// Count once and request only the page slice. Invalid page explanations
+/// stay in the application result and never become unescaped HTML.
+pub fn ListView.dispatch(view: ListView, req: WebRequest, mut db: bsqlite.Database,
+    query: QuerySet, templates: Templates, move ctx: Context) -> ListResult
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if list_method(req) is .Some(reply) { return reply.clone() }
+    if query.distinct_rows || view.columns.is_empty() { fail bsqlite.Error.Usage }
+    let q = query.clone()
+    if q.ordering.is_empty() { q.order_by("id",false) }
+    let model = if view.model_name.is_empty() { q.model.table.clone() } else { view.model_name.clone() }
+    let list = list_begin(view,model)
+    if view.paginate_by > 0 {
+        let count = q.count(mut db)?.to_u64()
+        if list_page(mut list,req,count) is .Some(reason) {
+            return ListResult { response: http.Response.status(404), reason: reason.clone() }
+        }
+        let bounds = list.page_obj ?? fail bsqlite.Error.Usage
+        q.offset(q.skip_rows.checked_add(bounds.start) ?? fail bsqlite.Error.Usage)
+        q.limit(bounds.end-bounds.start)
+    }
+    for result in q.values(mut db,view.columns)? {
+        let item = Record.new()
+        for i in 0..view.columns.len() { item.set(view.columns[i],result[i]) }
+        list.object_list.push(move item)
+    }
+    list_reply(move list,templates,move ctx)
+}
+
+/// Use an explicit template and column allowlist for non-queryset data.
+pub fn ListView.dispatch_items(view: ListView, req: WebRequest, records: [Record],
+    templates: Templates, move ctx: Context) -> ListResult fails { ViewError } {
+    if list_method(req) is .Some(reply) { return reply.clone() }
+    if view.template.is_empty() || view.columns.is_empty() {
+        fail ViewError.Configuration("A list of records requires a template name and selected columns.")
+    }
+    let list = list_begin(view,view.model_name)
+    if list_page(mut list,req,records.len) is .Some(reason) {
+        return ListResult { response: http.Response.status(404), reason: reason.clone() }
+    }
+    let bounds = list.page_obj ?? PageRange { number: 1, total_pages: 1, start: 0, end: records.len }
+    for i in bounds.start..bounds.end {
+        let item = Record.new()
+        for name in view.columns {
+            if records[i].fields.lookup(name) is .Some(value) { item.set(name,value) }
+        }
+        list.object_list.push(move item)
+    }
+    list_reply(move list,templates,move ctx)
+}

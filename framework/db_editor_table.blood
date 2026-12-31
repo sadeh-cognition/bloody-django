@@ -1,0 +1,259 @@
+namespace briar
+
+@derive(Copy, std.Eq)
+pub enum SchemaCollation { Binary, NoCase, RTrim }
+
+@derive(Copy, std.Eq)
+pub enum SchemaDelete { Cascade, Protect, SetNull }
+
+/// Named index with independent column order and optional restriction.
+/// A deterministic expression becomes a generated key on bsqlite.
+pub struct SchemaIndex {
+    pub name: str,
+    pub terms: Vec<ConstraintTerm>,
+    pub condition: Option<Q> = .None,
+    pub unique: bool = false,
+}
+
+pub fn SchemaIndex.columns(name: str, keys: [str], unique: bool = false) -> SchemaIndex {
+    let terms: Vec<ConstraintTerm> = []
+    for key in keys {
+        let desc = key.starts_with("-")
+        let field = if desc { key[1..key.len()].clone() } else { key.clone() }
+        terms.push(constraint_term(DbExpr.field(field), desc))
+    }
+    SchemaIndex { name: name.clone(), terms: move terms, unique }
+}
+
+pub fn SchemaIndex.references_column(index: SchemaIndex, name: str) -> bool {
+    let names: Vec<str> = []
+    for term in index.terms {
+        constraint_expr_names(term.value, mut names)
+        if term.when is .Some(q) { constraint_q_names(q, mut names) }
+    }
+    if index.condition is .Some(q) { constraint_q_names(q, mut names) }
+    names.contains(name)
+}
+
+pub fn SchemaIndex.check_fields(index: SchemaIndex, model: Model) fails { ConstraintError } {
+    let names: Vec<str> = []
+    for term in index.terms {
+        constraint_expr_names(term.value, mut names)
+        if term.when is .Some(q) { constraint_q_names(q, mut names) }
+    }
+    if index.condition is .Some(q) { constraint_q_names(q, mut names) }
+    for n in names {
+        if model.field(constraint_column(model, n)).is_some() { continue }
+        let choices: Vec<str> = ["id"]
+        for field in model.fields { choices.push(field.name.clone()) }
+        choices.sort()
+        let available = std.text.join(choices, ", ")
+        fail ConstraintError.Invalid("Cannot resolve keyword '$n' into field. Choices are: $available")
+    }
+}
+
+/// Resolve model columns and registered transforms from a scoped function
+/// query. Predicates, ordering, and slicing on that query are not imported.
+pub fn SchemaIndex.lookups(name: str, query: DbFunctions, keys: [str], unique: bool = false)
+    -> SchemaIndex fails { bsqlite.Error } {
+    let terms: Vec<ConstraintTerm> = []
+    for key in keys {
+        let desc = key.starts_with("-")
+        let path = if desc { key[1..key.len()].clone() } else { key.clone() }
+        let parts = path.split("__")
+        if parts.len() > 1 && db_transform_lookup(parts[parts.len()-1]).is_some() { fail bsqlite.Error.Usage }
+        let (expr, _, _) = db_transform_path(query, path, false)?
+        terms.push(constraint_term(expr, desc))
+    }
+    SchemaIndex { name: name.clone(), terms: move terms, unique }
+}
+
+/// A complete table definition, including constraints and all managed
+/// indexes. Field-owned indexes are distinct from explicit indexes.
+pub struct SchemaTable {
+    pub schema: ConstraintSchema,
+    pub indexed: Vec<str> = [],
+    pub indexes: Vec<SchemaIndex> = [],
+    pub collations: Vec<(str, SchemaCollation)> = [],
+    pub actions: Vec<(str, SchemaDelete)> = [],
+}
+
+pub fn Model.schema_table(model: Model, indexed: [str] = []) -> SchemaTable {
+    SchemaTable { schema: model.constraints(), indexed: indexed.to_vec() }
+}
+
+pub fn SchemaTable.model(table: SchemaTable) -> Model { table.schema.model.clone() }
+
+pub fn SchemaTable.collation(table: SchemaTable, column: str) -> Option<SchemaCollation> {
+    for (n, value) in table.collations { if n == column { return .Some(value) } }
+    .None
+}
+
+priv fn editor_action(table: SchemaTable, name: str) -> SchemaDelete {
+    for (n, action) in table.actions { if n == name { return action } }
+    .Cascade
+}
+
+priv fn editor_column(table: SchemaTable, field: Field) -> str fails { bsqlite.Error } {
+    let sql = field.definition()?
+    let action = editor_action(table, field.name)
+    if action != .Cascade {
+        if !(field.kind is .Foreign(_)) || !sql.ends_with(" ON DELETE CASCADE") { fail bsqlite.Error.Usage }
+        if action == .SetNull && !field.nullable { fail bsqlite.Error.Usage }
+        let prefix = sql[0..sql.len()-7].clone()
+        sql = if action == .Protect { "${prefix}RESTRICT" } else { "${prefix}SET NULL" }
+    }
+    if table.collation(field.name) is .Some(collation) {
+        let name = match collation { .Binary => "BINARY", .NoCase => "NOCASE", .RTrim => "RTRIM" }
+        sql.push(" COLLATE $name")
+    }
+    sql
+}
+
+priv fn editor_table_name(name: str) -> str fails { bsqlite.Error } {
+    let lower = std.text.ascii_lower_str(name)
+    if lower == REBUILD_TABLE || lower == "briar_migrations" || lower.starts_with("sqlite_") {
+        fail bsqlite.Error.Usage
+    }
+    db_name(name)?
+}
+
+priv fn editor_index_name(name: str, mut seen: Vec<str>) -> str fails { bsqlite.Error } {
+    let key = std.text.ascii_lower_str(name)
+    if seen.contains(key) { fail bsqlite.Error.Usage }
+    seen.push(key)
+    editor_table_name(name)?
+}
+
+priv struct EditorDDL {
+    table: str,
+    sql: Vec<str>,
+    indexes: Vec<str>,
+}
+
+priv fn editor_index(model: Model, index: SchemaIndex, mut extra: Vec<str>) -> str fails { bsqlite.Error } {
+    if index.terms.is_empty() || index.terms.len() > 32 { fail bsqlite.Error.Usage }
+    let table = db_name(model.table)?
+    let name = db_name(index.name)?
+    let parts: Vec<str> = []
+    for term in index.terms {
+        let key = ""
+        if term.when.is_none() && term.value.steps.len() == 1 && term.value.steps[0] is .Column(n) {
+            key = model.column(constraint_column(model, n))?
+        } else if term.when.is_none() && term.value.steps.len() == 2 &&
+            term.value.steps[0] is .Column(n) && term.value.steps[1] is .Apply(collation, 1) &&
+            (collation == .Binary || collation == .NoCase) {
+            let col = model.column(constraint_column(model, n))?
+            let order = if collation == .Binary { "binary" } else { "nocase" }
+            key = "$col COLLATE \"$order\""
+        } else {
+            let input = term.value.clone()
+            let real = !input.steps.is_empty() && input.steps[input.steps.len()-1] is .Apply(.AsReal, 1)
+            if real { let _ = input.steps.pop() ?? fail bsqlite.Error.Usage }
+            let (expr, _) = constraint_scalar(model, input)?
+            if real { expr = "CAST($expr AS REAL)" }
+            if term.when is .Some(q) {
+                let predicate = constraint_condition(model, q)?
+                expr = "CASE WHEN $predicate THEN $expr END"
+            }
+            key = db_name("__briar_editor_${extra.len()}")?
+            extra.push("$key GENERATED ALWAYS AS ($expr) VIRTUAL")
+        }
+        parts.push(if term.descending { "$key DESC" } else { key.clone() })
+    }
+    let unique = if index.unique { "UNIQUE " } else { "" }
+    let columns = std.text.join(parts, ", ")
+    let sql = "CREATE ${unique}INDEX $name ON $table ($columns)"
+    if index.condition is .Some(q) {
+        let predicate = constraint_condition(model, q)?
+        sql.push(" WHERE $predicate")
+    }
+    sql
+}
+
+pub fn SchemaTable.field_index_name(table: SchemaTable, field: str) -> str fails { bsqlite.Error } {
+    let _ = table.schema.model.column(field)?
+    let name = "briar_${table.schema.model.table.len()}_${table.schema.model.table}_${field}_idx"
+    let _ = db_name(name)?
+    name
+}
+
+priv fn editor_ddl(table: SchemaTable) -> EditorDDL fails { bsqlite.Error, ConstraintError } {
+    let model = table.schema.model.clone()
+    let name = editor_table_name(model.table)?
+    let shape = table.schema.shape()?
+    for field in shape.fields {
+        let key = std.text.ascii_lower_str(field.name)
+        if key == "pk" || key.starts_with("__briar_editor_") { fail bsqlite.Error.Usage }
+        if field.kind is .Foreign(parent) && std.text.ascii_lower_str(parent) == REBUILD_TABLE { fail bsqlite.Error.Usage }
+    }
+    let sql = table.schema.create_sql()?
+    let columns: Vec<str> = ["id INTEGER PRIMARY KEY AUTOINCREMENT"]
+    let actions: Vec<str> = []
+    for (n, _) in table.actions {
+        let field = model.field(n) ?? fail bsqlite.Error.Usage
+        if !(field.kind is .Foreign(_)) || actions.contains(n) { fail bsqlite.Error.Usage }
+        actions.push(n.clone())
+    }
+    let collated: Vec<str> = []
+    for (n, _) in table.collations {
+        let field = model.field(n) ?? fail bsqlite.Error.Usage
+        if field.kind != .Text || collated.contains(n) { fail bsqlite.Error.Usage }
+        collated.push(n.clone())
+    }
+    for field in model.fields { columns.push(editor_column(table, field)?) }
+    let seen: Vec<str> = [std.text.ascii_lower_str(model.table)]
+    let indexes: Vec<str> = []
+    for rule in table.schema.rules {
+        let id = constraint_name(table.schema, rule)?
+        let _ = editor_index_name(id, mut seen)?
+        if rule.kind == .Unique { indexes.push(id.clone()) }
+    }
+    for n in table.indexed {
+        let field = model.field(n) ?? fail bsqlite.Error.Usage
+        if field.unique || n == "id" { fail bsqlite.Error.Usage }
+        let id = table.field_index_name(n)?
+        let label = editor_index_name(id, mut seen)?
+        let col = db_name(n)?
+        indexes.push(id.clone())
+        sql.push("CREATE INDEX $label ON $name ($col)")
+    }
+    let extra: Vec<str> = []
+    for index in table.indexes {
+        index.check_fields(shape)?
+        let _ = editor_index_name(index.name, mut seen)?
+        indexes.push(index.name.clone())
+        sql.push(editor_index(shape, index, mut extra)?)
+    }
+    columns.append_move(move extra)
+    // Keep ConstraintSchema's generated columns, synthetic keys and
+    // table-level CHECKs after ordinary columns. Replace only the header.
+    let prefix = model.create_sql()?
+    let tail = sql[0][prefix.len()-1..sql[0].len()].clone()
+    let body = std.text.join(columns, ", ")
+    sql[0] = "CREATE TABLE $name ($body$tail"
+    EditorDDL { table: model.table.clone(), sql: move sql, indexes: move indexes }
+}
+
+pub fn SchemaTable.create_sql(table: SchemaTable) -> Vec<str> fails { bsqlite.Error, ConstraintError } {
+    editor_ddl(table)?.sql
+}
+
+priv fn editor_catalog(mut db: bsqlite.Database, ddl: EditorDDL) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let row = db_rows(mut db, "SELECT sql FROM sqlite_schema WHERE name=? AND type='table'", [ddl.table.clone()])?
+    if row.len() != 1 || row[0][0] != ddl.sql[0] { fail bsqlite.Error.Mismatch }
+    let indexes = db_rows(mut db, "SELECT sql FROM sqlite_schema WHERE tbl_name=? AND type='index' AND sql IS NOT NULL", [ddl.table.clone()])?
+    if indexes.len() != ddl.indexes.len() { fail bsqlite.Error.Mismatch }
+    for entry in indexes {
+        if !ddl.sql.contains(entry[0]) { fail bsqlite.Error.Mismatch }
+    }
+}
+
+/// Return metadata only after comparing the actual SQL definitions to the
+/// supplied schema. A same-named unrelated index does not count as a match.
+pub fn SchemaTable.verify(table: SchemaTable, mut db: bsqlite.Database) -> TableInfo
+    needs { std.sys.Fs } fails { bsqlite.Error, ConstraintError } {
+    editor_catalog(mut db, editor_ddl(table)?)?
+    describe_table(mut db, table.schema.model.table)?
+}
+

@@ -93,7 +93,8 @@ def main():
             from port_status import port_index, runnable
 
             names = sorted(runnable(n) for n in port_index() if n.startswith(
-                ("queries.test_qs_combinators.", "aggregation.tests.AggregateTestCase.")
+                ("queries.test_qs_combinators.", "aggregation.tests.AggregateTestCase.",
+                 "model_fields.test_decimalfield.DecimalFieldTests.")
             ))
             if not names or not os.environ.get("BRIAR_REFERENCE_PORT"):
                 parser.error("Use postgres/test_pg.py --upstream with a disposable test instance")

@@ -1,0 +1,422 @@
+namespace briar
+
+priv fn editor_database_apply(mut db: bsqlite.Database, plans: [SchemaEditor])
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    apply_schema(mut db, plans) catch {
+        ConstraintError.Invalid(_) | ConstraintError.Unsupported(_) => fail bsqlite.Error.Corrupt,
+        err => fail err,
+    }
+}
+
+priv fn editor_enabled(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    assert !db.is_in_transaction()
+    assert db_rows(mut db, "PRAGMA foreign_keys", [])? == [["1"]]
+    assert db_rows(mut db, "PRAGMA foreign_key_check", [])?.is_empty()
+    assert !table_names(mut db)?.contains("__briar_rebuild")
+}
+
+test "Renamed numeric conversions preserve rows, indexes, children and deleted sequence high water marks" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let parent = editor_author()
+        let child = editor_book()
+        parent.indexed.push("name")
+        apply_schema(mut db, [SchemaEditor.create(parent), SchemaEditor.create(child)])?
+        let author = parent.model()
+        let _ = author.insert(mut db, [("name", "42")])?
+        let _ = author.insert(mut db, [("name", "-5")])?
+        let _ = author.insert(mut db, [("name", "9223372036854775807")])?
+        let _ = db.exec("INSERT INTO schema_author (id, name) VALUES (250, '250'); DELETE FROM schema_author WHERE id=250")?
+        let _ = child.model().insert(mut db, [("author_id", "1"), ("title", "Test"), ("pub_date", "2008-01-01")])?
+        let change = parent.edit()
+        change.alter_field("name", Field { name: "code", kind: .Integer })?
+        change.apply(mut db)?
+        let target = change.snapshot()?
+        let catalog = target.verify(mut db)?
+        assert catalog.indexes.len() == 1 && catalog.indexes[0].columns == ["code"]
+        let rows = target.model().objects()
+        rows.order_by("id", false)
+        let values = rows.select(mut db, ["code"])?
+        assert values.cell(0, 0) is .Some(.Int(42)) && values.cell(1, 0) is .Some(.Int(-5))
+        assert values.cell(2, 0) is .Some(.Int(9223372036854775807))
+        assert target.model().insert(mut db, [("code", "7")])? == 251
+        change.reversed()?.apply(mut db)?
+        let original = author.objects()
+        original.order_by("id", false)
+        assert original.values(mut db, ["name"])? == [["42"], ["-5"], ["9223372036854775807"], ["7"]]
+        assert child.model().objects().count(mut db)? == 1
+        assert parent.verify(mut db)?.indexes.len() == 1
+        editor_enabled(mut db)?
+    }
+}
+
+test "Lossy text to integer conversions roll back the entire batch and leave no shadow table" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let parent = editor_author()
+        parent.create(mut db)?
+        let old = parent.model()
+        let change = parent.edit()
+        change.alter_field("name", Field { name: "code", kind: .Integer })?
+        for text in ["", "01", "-0", "7.0", "1e3", "14x", " 45", "9223372036854775808", "-9223372036854775809"] {
+            let _ = old.insert(mut db, [("name", text.clone())])?
+            let plans = [SchemaEditor.create(editor_tag()), change.clone()]
+            assert (try editor_database_apply(mut db, plans)) is .Err(.Mismatch)
+            assert old.objects().values(mut db, ["name"])? == [[text.clone()]]
+            assert !table_names(mut db)?.contains("schema_tag")
+            let _ = old.objects().delete(mut db)?
+            editor_enabled(mut db)?
+        }
+    }
+}
+
+test "A late uniqueness failure rolls back the preparation callback and restores the original schema" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let parent = editor_author()
+        parent.create(mut db)?
+        let model = parent.model()
+        let _ = model.insert(mut db, [("name", "First")])?
+        let _ = model.insert(mut db, [("name", "Second")])?
+        let change = parent.edit()
+        change.alter_field("name", Field { name: "name", kind: .Text, unique: true })?
+        let rolled_back = false
+        apply_schema_with(mut db, [change], |mut tx: bsqlite.Database| {
+            let _ = model.objects().update(mut tx, [("name", .Some("duplicate"))])?
+        }) catch {
+            bsqlite.Error.Constraint => { rolled_back = true }
+            err => fail err,
+        }
+        assert rolled_back
+        let rows = model.objects()
+        rows.order_by("id", false)
+        assert rows.values(mut db, ["name"])? == [["First"], ["Second"]]
+        assert parent.verify(mut db)?.indexes.is_empty()
+        editor_enabled(mut db)?
+    }
+}
+
+test "Unmanaged indexes, stale SQL, triggers and views cannot be silently lost on a rebuild" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let parent = editor_author()
+        parent.indexes.push(SchemaIndex.columns("custom_name", ["name"]))
+        parent.create(mut db)?
+        let change = parent.edit()
+        change.remove_index("custom_name")?
+        change.alter_field("name", Field { name: "label", kind: .Text })?
+        let changes = [change.clone()]
+        let _ = db.exec("CREATE INDEX extra_weight ON schema_author(weight)")?
+        assert (try editor_database_apply(mut db, changes)) is .Err(.Mismatch)
+        let _ = db.exec("DROP INDEX extra_weight; DROP INDEX custom_name; CREATE INDEX custom_name ON schema_author(weight)")?
+        assert (try editor_database_apply(mut db, changes)) is .Err(.Mismatch)
+        let _ = db.exec("DROP INDEX custom_name; CREATE INDEX \"custom_name\" ON \"schema_author\" (\"name\")")?
+        let _ = db.exec("CREATE TRIGGER monitor AFTER INSERT ON schema_author BEGIN SELECT 1; END")?
+        assert (try editor_database_apply(mut db, changes)) is .Err(.Unsupported)
+        let _ = db.exec("DROP TRIGGER monitor; CREATE VIEW labels AS SELECT name FROM schema_author")?
+        assert (try editor_database_apply(mut db, changes)) is .Err(.Unsupported)
+        let _ = db.exec("DROP VIEW labels")?
+        assert parent.verify(mut db)?.indexes.len() == 1
+        change.apply(mut db)?
+        assert change.snapshot()?.verify(mut db)?.indexes.is_empty()
+        editor_enabled(mut db)?
+    }
+}
+
+test "A foreign key to a removed parent aborts a batch even if the referencing table is empty" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let parent = editor_author()
+        let child = editor_book()
+        apply_schema(mut db, [SchemaEditor.create(child), SchemaEditor.create(parent)])?
+        let remove = parent.edit()
+        remove.delete_model()
+        assert (try editor_database_apply(mut db, [remove.clone()])) is .Err(.Constraint)
+        assert (try remove.reversed()) is .Err(.Unsupported)
+        assert table_names(mut db)?.contains("schema_author")
+        let drop_child = child.edit()
+        drop_child.delete_model()
+        apply_schema(mut db, [remove, drop_child])?
+        assert table_names(mut db)?.is_empty()
+        editor_enabled(mut db)?
+    }
+}
+
+test "Partial unique expression indexes constrain actual writes and can be removed without deleting rows" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let table = editor_author()
+        let author = table.model()
+        table.create(mut db)?
+        let edit = table.edit()
+        edit.add_index(SchemaIndex {
+            name: "active_unique", terms: [constraint_term(DbExpr.field("name").apply(.Lower))],
+            unique: true, condition: .Some(Q.compare("height", .IsNull, "0")),
+        })?
+        edit.apply(mut db)?
+        let _ = author.insert(mut db, [("name", "ALICE"), ("height", "100")])?
+        let _ = author.insert(mut db, [("name", "Alice")])?
+        assert (try author.insert(mut db, [("name", "alice"), ("height", "120")])) is .Err(.Constraint)
+        edit.reversed()?.apply(mut db)?
+        let _ = author.insert(mut db, [("name", "alice"), ("height", "120")])?
+        assert author.objects().count(mut db)? == 3
+        assert table.verify(mut db)?.columns.len() == 5
+    }
+}
+
+test "SQLite RESTRICT and SET NULL apply to existing relationships after alteration" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let parent = editor_author()
+        let child = editor_book()
+        apply_schema(mut db, [SchemaEditor.create(parent), SchemaEditor.create(child)])?
+        let _ = parent.model().insert(mut db, [("name", "Writer")])?
+        let _ = child.model().insert(mut db, [("author_id", "1"), ("title", "Test"), ("pub_date", "2024-01-02")])?
+        let edit = child.edit()
+        assert (try edit.on_delete("author_id", .SetNull)) is .Err(.Usage)
+        edit.on_delete("author_id", .Protect)?
+        edit.apply(mut db)?
+        assert (try parent.model().objects().delete(mut db)) is .Err(.Constraint)
+        let nullable = edit.snapshot()?.edit()
+        nullable.alter_field("author_id", Field { name: "author_id", kind: .Foreign("schema_author"), nullable: true })?
+        nullable.on_delete("author_id", .SetNull)?
+        nullable.apply(mut db)?
+        assert parent.model().objects().delete(mut db)? == 1
+        let row = nullable.snapshot()?.model().objects().select(mut db, ["author_id"])?
+        assert row.rows.len() == 1 && row.cell(0, 0) is .Some(.Null)
+        editor_enabled(mut db)?
+    }
+}
+
+test "Custom indexes, checks and generated expressions cannot be redirected by reusing a field name" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let table = editor_author()
+        table.indexes.push(SchemaIndex {
+            name: "author_fold", terms: [constraint_term(DbExpr.field("name").apply(.Lower))],
+            unique: true, condition: .Some(Q.compare("height", .IsNull, "0")),
+        })
+        table.schema.rules.push(DbConstraint.check("nonnegative", Q.compare("weight", .Gte, "0")))
+        table.schema.generated.push(GeneratedColumn {
+            name: "uuid_length", kind: .Integer, expression: DbExpr.field("uuid").apply(.Length),
+        })
+        table.create(mut db)?
+        let model = table.model()
+        let _ = model.insert(mut db, [("name", "Ada"), ("height", "100"), ("weight", "65"), ("uuid", "abc")])?
+        let edit = table.edit()
+        let label = Field { name: "label", kind: .Text }
+        assert (try edit.alter_field("name", label)) is .Err(.Usage)
+        assert (try edit.remove_field("height")) is .Err(.Usage)
+        assert (try edit.remove_field("weight")) is .Err(.Usage)
+        assert (try edit.remove_field("uuid")) is .Err(.Usage)
+        assert edit.statements()?.is_empty()
+        edit.remove_index("author_fold")?
+        edit.alter_field("name", label)?
+        edit.add_field(Field { name: "name", kind: .Text }, .Some("new value"))?
+        edit.add_index(SchemaIndex.columns("author_fold", ["label"], true))?
+        edit.apply(mut db)?
+        let updated = edit.snapshot()?
+        let rows = updated.schema.shape()?.objects()
+        assert rows.values(mut db, ["label", "name", "uuid_length"])? == [["Ada", "new value", "3"]]
+        assert (try updated.model().insert(mut db, [("label", "Ada"), ("name", "other")])) is .Err(.Constraint)
+        assert (try updated.model().insert(mut db, [("label", "Grace"), ("name", "other"), ("weight", "-1")])) is .Err(.Constraint)
+        edit.reversed()?.apply(mut db)?
+        assert model.objects().values(mut db, ["name", "height"])? == [["Ada", "100"]]
+        assert (try model.insert(mut db, [("name", "ADA"), ("height", "25")])) is .Err(.Constraint)
+        editor_enabled(mut db)?
+    }
+}
+
+test "Adding an explicit _id column cannot steal a foreign key alias used in an index" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let parent = editor_author()
+        let model = Model { table: "account", fields: [Field { name: "owner", kind: .Foreign("schema_author") }] }
+        let accounts = model.schema_table()
+        accounts.indexes.push(SchemaIndex.columns("owner_key", ["owner_id"], true))
+        apply_schema(mut db, [SchemaEditor.create(parent), SchemaEditor.create(accounts)])?
+        let _ = parent.model().insert(mut db, [("name", "first")])?
+        let _ = model.insert(mut db, [("owner", "1")])?
+        let edit = accounts.edit()
+        let extra = Field { name: "owner_id", kind: .Integer, nullable: true }
+        assert (try edit.add_field(extra)) is .Err(.Usage)
+        assert (try edit.remove_field("owner")) is .Err(.Usage)
+        assert (try edit.alter_field("owner", Field { name: "owner", kind: .Integer })) is .Err(.Usage)
+        assert edit.statements()?.is_empty()
+        edit.remove_index("owner_key")?
+        edit.add_field(extra)?
+        edit.add_index(SchemaIndex.columns("owner_key", ["owner"], true))?
+        edit.apply(mut db)?
+        let next = edit.snapshot()?.model()
+        assert (try next.insert(mut db, [("owner", "1"), ("owner_id", "9")])) is .Err(.Constraint)
+        assert next.objects().values(mut db, ["owner"])? == [["1"]]
+        editor_enabled(mut db)?
+    }
+}
+
+test "Schema primary key alias and rebuild table cannot be used as application identifiers" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let model = Model { table: "unusable", fields: [Field { name: "pk", kind: .Text }] }
+        let bad = SchemaEditor.create(model.schema_table(["pk"]))
+        assert (try editor_database_apply(mut db, [bad])) is .Err(.Usage)
+        let child = Model { table: "unusable", fields: [Field { name: "ref", kind: .Foreign("__BRIAR_REBUILD") }] }
+        let invalid = SchemaEditor.create(child.schema_table())
+        assert (try editor_database_apply(mut db, [invalid])) is .Err(.Usage)
+        assert table_names(mut db)?.is_empty()
+    }
+}
+
+test "External foreign key metadata cannot be silently rebound during a shadow table rename" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let table = editor_author()
+        table.create(mut db)?
+        let _ = table.model().insert(mut db, [("name", "retained")])?
+        let _ = db.exec("CREATE TABLE external_child (owner INTEGER REFERENCES __briar_rebuild(id))")?
+        let plan = table.edit()
+        plan.alter_field("name", Field { name: "nickname", kind: .Text })?
+        assert (try editor_database_apply(mut db, [plan])) is .Err(.Unsupported)
+        assert db_rows(mut db, "PRAGMA foreign_key_list(external_child)", [])?[0][2] == "__briar_rebuild"
+        assert table.model().objects().values(mut db, ["name"])? == [["retained"]]
+        let _ = db.exec("DROP TABLE external_child")?
+        editor_enabled(mut db)?
+    }
+}
+
+test "An interrupted data callback never runs DDL outside the transaction" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let table = editor_author()
+        table.create(mut db)?
+        let _ = table.model().insert(mut db, [("name", "retained")])?
+        let plan = table.edit()
+        plan.alter_field("name", Field { name: "nickname", kind: .Text })?
+        for change in [SchemaEditor.create(editor_tag()), plan] {
+            let refused = false
+            apply_schema_with(mut db, [change.clone()], |mut tx: bsqlite.Database| {
+                let _ = tx.exec("DELETE FROM schema_author; ROLLBACK")?
+            }) catch {
+                bsqlite.Error.Usage => { refused = true }
+                err => fail err,
+            }
+            assert refused
+            assert table_names(mut db)? == ["schema_author"]
+            assert table.model().objects().values(mut db, ["name"])? == [["retained"]]
+            editor_enabled(mut db)?
+        }
+    }
+}
+
+test "Untyped legacy blobs in text fields cannot sneak through a typed rebuild" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let table = editor_author()
+        table.create(mut db)?
+        let _ = db.exec("INSERT INTO schema_author (name, uuid) VALUES ('Valid', X'00A5')")?
+        let edit = table.edit()
+        edit.alter_field("name", Field { name: "label", kind: .Text })?
+        assert (try editor_database_apply(mut db, [edit])) is .Err(.Mismatch)
+        assert db_rows(mut db, "SELECT name, typeof(uuid), hex(uuid) FROM schema_author", [])? == [["Valid", "blob", "00A5"]]
+        editor_enabled(mut db)?
+    }
+}
+
+
+test "Nested edits isolate a failed unique index from outer writes and reject a rebuild" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let table = editor_author()
+        table.create(mut db)?
+        let model = table.model()
+        let _ = model.insert(mut db, [("name", "a")])?
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = model.insert(mut db, [("name", "a")])?
+        let alter = table.edit()
+        alter.add_field(Field { name: "extra", kind: .Text, nullable: true })?
+        alter.add_index(SchemaIndex.columns("cannot_create", ["name"], true))?
+        assert (try editor_database_apply(mut db, [alter])) is .Err(.Constraint)
+        assert db.is_in_transaction()
+        assert table.verify(mut db)?.indexes.is_empty()
+        assert model.objects().count(mut db)? == 2
+        let rebuild = table.edit()
+        rebuild.alter_field("name", Field { name: "replaced", kind: .Text })?
+        assert (try editor_database_apply(mut db, [rebuild])) is .Err(.Usage)
+        assert db.is_in_transaction()
+        assert db_rows(mut db, "PRAGMA foreign_keys", [])? == [["1"]]
+        let success = table.edit()
+        success.add_field(Field { name: "extra", kind: .Text, nullable: true })?
+        success.apply(mut db)?
+        assert db.is_in_transaction()
+        assert success.snapshot()?.verify(mut db)?.columns.len() == 6
+        let _ = db.exec("ROLLBACK")?
+        assert table.verify(mut db)?.columns.len() == 5
+        assert model.objects().count(mut db)? == 1
+        editor_enabled(mut db)?
+    }
+}
+
+test "An initially disabled foreign key setting survives failed and successful rebuilds" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys = OFF")?
+        let parent = editor_author()
+        let child = editor_book()
+        apply_schema(mut db, [SchemaEditor.create(parent), SchemaEditor.create(child)])?
+        let _ = child.model().insert(mut db, [("title", "A"), ("pub_date", "2024-01-02"), ("author_id", "1")])?
+        let edit = parent.edit()
+        edit.alter_field("name", Field { name: "label", kind: .Text })?
+        assert (try editor_database_apply(mut db, [edit.clone()])) is .Err(.Constraint)
+        assert db_rows(mut db, "PRAGMA foreign_keys", [])? == [["0"]]
+        assert !db.is_in_transaction()
+        let _ = parent.model().insert(mut db, [("name", "restored")])?
+        edit.apply(mut db)?
+        assert db_rows(mut db, "PRAGMA foreign_keys", [])? == [["0"]]
+        assert !db.is_in_transaction()
+        assert edit.snapshot()?.model().objects().values(mut db, ["label"])? == [["restored"]]
+        assert child.model().objects().count(mut db)? == 1
+        let _ = db.exec("PRAGMA foreign_keys = ON")?
+        editor_enabled(mut db)?
+    }
+}
+
+
+test "Batched conversion checks inspect the last field of a wide table" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let model = Model { table: "wide", fields: [] }
+        for i in 0..33 { model.fields.push(Field { name: "col$i", kind: .Text, nullable: true }) }
+        let table = model.schema_table()
+        table.create(mut db)?
+        let edit = table.edit()
+        for i in 0..33 { edit.alter_field("col$i", Field { name: "col$i", kind: .Integer, nullable: true })? }
+        let id = model.insert(mut db, [("col0", "7"), ("col15", "1"), ("col16", "-2"), ("col32", "03")])?
+        assert (try editor_database_apply(mut db, [edit.clone()])) is .Err(.Mismatch)
+        assert model.objects().values(mut db, ["col32"])? == [["03"]]
+        let _ = model.objects().update(mut db, [("col32", .Some("3"))])?
+        edit.apply(mut db)?
+        let rows = edit.snapshot()?.model().objects().select(mut db, ["id", "col0", "col15", "col16", "col32"])?
+        assert rows.cell(0, 0) is .Some(.Int(pk)) && pk == id
+        assert rows.cell(0, 1) is .Some(.Int(7)) && rows.cell(0, 2) is .Some(.Int(1))
+        assert rows.cell(0, 3) is .Some(.Int(n)) && n == -2
+        assert rows.cell(0, 4) is .Some(.Int(3))
+        editor_enabled(mut db)?
+    }
+}
+

@@ -1,0 +1,229 @@
+namespace briar
+
+priv struct EditorCopy {
+    from_name: Option<str>,
+    fill: Option<str> = .None,
+}
+
+/// A single table change, independent of any database connection. Build
+/// the plan first, then inspect, apply, or batch it with other changes.
+pub struct SchemaEditor {
+    priv before: Option<SchemaTable>,
+    priv target: SchemaTable,
+    priv copy: Vec<EditorCopy>,
+    priv deleted: bool = false,
+}
+
+pub fn SchemaTable.edit(table: SchemaTable) -> SchemaEditor {
+    let columns: Vec<EditorCopy> = []
+    for field in table.schema.model.fields { columns.push(EditorCopy { from_name: .Some(field.name.clone()) }) }
+    SchemaEditor { before: .Some(table.clone()), target: table.clone(), copy: move columns }
+}
+
+pub fn SchemaEditor.create(table: SchemaTable) -> SchemaEditor {
+    let plan = table.edit()
+    plan.before = .None
+    plan
+}
+
+pub fn SchemaEditor.snapshot(plan: SchemaEditor) -> SchemaTable fails { bsqlite.Error } {
+    if plan.deleted { fail bsqlite.Error.Usage }
+    plan.target.clone()
+}
+
+pub fn SchemaEditor.delete_model(mut plan: SchemaEditor) { plan.deleted = true }
+
+priv fn editor_field(plan: SchemaEditor, name: str) -> u64 fails { bsqlite.Error } {
+    if plan.deleted { fail bsqlite.Error.Usage }
+    for i in 0..plan.target.schema.model.fields.len() {
+        if plan.target.schema.model.fields[i].name == name { return i }
+    }
+    fail bsqlite.Error.Usage
+}
+
+pub fn SchemaEditor.set_indexed(mut plan: SchemaEditor, field: str, enabled: bool) fails { bsqlite.Error } {
+    let i = editor_field(plan, field)?
+    if enabled && plan.target.schema.model.fields[i].unique { fail bsqlite.Error.Usage }
+    let columns: Vec<str> = []
+    for n in plan.target.indexed { if n != field { columns.push(n.clone()) } }
+    if enabled { columns.push(field.clone()) }
+    plan.target.indexed = move columns
+}
+
+pub fn SchemaEditor.collate(mut plan: SchemaEditor, column: str, collation: Option<SchemaCollation>) fails { bsqlite.Error } {
+    let i = editor_field(plan, column)?
+    if collation.is_some() && plan.target.schema.model.fields[i].kind != .Text { fail bsqlite.Error.Mismatch }
+    let results: Vec<(str, SchemaCollation)> = []
+    for (n, current) in plan.target.collations {
+        if n != column { results.push((n.clone(), current)) }
+    }
+    if collation is .Some(value) { results.push((column.clone(), value)) }
+    plan.target.collations = move results
+}
+
+priv fn editor_forget_action(mut plan: SchemaEditor, field: str) {
+    let actions: Vec<(str, SchemaDelete)> = []
+    for (n, current) in plan.target.actions {
+        if n != field { actions.push((n.clone(), current)) }
+    }
+    plan.target.actions = move actions
+}
+
+pub fn SchemaEditor.on_delete(mut plan: SchemaEditor, field: str, action: SchemaDelete) fails { bsqlite.Error } {
+    let i = editor_field(plan, field)?
+    let definition = plan.target.schema.model.fields[i]
+    if !(definition.kind is .Foreign(_)) || (action == .SetNull && !definition.nullable) { fail bsqlite.Error.Usage }
+    editor_forget_action(mut plan, field)
+    if action != .Cascade { plan.target.actions.push((field.clone(), action)) }
+}
+
+// A constraint or expression belongs to a physical column. Failing early
+// prevents a later addition with the old name from silently inheriting it.
+// Also protect a Foreign column referenced through the optional "_id" alias.
+priv fn editor_guard_binding(table: SchemaTable, name: str) fails { bsqlite.Error } {
+    let model = table.schema.shape()?
+    let refs: Vec<str> = []
+    for rule in table.schema.rules { refs.append_move(constraint_refs(rule)) }
+    for column in table.schema.generated { constraint_expr_names(column.expression, mut refs) }
+    for index in table.indexes {
+        for term in index.terms {
+            constraint_expr_names(term.value, mut refs)
+            if term.when is .Some(q) { constraint_q_names(q, mut refs) }
+        }
+        if index.condition is .Some(q) { constraint_q_names(q, mut refs) }
+    }
+    for ref in refs {
+        let resolved = constraint_column(model, ref)
+        if (name == ref || name == resolved) && model.field(resolved).is_some() { fail bsqlite.Error.Usage }
+    }
+}
+
+/// fill is a one-time application default. Field.default_value is a
+/// persistent database default. They may be specified independently.
+pub fn SchemaEditor.add_field(mut plan: SchemaEditor, field: Field, fill: Option<str> = .None,
+    indexed: bool = false) fails { bsqlite.Error } {
+    if plan.deleted || plan.target.schema.model.field(field.name).is_some() || (indexed && field.unique) {
+        fail bsqlite.Error.Usage
+    }
+    let _ = field.definition()?
+    if fill is .Some(value) { let _ = db_fill_literal(field, value)? }
+    editor_guard_binding(plan.target, field.name)?
+    plan.target.schema.model.fields.push(field.clone())
+    plan.copy.push(EditorCopy { from_name: .None, fill: fill.clone() })
+    if indexed { plan.target.indexed.push(field.name.clone()) }
+}
+
+/// Convert the field, optionally renaming it. Changing a text column to
+/// an integer requires every non-null text value to be canonical base 10.
+pub fn SchemaEditor.alter_field(mut plan: SchemaEditor, old_name: str, field: Field,
+    fill: Option<str> = .None, indexed: Option<bool> = .None) fails { bsqlite.Error } {
+    let i = editor_field(plan, old_name)?
+    if old_name != field.name && plan.target.schema.model.field(field.name).is_some() { fail bsqlite.Error.Usage }
+    let _ = field.definition()?
+    if fill is .Some(value) { let _ = db_fill_literal(field, value)? }
+    if old_name != field.name {
+        editor_guard_binding(plan.target, old_name)?
+        editor_guard_binding(plan.target, field.name)?
+    } else if plan.target.schema.model.fields[i].kind is .Foreign(_) && !(field.kind is .Foreign(_)) {
+        let alias = "${old_name}_id"
+        if plan.target.schema.shape()?.field(alias).is_none() { editor_guard_binding(plan.target, alias)? }
+    }
+    let current_index = plan.target.indexed.contains(old_name)
+    let enabled = indexed ?? (current_index && !field.unique)
+    if enabled && field.unique { fail bsqlite.Error.Usage }
+    let collation = plan.target.collation(old_name)
+    let action = editor_action(plan.target, old_name)
+    editor_forget_action(mut plan, old_name)
+    plan.set_indexed(old_name, false)?
+    plan.collate(old_name, .None)?
+    plan.target.schema.model.fields[i] = field.clone()
+    if fill.is_some() { plan.copy[i].fill = fill.clone() }
+    if enabled { plan.target.indexed.push(field.name.clone()) }
+    if field.kind is .Foreign(_) && action != .Cascade { plan.target.actions.push((field.name.clone(), action)) }
+    if field.kind == .Text && collation is .Some(value) { plan.target.collations.push((field.name.clone(), value)) }
+}
+
+/// Explicit removal is destructive. Remove or replace any named index or
+/// constraint or generated column referencing the field before removing it.
+pub fn SchemaEditor.remove_field(mut plan: SchemaEditor, name: str) fails { bsqlite.Error } {
+    let i = editor_field(plan, name)?
+    editor_guard_binding(plan.target, name)?
+    editor_forget_action(mut plan, name)
+    plan.set_indexed(name, false)?
+    plan.collate(name, .None)?
+    let fields: Vec<Field> = []
+    let copies: Vec<EditorCopy> = []
+    for j in 0..plan.copy.len() {
+        if i == j { continue }
+        fields.push(plan.target.schema.model.fields[j].clone())
+        copies.push(plan.copy[j].clone())
+    }
+    plan.target.schema.model.fields = move fields
+    plan.copy = move copies
+}
+
+pub fn SchemaEditor.add_index(mut plan: SchemaEditor, index: SchemaIndex) fails { bsqlite.Error } {
+    if plan.deleted { fail bsqlite.Error.Usage }
+    for existing in plan.target.indexes { if existing.name == index.name { fail bsqlite.Error.Usage } }
+    plan.target.indexes.push(index.clone())
+}
+
+pub fn SchemaEditor.remove_index(mut plan: SchemaEditor, name: str) fails { bsqlite.Error } {
+    let keep: Vec<SchemaIndex> = []
+    for index in plan.target.indexes { if index.name != name { keep.push(index.clone()) } }
+    if plan.deleted || keep.len() == plan.target.indexes.len() { fail bsqlite.Error.Usage }
+    plan.target.indexes = move keep
+}
+
+pub fn SchemaEditor.add_constraint(mut plan: SchemaEditor, rule: DbConstraint) fails { bsqlite.Error, ConstraintError } {
+    if plan.deleted { fail bsqlite.Error.Usage }
+    rule.verify()?
+    plan.target.schema.rules.push(rule.clone())
+}
+
+pub fn SchemaEditor.remove_constraint(mut plan: SchemaEditor, name: str) fails { bsqlite.Error } {
+    let keep: Vec<DbConstraint> = []
+    for rule in plan.target.schema.rules {
+        if constraint_name(plan.target.schema, rule)? != name { keep.push(rule.clone()) }
+    }
+    if plan.deleted || keep.len() == plan.target.schema.rules.len() { fail bsqlite.Error.Usage }
+    plan.target.schema.rules = move keep
+}
+
+pub fn SchemaEditor.add_generated(mut plan: SchemaEditor, column: GeneratedColumn) fails { bsqlite.Error } {
+    if plan.deleted || plan.target.schema.shape()?.field(column.name).is_some() { fail bsqlite.Error.Usage }
+    editor_guard_binding(plan.target, column.name)?
+    plan.target.schema.generated.push(column.clone())
+}
+
+pub fn SchemaEditor.remove_generated(mut plan: SchemaEditor, name: str) fails { bsqlite.Error } {
+    let keep: Vec<GeneratedColumn> = []
+    for column in plan.target.schema.generated { if column.name != name { keep.push(column.clone()) } }
+    if plan.deleted || keep.len() == plan.target.schema.generated.len() { fail bsqlite.Error.Usage }
+    editor_guard_binding(plan.target, name)?
+    plan.target.schema.generated = move keep
+}
+
+/// Reverse an addition, rename or definition change. The original columns
+/// must still have a source. No reconstruction of deleted data is attempted.
+pub fn SchemaEditor.reversed(plan: SchemaEditor) -> SchemaEditor fails { bsqlite.Error } {
+    if plan.deleted { fail bsqlite.Error.Unsupported }
+    let .Some(before) = plan.before else {
+        let drop = plan.target.edit()
+        drop.delete_model()
+        return drop
+    }
+    let inverse = before.edit()
+    inverse.before = .Some(plan.target.clone())
+    for i in 0..inverse.copy.len() {
+        let found = for j in 0..plan.copy.len() {
+            if plan.copy[j].from_name == inverse.copy[i].from_name {
+                inverse.copy[i].from_name = .Some(plan.target.schema.model.fields[j].name.clone())
+                break true
+            }
+        } else { false }
+        if !found { fail bsqlite.Error.Unsupported }
+    }
+    inverse
+}
+
