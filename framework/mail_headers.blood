@@ -1,0 +1,161 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum EmailError { Header(str), Address(str), Missing(str), InvalidContent, TooLarge, Random, Storage }
+
+priv fn mail_hex(outside: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let high = (outside / 16).to_u64()
+    let low = (outside % 16).to_u64()
+    "${digits[high..high+1]}${digits[low..low+1]}"
+}
+
+priv fn mail_qword(value: str) -> str {
+    let out = ""
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '!' || c == '*' || c == '+' || c == '/' { out.push(value[i..i+1]) }
+        else if c == ' ' { out.push("_") }
+        else { out.push("=${mail_hex(c)}") }
+    }
+    out
+}
+
+/// RFC 2047 words are folded only between complete Unicode characters.
+priv fn mail_words(value: str) -> str fails { EmailError } {
+    if !mail_header(value) { fail EmailError.Header("Header values can't contain newlines or control characters.") }
+    if value.len() > 8192 { fail EmailError.TooLarge }
+    if std.text.is_ascii(value) {
+        if value.len() <= 78 { return value.clone() }
+        let folded = ""
+        let first = 0u64
+        let last = 0u64
+        for i in 0..value.len() {
+            if value.byte(i) == ' ' { last = i }
+            if i-first >= 78 && last > first {
+                folded.push(value[first..last])
+                folded.push("\n")
+                first = last
+            }
+        }
+        folded.push(value[first..value.len()])
+        return folded
+    }
+    let use_q = mail_qword(value).len() <= ((value.len()+2)/3)*4
+    let words: Vec<str> = []
+    let i = 0u64
+    while i < value.len() {
+        let end = value.floor_char_boundary(std.num.min<u64>(i+45,value.len()))
+        if use_q {
+            while end > i && mail_qword(value[i..end]).len() > 63 { end = value.floor_char_boundary(end-1) }
+            words.push("=?utf-8?q?${mail_qword(value[i..end])}?=")
+        } else {
+            words.push("=?utf-8?b?${std.enc.base64_str(value[i..end],.Standard)}?=")
+        }
+        i = end
+    }
+    std.text.join(words,"\n ")
+}
+
+priv fn mail_scalar(value: str) -> str fails { EmailError } {
+    if value.len() > 320 || value.is_empty() || value.starts_with("-") { fail EmailError.Address("Invalid address") }
+    let bits = value.split("@")
+    if bits.len() > 2 || bits[0].is_empty() || bits[0].len() > 64 { fail EmailError.Address("Invalid address") }
+    if bits[0].starts_with(".") || bits[0].ends_with(".") || bits[0].contains("..") { fail EmailError.Address("Invalid address") }
+    for i in 0..bits[0].len() {
+        let c = bits[0].byte(i)
+        if c >= 128 || (!std.text.is_ascii_alnum(c) && !"!#$%&'*+-/=?^_~.|".contains(bits[0][i..i+1])) {
+            fail EmailError.Address("Invalid address")
+        }
+    }
+    if bits.len() == 1 { return bits[0].clone() }
+    let domain = std.url.domain_to_ascii(bits[1]) ?? fail EmailError.Address("Invalid address")
+    let addr = "${bits[0]}@$domain"
+    if domain.len() > 253 || !form_email(addr) { fail EmailError.Address("Invalid address") }
+    addr
+}
+
+priv struct MailAddress {
+    bare: str,
+    visible: str,
+}
+
+priv fn mail_address(raw: str) -> MailAddress fails { EmailError } {
+    if !mail_header(raw) { fail EmailError.Address("Invalid address; address parts cannot contain newlines.") }
+    if raw.len() > 1024 { fail EmailError.TooLarge }
+    let address = raw.trim()
+    let open = address.find("<") ?? address.len()
+    if open == address.len() {
+        let bare = mail_scalar(address)?
+        return MailAddress { bare: bare.clone(), visible: move bare }
+    }
+    if !address.ends_with(">") { fail EmailError.Address("Invalid address") }
+    let bare = mail_scalar(address[open+1..address.len()-1].trim())?
+    let title = address[0..open].trim()
+    let quoted = title.len() >= 2 && title.starts_with("\"") && title.ends_with("\"")
+    if quoted { title = title[1..title.len()-1].clone() }
+    if title.contains("<") || title.contains(">") || title.contains("\"") || title.contains("\\") ||
+        (!quoted && (title.contains("@") || title.contains(",") || title.contains(":") || title.contains(";"))) {
+        fail EmailError.Address("Invalid address")
+    }
+    if title.is_empty() { return MailAddress { bare: bare.clone(), visible: move bare } }
+    let display = mail_words(title)?
+    if std.text.is_ascii(title) && (quoted || title.contains("(") || title.contains(")")) { display = "\"$display\"" }
+    MailAddress { bare: bare.clone(), visible: "$display <$bare>" }
+}
+
+pub fn sanitize_address(address: str) -> str fails { EmailError } {
+    mail_address(address)?.visible
+}
+
+pub fn format_address(name: str, address: str) -> str fails { EmailError } {
+    if !mail_header(name) || !mail_header(address) {
+        fail EmailError.Address("Invalid address; address parts cannot contain newlines.")
+    }
+    let bare = mail_scalar(address)?
+    sanitize_address("\"$name\" <$bare>")?
+}
+
+// Fold only between sanitized mailboxes. A quoted name may contain a
+// comma, and a long encoded name may already contain continuation lines.
+priv fn mail_addresses(input: [str], key: str) -> str fails { EmailError } {
+    let output = ""
+    let width = key.len()+2
+    for item in input {
+        if item.is_empty() { continue }
+        let address = sanitize_address(item)?
+        let lines = address.split("\n")
+        if !output.is_empty() {
+            // Reserve a final comma in case another address follows.
+            if width+2+lines[0].len() > 77 {
+                output.push(",\n ")
+                width = 1
+            } else {
+                output.push(", ")
+                width += 2
+            }
+        }
+        output.push(address)
+        if lines.len() == 1 { width += address.len() }
+        else { width = lines[lines.len()-1].len() }
+    }
+    output
+}
+
+priv fn mail_date() -> str needs { std.sys.Clock } fails { EmailError } {
+    let now = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns })
+    if now.len() < 19 { fail EmailError.InvalidContent }
+    let date = std.time.parse_date(now[0..10]) ?? fail EmailError.InvalidContent
+    let weekday = std.time.weekday_short(std.time.weekday(date))
+    let month = std.time.month_short(date.month)
+    "$weekday, ${now[8..10]} $month ${now[0..4]} ${now[11..19]} -0000"
+}
+
+priv fn mail_header_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 64 { return false }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' { return false }
+    }
+    true
+}

@@ -156,6 +156,18 @@ def check(work):
                     wrong.execute("ALTER TABLE polls_choice RENAME COLUMN votes TO broken")
                     wrong.commit()
                 probe("ready", 503)
+                for drift in (
+                    "ALTER TABLE polls_choice ADD COLUMN unknown TEXT",
+                    "ALTER TABLE polls_choice DROP COLUMN votes; ALTER TABLE polls_choice ADD COLUMN votes INTEGER NOT NULL DEFAULT 9",
+                    "ALTER TABLE polls_choice DROP COLUMN votes; ALTER TABLE polls_choice ADD COLUMN votes TEXT NOT NULL DEFAULT '0'",
+                    "ALTER TABLE polls_choice DROP COLUMN votes; ALTER TABLE polls_choice ADD COLUMN votes INTEGER DEFAULT 0",
+                    "DROP TABLE polls_choice; CREATE TABLE polls_choice (id INTEGER PRIMARY KEY AUTOINCREMENT, question_id INTEGER NOT NULL, choice_text TEXT NOT NULL, votes INTEGER NOT NULL DEFAULT 0)",
+                ):
+                    shutil.copyfile(saved, db)
+                    with contextlib.closing(sqlite3.connect(db)) as wrong:
+                        wrong.executescript(drift)
+                    probe("ready", 503)
+                    probe("live")
             finally:
                 saved.replace(db)
             probe("ready")

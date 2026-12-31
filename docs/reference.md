@@ -18,20 +18,20 @@ The following excerpt retains the runner's discovery and execution totals. Disco
 ```text
 Found 18207 test(s).
 System check identified no issues (17 silenced).
-Ran 18205 tests in 978.095s
+Ran 18205 tests in 646.626s
 
 OK (skipped=1931, expected failures=5)
 ```
 
-The [instrumented SQLite run](../compatibility/README.md#map-the-full-sqlite-run-to-source-methods) repeated the suite with four processes in 220.542 seconds. It had the same totals and reproduced the committed runtime CSV byte for byte. The [collector](../compatibility/runtime_sqlite.py) recorded 16,274 passing concrete methods, 1,926 skipped methods and five expected failures. A fixture-level skip was recorded separately. Django counts skip events, which may include multiple subtests in one method. Each concrete pass maps to an inventory entry, with 14,674 distinct entries passing after accounting for inheritance. All 3,125 named ports also have an exact passing runtime label in this run.
+The [instrumented SQLite run](../compatibility/README.md#map-the-full-sqlite-run-to-source-methods) repeated the suite with four processes in 220.542 seconds. It had the same totals and reproduced the committed runtime CSV byte for byte. The [collector](../compatibility/runtime_sqlite.py) recorded 16,274 passing concrete methods, 1,926 skipped methods and five expected failures. A fixture-level skip was recorded separately. Django counts skip events, which may include multiple subtests in one method. Each concrete pass maps to an inventory entry, with 14,674 distinct entries passing after accounting for inheritance. All 3,395 named ports also have an exact passing runtime label in this run.
 
 This run establishes a baseline for Django itself. The [Django test runner](https://docs.djangoproject.com/en/5.2/internals/contributing/writing-code/unit-tests/) uses Django's Python classes and database infrastructure. Its results cannot be counted as Blood test passes. The JavaScript suite, alternative database servers and optional integrations were outside this run.
 
 ## Native tests on main
 
-[Briar's native report](../compatibility/reports/native.json) records 3,446 passing Blood tests in release mode and the same 3,446 with AddressSanitizer. These include 3,125 named Django ports, 80 partial adaptations and 241 additional tests. Each of the 3,125 named source methods also passed in the pinned Python implementation. No skips occurred in the named Python run. A separate default upstream sample ran 483 Python tests with seven skips.
+[Briar's native report](../compatibility/reports/native.json) records 3,752 passing Blood tests in release mode and the same 3,752 with AddressSanitizer. These include 3,395 named Django ports, 83 partial adaptations and 274 additional tests. Each of the 3,395 named source methods also passed in the pinned Python implementation. No skips occurred in the named Python run. A separate default upstream sample ran 483 Python tests with seven skips.
 
-The [method review](porting.md) and [mapping](../compatibility/reports/port-status.csv) account for all 16,802 inventory entries. The strict completeness check still fails on 13,677 unresolved entries. Applicability has not been determined for all of them.
+The [method review](porting.md) and [mapping](../compatibility/reports/port-status.csv) account for all 16,802 inventory entries. The strict completeness check still fails on 13,407 unresolved entries. Applicability has not been determined for all of them.
 
 ## Blood comparisons
 
@@ -50,19 +50,19 @@ An additional browser smoke test passed using Playwright 1.66.1 and Chromium 161
 
 ## Linux development build for 0.4.0
 
-The components of `bash scripts/verify.sh --browser --postgres --edge --load` were exercised locally. The build, upstream, application, database and load checks were run in separate processes using copies of the verified sources. The generated Notebook project passed its two native tests, eight additional [public API tests](../scripts/consumer_tests.blood) and real HTTP checks for submitting, listing and opening a note, a schema rollback and an upgrade. An offline SQLite backup restored Polls to another file. The harness compared rows, checked foreign keys and integrity, then restarted the server on the restored file. The PostgreSQL adapter and 46 original Django set-operation and aggregation tests passed on disposable PostgreSQL 16 and 17 instances. The five tests skipped by Django on SQLite are counted separately as partial ports in the default report. The storage test verified file permissions, replacement, collision handling, link rejection and cleanup on a private Linux filesystem. The worker-pool run repeated all 65 Polls comparisons with four workers and 16 concurrent votes.
+The components of `bash scripts/verify.sh --browser --postgres --edge --load` were exercised locally. The build, upstream, application, database and load checks were run in separate processes using copies of the verified sources. The generated Notebook project passed its two native tests, eight additional [public API tests](../scripts/consumer_tests.blood) and real HTTP checks for submitting, listing and opening a note, a schema rollback and an upgrade. An offline SQLite backup restored Polls to another file. The harness compared rows, checked foreign keys and integrity, then restarted the server on the restored file. The PostgreSQL adapter and 46 original Django set-operation and aggregation tests passed on disposable PostgreSQL 16 and 17 instances. The five tests skipped by Django on SQLite are counted separately as partial ports in the default report. The storage test verified file permissions, replacement, collision handling, link rejection and cleanup on a private Linux filesystem. The [mail test](../scripts/check_mail.py) checked a seven-part message with an independent Python MIME parser. It recovered a Unicode filename, the original binary attachment bytes and the forwarded message, and verified that the blind recipient appeared only in the envelope. The worker-pool run repeated all 65 Polls comparisons with four workers and 16 concurrent votes.
 
 The member account test checked login, denial of administrator access, site and CLI password changes, both session cookies after a credential change, activation, deactivation, logout, denylist enforcement and restart. The [loopback HTTPS test](../scripts/check_deployment.py) exercised Nginx with certificate verification, HSTS, canonical host enforcement, CSRF, secure cookies, rate limiting, liveness, readiness, missing and incompatible database files, a backend outage and recovery of committed data.
 
 The [interrupted-write test](../scripts/check_recovery.py) ran five trials against disposable databases. Each trial stopped a backend with four requests outstanding and then checked liveness, readiness, the displayed vote count, a new vote, foreign keys and integrity. Every acknowledged write persisted. The [results](../compatibility/reports/recovery.json) distinguish interrupted requests whose final status the client could not determine. Simulated process loss is a narrower test than power or disk failure.
 
-A separate [user systemd recovery drill](../scripts/check_supervision.py) ran the Linux build on loopback with the example service's two-second restart delay. After one acknowledged vote the test killed the backend. A different process became ready on the same port after 2.272 seconds. Both the earlier vote and a second vote after restart were present. The integrity and foreign key checks passed. The system-wide service, proxy and operating-system sandbox were outside this drill.
+A separate [user systemd recovery drill](../scripts/check_supervision.py) ran the Linux build on loopback with the example service's two-second restart delay. After one acknowledged vote the test killed the backend. A different process became ready on the same port after 2.219 seconds. Both the earlier vote and a second vote after restart were present. The integrity and foreign key checks passed. The system-wide service, proxy and operating-system sandbox were outside this drill.
 
-The [two-minute mixed workload](../compatibility/reports/load.json) ran six clients against four workers. It checked 17,966 requests, including 2,246 successful votes and 2,246 expected CSRF denials. All 2,246 votes persisted. Integrity checks and restart passed. Median latency was 15.77 ms, p95 was 103.03 ms and p99 was 167.19 ms. Other build and test work ran concurrently on the same host. This was a bounded exercise, without production traffic or fault injection during a transaction.
+The [two-minute mixed workload](../compatibility/reports/load.json) ran six clients against four workers. It checked 23,716 requests, including 2,964 successful votes and 2,964 expected CSRF denials. All 2,964 votes persisted. Integrity checks and restart passed. Median latency was 11.08 ms, p95 was 68.06 ms and p99 was 121.17 ms. Other build and test work ran concurrently on the same host. This was a bounded exercise, without production traffic or fault injection during a transaction.
 
-Across 122 server samples, resident memory went from 6,864 to 13,928 KiB with a high-water mark of 14,124 KiB. File descriptors went from 7 to 7 and peaked at 20. Thread counts started at 7 and ended at 7. A short run cannot distinguish allocator warmup from slower memory growth.
+Across 122 server samples, resident memory went from 7,276 to 14,092 KiB with a high-water mark of 14,796 KiB. File descriptors went from 7 to 7 and peaked at 20. Thread counts started at 7 and ended at 7. A short run cannot distinguish allocator warmup from slower memory growth.
 
-The Linux x86-64 binary had SHA-256 `c0d7ab87c98a34b19315c4dd7c8465408b403098e87cdbcd5e59e04845008344`. The [local timing report](benchmark.json) and workload report identify the same executable.
+The Linux x86-64 binary had SHA-256 `6963881f80b38684c337bdf1ce31b73e66d9cf9f5b57c96cdef0db91662d3f52`. The [local timing report](benchmark.json) and workload report identify the same executable.
 
 ## Local smoke benchmark
 
@@ -70,8 +70,8 @@ The [benchmark](../compatibility/benchmark.py) used four concurrent clients, 150
 
 | Route | Blood round 1 | Django round 1 | Blood round 2 | Django round 2 |
 | --- | ---: | ---: | ---: | ---: |
-| Poll list | 1.65 | 23.62 | 1.67 | 15.53 |
-| Poll detail | 2.25 | 34.90 | 1.74 | 25.20 |
-| Vote | 139.74 | 60.25 | 71.81 | 73.95 |
+| Poll list | 8.90 | 17.94 | 2.48 | 24.52 |
+| Poll detail | 8.94 | 28.27 | 2.44 | 31.09 |
+| Vote | 159.69 | 20.36 | 76.34 | 48.28 |
 
 The timings include connection setup, the client, the native HTTP reactor or Django’s threaded WSGI server, and synchronous database writes. Vote latency varied substantially between rounds. Investigate file-backed writes and contention before using this build for a write-heavy service. The host was shared with other work. These results cannot establish capacity for another environment.

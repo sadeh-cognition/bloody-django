@@ -101,6 +101,7 @@ def native(destination):
 # Source identifiers name the defining mixin. Django's runner needs a concrete
 # unittest class. Execute one supported concrete backend and preserve both names.
 MIXINS = {
+    "mail.tests.BaseEmailBackendTests": "LocmemBackendTests",
     "template_tests.test_base.LexerTestMixin": "LexerTests",
     "messages_tests.base.BaseTests": "messages_tests.test_session.SessionTests",
     "cache.tests.BaseCacheTests": "LocMemCacheTests",

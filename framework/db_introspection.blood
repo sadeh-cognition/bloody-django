@@ -1,0 +1,226 @@
+namespace briar
+
+/// SQLite catalog metadata. Primary key positions start at 1. A zero
+/// position denotes a non-key column. The default is the SQL expression.
+@derive(std.Eq)
+pub struct ColumnInfo {
+    pub name: str,
+    pub declared_type: str,
+    pub nullable: bool,
+    pub primary_position: u64,
+    pub default_sql: Option<str>,
+    pub hidden: bool,
+}
+
+@derive(std.Eq)
+pub struct RelationInfo {
+    pub column: str,
+    pub table: str,
+    pub target: str,
+    pub on_update: str,
+    pub on_delete: str,
+    pub group_id: u64,
+    pub position: u64,
+}
+
+@derive(std.Eq)
+pub struct IndexInfo {
+    pub name: str,
+    pub unique: bool,
+    pub partial: bool,
+    pub origin: str,
+    pub columns: Vec<str>,
+    pub orders: Vec<str>,
+    pub collations: Vec<str>,
+}
+
+pub fn IndexInfo.kind(info: IndexInfo) -> str {
+    if info.origin == "pk" { "pk" } else if info.origin == "u" { "unique" } else { "idx" }
+}
+
+pub struct TableInfo {
+    pub name: str,
+    pub columns: Vec<ColumnInfo>,
+    pub relations: Vec<RelationInfo>,
+    pub indexes: Vec<IndexInfo>,
+}
+
+/// A composite primary key has no single primary key column.
+pub fn TableInfo.primary_key_column(info: TableInfo) -> Option<str> {
+    let name: Option<str> = .None
+    for field in info.columns {
+        if field.primary_position > 1 { return .None }
+        if field.primary_position == 1 { name = .Some(field.name.clone()) }
+    }
+    name
+}
+
+pub fn table_names(mut db: bsqlite.Database, include_views: bool = false) -> Vec<str>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let types = if include_views { "('table','view')" } else { "('table')" }
+    let names: Vec<str> = []
+    for row in db_rows(mut db,"SELECT name FROM sqlite_schema WHERE type IN $types ORDER BY name",[])? {
+        if !row[0].starts_with("sqlite_") { names.push(row[0].clone()) }
+    }
+    names
+}
+
+/// The migration's model list is the set of managed tables. Unmanaged
+/// join tables and tables belonging to another app are not installed.
+pub fn Migration.table_names(step: Migration, mut db: bsqlite.Database, only_existing: bool = true)
+    -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let existing: Vec<str> = if only_existing { table_names(mut db)? } else { [] }
+    let names: Vec<str> = []
+    for model in step.models {
+        if !only_existing || existing.contains(model.table) { names.push(model.table.clone()) }
+    }
+    names.sort()
+    names
+}
+
+pub fn Migration.installed_models(step: Migration, tables: [str]) -> Vec<Model> {
+    let installed: Vec<Model> = []
+    for model in step.models {
+        for table in tables {
+            if table == model.table { installed.push(model.clone()); break }
+        }
+    }
+    installed
+}
+
+pub fn Migration.sequence_list(step: Migration) -> Vec<(str,str)> {
+    let sequences: Vec<(str,str)> = []
+    for model in step.models { sequences.push((model.table.clone(),"id")) }
+    sequences
+}
+
+priv fn catalog_number(value: str) -> u64 fails { bsqlite.Error } {
+    std.num.parse_u64(value) ?? fail bsqlite.Error.Corrupt
+}
+
+priv fn catalog_index(mut db: bsqlite.Database, row: [str]) -> IndexInfo
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if row.len < 5 { fail bsqlite.Error.Corrupt }
+    // Index names are catalog data. Quote each identifier independently,
+    // including auto-indexes whose names can exceed the ORM's name limit.
+    if row[1].contains("\0") { fail bsqlite.Error.Mismatch }
+    let index = row[1].replace("\"","\"\"")
+    let info = IndexInfo { name: row[1].clone(), unique: row[2] == "1", partial: row[4] == "1",
+        origin: row[3].clone(), columns: [], orders: [], collations: [] }
+    for term in db_rows(mut db,"PRAGMA index_xinfo(\"$index\")",[])? {
+        if term.len() < 6 { fail bsqlite.Error.Corrupt }
+        if term[5] != "1" { continue }
+        info.columns.push(term[2].clone())
+        info.orders.push(if term[3] == "1" { "DESC" } else { "ASC" })
+        info.collations.push(term[4].clone())
+    }
+    info
+}
+
+pub fn describe_table(mut db: bsqlite.Database, name: str) -> TableInfo
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db_name(name)?
+    let result = TableInfo { name: name.clone(), columns: [], relations: [], indexes: [] }
+    let raw = db.query("PRAGMA table_xinfo($table)")?
+    let columns = db_strings(raw)?
+    if columns.is_empty() { fail bsqlite.Error.Usage }
+    for i in 0..columns.len() {
+        let c = columns[i].clone()
+        if c.len() < 7 { fail bsqlite.Error.Corrupt }
+        let pk = catalog_number(c[5])?
+        let value: Option<str> = if raw.cell(i,4) is .Some(.Null) { .None } else { .Some(c[4].clone()) }
+        result.columns.push(ColumnInfo {
+            name: c[1].clone(), declared_type: c[2].clone(), nullable: c[3] == "0" && pk == 0,
+            primary_position: pk, default_sql: value, hidden: c[6] != "0",
+        })
+    }
+    for key in db_rows(mut db,"PRAGMA foreign_key_list($table)",[])? {
+        if key.len() < 7 { fail bsqlite.Error.Corrupt }
+        result.relations.push(RelationInfo { column: key[3].clone(), table: key[2].clone(),
+            target: key[4].clone(), on_update: key[5].clone(), on_delete: key[6].clone(),
+            group_id: catalog_number(key[0])?, position: catalog_number(key[1])? })
+    }
+    for row in db_rows(mut db,"PRAGMA index_list($table)",[])? {
+        result.indexes.push(catalog_index(mut db,row)?)
+    }
+    result
+}
+
+priv fn catalog_matches_index(info: IndexInfo, index: DbIndex) -> bool {
+    if info.origin != "c" || info.name != index.name || info.partial || info.unique != index.unique || info.columns.len() != index.fields.len() { return false }
+    for i in 0..index.fields.len() {
+        let key = index.fields[i].clone()
+        let reverse = key.starts_with("-")
+        let name = if reverse { key[1..key.len()].clone() } else { key.clone() }
+        if info.columns[i] != name || (info.orders[i] == "DESC") != reverse || std.text.lower(info.collations[i]) != "binary" { return false }
+    }
+    true
+}
+
+priv fn catalog_matches_field(info: TableInfo, field: Field) -> bool fails { bsqlite.Error } {
+    let column_ok = false
+    for col in info.columns {
+        if col.name != field.name { continue }
+        if col.hidden || col.nullable != field.nullable || col.primary_position != 0 { return false }
+        let kind = if field.kind == .Text { "TEXT" } else { "INTEGER" }
+        if col.declared_type != kind || col.default_sql != db_field_default_sql(field)? { return false }
+        column_ok = true
+    }
+    if !column_ok { return false }
+    if field.unique {
+        let found = false
+        for ix in info.indexes {
+            if ix.origin == "u" && ix.unique && !ix.partial && ix.columns.len() == 1 && ix.columns[0] == field.name &&
+                std.text.lower(ix.collations[0]) == "binary" { found = true }
+        }
+        if !found { return false }
+    }
+    if field.kind is .Foreign(parent) {
+        for fk in info.relations {
+            if fk.column == field.name && fk.table == parent && fk.target == "id" &&
+                fk.position == 0 && fk.on_delete == "CASCADE" && fk.on_update == "NO ACTION" { return true }
+        }
+        return false
+    }
+    true
+}
+
+/// Compare the actual schema with a managed snapshot without reading rows.
+/// This does not inspect CHECK expressions, triggers, or the database files
+/// belonging to other applications.
+pub fn Migration.matches_schema(step: Migration, mut db: bsqlite.Database) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let matched = 0u64
+    for model in step.models {
+        let info = describe_table(mut db,model.table) catch { bsqlite.Error.Usage => return false, _ => ? }
+        if info.columns.len() != model.fields.len()+1 || info.primary_key_column() != .Some("id") { return false }
+        for col in info.columns {
+            if col.name == "id" && (col.declared_type != "INTEGER" || col.hidden) { return false }
+        }
+        // Managed indexes are independently droppable. They cannot take
+        // the place of an inline constraint during a table rebuild.
+        let inline = 0u64
+        for ix in info.indexes {
+            if ix.origin == "u" { inline += 1 }
+            else if ix.origin != "c" { return false }
+        }
+        let expected = 0u64
+        let keys = 0u64
+        for field in model.fields {
+            if field.unique { expected += 1 }
+            if !catalog_matches_field(info,field)? { return false }
+            if field.kind is .Foreign(_) { keys += 1 }
+        }
+        if inline != expected || info.relations.len() != keys { return false }
+        for index in step.indexes {
+            if index.table != model.table { continue }
+            let found = false
+            for ix in info.indexes {
+                if catalog_matches_index(ix,index) { found = true }
+            }
+            if !found { return false }
+            matched += 1
+        }
+    }
+    matched == step.indexes.len()
+}

@@ -1,0 +1,236 @@
+namespace briar
+
+/// Fully composed MIME part. The delivery envelope never appears in this tree.
+pub struct MimePart {
+    pub mimetype: str,
+    pub headers: Vec<(str,str)> = [],
+    pub parts: Vec<MimePart> = [],
+    pub payload: str = "",
+    priv boundary: str = "",
+}
+
+pub fn MimePart.header(part: MimePart, name: str) -> Option<str> {
+    for (field,value) in part.headers {
+        if std.text.eq_ignore_ascii_case(field,name) { return .Some(value.clone()) }
+    }
+    .None
+}
+
+pub fn MimePart.get_all(part: MimePart, name: str) -> Vec<str> {
+    let values: Vec<str> = []
+    for (field,value) in part.headers {
+        if std.text.eq_ignore_ascii_case(field,name) { values.push(value.clone()) }
+    }
+    values
+}
+
+priv fn mail_crlf(value: str) -> str {
+    value.replace("\r\n","\n").replace("\r","\n").replace("\n","\r\n")
+}
+
+/// Serialize as an RFC-style message with CRLF line separators. Use
+/// EmailMessage.message() to obtain a validated part before serialization.
+pub fn MimePart.as_string(part: MimePart) -> str {
+    let out = ""
+    for (key,value) in part.headers { out.push("$key: ${mail_crlf(value)}\r\n") }
+    out.push("\r\n")
+    if part.parts.is_empty() { out.push(mail_crlf(part.payload)) }
+    else {
+        for child in part.parts {
+            out.push("--${part.boundary}\r\n")
+            out.push(child.as_string())
+            out.push("\r\n")
+        }
+        out.push("--${part.boundary}--\r\n")
+    }
+    out
+}
+
+priv fn mail_base64(bytes: [u8]) -> str {
+    let encoded = std.enc.base64_str(bytes,.Standard)
+    let out = ""
+    let i = 0u64
+    while i < encoded.len() {
+        let end = std.num.min<u64>(encoded.len(),i+76)
+        if i > 0 { out.push("\r\n") }
+        out.push(encoded[i..end])
+        i = end
+    }
+    out
+}
+
+priv fn mail_needs_qp(text: str) -> bool {
+    let width = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 10 || b == 13 { width = 0 }
+        else {
+            width += 1
+            if width > 998 || b == 0 { return true }
+        }
+    }
+    false
+}
+
+priv fn mail_quoted_printable(text: str) -> str {
+    let out = ""
+    let width = 0u64
+    let normalized = text.replace("\r\n","\n").replace("\r","\n")
+    for i in 0..normalized.len() {
+        let b = normalized.byte(i)
+        if b == 10 {
+            out.push("\r\n")
+            width = 0
+            continue
+        }
+        let plain = b >= 33 && b <= 126 && b != '='
+        let size: u64 = if plain { 1 } else { 3 }
+        if width + size > 75 {
+            out.push("=\r\n")
+            width = 0
+        }
+        if plain { out.push(normalized[i..i+1]) }
+        else { out.push("=${mail_hex(b)}") }
+        width += size
+    }
+    out
+}
+
+priv fn mail_filename(name: str) -> str {
+    if std.text.is_ascii(name) {
+        let escaped = name.replace("\"","\\\"")
+        return "attachment; filename=\"$escaped\""
+    }
+    let out = "attachment; filename*=utf-8''"
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '.' || c == '-' || c == '_' { out.push(name[i..i+1]) }
+        else { out.push("%${mail_hex(c)}") }
+    }
+    out
+}
+
+priv fn mail_leaf(file: EmailAttachment) -> MimePart fails { EmailError } {
+    let kind = file.mimetype.clone()
+    let content_type = if kind.starts_with("text/") { "$kind; charset=\"utf-8\"" } else { kind.clone() }
+    let part = MimePart { mimetype: kind.clone(), headers: [("Content-Type",move content_type)] }
+    let transfer = ""
+    match file.content {
+        .Text(text) => {
+            if mail_needs_qp(text) {
+                transfer = "quoted-printable"
+                part.payload = mail_quoted_printable(text)
+            } else {
+                transfer = if std.text.is_ascii(text) { "7bit" } else { "8bit" }
+                part.payload = text.clone()
+            }
+        }
+        .Bytes(bytes) => {
+            if kind == "message/rfc822" {
+                let text = std.text.from_utf8_slice(bytes) ?? fail EmailError.InvalidContent
+                if mail_needs_qp(text) { fail EmailError.InvalidContent }
+                if !std.text.is_ascii(text) { transfer = "8bit" }
+                part.payload = text.clone()
+            } else {
+                transfer = "base64"
+                part.payload = mail_base64(bytes)
+            }
+        }
+    }
+    if !transfer.is_empty() { part.headers.push(("Content-Transfer-Encoding",move transfer)) }
+    if !file.filename.is_empty() || file.inline {
+        let disposition = if file.inline { "inline" } else { "attachment" }
+        if !file.filename.is_empty() {
+            let encoded = mail_filename(file.filename)
+            disposition.push(encoded[10..encoded.len()])
+        }
+        part.headers.push(("Content-Disposition",move disposition))
+    }
+    if !file.content_id.is_empty() { part.headers.push(("Content-ID","<${file.content_id}>")) }
+    part
+}
+
+priv fn mail_container(kind: str, move parts: Vec<MimePart>) -> MimePart
+    needs { std.sys.Random } fails { EmailError } {
+    let token = random_token() ?? fail EmailError.Random
+    let boundary = "=_briar_$token"
+    MimePart { mimetype: kind.clone(), parts: move parts, boundary: boundary.clone(),
+        headers: [("Content-Type","$kind; boundary=\"$boundary\"")] }
+}
+
+priv fn mail_body(email: EmailMessage) -> MimePart needs { std.sys.Random } fails { EmailError } {
+    let size = email.body.len()
+    if email.attachments.len()+email.alternatives.len() > 100 { fail EmailError.TooLarge }
+    for file in email.attachments { size += mail_content_size(file.content) }
+    for alt in email.alternatives { size += mail_content_size(alt.content) }
+    if size > 10485760 { fail EmailError.TooLarge }
+    let content: Vec<MimePart> = []
+    if !email.body.is_empty() || (email.alternatives.is_empty() && email.attachments.is_empty()) {
+        content.push(mail_leaf(EmailAttachment { filename: "", content: .Text(email.body.clone()), mimetype: "text/plain" })?)
+    }
+    if !email.alternatives.is_empty() {
+        for part in email.alternatives {
+            let item = checked_attachment(EmailAttachment {
+                filename: "", content: part.content.clone(), mimetype: mail_mime_type(part.mimetype)?,
+            })?
+            content.push(mail_leaf(item)?)
+        }
+        let group = mail_container("multipart/alternative",move content)?
+        content = [move group]
+    }
+    if email.attachments.is_empty() { return content[0].clone() }
+    for file in email.attachments { content.push(mail_leaf(checked_attachment(file)?)?) }
+    mail_container("multipart/mixed",move content)?
+}
+
+priv fn mail_set_header(mut root: MimePart, key: str, value: str) fails { EmailError } {
+    let lines = value.split("\n")
+    for i in 0..lines.len() {
+        if lines[i].len() + key.len() + 2 > 998 { fail EmailError.TooLarge }
+        if i > 0 && !lines[i].starts_with(" ") { fail EmailError.Header("Invalid continuation.") }
+    }
+    for i in 0..root.headers.len() {
+        if std.text.eq_ignore_ascii_case(root.headers[i].0,key) {
+            root.headers[i] = (key.clone(),value.clone())
+            return
+        }
+    }
+    root.headers.push((key.clone(),value.clone()))
+}
+
+pub fn EmailMessage.message(email: EmailMessage) -> MimePart needs { std.sys.Clock, std.sys.Random } fails { EmailError } {
+    if email.headers.len() > 64 || email.to.len()+email.cc.len()+email.bcc.len()+email.reply_to.len() > 500 {
+        fail EmailError.TooLarge
+    }
+    let root = mail_body(email)?
+    mail_set_header(mut root,"MIME-Version","1.0")?
+    mail_set_header(mut root,"Subject",mail_words(email.subject)?)?
+    mail_set_header(mut root,"From",sanitize_address(email.from_email)?)?
+    let visible = mail_addresses(email.to,"To")?
+    let copies = mail_addresses(email.cc,"Cc")?
+    let reply = mail_addresses(email.reply_to,"Reply-To")?
+    if !visible.is_empty() { mail_set_header(mut root,"To",visible)? }
+    if !copies.is_empty() { mail_set_header(mut root,"Cc",copies)? }
+    if !reply.is_empty() { mail_set_header(mut root,"Reply-To",reply)? }
+    for address in email.bcc {
+        if !address.is_empty() { let _ = mail_address(address)? }
+    }
+    mail_set_header(mut root,"Date",mail_date()?)?
+    let id = random_token() ?? fail EmailError.Random
+    mail_set_header(mut root,"Message-ID","<$id@localhost>")?
+    for header in email.headers {
+        let key = header.name.clone()
+        let value = header.value.clone()
+        let name = std.text.ascii_lower_str(key)
+        if !mail_header_key(key) || name.starts_with("content-") || name.starts_with("resent-") ||
+            name == "bcc" || name == "mime-version" || name == "return-path" || name == "received" {
+            fail EmailError.Header("Invalid or reserved header.")
+        }
+        let text = match name {
+            "to" | "cc" | "from" | "sender" | "reply-to" => sanitize_address(value)?,
+            _ => mail_words(value)?,
+        }
+        mail_set_header(mut root,key,text)?
+    }
+    root
+}

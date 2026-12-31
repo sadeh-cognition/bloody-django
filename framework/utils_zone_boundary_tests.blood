@@ -1,0 +1,130 @@
+namespace briar
+
+test "named zone lookup rejects malformed names and incomplete data" {
+    provide { std.sys.SystemFs } {
+        for name in ["","..","../etc/passwd","/etc/passwd","A/./B","Europe//Paris","Asia/Bangkok/","Asia/Bangkok:"] {
+            assert (try zoneinfo(name)) is .Err(.InvalidName(_))
+        }
+    }
+    let garbage: Vec<u8> = [84,90,105,102,50,0,0]
+    assert (try TimeZone.from_tzif("test",garbage.view_of())) is .Err(.InvalidData)
+    assert (try get_fixed_timezone(-1440)) is .Err(.InvalidOffset)
+    assert (try TimeZone.fixed(1440)) is .Err(.InvalidOffset)
+}
+
+test "zone transition recurrence works after the signed 32 bit Unix range" {
+    provide { std.sys.SystemFs } {
+        let chicago = zoneinfo("America/Chicago")?
+        let sydney = zoneinfo("Australia/Sydney")?
+        let jan = zone_test_value("2100-01-12T12:00:00+00:00")?.unix_seconds()?
+        let jul = zone_test_value("2100-07-12T12:00:00+00:00")?.unix_seconds()?
+        assert chicago.at(jan)?.seconds == -21600
+        assert chicago.at(jul)?.seconds == -18000
+        assert sydney.at(jan)?.seconds == 39600
+        assert sydney.at(jul)?.seconds == 36000
+    }
+}
+
+test "fold bits and fractional seconds survive a round trip through UTC" {
+    provide { std.sys.SystemFs } {
+        let paris = zoneinfo("Europe/Paris")?
+        for fold in [false,true] {
+            let wall = zone_test_value("2015-10-25T02:30:00.123456",fold)?
+            let aware = make_aware(wall,paris)?
+            let utc = localtime(aware,TimeZone.utc())?
+            assert !utc.fold
+            assert make_naive(utc,paris)? == wall
+        }
+    }
+    assert TimeZone.utc().from_unix(-1)?.civil == zone_test_value("1969-12-31T23:59:59")?.civil
+    assert (try TimeZone.utc().from_unix(253402300800)) is .Err(.OutOfRange)
+}
+
+test "intervals honor the starting zone's wall clock across DST" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        let paris = zoneinfo("Europe/Paris")?
+        let start = make_aware(zone_test_value("2015-03-29T01:30:00")?,paris)?
+        let finish = zone_test_value("2015-03-29T01:30:00+00:00")?
+        assert ZoneContext.new(TimeZone.utc()).timesince(start,.Some(finish))? == "2 hours"
+    }
+}
+
+test "custom interval strings select unit context and local plural forms lazily" {
+    let source = zone_test_value("2007-08-14T13:46:00")?.civil
+    let catalog = Catalog.new()
+    catalog.add_context("fr",ContextMessage { context: "delay", id: "%(num)d min", translation: "bref %(num)d" })
+    catalog.set_rule("fr",.ZeroOrOne)
+    let label = IntervalLabel { unit: "minute", context: "delay", singular: "%(num)d min", plural: "%(num)d mins" }
+    let custom = IntervalStrings { catalog: move catalog, labels: [move label] }
+    assert timesince(source,source,2,"fr",false,.Some(custom.clone()))? == "bref 0"
+    assert timeuntil(zone_test_value("2007-08-14T13:48:00")?.civil,source,2,"en",.Some(custom))? == "2 mins"
+}
+
+test "formatting follows timezone ambiguity, ISO week rollover and time-only markers" {
+    provide { std.sys.SystemFs } {
+        let paris = zoneinfo("Europe/Paris")?
+        let first = make_aware(zone_test_value("2015-10-25T02:30:00")?,paris)?
+        let second = make_aware(zone_test_value("2015-10-25T02:30:00",true)?,paris)?
+        assert format_datetime(first,"eIOTZ")? == ""
+        assert format_datetime(second,"eIOTZ")? == ""
+        assert format_datetime(first,"c")? == "2015-10-25T02:30:00+02:00"
+        assert format_datetime(second,"c")? == "2015-10-25T02:30:00+01:00"
+    }
+    assert format_date(std.time.date(2021,1,1)?,"o-W")? == "2020-53"
+    assert format_date(std.time.date(2019,12,30)?,"o-W")? == "2020-1"
+    let clock = zone_test_clock("03:24")?
+    assert (try format_time(clock,"Y")) is .Err(.InvalidClockMarker(_))
+    assert format_time(clock,"\\Y H:i")? == "Y 03:24"
+}
+
+test "TZif version one fixed offsets validate record boundaries and references" {
+    let source: Vec<u8> = [
+        84,90,105,102,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,4,
+        0,0,14,16,0,0,67,69,84,0,
+    ]
+    let zone = TimeZone.from_tzif("test",source.view_of())?
+    assert zone.name() == "CET"
+    assert zone.at(0)?.seconds == 3600
+    for end in 0..source.len() {
+        assert (try TimeZone.from_tzif("test",source[0..end])) is .Err(.InvalidData)
+    }
+    source[49] = 4
+    assert (try TimeZone.from_tzif("test",source.view_of())) is .Err(.InvalidData)
+    source[49] = 0
+    source[53] = 65
+    assert (try TimeZone.from_tzif("test",source.view_of())) is .Err(.InvalidData)
+}
+
+test "TZif fixed footer supplies the offset with and without explicit transitions" {
+    // Each v2 section declares one historical LMT type at UTC+01:00.
+    // The nonempty POSIX footer specifies UTC for later instants.
+    for changes in [0u8,1u8] {
+        let data: Vec<u8> = []
+        for width in [4u64,8u64] {
+            for b in std.bytes.of_str("TZif2") { data.push(b) }
+            for _ in 5..35 { data.push(0) }
+            data.push(changes)
+            for b in [0u8,0,0,1,0,0,0,4] { data.push(b) }
+            if changes == 1 {
+                for _ in 0..width { data.push(0) }
+                data.push(0)
+            }
+            for b in [0u8,0,14,16,0,0,76,77,84,0] { data.push(b) }
+        }
+        for b in std.bytes.of_str("\nUTC0\n") { data.push(b) }
+        let zone = TimeZone.from_tzif("test",data.view_of())?
+        if changes == 0 {
+            assert zone.name() == "UTC"
+            assert zone.at(-1)?.seconds == 0
+            assert zone.at(0)?.abbreviation == "UTC"
+        } else {
+            assert zone.at(-1)?.seconds == 3600
+            assert zone.at(0)?.abbreviation == "LMT"
+        }
+        assert zone.at(1)?.seconds == 0 && zone.at(1)?.abbreviation == "UTC"
+        let wall = zone_test_value("2026-01-01T00:00:00")?
+        assert !zone.ambiguous_or_missing(wall.civil)?
+        assert make_aware(wall,zone)?.unix_seconds()? == make_aware(wall,TimeZone.utc())?.unix_seconds()?
+    }
+}

@@ -4,7 +4,7 @@ The executable targets Linux x86-64 on Ubuntu 24.04 with `libsodium.so.23`. HTTP
 
 ## Build and verification
 
-1. Install the pinned [Blood 0.0.26 release](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang 18, its sanitizer runtime and Ubuntu's `libsodium23`. Use Python 3.12 and uv for the compatibility checks.
+1. Install the pinned [Blood 0.0.26 release](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang 18, its sanitizer runtime and Ubuntu's `libsodium23` and `tzdata` packages. Use Python 3.12 and uv for the compatibility checks.
 2. Run `bash scripts/verify.sh` in Linux or WSL. This checks types and lint, tests release and native AddressSanitizer builds, compiles the Polls executable, builds a separate generated workspace and runs the compatibility suite. The [optional checks](../compatibility/README.md) require Chromium and local Docker images.
 3. For PostgreSQL, supply the local Docker images `postgres:16` and `postgres:17`. The test uses a new container with temporary storage, a random password and an ephemeral loopback port per run. It does not use a pre-existing application database.
 4. For browser tests, run `cd compatibility && uv run --locked --extra browser playwright install --only-shell chromium` first. The command `bash scripts/verify.sh --browser --postgres --edge --load` runs the combined verification from the project root.
@@ -34,9 +34,9 @@ On a Linux machine with a running user systemd manager, `python3 scripts/check_s
 Use GET or HEAD with the configured host over the same protected route as application traffic. Both probes return an empty response with `Cache-Control: no-store`. Keep access internal to your monitoring network. Use a modest interval because each readiness check opens a database connection.
 
 - `/health/live/` returns 200 when the server routes requests. It does not open the database.
-- `/health/ready/` returns 200 for a readable Polls database with a supported migration history. It opens the file read-only, compares the recorded snapshots, and checks column resolution for every declared model. A missing file, unavailable database or incompatible schema returns 503. It never creates or migrates the database.
+- `/health/ready/` returns 200 for a readable Polls database with a supported migration history. It opens the file read-only, compares the recorded snapshots, and checks [live column, key and index metadata](database.md#inspecting-a-live-sqlite-schema) for every declared model. A missing file, unavailable database or incompatible schema returns 503. It never creates or migrates the database.
 
-`database_ready(path, history, minimum)` takes the lowest version supported by the running application. Polls supports both published versions. A successful response cannot establish write access, free disk space, index correctness or sustained capacity. The [proxy test](../scripts/check_deployment.py) covers GET, HEAD, method rejection, an absent volume, a wrong schema, a missing column and recovery after restoring a private fixture.
+`database_ready(path, history, minimum)` takes the lowest version supported by the running application. Polls supports both published versions. A successful response cannot establish write access, free disk space, physical index integrity or sustained capacity. The [proxy test](../scripts/check_deployment.py) covers GET, HEAD, method rejection, an absent volume, a wrong schema, a missing or extra column, changed type, default or nullability, a missing foreign key and recovery after restoring a private fixture.
 
 ## Mixed workload
 

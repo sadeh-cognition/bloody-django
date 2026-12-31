@@ -20,6 +20,7 @@ blood build --frozen -o polls
 cd "$ROOT"
 python3 scripts/check_accounts.py
 python3 scripts/check_storage.py
+python3 scripts/check_mail.py
 python3 scripts/check_apps.py
 if [[ " $* " == *"--edge"* ]]; then
   python3 scripts/check_deployment.py

@@ -16,6 +16,8 @@ Provide `std.sys.Clock` for cache reads and writes. The default timeout is 300 s
 
 ## Email
 
+For Unicode addresses, alternative bodies, attachments or an in-memory outbox, use the [MIME message API](mail.md).
+
 `Email` has `sender`, `recipients`, `subject` and plain-text `body` fields. Its `send()?` method validates addresses, rejects control characters in headers and passes a MIME message to the selected `MailBackend`. Choose `FileMail(directory)` to capture a message locally or `ConsoleMail` for standard output. The optional `Sendmail` provider invokes the configured system mail transfer agent at `/usr/sbin/sendmail` and can deliver externally. No real messages were sent during verification. The local demo uses only `FileMail`.
 
 ## Background tasks

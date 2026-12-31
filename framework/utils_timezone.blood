@@ -1,0 +1,244 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum ZoneError {
+    InvalidName(str),
+    MissingZone(str),
+    InvalidOffset,
+    InvalidData,
+    UnsupportedRule,
+    OutOfRange,
+    AlreadyAware,
+    NaiveLocalTime,
+    NaiveMakeNaive,
+    NaiveTimestamp,
+    MixedAwareness,
+    InvalidMarker(str),
+    InvalidClockMarker(str),
+}
+
+pub fn ZoneError.message(err: ZoneError) -> str {
+    match err {
+        .InvalidName(name) => "Invalid timezone: $name",
+        .MissingZone(name) => "Time zone data unavailable: $name",
+        .InvalidOffset => "A timezone offset must be strictly between -24 and +24 hours.",
+        .InvalidData => "Invalid TZif data.",
+        .UnsupportedRule => "Unsupported zone transition rule.",
+        .OutOfRange => "Date is outside the supported range.",
+        .AlreadyAware => "make_aware expects a naive datetime",
+        .NaiveLocalTime => "localtime() cannot be applied to a naive datetime",
+        .NaiveMakeNaive => "make_naive() cannot be applied to a naive datetime",
+        .NaiveTimestamp => "An aware datetime is required for conversion to UTC.",
+        .MixedAwareness => "Cannot compare naive and aware datetimes.",
+        .InvalidClockMarker(key) => "'TimeFormat' object has no attribute '$key'",
+        .InvalidMarker(key) => "The format for date objects may not contain time-related format specifiers (found '$key').",
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct ZoneOffset {
+    pub seconds: i64,
+    pub abbreviation: str,
+    pub daylight: bool = false,
+}
+
+@derive(std.Eq, std.Show, Copy)
+priv struct ZoneChange {
+    priv utc: i64,
+    priv kind: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TimeZone {
+    pub key: str,
+    priv states: Vec<ZoneOffset>,
+    priv transitions: Vec<ZoneChange> = [],
+    priv future: Option<ZoneFuture> = .None,
+    priv database: bool = false,
+}
+
+pub fn TimeZone.is_zoneinfo(zone: TimeZone) -> bool { zone.database }
+
+pub fn TimeZone.name(zone: TimeZone) -> str {
+    if !zone.transitions.is_empty() { return zone.key.clone() }
+    match zone.future {
+        .Some(.Fixed(state)) => state.abbreviation.clone(),
+        .Some(.Cycle(_)) => zone.key.clone(),
+        .None => zone.states[0].abbreviation.clone(),
+    }
+}
+
+priv fn zone_digits(value: u64, length: u64) -> str {
+    let digits = "$value"
+    if digits.len() >= length { return digits }
+    let zeros = std.text.repeat("0", length-digits.len())
+    "$zeros$digits"
+}
+
+priv fn zone_offset_text(seconds: i64, compact: bool) -> str {
+    let sign = if seconds < 0 { "-" } else { "+" }
+    let duration = if seconds < 0 { (-seconds).to_u64() } else { seconds.to_u64() }
+    let hours = zone_digits(duration/3600,2)
+    let minutes = zone_digits(duration/60%60,2)
+    let result = if compact { "$sign$hours$minutes" } else { "$sign$hours:$minutes" }
+    if !compact && duration%60 != 0 { result.push(":"); result.push(zone_digits(duration%60,2)) }
+    result
+}
+
+pub fn TimeZone.utc() -> TimeZone {
+    TimeZone { key: "UTC", states: [ZoneOffset { seconds: 0, abbreviation: "UTC" }] }
+}
+
+/// Fixed offsets use Django's compact name by default. Supply an explicit
+/// label for application-specific abbreviations.
+pub fn get_fixed_timezone(minutes: i64, label: str = "") -> TimeZone fails { ZoneError } {
+    if minutes <= -1440 || minutes >= 1440 { fail ZoneError.InvalidOffset }
+    let seconds = minutes*60
+    let name = if label.is_empty() { zone_offset_text(seconds,true) } else { label.clone() }
+    TimeZone { key: name.clone(), states: [ZoneOffset { seconds, abbreviation: move name }] }
+}
+
+pub fn fixed_offset(delta: std.time.Duration, label: str = "") -> TimeZone fails { ZoneError } {
+    if delta.ns <= -86400000000000 || delta.ns >= 86400000000000 { fail ZoneError.InvalidOffset }
+    let minutes = delta.ns / 60000000000
+    if delta.ns < 0 && delta.ns % 60000000000 != 0 { minutes -= 1 }
+    get_fixed_timezone(minutes,label)?
+}
+
+pub fn TimeZone.fixed(minutes: i64, label: str = "") -> TimeZone fails { ZoneError } {
+    if !label.is_empty() { return get_fixed_timezone(minutes,label)? }
+    if minutes == 0 { return TimeZone.utc() }
+    if minutes <= -1440 || minutes >= 1440 { fail ZoneError.InvalidOffset }
+    let tail = zone_offset_text(minutes*60,false)
+    get_fixed_timezone(minutes,"UTC$tail")?
+}
+
+/// Separate the civil time and offset so years outside the nanosecond
+/// timestamp range retain their full calendar precision.
+@derive(std.Eq)
+pub struct ZonedDateTime {
+    pub civil: std.time.DateTime,
+    pub offset: Option<ZoneOffset> = .None,
+    pub fold: bool = false,
+    pub zone: str = "",
+    priv rules: Option<TimeZone> = .None,
+}
+
+pub fn ZonedDateTime.naive(civil: std.time.DateTime, fold: bool = false) -> ZonedDateTime {
+    ZonedDateTime { civil, fold }
+}
+
+pub fn ZonedDateTime.is_aware(value: ZonedDateTime) -> bool { value.offset.is_some() }
+pub fn ZonedDateTime.is_naive(value: ZonedDateTime) -> bool { value.offset.is_none() }
+
+priv fn zone_seconds(civil: std.time.DateTime) -> i64 {
+    std.time.days_from_civil(civil.date)*86400 + human_clock_seconds(civil.time)
+}
+
+priv fn zone_civil(seconds: i64, nano: std.time.Nano) -> std.time.DateTime fails { ZoneError } {
+    if seconds < -62135596800 || seconds >= 253402300800 { fail ZoneError.OutOfRange }
+    let days = seconds / 86400
+    let rest = seconds % 86400
+    if rest < 0 { days -= 1; rest += 86400 }
+    let epoch = std.time.date(1970,1,1) ?? fail ZoneError.OutOfRange
+    let date = std.time.add_days(epoch,days)
+    let time = std.time.TimeOfDay {
+        hour: std.time.Hour((rest/3600).to_u8()), minute: std.time.Minute((rest/60%60).to_u8()),
+        second: std.time.Second((rest%60).to_u8()), nano,
+    }
+    std.time.DateTime { date, time }
+}
+
+pub fn ZonedDateTime.unix_seconds(value: ZonedDateTime) -> i64 fails { ZoneError } {
+    let offset = value.offset ?? fail ZoneError.NaiveTimestamp
+    std.i64.checked_sub(zone_seconds(value.civil),offset.seconds) ?? fail ZoneError.OutOfRange
+}
+
+pub fn same_instant(a: ZonedDateTime, b: ZonedDateTime) -> bool fails { ZoneError } {
+    if a.is_naive() || b.is_naive() { fail ZoneError.NaiveTimestamp }
+    a.unix_seconds()? == b.unix_seconds()? && a.civil.time.nano == b.civil.time.nano
+}
+
+/// Return the zone in effect at an instant using a logarithmic search
+/// through the TZif transition table.
+pub fn TimeZone.at(zone: TimeZone, seconds: i64) -> ZoneOffset fails { ZoneError } {
+    if seconds < -62135769600 || seconds >= 253402473600 { fail ZoneError.OutOfRange }
+    let high = zone.transitions.len()
+    if zone.future is .Some(rules) && (high == 0 || seconds > zone.transitions[high-1].utc) {
+        return match rules {
+            .Fixed(state) => state.clone(),
+            .Cycle(cycle) => zone_cycle_offset(cycle,seconds)?,
+        }
+    }
+    let low: u64 = 0
+    while low < high {
+        let mid = low + (high-low)/2
+        if zone.transitions[mid].utc <= seconds { low = mid+1 } else { high = mid }
+    }
+    if low == 0 {
+        for state in zone.states { if !state.daylight { return state.clone() } }
+        return zone.states[0].clone()
+    }
+    zone.states[zone.transitions[low-1].kind].clone()
+}
+
+priv fn zone_local_offset(zone: TimeZone, civil: std.time.DateTime, fold: bool) -> (ZoneOffset,bool) fails { ZoneError } {
+    if civil.date.year < 1 || civil.date.year > 9999 { fail ZoneError.OutOfRange }
+    let wall = zone_seconds(civil)
+    let first: Option<ZoneOffset> = .None
+    let last: Option<ZoneOffset> = .None
+    for candidate in zone.states {
+        let at = zone.at(wall-candidate.seconds)?
+        if at.seconds != candidate.seconds { continue }
+        // Larger offsets correspond to earlier UTC instants.
+        if first.is_none() || (first is .Some(found) && found.seconds < at.seconds) { first = .Some(at.clone()) }
+        if last.is_none() || (last is .Some(found) && found.seconds > at.seconds) { last = .Some(at.clone()) }
+    }
+    if first is .Some(early) && last is .Some(late) {
+        return (if fold { late.clone() } else { early.clone() }, early.seconds != late.seconds)
+    }
+    // A nonexistent local time lies in a forward jump. Its fold bit selects
+    // the post-transition offset when set, as with zoneinfo.replace().
+    let chosen = zone.at(if fold { wall+86400 } else { wall-86400 })?
+    (move chosen, true)
+}
+
+pub fn TimeZone.ambiguous_or_missing(zone: TimeZone, local: std.time.DateTime) -> bool fails { ZoneError } {
+    let (_, uncertain) = zone_local_offset(zone,local,false)?
+    uncertain
+}
+
+pub fn make_aware(value: ZonedDateTime, zone: TimeZone) -> ZonedDateTime fails { ZoneError } {
+    if value.is_aware() { fail ZoneError.AlreadyAware }
+    let (offset, _) = zone_local_offset(zone,value.civil,value.fold)?
+    ZonedDateTime { civil: value.civil, fold: value.fold, zone: zone.key.clone(),
+        rules: if zone.database { .Some(zone.clone()) } else { .None }, offset: .Some(move offset) }
+}
+
+pub fn TimeZone.from_unix(zone: TimeZone, seconds: i64, nano: std.time.Nano = 0) -> ZonedDateTime fails { ZoneError } {
+    let offset = zone.at(seconds)?
+    let civil = zone_civil(seconds+offset.seconds,nano)?
+    let (first, repeated) = zone_local_offset(zone,civil,false)?
+    let fold = repeated && first.seconds != offset.seconds
+    ZonedDateTime { civil, fold, zone: zone.key.clone(),
+        rules: if zone.database { .Some(zone.clone()) } else { .None }, offset: .Some(move offset) }
+}
+
+pub fn localtime(value: ZonedDateTime, zone: TimeZone) -> ZonedDateTime fails { ZoneError } {
+    if value.is_naive() { fail ZoneError.NaiveLocalTime }
+    if value.zone == zone.key && !value.zone.is_empty() {
+        let (offset, _) = zone_local_offset(zone,value.civil,value.fold)?
+        if value.offset == .Some(offset) { return value.clone() }
+    }
+    zone.from_unix(value.unix_seconds()?,value.civil.time.nano)?
+}
+
+pub fn localdate(value: ZonedDateTime, zone: TimeZone) -> std.time.Date fails { ZoneError } {
+    localtime(value,zone)?.civil.date
+}
+
+pub fn make_naive(value: ZonedDateTime, zone: TimeZone) -> ZonedDateTime fails { ZoneError } {
+    if value.is_naive() { fail ZoneError.NaiveMakeNaive }
+    let local = localtime(value,zone)?
+    ZonedDateTime.naive(local.civil,local.fold)
+}

@@ -1,0 +1,227 @@
+namespace briar
+
+// TZif timestamps are signed Unix seconds. Parse the 64-bit section in
+// versions 2–4 and honor POSIX transition rules beyond its final entry.
+@derive(std.Eq, std.Show, Copy)
+priv struct ZoneRule {
+    priv month: u64,
+    priv week: u64,
+    priv weekday: u64,
+    priv seconds: i64,
+}
+
+@derive(std.Eq, std.Show)
+priv struct ZoneCycle {
+    priv standard: ZoneOffset,
+    priv summer: ZoneOffset,
+    priv start: ZoneRule,
+    priv end: ZoneRule,
+}
+
+priv fn zone_sunday(date: std.time.Date) -> u64 {
+    match std.time.weekday(date) {
+        .Sun => 0, .Mon => 1, .Tue => 2, .Wed => 3, .Thu => 4, .Fri => 5, .Sat => 6,
+    }
+}
+
+priv fn zone_cutover(rule: ZoneRule, year: i32, before: i64) -> i64 fails { ZoneError } {
+    let month = std.time.Month(rule.month.to_u8())
+    let first = std.time.date(year,month,1) ?? fail ZoneError.InvalidData
+    let day = (rule.week-1)*7 + (7 + rule.weekday - zone_sunday(first))%7
+    if day >= std.time.days_in_month(year,month).to_u64() { day -= 7 }
+    (std.time.days_from_civil(first)+day.to_i64())*86400 + rule.seconds - before
+}
+
+priv fn zone_cycle_offset(rules: ZoneCycle, seconds: i64) -> ZoneOffset fails { ZoneError } {
+    let anchor = if seconds < -62135596800 { -62135596800i64 }
+        else if seconds >= 253402300800 { 253402300799i64 } else { seconds }
+    let year = zone_civil(anchor,0)?.date.year
+    let start = zone_cutover(rules.start,year,rules.standard.seconds)?
+    let end = zone_cutover(rules.end,year,rules.summer.seconds)?
+    let active = if start < end { seconds >= start && seconds < end }
+        else { seconds >= start || seconds < end }
+    if active { rules.summer.clone() } else { rules.standard.clone() }
+}
+
+priv fn zone_label(raw: str, mut pos: u64) -> str fails { ZoneError } {
+    if pos >= raw.len() { fail ZoneError.UnsupportedRule }
+    if raw.byte(pos) == '<' {
+        let start = pos+1
+        let end = raw.find_from(">",start) ?? fail ZoneError.InvalidData
+        if start >= end { fail ZoneError.InvalidData }
+        pos = end+1
+        return raw[start..end].clone()
+    }
+    let start = pos
+    while pos < raw.len() {
+        let c = raw.byte(pos)
+        if !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') { break }
+        pos += 1
+    }
+    if pos-start < 3 { fail ZoneError.UnsupportedRule }
+    raw[start..pos].clone()
+}
+
+priv fn zone_rule_clock(raw: str, mut pos: u64) -> i64 fails { ZoneError } {
+    if pos >= raw.len() { fail ZoneError.InvalidData }
+    let neg = raw.byte(pos) == '-'
+    if neg || raw.byte(pos) == '+' { pos += 1 }
+    let hour = form_digits(raw,mut pos,1,3) ?? fail ZoneError.InvalidData
+    if hour > 167 { fail ZoneError.InvalidData }
+    let value = hour*3600
+    for scale in [60u64,1u64] {
+        if pos >= raw.len() || raw.byte(pos) != ':' { break }
+        pos += 1
+        let amount = form_digits(raw,mut pos,2,2) ?? fail ZoneError.InvalidData
+        if amount > 59 { fail ZoneError.InvalidData }
+        value += amount*scale
+    }
+    if neg { -value.to_i64() } else { value.to_i64() }
+}
+
+priv fn zone_rule(raw: str) -> ZoneRule fails { ZoneError } {
+    if !raw.starts_with("M") { fail ZoneError.UnsupportedRule }
+    let at: u64 = 1
+    let month = form_digits(raw,mut at,1,2) ?? fail ZoneError.InvalidData
+    if at >= raw.len() || raw.byte(at) != '.' || month < 1 || month > 12 { fail ZoneError.InvalidData }
+    at += 1
+    let week = form_digits(raw,mut at,1,1) ?? fail ZoneError.InvalidData
+    if at >= raw.len() || raw.byte(at) != '.' || week < 1 || week > 5 { fail ZoneError.InvalidData }
+    at += 1
+    let weekday = form_digits(raw,mut at,1,1) ?? fail ZoneError.InvalidData
+    if weekday > 6 { fail ZoneError.InvalidData }
+    let seconds: i64 = 7200
+    if at < raw.len() && raw.byte(at) == '/' {
+        at += 1
+        seconds = zone_rule_clock(raw,mut at)?
+    }
+    if at != raw.len() { fail ZoneError.UnsupportedRule }
+    ZoneRule { month, week, weekday, seconds }
+}
+
+@derive(std.Eq, std.Show)
+priv enum ZoneFuture { Fixed(ZoneOffset), Cycle(ZoneCycle) }
+
+priv fn zone_future(raw: str) -> Option<ZoneFuture> fails { ZoneError } {
+    if raw.is_empty() { return .None }
+    let parts = raw.split(",")
+    let info = parts[0].clone()
+    let pos: u64 = 0
+    let base = zone_label(info,mut pos)?
+    // POSIX zone strings count west of UTC. ZoneOffset counts east.
+    let standard = -zone_rule_clock(info,mut pos)?
+    if standard <= -86400 || standard >= 86400 { fail ZoneError.InvalidOffset }
+    if pos == info.len() && parts.len() == 1 {
+        return .Some(.Fixed(ZoneOffset { seconds: standard, abbreviation: move base }))
+    }
+    if parts.len() != 3 { fail ZoneError.UnsupportedRule }
+    let dst = zone_label(info,mut pos)?
+    let summer = if pos == info.len() { standard+3600 } else { -zone_rule_clock(info,mut pos)? }
+    if summer <= -86400 || summer >= 86400 || pos != info.len() { fail ZoneError.InvalidData }
+    .Some(.Cycle(ZoneCycle {
+        standard: ZoneOffset { seconds: standard, abbreviation: move base },
+        summer: ZoneOffset { seconds: summer, abbreviation: move dst, daylight: true },
+        start: zone_rule(parts[1])?, end: zone_rule(parts[2])?,
+    }))
+}
+
+@derive(Copy)
+priv struct ZoneBlock {
+    priv begin: u64,
+    priv end: u64,
+    priv width: u64,
+    priv changes: u64,
+    priv kinds: u64,
+    priv names: u64,
+}
+
+priv fn zone_block(data: [u8], at: u64, width: u64) -> ZoneBlock fails { ZoneError } {
+    if at+44 > data.len || data[at] != 'T' || data[at+1] != 'Z' || data[at+2] != 'i' || data[at+3] != 'f' {
+        fail ZoneError.InvalidData
+    }
+    let gmt = std.bytes.load_u32_be(data,at+20).to_u64()
+    let stdtime = std.bytes.load_u32_be(data,at+24).to_u64()
+    let leaps = std.bytes.load_u32_be(data,at+28).to_u64()
+    let changes = std.bytes.load_u32_be(data,at+32).to_u64()
+    let kinds = std.bytes.load_u32_be(data,at+36).to_u64()
+    let names = std.bytes.load_u32_be(data,at+40).to_u64()
+    if kinds == 0 || kinds > 256 || names == 0 || names > 65536 || changes > 32768 { fail ZoneError.InvalidData }
+    if (gmt != 0 && gmt != kinds) || (stdtime != 0 && stdtime != kinds) { fail ZoneError.InvalidData }
+    let begin = at+44
+    let end = begin + changes*(width+1) + kinds*6 + names + leaps*(width+4) + gmt + stdtime
+    if end > data.len { fail ZoneError.InvalidData }
+    // Civil date utilities use POSIX seconds, not the leap-counting right/ tree.
+    if leaps != 0 { fail ZoneError.UnsupportedRule }
+    ZoneBlock { begin, end, width, changes, kinds, names }
+}
+
+pub fn TimeZone.from_tzif(name: str, data: [u8]) -> TimeZone fails { ZoneError } {
+    if data.len > 1048576 { fail ZoneError.InvalidData }
+    let block = zone_block(data,0,4)?
+    if data[4] != 0 {
+        if data[4] != '2' && data[4] != '3' && data[4] != '4' { fail ZoneError.InvalidData }
+        block = zone_block(data,block.end,8)?
+        if data[block.begin-40] != data[4] { fail ZoneError.InvalidData }
+    }
+    let indexes = block.begin+block.width*block.changes
+    let offsets = indexes+block.changes
+    let labels = offsets+6*block.kinds
+    let transitions: Vec<ZoneChange> = []
+    for i in 0..block.changes {
+        let at = block.begin+i*block.width
+        let utc = if block.width == 4 { std.bytes.load_i32_be(data,at).to_i64() } else { std.bytes.load_i64_be(data,at) }
+        let kind = data[indexes+i].to_u64()
+        if kind >= block.kinds || (i != 0 && transitions[i-1].utc >= utc) { fail ZoneError.InvalidData }
+        transitions.push(ZoneChange { utc, kind })
+    }
+    let states: Vec<ZoneOffset> = []
+    for i in 0..block.kinds {
+        let at = offsets+i*6
+        let seconds = std.bytes.load_i32_be(data,at).to_i64()
+        let daylight = data[at+4]
+        let index = data[at+5].to_u64()
+        if seconds <= -86400 || seconds >= 86400 || daylight > 1 || index >= block.names { fail ZoneError.InvalidData }
+        let finish = index
+        while finish < block.names && data[labels+finish] != 0 {
+            if finish-index > 128 { fail ZoneError.InvalidData }
+            finish += 1
+        }
+        if finish == block.names { fail ZoneError.InvalidData }
+        let abbreviation = std.bytes.to_str_ascii(data[labels+index..labels+finish]) ?? fail ZoneError.InvalidData
+        states.push(ZoneOffset { seconds, daylight: daylight == 1, abbreviation: move abbreviation })
+    }
+    let future: Option<ZoneFuture> = .None
+    if block.width == 8 {
+        if data.len < block.end+2 || data[block.end] != 10 || data[data.len-1] != 10 { fail ZoneError.InvalidData }
+        let rule = std.bytes.to_str_ascii(data[block.end+1..data.len-1]) ?? fail ZoneError.InvalidData
+        if rule.len() > 1024 { fail ZoneError.InvalidData }
+        future = zone_future(rule)?
+        // Local-to-UTC resolution considers each distinct historical and
+        // future offset, even when the file contains no transitions.
+        match future {
+            .Some(.Fixed(state)) => states.push(state.clone()),
+            .Some(.Cycle(cycle)) => {
+                states.push(cycle.standard.clone())
+                states.push(cycle.summer.clone())
+            }
+            .None => {}
+        }
+    }
+    TimeZone { key: name.clone(), database: true, transitions: move transitions, states: move states, future: move future }
+}
+
+/// Read a canonical IANA zone from a trusted directory. Reject absolute
+/// paths, special directory components, and symlinks at the final component.
+pub fn zoneinfo(name: str, root: str = "/usr/share/zoneinfo") -> TimeZone needs { std.sys.Fs } fails { ZoneError } {
+    if name.is_empty() || name.len() > 255 || !std.text.is_ascii(name) { fail ZoneError.InvalidName(name.clone()) }
+    for part in name.split("/") {
+        if part.is_empty() || part == "." || part == ".." { fail ZoneError.InvalidName(name.clone()) }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+            if c != '-' && c != '+' && c != '_' && c != '.' { fail ZoneError.InvalidName(name.clone()) }
+        }
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(root,name),1048576) ?? fail ZoneError.MissingZone(name.clone())
+    TimeZone.from_tzif(name,data.view_of())?
+}

@@ -2,6 +2,8 @@
 
 Use these helpers directly in the `briar` namespace. The examples below assume the same namespace as the framework.
 
+For calendar and numeric output, see [date formatting, time zones and number formatting](utils.md).
+
 ## Format a fragment
 
 ```blood

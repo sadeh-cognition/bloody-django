@@ -1,0 +1,185 @@
+namespace briar
+
+test "window arguments follow SQL order across source, OVER, flags and final predicates" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let staff = window_employees(mut db)?
+        staff.filter("department", .Eq, "Accounting")
+        let lag = Window {
+            operation: .Lag(1), field: "display", default_value: .Some("O'Brien"),
+            order_expressions: [
+                (F.field("salary").calc(.Add, F.number(12)), true),
+                (F.field("name"), false),
+            ],
+        }
+        let q = staff.windows([("previous", lag)])
+        q.compute("display", F.field("name").slice(1, .Some(3))?)?
+        q.flag("first", Q.compare("previous", .Eq, "O'Brien"), .Case)
+        q.filter(Q.compare("first", .Eq, "1").or_q(Q.compare("previous", .Eq, "en")))
+        q.order_by(["id"])
+        let fields: Vec<str> = ["name", "previous", "first"]
+        let (sql, args) = q.statement(fields)?
+        assert !sql.contains("O'Brien") && !sql.contains("Accounting")
+        assert args.len() == 8
+        window_assert(q.select(mut db, fields)?, [["Jones", "en", "0"], ["Adams", "O'Brien", "1"]])?
+        assert q.count(mut db)? == 2
+    }
+}
+
+test "window GROUPS tracks peers and FILTER applies to aggregate inputs only" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let staff = window_employees(mut db)?
+        staff.filter("department", .Eq, "Accounting")
+        let frame = WindowFrame { unit: .Groups, start: .Some(-1), end: .Some(0) }
+        let count = Window { operation: .Count, order_by: ["salary"], frame: .Some(frame) }
+        let qualified = count.clone()
+        qualified.filter = .Some(Q.compare("salary", .Gte, "45000"))
+        let q = staff.windows([("neighbors", count), ("qualified", qualified)])
+        q.order_by(["salary", "name"])
+        window_assert(q.select(mut db, ["name", "neighbors", "qualified"])?, [
+            ["Williams", "1", "0"], ["Jenson", "3", "2"], ["Jones", "3", "2"], ["Adams", "3", "3"],
+        ])?
+    }
+}
+
+test "window population is separate from row filtering, distinct projection and slicing" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let staff = window_employees(mut db)?
+        let terms: Vec<(str, Window)> = [("rank", window_salary_rank())]
+        let all_staff = staff.windows(terms)
+        staff.filter("salary", .Lt, "50000")
+        let narrower = staff.windows(terms)
+        narrower.order_by(["name"])
+        let winners = narrower.where_q(Q.compare("rank", .Eq, "1"))
+        window_assert(winners.select(mut db, ["name"])?, [["Jenson"], ["Johnson"], ["Jones"], ["Moore"]])?
+        all_staff.qualify(Q.compare("salary", .Lt, "50000"))
+        all_staff.filter(Q.compare("rank", .Eq, "1"))
+        window_assert(all_staff.select(mut db, ["name"])?, [["Johnson"]])?
+        narrower.distinct()
+        narrower.order_by(["rank"])
+        assert narrower.count(mut db, ["rank"])? == 3
+        narrower.offset(1)
+        narrower.limit(1)
+        assert narrower.count(mut db, ["rank"])? == 1
+        window_assert(narrower.select(mut db, ["rank"])?, [["2"]])?
+    }
+}
+
+priv fn window_invalid(q: WindowQuery) -> bool {
+    let result: Option<(str, Vec<bsqlite.OwnedVal>)> = try q.statement(["id"])
+    result.is_none()
+}
+
+test "window compilation rejects shadowing, unknown columns and invalid frame shapes" {
+    let staff = window_classification().objects()
+    let rank = Window { operation: .Rank }
+    assert window_invalid(staff.windows([]))
+    assert window_invalid(staff.windows([("ID", rank.clone())]))
+    assert window_invalid(staff.windows([("Code", rank.clone())]))
+    assert window_invalid(staff.windows([("rank", rank.clone()), ("RANK", rank.clone())]))
+    assert window_invalid(staff.windows([("bad name", rank.clone())]))
+    let missing = Window { operation: .FirstValue, field: "unknown" }
+    assert window_invalid(staff.windows([("result", missing)]))
+    let peer = Window { operation: .RowNumber, order_by: ["rank"] }
+    assert window_invalid(staff.windows([("rank", rank.clone()), ("other", peer)]))
+    let bad_order = Window { operation: .RowNumber, order_by: ["code desc"] }
+    assert window_invalid(staff.windows([("result", bad_order)]))
+    let bad_sum = Window { operation: .Sum, field: "code" }
+    assert window_invalid(staff.windows([("result", bad_sum)]))
+    let invalid = Window {
+        operation: .Count, order_by: ["id", "code"],
+        frame: .Some(WindowFrame { unit: .Range, start: .Some(-1) }),
+    }
+    assert window_invalid(staff.windows([("result", invalid)]))
+    let filtered_rank = rank.clone()
+    filtered_rank.filter = .Some(Q.compare("id", .Gt, "1"))
+    assert window_invalid(staff.windows([("result", filtered_rank)]))
+    let q = staff.windows([("rank", rank)])
+    q.flag("Rank", Q.compare("id", .Eq, "1"), .Case)
+    assert window_invalid(q)
+}
+
+test "window validation applies to dynamically parsed and directly constructed frames" {
+    let frame = WindowFrame.parse(.Rows, .Some("-2"), .Some("0"), "CURRENT ROW")?
+    assert frame.sql()? == "ROWS BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW"
+    let invalid = WindowFrame { unit: .Range, start: .Some(2) }
+    assert (try invalid.sql()) is .Err(.Invalid(_))
+    let count = Window { operation: .Count, default_value: .Some("x") }
+    assert (try count.validate()) is .Err(.Invalid(_))
+    let offset = Window { operation: .Lag(0), field: "id" }
+    assert (try offset.validate()) is .Err(.Invalid(_))
+}
+
+test "window real thresholds filter complete distributions before slicing" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let staff = window_employees(mut db)?
+        let distribution = Window { operation: .PercentRank, order_by: ["salary", "name"] }
+        let q = staff.windows([("percentile", distribution)])
+        q.filter_real("percentile", .Gte, 0.75)?
+        q.qualify(Q.compare("department", .Ne, "IT"))
+        q.order_by(["-percentile"])
+        let (sql, args) = q.statement(["name"])?
+        assert !sql.contains("0.75") && args.len() == 2
+        window_assert(q.select(mut db, ["name"])?, [["Miller"], ["Johnson"]])?
+        assert (try q.filter_real("percentile", .Contains, 0.5)) is .Err(.Usage)
+        q.filter_real("name", .Gt, 0.5)?
+        assert window_invalid(q)
+    }
+}
+
+test "window scalar subquery preserves unmatched rows and respects both sets of bindings" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let staff = window_employees(mut db)?
+        let eligible = staff.clone()
+        eligible.filter("salary", .Gt, "50000")
+        let top = eligible.filter_window(window_salary_rank(), .Eq, "1")
+        staff.filter("name", .IStartsWith, "A")
+        let values = top.select_correlated(mut db, "salary", staff,
+            ("department", "department"), ["name"], "best")?
+        window_assert(values, [["Adams", "NULL"]])?
+        let matches = top.select_in(mut db, "id", eligible, "id", ["department"])?
+        assert matches.rows.len() == 3
+    }
+}
+
+test "window split ranks the filtered population and preserves mixed disjunctions" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let staff = Model { table: "wages", fields: [Field { name: "salary", kind: .Integer }] }
+        staff.create(mut db)?
+        let _ = staff.bulk_insert(mut db, [[("salary", "100")], [("salary", "80")]])?
+        let w = Window { operation: .Rank, order_by: ["-salary"] }
+        let q = staff.objects().windows([("rank", w)])
+        q.order_by(["-salary"])
+        let rank = Q.compare("rank", .Eq, "1")
+        let lower = Q.compare("salary", .Lt, "100")
+        let fields: Vec<str> = ["salary", "rank"]
+        window_assert(q.where_q(rank.and_q(lower)).select(mut db, fields)?, [["80", "1"]])?
+        window_assert(q.where_q(rank.or_q(lower)).select(mut db, fields)?, [["100", "1"], ["80", "2"]])?
+        let sequential = q.where_q(rank)
+        sequential.filter(lower)
+        window_assert(sequential.select(mut db, fields)?, [["80", "1"]])?
+        let outer = q.where_q(rank)
+        outer.qualify(lower)
+        assert outer.count(mut db)? == 0
+        let excluded = q.clone()
+        excluded.exclude(Q.compare("rank", .Gt, "1").or_q(Q.compare("salary", .Gte, "100")))
+        assert excluded.count(mut db)? == 0
+        let computed = q.clone()
+        computed.compute("adjusted", F.field("salary").calc(.Add, F.number(1)))?
+        computed.filter(rank.and_q(Q.compare("adjusted", .Lt, "101")))
+        window_assert(computed.select(mut db, fields)?, [["80", "1"]])?
+        let rhs = Q.expression("salary", .Eq, F.field("rank").calc(.Multiply, F.number(40)))
+        window_assert(q.where_q(rhs).select(mut db, fields)?, [["80", "2"]])?
+    }
+}

@@ -1,0 +1,427 @@
+namespace briar
+
+priv struct WindowInput {
+    name: str,
+    sql: str,
+    kind: FieldKind,
+    params: Vec<bsqlite.OwnedVal> = [],
+}
+
+/// A deferred read. Independent source predicates constrain the population.
+/// Window predicates and mixed disjunctions constrain the computed rows.
+pub struct WindowQuery {
+    priv flags: Vec<(str, Q, WindowFlag)> = [],
+    priv thresholds: Vec<(str, Lookup, f64)> = [],
+    priv base: QuerySet,
+    priv inputs: Vec<WindowInput> = [],
+    priv annotations: Vec<(str, Window)> = [],
+    priv condition: Q,
+    priv qualified: Q,
+}
+
+pub fn QuerySet.windows(base: QuerySet, annotations: [(str, Window)]) -> WindowQuery {
+    let query = WindowQuery { base: base.clone(), condition: Q.empty(), qualified: Q.empty() }
+    query.annotations = annotations.to_vec()
+    query
+}
+
+/// Compare a window expression without having to choose a projection name.
+pub fn QuerySet.filter_window(base: QuerySet, expression: Window, op: Lookup, value: str) -> WindowQuery {
+    let names: Vec<str> = []
+    for field in base.model.fields { names.push(std.text.ascii_lower_str(field.name)) }
+    let index: u64 = 0
+    while names.contains("__window_filter_$index") { index += 1 }
+    let alias = "__window_filter_$index"
+    let q = base.windows([(alias.clone(), expression.clone())])
+    q.filter(Q.compare(alias, op, value))
+    q
+}
+
+pub fn WindowQuery.filter(mut query: WindowQuery, condition: Q) {
+    query.condition.extend(.And, condition)
+}
+
+/// Always constrain the result of the window, even for an ordinary column.
+pub fn WindowQuery.qualify(mut query: WindowQuery, condition: Q) {
+    query.qualified.extend(.And, condition)
+}
+
+/// Use a bound real-valued threshold for averages, distributions or other
+/// numeric columns. Ordinary Q predicates use the model's integer codec.
+pub fn WindowQuery.filter_real(mut query: WindowQuery, name: str, op: Lookup, value: f64)
+    fails { bsqlite.Error } {
+    if !value.is_finite() { fail bsqlite.Error.Mismatch }
+    let _ = db_comparison(op)?
+    query.thresholds.push((name.clone(), op, value))
+}
+
+pub fn WindowQuery.exclude(mut query: WindowQuery, condition: Q) { query.filter(condition.negate()) }
+
+pub fn WindowQuery.where_q(query: WindowQuery, condition: Q) -> WindowQuery {
+    let copy = query.clone()
+    copy.filter(condition)
+    copy
+}
+
+pub fn WindowQuery.order_by(mut query: WindowQuery, fields: [str]) {
+    query.base.ordering = []
+    for key in fields {
+        let (field, desc) = window_key(key)
+        query.base.order_by(if field == "pk" { "id" } else { field.clone() }, desc)
+    }
+}
+
+pub fn WindowQuery.limit(mut query: WindowQuery, count: u64) { query.base.limit(count) }
+pub fn WindowQuery.offset(mut query: WindowQuery, start: u64) { query.base.offset(start) }
+pub fn WindowQuery.distinct(mut query: WindowQuery) { query.base.distinct() }
+
+/// Add a named input derived from the unannotated source model. It can
+/// participate in OVER, final ordering, output filtering and projection.
+pub fn WindowQuery.compute(mut query: WindowQuery, name: str, value: F) fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = []
+    let (sql, kind) = db_expression(query.base.model, value, mut args)?
+    query.inputs.push(WindowInput { name: name.clone(), sql: move sql, kind: move kind, params: move args })
+}
+
+pub fn WindowQuery.year(mut query: WindowQuery, name: str, field: str) fails { bsqlite.Error } {
+    let col = query.base.model.column(field)?
+    let sql = "CAST(STRFTIME('%Y', $col) AS INTEGER)"
+    query.inputs.push(WindowInput { name: name.clone(), sql: move sql, kind: .Integer })
+}
+
+/// Extract a single identifier key from a JSON document stored in a text column.
+pub fn WindowQuery.json_key(mut query: WindowQuery, name: str, field: str, key: str, kind: FieldKind)
+    fails { bsqlite.Error } {
+    let col = query.base.model.column(field)?
+    let _ = db_name(key)?
+    let ty = match kind { .Integer => "INTEGER", .Text => "TEXT", _ => fail bsqlite.Error.Usage }
+    let sql = "CAST(JSON_EXTRACT($col, ?) AS $ty)"
+    let path = "$.$key"
+    query.inputs.push(WindowInput {
+        name: name.clone(), sql: move sql, kind: kind.clone(), params: [.Text(std.bytes.of_str(path))],
+    })
+}
+
+/// Resolve a foreign key through its target primary key without multiplying
+/// window rows or dropping rows whose foreign key is NULL.
+pub fn WindowQuery.related(mut query: WindowQuery, name: str, fk: str, target: Model, field: str)
+    fails { bsqlite.Error } {
+    let foreign = query.base.model.field(fk) ?? fail bsqlite.Error.Usage
+    if foreign.kind != .Foreign(target.table.clone()) { fail bsqlite.Error.Usage }
+    let value = target.field(field) ?? fail bsqlite.Error.Usage
+    let table = db_name(target.table)?
+    let column = db_name(field)?
+    let ref = db_name(fk)?
+    let sql = "(SELECT rel.$column FROM $table AS rel WHERE rel.id = src.$ref)"
+    query.inputs.push(WindowInput { name: name.clone(), sql: move sql, kind: value.kind.clone() })
+}
+
+pub fn WindowQuery.related_count(mut query: WindowQuery, name: str, child: Model, fk: str)
+    fails { bsqlite.Error } {
+    let foreign = child.field(fk) ?? fail bsqlite.Error.Usage
+    if foreign.kind != .Foreign(query.base.model.table.clone()) { fail bsqlite.Error.Usage }
+    let table = db_name(child.table)?
+    let column = db_name(fk)?
+    let sql = "(SELECT COUNT(*) FROM $table AS rel WHERE rel.$column = src.id)"
+    query.inputs.push(WindowInput { name: name.clone(), sql: move sql, kind: .Integer })
+}
+
+@derive(Copy, std.Eq)
+pub enum WindowFlag { Predicate, Case }
+
+/// Add a nullable SQL predicate or a total boolean (CASE ... ELSE 0)
+/// computed from the annotated rows. Flags cannot reference each other.
+pub fn WindowQuery.flag(mut query: WindowQuery, name: str, condition: Q, mode: WindowFlag) {
+    query.flags.push((name.clone(), condition.clone(), mode))
+}
+
+pub fn WindowQuery.json_path(mut query: WindowQuery, path: str, kind: FieldKind) fails { bsqlite.Error } {
+    let parts = path.split("__")
+    if parts.len() != 2 { fail bsqlite.Error.Usage }
+    query.json_key(path, parts[0], parts[1], kind)?
+}
+
+priv fn window_order_field(model: Model, key: str) -> str fails { bsqlite.Error } {
+    let parts = key.split("__")
+    if model.field(key).is_none() && parts.len() == 2 && parts[1] == "year" {
+        let field = model.column(parts[0])?
+        return "CAST(STRFTIME('%Y', $field) AS INTEGER)"
+    }
+    db_name(window_field(model, key)?.name)?
+}
+
+priv fn window_field(model: Model, name: str) -> Field fails { bsqlite.Error } {
+    if name == "pk" { return model.field("id") ?? fail bsqlite.Error.Usage }
+    model.field(name) ?? fail bsqlite.Error.Usage
+}
+
+priv fn window_over(model: Model, w: Window, mut args: Vec<bsqlite.OwnedVal>) -> str fails { WindowError, bsqlite.Error } {
+    let partitions: Vec<str> = []
+    let ordering: Vec<str> = []
+    let terms: Vec<str> = []
+    for key in w.partition_by { partitions.push(window_order_field(model, key)?) }
+    if !partitions.is_empty() {
+        let fields = std.text.join(partitions, ", ")
+        terms.push("PARTITION BY $fields")
+    }
+    for key in w.order_by {
+        let (name, desc) = window_key(key)
+        let field = window_order_field(model, name)?
+        let direction = if desc { "DESC" } else { "ASC" }
+        ordering.push("$field $direction")
+    }
+    for (expr, desc) in w.order_expressions {
+        let direction = if desc { "DESC" } else { "ASC" }
+        if expr.code.len() == 1 && expr.code[0] is .Column(name) {
+            let field = window_order_field(model, name)?
+            ordering.push("$field $direction")
+        } else {
+            let (field, _) = db_expression(model, expr, mut args)?
+            ordering.push("$field $direction")
+        }
+    }
+    if !ordering.is_empty() {
+        let fields = std.text.join(ordering, ", ")
+        terms.push("ORDER BY $fields")
+    }
+    if w.frame is .Some(frame) { terms.push(frame.sql()?) }
+    std.text.join(terms, " ")
+}
+
+priv fn window_compile(model: Model, w: Window, mut args: Vec<bsqlite.OwnedVal>) -> (str, FieldKind)
+    fails { WindowError, bsqlite.Error } {
+    w.validate()?
+    let op = w.operation
+    let kind: FieldKind = .Integer
+    let input = ""
+    if !w.field.is_empty() {
+        let field = window_field(model, w.field)?
+        input = db_name(field.name)?
+        if (op == .Sum || op == .Avg) && field.kind == .Text { fail bsqlite.Error.Mismatch }
+        if op != .Count && op != .Avg && op != .Sum { kind = field.kind.clone() }
+    } else if op == .Count { input = "*" }
+    match op {
+        .Ntile(n) => { input = "$n" }
+        .Lag(n) | .Lead(n) | .NthValue(n) => { input.push(", $n") }
+        _ => {}
+    }
+    if w.default_value is .Some(value) {
+        args.push(db_bound(kind, value)?)
+        input.push(", ?")
+    }
+    let filter = ""
+    if w.filter is .Some(q) {
+        let predicate = db_compile_q(model, q, .SQLite, mut args)?
+        filter = " FILTER (WHERE $predicate)"
+    }
+    let over = window_over(model, w, mut args)?
+    let sql = "${op.symbol()}($input)$filter OVER ($over)"
+    if w.subtract is .Some(key) {
+        let field = window_field(model, key)?
+        if kind == .Text || field.kind == .Text { fail bsqlite.Error.Mismatch }
+        let col = db_name(field.name)?
+        sql = "($sql - $col)"
+        kind = .Integer
+    }
+    (move sql, move kind)
+}
+
+priv fn window_register(mut model: Model, name: str, kind: FieldKind) -> str fails { bsqlite.Error } {
+    let alias = db_name(name)?
+    let folded = std.text.ascii_lower_str(name)
+    if folded == "id" || folded == "pk" { fail bsqlite.Error.Usage }
+    for field in model.fields {
+        if std.text.ascii_lower_str(field.name) == folded { fail bsqlite.Error.Usage }
+    }
+    model.fields.push(Field { name: name.clone(), kind: kind.clone(), nullable: true })
+    alias
+}
+
+/// Record the beginning of each postfix subtree and whether it refers
+/// to the result of a window. A column on either side can require QUALIFY.
+priv fn window_after(model: Model, lhs: str, expr: F) -> bool {
+    if model.field(lhs).is_none() { return true }
+    for step in expr.code {
+        if step is .Column(name) && model.field(name).is_none() { return true }
+    }
+    false
+}
+
+priv fn window_split(model: Model, condition: Q) -> (Q, Q) fails { bsqlite.Error } {
+    let before = Q.empty()
+    let after = Q.empty()
+    if condition.is_empty() { return (move before, move after) }
+    let starts: Vec<u64> = []
+    let delayed: Vec<bool> = []
+    let stack: Vec<u64> = []
+    for i in 0..condition.code.len() {
+        let start = i
+        let post = match condition.code[i] {
+            .All => false,
+            .Compare(p) => model.field(p.column).is_none(),
+            .OneOf(name, _) | .Between(name, _, _) => model.field(name).is_none(),
+            .CompareF(name, _, expr) => window_after(model, name, expr),
+            .Negate => {
+                let child = stack.pop() ?? fail bsqlite.Error.Usage
+                start = starts[child]
+                delayed[child]
+            }
+            .Join(_) => {
+                let right = stack.pop() ?? fail bsqlite.Error.Usage
+                let left = stack.pop() ?? fail bsqlite.Error.Usage
+                start = starts[left]
+                delayed[left] || delayed[right]
+            }
+        }
+        starts.push(start)
+        delayed.push(post)
+        stack.push(i)
+    }
+    if stack.len() != 1 { fail bsqlite.Error.Usage }
+    // Split only exposed conjunctions. Keep mixed OR, XOR and negated
+    // subtrees intact so that excluding a disjunction preserves its ranks.
+    let pending: Vec<u64> = [condition.code.len() - 1]
+    while !pending.is_empty() {
+        let end = pending.pop() ?? fail bsqlite.Error.Usage
+        if delayed[end] && condition.code[end] is .Join(.And) {
+            pending.push(end - 1)
+            pending.push(starts[end - 1] - 1)
+            continue
+        }
+        let subtree = Q.empty()
+        for i in starts[end]..end + 1 { subtree.code.push(condition.code[i].clone()) }
+        if delayed[end] { after.extend(.And, subtree) }
+        else { before.extend(.And, subtree) }
+    }
+    (move before, move after)
+}
+
+/// Keep the parameters in lexical SQL order. In particular OVER and FILTER
+/// appear before both the derived inputs and WHERE of the inner SELECT.
+pub fn WindowQuery.statement(query: WindowQuery, columns: [str]) -> (str, Vec<bsqlite.OwnedVal>)
+    fails { WindowError, bsqlite.Error } {
+    if query.annotations.is_empty() || columns.len == 0 { fail bsqlite.Error.Usage }
+    let model = query.base.model.clone()
+    let source = db_name(model.table)?
+    let inputs: Vec<str> = ["src.*"]
+    for input in query.inputs {
+        let alias = window_register(mut model, input.name, input.kind)?
+        inputs.push("${input.sql} AS $alias")
+    }
+    let outer = model.clone()
+    let args: Vec<bsqlite.OwnedVal> = []
+    let expressions: Vec<str> = ["base.*"]
+    for (name, w) in query.annotations {
+        let (sql, kind) = window_compile(model, w, mut args)?
+        let alias = window_register(mut outer, name, kind)?
+        expressions.push("$sql AS $alias")
+    }
+    for input in query.inputs { args.append_cloned(input.params) }
+    let (before, after) = window_split(model, query.condition)?
+    let population = query.base.clone()
+    if query.inputs.is_empty() { population.where_q(before) }
+    let conditions = db_conditions(population, .SQLite, mut args)?
+    let base = if query.inputs.is_empty() { "$source AS base$conditions" } else {
+        let pre = std.text.join(inputs, ", ")
+        let items = model.objects()
+        items.where_q(before)
+        let predicates = db_conditions(items, .SQLite, mut args)?
+        "(SELECT $pre FROM $source AS src$conditions) AS base$predicates"
+    }
+    let inner = std.text.join(expressions, ", ")
+    let derived = "(SELECT $inner FROM $base) AS ranked"
+    if !query.flags.is_empty() {
+        let annotated = outer.clone()
+        let flags: Vec<str> = ["ranked.*"]
+        let bindings: Vec<bsqlite.OwnedVal> = []
+        for (name, condition, mode) in query.flags {
+            let alias = window_register(mut outer, name, .Boolean)?
+            let predicate = db_compile_q(annotated, condition, .SQLite, mut bindings)?
+            let term = if mode == .Case { "CASE WHEN $predicate THEN 1 ELSE 0 END" } else { "($predicate)" }
+            flags.push("$term AS $alias")
+        }
+        let items = std.text.join(flags, ", ")
+        derived = "(SELECT $items FROM $derived) AS flagged"
+        bindings.append_cloned(args)
+        args = move bindings
+    }
+    let projection: Vec<str> = []
+    for key in columns { projection.push(db_name(window_field(outer, key)?.name)?) }
+    let names = std.text.join(projection, ", ")
+    let tail = outer.objects()
+    tail.where_q(after)
+    tail.where_q(query.qualified)
+    for (field, op, value) in query.thresholds {
+        let target = window_field(outer, field)?
+        if target.kind != .Integer { fail bsqlite.Error.Mismatch }
+        let column = db_name(target.name)?
+        let operator = db_comparison(op)?
+        tail.subqueries.push(SubqueryPart { sqlite: "$column $operator ?", postgres: "", args: [.Real(value)] })
+    }
+    tail.ordering = query.base.ordering.clone()
+    tail.max_rows = query.base.max_rows
+    tail.skip_rows = query.base.skip_rows
+    let suffix = db_suffix(tail, .SQLite, mut args)?
+    let distinct = if query.base.distinct_rows { "DISTINCT " } else { "" }
+    ("SELECT $distinct$names FROM $derived$suffix", move args)
+}
+
+pub fn WindowQuery.select(query: WindowQuery, mut db: bsqlite.Database, columns: [str]) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { WindowError, bsqlite.Error } {
+    let (sql, args) = query.statement(columns)?
+    db.query_params(sql, args)?
+}
+
+pub fn WindowQuery.values(query: WindowQuery, mut db: bsqlite.Database, columns: [str]) -> Vec<Vec<str>>
+    needs { std.sys.Fs } fails { WindowError, bsqlite.Error } {
+    db_strings(query.select(mut db, columns)?)?
+}
+
+pub fn WindowQuery.count_statement(query: WindowQuery, columns: [str]) -> (str, Vec<bsqlite.OwnedVal>)
+    fails { WindowError, bsqlite.Error } {
+    let (sql, args) = query.statement(columns)?
+    ("SELECT COUNT(*) FROM ($sql) AS counted", move args)
+}
+
+pub fn WindowQuery.count(query: WindowQuery, mut db: bsqlite.Database, columns: [str] = ["id"]) -> i64
+    needs { std.sys.Fs } fails { WindowError, bsqlite.Error } {
+    let (sql, args) = query.count_statement(columns)?
+    let rows = db.query_params(sql, args)?
+    let .Some(.Int(n)) = rows.cell(0, 0) else { fail bsqlite.Error.Mismatch }
+    n
+}
+
+/// Run a queryset constrained by a one-column window subquery. The
+/// intermediate set remains in the database, including any slice.
+pub fn WindowQuery.select_in(query: WindowQuery, mut db: bsqlite.Database, key: str, outer: QuerySet,
+    field: str, columns: [str]) -> bsqlite.RowSet needs { std.sys.Fs } fails { WindowError, bsqlite.Error } {
+    let (sql, args) = query.statement([key.clone()])?
+    let col = outer.model.column(field)?
+    let copy = outer.clone()
+    copy.subqueries.push(SubqueryPart { sqlite: "$col IN ($sql)", postgres: "", args: move args })
+    copy.select(mut db, columns)?
+}
+
+/// Append the first value of a correlated window subquery to each outer
+/// row. The correlation restricts the inner population before computing OVER.
+pub fn WindowQuery.select_correlated(query: WindowQuery, mut db: bsqlite.Database, key: str,
+    outer: QuerySet, correlation: (str, str), columns: [str], alias: str)
+    -> bsqlite.RowSet needs { std.sys.Fs } fails { WindowError, bsqlite.Error } {
+    let (inner_field, outer_field) = correlation
+    let lhs = query.base.model.column(inner_field)?
+    let rhs = outer.model.column(outer_field)?
+    let copy = query.clone()
+    if copy.base.max_rows != .Some(0) { copy.limit(1) }
+    copy.base.subqueries.push(SubqueryPart { sqlite: "$lhs = parent.$rhs", postgres: "", args: [] })
+    let (sql, args) = copy.statement([key.clone()])?
+    let names: Vec<str> = []
+    for name in columns { names.push(outer.model.column(name)?) }
+    let table = db_name(outer.model.table)?
+    let checked = outer.model.clone()
+    let name = window_register(mut checked, alias, .Integer)?
+    names.push("($sql) AS $name")
+    let projection = std.text.join(names, ", ")
+    let suffix = db_suffix(outer, .SQLite, mut args)?
+    let distinct = if outer.distinct_rows { "DISTINCT " } else { "" }
+    db.query_params("SELECT $distinct$projection FROM $table AS parent$suffix", args)?
+}

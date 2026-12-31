@@ -2,7 +2,7 @@
 
 The SQLite API lives in `framework/db*.blood` under `namespace briar`. The [typed record test](../framework/db_derive_tests.blood) is a complete example. A Blood application needs a filesystem provider for database operations, plus a clock and random source when opening a connection. Local programs can use `provide { std.sys.Host } { ... }`.
 
-See also [ordering and calendar queries](calendar_queries.md), [conditional object writes](object_writes.md), [SQLite functions](db_functions.md), [batched writes and upserts](bulk.md) and [named migration dependencies](migrations.md).
+See also [SQLite window expressions](window.md), [ordering and calendar queries](calendar_queries.md), [conditional object writes](object_writes.md), [SQLite functions](db_functions.md), [batched writes and upserts](bulk.md) and [named migration dependencies](migrations.md).
 
 ## Define a model
 
@@ -288,3 +288,13 @@ python3 postgres/test_pg.py --version 17
 ```
 
 PostgreSQL supports explicit table and column renames in either direction. One-time fills and changes requiring a SQLite table rebuild return `Unsupported` on PostgreSQL. The standalone tests also cover compound filters, subqueries, expression projections, constraints, migration history, indexes and reversals. The Polls server still uses SQLite. PostgreSQL lacks the many-to-many manager and commit hooks. [Blood's PostgreSQL driver](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/sql/pg/README.md) warns that its cryptography and TLS are unaudited. Keep this adapter in development environments.
+
+## Inspecting a live SQLite schema
+
+`table_names(mut db)?` returns the sorted list of non-internal tables. Pass `true` for the optional second argument to include views. For a managed snapshot, `step.table_names(mut db)?` restricts the result to the models in that migration. Set the optional second argument to `false` to include uncreated tables. `step.installed_models(tables)` selects matching model definitions and `step.sequence_list()` identifies the implicit integer key of each managed table.
+
+`describe_table(mut db, "article")?` reads SQLite catalog metadata. The [returned value](../framework/db_introspection.blood) exposes columns in storage order, the declared SQL type, defaults, nullability, primary key positions, foreign keys, deletion and update actions, and index terms with their order and collation. A composite primary key has no single `primary_key_column()`. A missing table returns a usage error. The name must satisfy the framework's identifier rules.
+
+Readiness probes and migrations that change the database compare the live schema to the recorded snapshot using `step.matches_schema(mut db)?`. They check the integer primary key, column names, declared types, default SQL, nullability, inline uniqueness, foreign keys and declared indexes. A missing, partial or reordered replacement for a declared full index fails the check. Adding columns during a migration can change their physical order, so the comparison uses column names. Both the [linear](../framework/db_migrations.blood) and [named](../framework/migration_executor.blood) executors run this check before the first change.
+
+This is a structural check. It cannot certify row integrity, storage health, CHECK clauses or trigger behavior. Additional tables and independent indexes can exist outside the snapshot. The table rebuild guard separately rejects unmanaged indexes and triggers before replacing a table. See the [catalog tests](../framework/db_introspection_tests.blood).

@@ -97,6 +97,8 @@ The list view supports named URL and query parameters, `last`, orphans, an empty
 
 `DetailView` looks up the `id` URL argument in the primary key by default. Change `argument` and `lookup` to select another unique column. Missing or hidden objects return 404. More than one match is a configuration error. The default context includes keys such as `object.id`. Both views reject distinct projections. Detail views also reject sliced queries. These are native Blood value types. They use composition and do not implement Python's class hierarchy.
 
+The [date archive guide](archives.md) shows how to select a year, month, week or day, link to adjacent periods and restrict a detail view by publication date.
+
 ## Request collections
 
 Use `req.headers().get("user_agent")` for the same field as `req.header("User-Agent")`. The header collection reads the transport's values, keeps one value per name and skips literal underscore names to avoid confusing them with dash-separated names. For an existing environment mapping, `HttpHeaders.from_environ` selects `HTTP_*`, `CONTENT_TYPE` and `CONTENT_LENGTH` keys. This is a metadata adapter. Briar's native server handles the requests.
