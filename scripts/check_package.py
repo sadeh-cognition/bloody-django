@@ -17,12 +17,13 @@ def main():
         stream.seek(0)
         with tempfile.TemporaryDirectory(prefix="briar-release-") as work:
             with tarfile.open(fileobj=stream) as archive:
+                if len(set(archive.getnames())) != len(archive.getnames()):
+                    raise SystemExit("Duplicate file in this bundle")
                 if any(not entry.isfile() for entry in archive):
                     raise SystemExit("Expected only regular files in this bundle")
                 archive.extractall(work, filter="data")
             root, = Path(work).iterdir()
-            subprocess.run([sys.executable, "scripts/port_report.py"], cwd=root, check=True)
-            subprocess.run([sys.executable, "scripts/runtime_report.py", "--check"], cwd=root, check=True)
+            subprocess.run([sys.executable, "scripts/package.py", "--verify-only"], cwd=root, check=True)
             subprocess.run([sys.executable, "scripts/check_comparisons.py"], cwd=root, check=True)
             subprocess.run([sys.executable, "scripts/test_workload.py"], cwd=root, check=True)
             subprocess.run(["./polls", "help"], cwd=root / "framework", check=True)

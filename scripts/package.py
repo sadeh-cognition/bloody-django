@@ -1,5 +1,6 @@
 """Build a Linux handoff from the files checked by scripts/verify.sh."""
 
+import argparse
 import csv
 import gzip
 import hashlib
@@ -63,23 +64,29 @@ def check_workload(load, digest):
     counts = load.get("counts", {})
     by_operation = load.get("latency_by_operation", {})
     if (load.get("binary_sha256") != digest or load.get("restart_and_integrity") != "passed"
-            or load.get("workers") != 4 or type(load.get("clients")) is not int
+            or type(load.get("workers")) is not int or load["workers"] != 4
+            or type(load.get("clients")) is not int
             or not 1 <= load["clients"] <= 16 or type(load.get("requested_seconds")) is not int
             or not 5 <= load["requested_seconds"] <= 1800
             or not interval(load.get("seconds"), load["requested_seconds"])):
         raise SystemExit("Missing or stale mixed-workload test results for this executable")
-    if (set(counts) != operations or any(type(n) is not int or n <= 0 for n in counts.values())
+    if (not isinstance(counts, dict) or set(counts) != operations
+            or any(type(n) is not int or n <= 0 for n in counts.values())
+            or type(load.get("total")) is not int or type(load.get("persisted_votes")) is not int
             or load.get("total") != sum(counts.values()) or load.get("persisted_votes") != counts["writes"]):
         raise SystemExit("Workload operation totals or persisted vote count disagree")
-    if set(by_operation) != operations or not latency(load) or not all(map(latency, by_operation.values())):
+    if (not isinstance(by_operation, dict) or set(by_operation) != operations or not latency(load)
+            or not all(isinstance(row, dict) and latency(row) for row in by_operation.values())):
         raise SystemExit("Missing or invalid latency measurements")
     resources = load.get("resources", {})
     keys = {"rss_kib", "peak_rss_kib", "threads", "open_fds"}
-    if type(resources.get("samples")) is not int or resources["samples"] < 3:
+    if not isinstance(resources, dict) or type(resources.get("samples")) is not int or resources["samples"] < 3:
         raise SystemExit("Missing server resource samples")
     for phase in ("before", "after", "max"):
         values = resources.get(phase, {})
-        if set(values) != keys or any(type(v) is not int or v < 1 for v in values.values()):
+        if (not isinstance(values, dict) or set(values) != keys
+                or any(type(v) is not int or v < 1 for v in values.values())
+                or values["rss_kib"] > values["peak_rss_kib"]):
             raise SystemExit("Incomplete server resource samples")
     for key in keys:
         if max(resources["before"][key], resources["after"][key]) > resources["max"][key]:
@@ -100,15 +107,25 @@ def check_binary():
     load = json.loads((ROOT / "compatibility/reports/load.json").read_text())
     check_workload(load, digest)
     recovery = json.loads((ROOT / "compatibility/reports/recovery.json").read_text())
-    trials = recovery["trials"]
-    if (recovery.get("binary_sha256") != digest or recovery.get("restart_readiness_and_integrity") != "passed"
-            or [t["delay_ms"] for t in trials] != [0, 2, 10, 25, 50]):
+    check_recovery(recovery, digest)
+    return digest
+
+
+def check_recovery(recovery, digest):
+    """Check all five shutdown races, allowing requests with an unknown outcome."""
+    delays = (0, 2, 10, 25, 50)
+    if (not isinstance(recovery, dict) or recovery.get("binary_sha256") != digest
+            or recovery.get("restart_readiness_and_integrity") != "passed"
+            or not isinstance(recovery.get("trials"), list) or len(recovery["trials"]) != len(delays)):
         raise SystemExit("Missing or stale interrupted-write test results")
-    for trial in trials:
+    for trial, delay in zip(recovery["trials"], delays):
+        if (not isinstance(trial, dict) or type(trial.get("delay_ms")) not in (int, float)
+                or trial["delay_ms"] != delay or any(type(trial.get(k)) is not int
+                                                    for k in ("acknowledged", "interrupted", "persisted"))):
+            raise SystemExit("Missing or invalid interrupted-write observation")
         acknowledged = trial["acknowledged"]
         if not (2 <= acknowledged <= trial["persisted"] <= 6 and acknowledged + trial["interrupted"] == 6):
             raise SystemExit("Inconsistent interrupted-write results")
-    return digest
 
 
 def check_comparisons(directory, binary_sha256, source_sha256):
@@ -161,12 +178,18 @@ def check_reports(binary_sha256):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify-only", action="store_true", help="Validate the unpacked inputs without writing an archive")
+    args = parser.parse_args()
     source = (ROOT / "framework/package.blood").read_text()
     version = re.search(r'version: "([0-9]+\.[0-9]+\.[0-9]+)"', source)[1]
     prefix = f"briar-{version}"
     files = inputs()
     check_reports(check_binary())
     subprocess.run([sys.executable, ROOT / "scripts/runtime_report.py", "--check"], check=True)
+    if args.verify_only:
+        print(f"Verified the executable and evidence for {len(files)} package inputs")
+        return
     OUT.mkdir(exist_ok=True)
     name = f"{prefix}-linux-x86_64.tar.gz"
     with tempfile.TemporaryDirectory(dir=OUT) as work:
