@@ -139,6 +139,9 @@ def check_source(root, version):
         widgets = subprocess.check_output([sys.executable, HOME / "port_widgets.py", root], text=True)
         if widgets.strip() != (FRAMEWORK / "widgets_django_tests.blood").read_text().strip():
             raise ValueError("Regenerated widget tests differ from checked-in assertions")
+        formats = subprocess.check_output([sys.executable, HOME / "port_input_formats.py", root], text=True)
+        if formats.strip() != (FRAMEWORK / "forms_input_formats_tests.blood").read_text().strip():
+            raise ValueError("Regenerated input format tests differ from checked-in assertions")
         conditions = subprocess.check_output([sys.executable, HOME / "port_conditions.py", root], text=True)
         if conditions.strip() != (FRAMEWORK / "conditional_django_tests.blood").read_text().strip():
             raise ValueError("Regenerated conditional tests differ from checked-in assertions")

@@ -1,0 +1,121 @@
+namespace briar
+
+priv struct FunctionCondition {
+    lhs: DbExpr,
+    op: Lookup,
+    rhs: DbExpr,
+    exclude: bool,
+}
+
+pub struct DbFunctions {
+    priv base: QuerySet,
+    priv conditions: Vec<FunctionCondition> = [],
+    priv ordering: Vec<(DbExpr, bool)> = [],
+}
+
+pub fn QuerySet.functions(q: QuerySet) -> DbFunctions { DbFunctions { base: q.clone() } }
+
+pub fn DbFunctions.filter(mut q: DbFunctions, left: DbExpr, op: Lookup, right: DbExpr) {
+    q.conditions.push(FunctionCondition { lhs: left.clone(), op, rhs: right.clone(), exclude: false })
+}
+
+pub fn DbFunctions.exclude(mut q: DbFunctions, left: DbExpr, op: Lookup, right: DbExpr) {
+    q.conditions.push(FunctionCondition { lhs: left.clone(), op, rhs: right.clone(), exclude: true })
+}
+
+/// Expression ordering replaces ordinary ordering. Repeat to add tie breakers.
+pub fn DbFunctions.order_by(mut q: DbFunctions, expr: DbExpr, descending: bool = false) {
+    q.ordering.push((expr.clone(), descending))
+}
+
+priv fn db_function_where(q: DbFunctions, mut args: Vec<bsqlite.OwnedVal>) -> str fails { bsqlite.Error, DbFunctionError } {
+    let sql = db_conditions(q.base, .SQLite, mut args)?
+    for condition in q.conditions {
+        let lhs = db_function_compile(q.base.model, condition.lhs, mut args)?
+        let rhs = db_function_compile(q.base.model, condition.rhs, mut args)?
+        let op = if rhs.kind == .Null && condition.op == .Eq { "IS" }
+            else if rhs.kind == .Null && condition.op == .Ne { "IS NOT" } else { db_comparison(condition.op)? }
+        let term = "(${lhs.sql} $op ${rhs.sql})"
+        sql.push(if sql.is_empty() { " WHERE " } else { " AND " })
+        if condition.exclude { sql.push("NOT COALESCE($term, 0)") }
+        else { sql.push(term) }
+    }
+    sql
+}
+
+priv fn db_function_tail(q: DbFunctions, mut args: Vec<bsqlite.OwnedVal>) -> str fails { bsqlite.Error, DbFunctionError } {
+    let sql = db_function_where(q, mut args)?
+    let tail = q.base.model.objects()
+    tail.max_rows = q.base.max_rows
+    tail.skip_rows = q.base.skip_rows
+    if q.ordering.is_empty() { tail.ordering = q.base.ordering.clone() }
+    else {
+        let ordering: Vec<str> = []
+        for (expr, desc) in q.ordering {
+            let item = db_function_compile(q.base.model, expr, mut args)?
+            let direction = if desc { "DESC" } else { "ASC" }
+            ordering.push("${item.sql} $direction")
+        }
+        sql.push(" ORDER BY ")
+        sql.push(std.text.join(ordering, ", "))
+    }
+    sql.push(db_suffix(tail, .SQLite, mut args)?)
+    sql
+}
+
+/// Build a single read-only SELECT. The values vector corresponds to
+/// SQLite parameter numbers, including any repeated numbered parameters.
+pub fn DbFunctions.statement(q: DbFunctions, fields: [(str, DbExpr)])
+    -> (str, Vec<bsqlite.OwnedVal>) fails { bsqlite.Error, DbFunctionError } {
+    if fields.len == 0 { fail bsqlite.Error.Usage }
+    let table = db_name(q.base.model.table)?
+    let args: Vec<bsqlite.OwnedVal> = []
+    let names: Vec<str> = []
+    let terms: Vec<str> = []
+    for (name, value) in fields {
+        let folded = std.text.ascii_lower_str(name)
+        if names.contains(folded) { fail bsqlite.Error.Usage }
+        names.push(move folded)
+        let alias = db_name(name)?
+        let part = db_function_compile(q.base.model, value, mut args)?
+        terms.push("${part.sql} AS $alias")
+    }
+    let projection = std.text.join(terms, ", ")
+    let suffix = db_function_tail(q, mut args)?
+    let distinct = if q.base.distinct_rows { "DISTINCT " } else { "" }
+    ("SELECT $distinct$projection FROM $table$suffix", move args)
+}
+
+pub fn DbFunctions.annotate(q: DbFunctions, mut db: bsqlite.Database, fields: [(str, DbExpr)]) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { bsqlite.Error, DbFunctionError } {
+    let (sql, args) = q.statement(fields)?
+    db.query_params(sql, args)?
+}
+
+pub fn DbFunctions.values(q: DbFunctions, mut db: bsqlite.Database, fields: [(str, DbExpr)]) -> Vec<Vec<str>>
+    needs { std.sys.Fs } fails { bsqlite.Error, DbFunctionError } {
+    db_strings(q.annotate(mut db, fields)?)?
+}
+
+pub fn DbFunctions.update(q: DbFunctions, mut db: bsqlite.Database, fields: [(str, DbExpr)]) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error, DbFunctionError } {
+    if fields.len == 0 { fail bsqlite.Error.Usage }
+    let table = db_writable(q.base)?
+    let args: Vec<bsqlite.OwnedVal> = []
+    let names: Vec<str> = []
+    let terms: Vec<str> = []
+    for (name, value) in fields {
+        if name == "id" || names.contains(name) { fail bsqlite.Error.Usage }
+        names.push(name.clone())
+        let field = q.base.model.field(name) ?? fail bsqlite.Error.Usage
+        let column = db_name(name)?
+        let part = db_function_compile(q.base.model, value, mut args)?
+        let expected: FunctionType = if field.kind == .Text { .Text } else { .Integer }
+        if part.kind != .Null && part.kind != expected { fail bsqlite.Error.Mismatch }
+        terms.push("$column = ${part.sql}")
+    }
+    let assignments = std.text.join(terms, ", ")
+    let suffix = db_function_where(q, mut args)?
+    db.exec_params("UPDATE $table SET $assignments$suffix", args)?
+}
+

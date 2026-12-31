@@ -23,6 +23,8 @@ In an application use its `std.sys.Clock` provider. Deadlines are monotonic. The
 * Versions default to one. Use `c.set("title", .Text("Draft"), .Default, .Some(2))` and `c.get("title", .Some(2))` for explicit versions. `incr_version` and `decr_version` move the value and apply the default timeout at the new key.
 * The first two constructor arguments specify capacity and cull frequency. At capacity, a write evicts the least recently used fraction of entries, with a minimum of one. Frequency zero clears the store on overflow. Capacity zero disables storage.
 
+Use `LocMemCache.dummy()` to exercise the same API with storage disabled. Reads miss, `add` succeeds without retaining a value, and counters fail with `CacheError.Missing`. The `get_or` method accepts a fallback without storing it. Call `take_key_warning()` to inspect and clear the most recent diagnostic for keys over 250 bytes or containing ASCII spaces or control characters. Local backends still accept these keys.
+
 Each instance has independent state. Protect shared access with your application's synchronization mechanism. Entries expire on access and do not persist across restarts. Memory is bounded by entry count, so limit individual payload sizes separately. Python object pickling, implicit global named stores, distributed coordination and memcached portability warnings are unavailable.
 
 Run `blood test --frozen --engine native cache*.blood` in the framework directory. The [Django cache cases](../framework/cache_basic_tests.blood), [versioning fixtures](../framework/cache_version_tests.blood), [eviction tests](../framework/cache_lru_tests.blood) and [boundary checks](../framework/cache_boundary_tests.blood) use Blood's deterministic test clock.

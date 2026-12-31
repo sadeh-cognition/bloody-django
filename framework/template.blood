@@ -10,6 +10,7 @@ pub fn html_escape(value: str) -> str {
 pub enum TemplateError {
     Syntax,
     UnknownFilter,
+    Lookup(TemplateLookupError),
     Missing,
     Limit,
 }
@@ -20,6 +21,12 @@ pub struct Record {
     priv library: Option<TemplateLibrary> = .None,
     priv position: u64 = 0,
     priv parent_block: bool = false,
+    priv trusted: Vec<str> = [],
+    priv tuple: Vec<TemplateItem> = [],
+    priv scalar_kind: str = "text",
+    priv types: Map<str, str> = Map.new(),
+    priv list_refs: Map<str, str> = Map.new(),
+    priv numbers: Vec<str> = [],
 }
 
 pub fn Record.new() -> Record {
@@ -27,6 +34,13 @@ pub fn Record.new() -> Record {
 }
 
 pub fn Record.set(mut obj: Record, key: str, value: str) {
+    let _ = obj.types.remove(key)
+    let _ = obj.list_refs.remove(key)
+    if obj.trusted.contains(key) {
+        let keep: Vec<str> = []
+        for field in obj.trusted { if field != key { keep.push(field.clone()) } }
+        obj.trusted = move keep
+    }
     let _ = obj.fields.insert(key.clone(), value.clone())
 }
 
@@ -37,12 +51,15 @@ pub fn Record.get(obj: Record, key: str) -> str {
 pub struct Context {
     priv values: Record,
     priv typed: Map<str, TemplateValue>,
+    priv objects: Map<str, TemplateObject> = Map.new(),
     pub invalid: str = "",
     pub static_url: str = "/static/",
     pub media_url: str = "/media/",
     pub random_seed: u64 = 0,
     priv catalog: Catalog,
+    priv queries: Map<str, QueryDict> = Map.new(),
     priv routes: Vec<Route> = [],
+    priv namespaces: Map<str,str> = Map.new(),
     priv lists: Map<str, Vec<Record>>,
 }
 
@@ -51,12 +68,14 @@ pub fn Context.new() -> Context {
 }
 
 pub fn Context.set(mut obj: Context, key: str, value: str) {
+    let _ = obj.objects.remove(key)
     let _ = obj.typed.remove(key)
     let _ = obj.lists.remove(key)
     obj.values.set(key, value)
 }
 
 pub fn Context.append(mut obj: Context, list: str, move row: Record) {
+    let _ = obj.objects.remove(list)
     let _ = obj.typed.remove(list)
     let _ = obj.values.fields.remove(list)
     let rows = obj.lists.remove(list) ?? []
@@ -89,6 +108,8 @@ priv struct TemplateToken {
     priv body: str,
     priv next: u64 = 0,
     priv end: u64 = 0,
+    priv line: u64 = 1,
+    priv fragment_name: str = "",
 }
 
 priv struct TemplateDoc {
@@ -126,8 +147,10 @@ priv fn template_split(s: str, separator: u8) -> Vec<str> fails { TemplateError 
     words
 }
 
-priv fn template_scan(source: str) -> Vec<TemplateToken> fails { TemplateError } {
+priv fn template_scan(source: str, mut issue: TemplateDiagnostic) -> Vec<TemplateToken> fails { TemplateError } {
     let tokens: Vec<TemplateToken> = []
+    let line: u64 = 1
+    let counted: u64 = 0
     let at: u64 = 0
     let start: u64 = 0
     while at < source.len() {
@@ -138,6 +161,9 @@ priv fn template_scan(source: str) -> Vec<TemplateToken> fails { TemplateError }
         let stop = if c == '{' { "}}" } else if c == '%' { "%}" } else { "#}" }
         let end = source.find_from(stop, pos + 2) ?? source.len()
         if end == source.len() || source[pos + 2..end].contains("\n") { at = pos + 2; continue }
+        for i in counted..pos { if source.byte(i) == 10 { line += 1 } }
+        counted = pos
+        issue.line = line
         if pos > start {
             tokens.push(TemplateToken { kind: "text", body: source[start..pos].clone() })
         }
@@ -145,9 +171,13 @@ priv fn template_scan(source: str) -> Vec<TemplateToken> fails { TemplateError }
         start = end + 2
         at = start
         if c == '#' { continue }
-        if value.is_empty() { fail TemplateError.Syntax }
+        if value.is_empty() {
+            let category = if c == '{' { "variable" } else { "block" }
+            issue.message = "Empty $category tag on line $line"
+            fail TemplateError.Syntax
+        }
         if c == '{' {
-            tokens.push(TemplateToken { kind: "expr", body: move value })
+            tokens.push(TemplateToken { kind: "expr", body: move value, line })
             continue
         }
         let head = template_split(value, ' ')?
@@ -165,7 +195,7 @@ priv fn template_scan(source: str) -> Vec<TemplateToken> fails { TemplateError }
             continue
         }
         if name == "expr" || name == "text" { fail TemplateError.Syntax }
-        tokens.push(TemplateToken { kind: move name, body: move body })
+        tokens.push(TemplateToken { kind: move name, body: move body, line })
     }
     if start < source.len() {
         tokens.push(TemplateToken { kind: "text", body: source[start..source.len()].clone() })
@@ -174,7 +204,14 @@ priv fn template_scan(source: str) -> Vec<TemplateToken> fails { TemplateError }
 }
 
 priv fn template_compile(source: str, name: str, libraries: Map<str, TemplateLibrary>) -> TemplateDoc fails { TemplateError } {
-    let doc = TemplateDoc { name: name.clone(), tokens: template_scan(source)?, blocks: Map.new() }
+    let issue = TemplateDiagnostic {}
+    template_compile_detail(source, name, libraries, mut issue)?
+}
+
+priv fn template_compile_detail(source: str, name: str, libraries: Map<str, TemplateLibrary>,
+        mut issue: TemplateDiagnostic) -> TemplateDoc fails { TemplateError } {
+    issue.source = name.clone()
+    let doc = TemplateDoc { name: name.clone(), tokens: template_scan(source, mut issue)?, blocks: Map.new() }
     let stack: Vec<u64> = []
     let first = true
     let cycles: Map<str, u64> = Map.new()
@@ -182,23 +219,54 @@ priv fn template_compile(source: str, name: str, libraries: Map<str, TemplateLib
     for i in 0..doc.tokens.len() {
         let kind = doc.tokens[i].kind.clone()
         let body = doc.tokens[i].body.clone()
+        let line = doc.tokens[i].line
+        issue.line = line
+        if !stack.is_empty() {
+            let parent = stack[stack.len()-1]
+            let outer = doc.tokens[parent].kind.clone()
+            if (outer == "blocktranslate" || outer == "blocktrans") && kind != "text" && kind != "expr"
+                && kind != "plural" && kind != "end$outer" {
+                let tag = if body.is_empty() { kind.clone() } else { "$kind $body" }
+                issue.message = if template_split(doc.tokens[parent].body, ' ')?.contains("count") {
+                    "'$outer' doesn't allow other block tags inside it"
+                } else { "'$outer' doesn't allow other block tags (seen '$tag') inside it" }
+                fail TemplateError.Syntax
+            }
+        }
+        let problem = tpl_tag_problem(kind, body, line)?
+        if !problem.is_empty() { issue.message = move problem; fail TemplateError.Syntax }
         if kind == "if" || kind == "elif" { tpl_validate_if(body)? }
-        if kind == "expr" { tpl_validate_variable(body)? }
+        if kind == "expr" {
+            tpl_validate_variable(body)?
+            let error = tpl_filter_problem(body, doc.library)?
+            if !error.is_empty() { issue.message = move error; fail TemplateError.UnknownFilter }
+        }
         if kind == "include" || kind == "url" || kind == "firstof" || kind == "filter" || kind == "widthratio" ||
             kind == "templatetag" || kind == "regroup" { tpl_validate_tag(kind, body)? }
         match kind {
             "text" => if body.trim().is_empty() { continue },
             "extends" => {
+                if !doc.parent.is_empty() {
+                    issue.message = "'extends' cannot appear more than once in the same template"
+                    fail TemplateError.Syntax
+                }
                 if !first || body.is_empty() { fail TemplateError.Syntax }
                 doc.parent = move body
             },
-            "for" | "if" | "cache" | "ifchanged" | "block" | "autoescape" | "with" | "blocktranslate" | "blocktrans" | "spaceless" | "filter" => {
+            "language" | "for" | "if" | "cache" | "ifchanged" | "block" | "autoescape" | "with" | "blocktranslate" | "blocktrans" | "spaceless" | "filter" => {
                 if body.is_empty() && kind != "spaceless" && kind != "ifchanged" && kind != "blocktranslate" && kind != "blocktrans" { fail TemplateError.Syntax }
                 if stack.len() >= 48 { fail TemplateError.Limit }
-                if kind == "cache" && template_split(body, ' ')?.len() < 2 { fail TemplateError.Syntax }
+                if kind == "cache" {
+                    let args = template_split(body, ' ')?
+                    if args.len() < 2 { fail TemplateError.Syntax }
+                    doc.tokens[i].fragment_name = args[1].clone()
+                }
                 if kind == "autoescape" && body != "on" && body != "off" { fail TemplateError.Syntax }
                 if kind == "block" {
-                    if doc.blocks.contains(body) { fail TemplateError.Syntax }
+                    if doc.blocks.contains(body) {
+                        issue.message = "'block' tag with name '$body' appears more than once"
+                        fail TemplateError.Syntax
+                    }
                     let _ = doc.blocks.insert(move body, i)
                 }
                 stack.push(i)
@@ -224,7 +292,7 @@ priv fn template_compile(source: str, name: str, libraries: Map<str, TemplateLib
                 }
                 doc.tokens[current].next = i
             },
-            "endif" | "endcache" | "endifchanged" | "endfor" | "endblock" | "endautoescape" | "endwith" | "endblocktranslate" | "endblocktrans" | "endspaceless" | "endfilter" => {
+            "endlanguage" | "endif" | "endcache" | "endifchanged" | "endfor" | "endblock" | "endautoescape" | "endwith" | "endblocktranslate" | "endblocktrans" | "endspaceless" | "endfilter" => {
                 let start = stack.pop() catch { _ => fail TemplateError.Syntax }
                 let opener = doc.tokens[start].kind.clone()
                 if "end$opener" != kind { fail TemplateError.Syntax }
@@ -238,7 +306,12 @@ priv fn template_compile(source: str, name: str, libraries: Map<str, TemplateLib
                 let n = words.len()
                 if n == 0 { fail TemplateError.Syntax }
                 if n == 1 {
-                    if !cycles.contains(words[0]) { fail TemplateError.Syntax }
+                    if !cycles.contains(words[0]) {
+                        let label = words[0].clone()
+                        issue.message = if cycles.is_empty() { "No named cycles in template. '$label' is not defined" }
+                            else { "Named cycle '$label' does not exist" }
+                        fail TemplateError.Syntax
+                    }
                 } else {
                     if n >= 4 && words[n-1] == "silent" && words[n-3] == "as" { n -= 1 }
                     if n >= 3 && words[n-2] == "as" {
@@ -249,17 +322,51 @@ priv fn template_compile(source: str, name: str, libraries: Map<str, TemplateLib
                 }
             },
             "resetcycle" => {
-                let pos = if body.is_empty() { last_cycle ?? fail TemplateError.Syntax }
-                    else { cycles.lookup(body) ?? fail TemplateError.Syntax }
+                let target = if body.is_empty() { last_cycle } else { cycles.lookup(body) }
+                let .Some(pos) = target else {
+                    issue.message = if body.is_empty() { "No cycles in template." } else { "Named cycle '$body' does not exist." }
+                    fail TemplateError.Syntax
+                }
                 doc.tokens[i].next = pos
             },
-            "load" => tpl_load(mut doc.library, body, libraries)?,
+            "load" => {
+                let msg = tpl_library_error(template_split(body, ' ')?, libraries)
+                if !msg.is_empty() { issue.message = move msg; fail TemplateError.Syntax }
+                tpl_load(mut doc.library, body, libraries)?
+            },
+            "querystring" | "now" | "get_current_language" | "get_available_languages" | "get_current_language_bidi" |
+            "get_language_info" | "get_language_info_list" => {},
             "expr" | "lorem" | "regroup" | "include" | "csrf_token" | "firstof" | "widthratio" | "templatetag" | "static" | "get_static_prefix" | "get_media_prefix" | "translate" | "trans" | "url" => {},
-            _ => if !doc.library.tags.contains(kind) { fail TemplateError.Syntax },
+            _ => {
+                if doc.library.parsers.lookup(kind) is .Some(parser) {
+                    let validate = parser.validate
+                    if validate(body) is .Some(message) {
+                        issue.failure = .Library
+                        issue.message = message.clone()
+                        fail TemplateError.Syntax
+                    }
+                }
+                if !doc.library.tags.contains(kind) {
+                    issue.message = "Invalid block tag on line $line: '$kind'. Did you forget to register or load this tag?"
+                    fail TemplateError.Syntax
+                }
+            },
         }
         first = false
     }
-    if !stack.is_empty() { fail TemplateError.Syntax }
+    if !stack.is_empty() {
+        let source_tag = doc.tokens[stack[stack.len()-1]].clone()
+        let opener = source_tag.kind.clone()
+        let line = source_tag.line
+        let expected = match opener {
+            "if" => "elif, else, endif",
+            "for" => "empty, endfor",
+            _ => "end$opener",
+        }
+        issue.line = line
+        issue.message = "Unclosed tag on line $line: '$opener'. Looking for one of: $expected."
+        fail TemplateError.Syntax
+    }
     doc
 }
 

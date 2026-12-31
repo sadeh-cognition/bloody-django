@@ -1,0 +1,100 @@
+namespace briar
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CachedSessionError { Invalid, Corrupt, Unavailable, Stale, Random }
+
+priv fn session_cache_key(key: str) -> str { "briar.session.$key" }
+
+/// Cache-only sessions are intentionally local to the supplied store.
+/// A miss (including eviction) starts an empty, unassociated session.
+pub fn Session.open_cached(mut cache_store: LocMemCache, candidate: Option<str>, options: SessionOptions = SessionOptions {})
+    -> Session needs { std.sys.Clock } fails { CachedSessionError } {
+    let s = Session.new(options)
+    let .Some(raw) = candidate else { return s }
+    s.received_cookie = true
+    let .Some(key) = session_key_candidate(raw) else { return s }
+    let .Some(value) = cache_store.get(session_cache_key(key)) else { return s }
+    let .Json(text) = value else { fail CachedSessionError.Corrupt }
+    if text.len() > 1048576 { fail CachedSessionError.Corrupt }
+    s.data = std.json.decode<SessionData>(text) ?? fail CachedSessionError.Corrupt
+    s.id = .Some(key.clone())
+    s
+}
+
+pub fn Session.from_cache_request(req: WebRequest, mut cache_store: LocMemCache, options: SessionOptions = SessionOptions {})
+    -> Session needs { std.sys.Clock } fails { CachedSessionError } {
+    let settings = options.clone()
+    if req.secure { settings.secure = true }
+    Session.open_cached(mut cache_store,req.cookie(settings.name),settings)?
+}
+
+pub fn Session.cache_key(s: Session) -> Option<str> {
+    let .Some(id) = s.id else { return .None }
+    .Some(session_cache_key(id))
+}
+
+priv fn persist_cached(mut s: Session, mut store: LocMemCache, rotate: bool)
+    needs { std.sys.Clock, std.sys.Random } fails { CachedSessionError } {
+    let data = s.encode()
+    if data.len() > 1048576 { fail CachedSessionError.Invalid }
+    let old = s.cache_key()
+    if old is .Some(k) && !store.has_key(k) { fail CachedSessionError.Stale }
+    let age = s.expiry_age(now_seconds())
+    if age <= 0 {
+        if old is .Some(k) { let _ = store.delete(k) }
+        s.clear()
+        s.id = .None
+        return
+    }
+    let timeout = CacheTimeout.Seconds(age.to_u64())
+    if old is .Some(k) && !rotate {
+        store.set(k,.Json(move data),timeout)
+        s.modified = true
+        return
+    }
+    for _ in 0..8 {
+        let id = random_token() ?? fail CachedSessionError.Random
+        let key = session_cache_key(id)
+        if !store.add(key,.Json(data.clone()),timeout) { continue }
+        if !store.has_key(key) { fail CachedSessionError.Unavailable }
+        if old is .Some(k) { let _ = store.delete(k) }
+        s.id = .Some(move id)
+        s.modified = true
+        return
+    }
+    fail CachedSessionError.Unavailable
+}
+
+pub fn Session.save_cached(mut s: Session, mut store: LocMemCache, must_create: bool = false)
+    needs { std.sys.Clock, std.sys.Random } fails { CachedSessionError } {
+    if must_create && s.id.is_some() { fail CachedSessionError.Invalid }
+    persist_cached(mut s,mut store,false)?
+}
+
+pub fn Session.cycle_cached(mut s: Session, mut store: LocMemCache)
+    needs { std.sys.Clock, std.sys.Random } fails { CachedSessionError } {
+    persist_cached(mut s,mut store,true)?
+    s.accessed = true
+}
+
+pub fn Session.flush_cached(mut s: Session, mut store: LocMemCache) {
+    if s.cache_key() is .Some(key) { let _ = store.delete(key) }
+    s.clear()
+    s.id = .None
+}
+
+pub fn Session.finish_cached(mut s: Session, mut store: LocMemCache, move response: http.Response)
+    -> http.Response needs { std.sys.Clock, std.sys.Random } fails { CachedSessionError } {
+    if !session_options_valid(s.options) { fail CachedSessionError.Invalid }
+    let update = !s.is_empty() && (s.modified || s.options.save_every_request) && response.status < 500
+    if update {
+        s.save_cached(mut store)?
+        response = response.with_added_header("Set-Cookie",session_cookie(s,s.id.is_none()))
+        s.modified = false
+    } else if s.is_empty() && s.received_cookie {
+        response = response.with_added_header("Set-Cookie",session_cookie(s,true))
+        return session_vary(move response)
+    }
+    if s.accessed || update { return session_vary(move response) }
+    move response
+}

@@ -1,0 +1,217 @@
+namespace briar
+
+/// Closed list of SQL operations. Identifiers come from Model metadata and
+/// values are bound separately. This syntax never accepts SQL fragments.
+@derive(Copy, std.Eq)
+pub enum DbFn {
+    Coalesce, Greatest, Least, NullIf, AsText, AsInteger, AsReal, AsDate, AsDateTime, AsTime, Binary, NoCase,
+    Chr, Ord, Length, Lower, Upper, Trim, LTrim, RTrim, Concat, Replace, StrIndex,
+    Substr, Left, Right, Repeat, LPad, RPad,
+    Abs, ACos, ASin, ATan, ATan2, Ceil, Cos, Cot, Degrees, Exp, Floor, Ln, Log,
+    Mod, Pi, Power, Radians, Random, Round, Sign, Sin, Sqrt, Tan,
+    Add, Subtract, Multiply, Divide,
+}
+
+@derive(std.Eq, std.Show)
+pub enum DbFunctionError { Invalid(str) }
+
+priv enum DbStep {
+    Column(str), Value(bsqlite.OwnedVal), Apply(DbFn, u64),
+}
+
+pub struct DbExpr { priv steps: Vec<DbStep> }
+
+pub fn DbExpr.field(name: str) -> DbExpr { DbExpr { steps: [.Column(name.clone())] } }
+pub fn DbExpr.text(value: str) -> DbExpr { DbExpr { steps: [.Value(.Text(std.bytes.of_str(value)))] } }
+pub fn DbExpr.number(value: i64) -> DbExpr { DbExpr { steps: [.Value(.Int(value))] } }
+pub fn DbExpr.real(value: f64) -> DbExpr { DbExpr { steps: [.Value(.Real(value))] } }
+pub fn DbExpr.null() -> DbExpr { DbExpr { steps: [.Value(.Null)] } }
+
+pub fn DbExpr.call(operation: DbFn, operands: [DbExpr]) -> DbExpr {
+    let steps: Vec<DbStep> = []
+    for operand in operands { steps.append_cloned(operand.steps) }
+    steps.push(.Apply(operation, operands.len))
+    DbExpr { steps: move steps }
+}
+
+pub fn DbExpr.apply(x: DbExpr, operation: DbFn) -> DbExpr {
+    let out = x.clone()
+    out.steps.push(.Apply(operation, 1))
+    out
+}
+
+pub fn DbExpr.pair(x: DbExpr, operation: DbFn, right: DbExpr) -> DbExpr {
+    let out = x.clone()
+    out.steps.append_cloned(right.steps)
+    out.steps.push(.Apply(operation, 2))
+    out
+}
+
+@derive(Copy, std.Eq)
+priv enum FunctionType { Integer, Real, Text, Null }
+
+priv struct FunctionPart {
+    sql: str,
+    kind: FunctionType,
+    literal: Option<i64> = .None,
+}
+
+priv fn db_function_arity(op: DbFn, count: u64) fails { DbFunctionError } {
+    let valid = match op {
+        .Coalesce | .Greatest | .Least | .Concat => {
+            if count < 2 {
+                let name = match op { .Coalesce => "Coalesce", .Greatest => "Greatest", .Least => "Least", _ => "Concat" }
+                fail DbFunctionError.Invalid("$name must take at least two expressions")
+            }
+            true
+        }
+        .NullIf => {
+            if count != 2 { fail DbFunctionError.Invalid("'NullIf' takes exactly 2 arguments ($count given)") }
+            true
+        }
+        .Lower => {
+            if count != 1 { fail DbFunctionError.Invalid("'Lower' takes exactly 1 argument ($count given)") }
+            true
+        }
+        .Pi | .Random => count == 0,
+        .Substr | .Replace | .LPad | .RPad => count == 2 || count == 3,
+        .Round => count == 1 || count == 2,
+        .ATan2 | .Power | .Mod | .Log | .Left | .Right | .StrIndex | .Repeat |
+        .Add | .Subtract | .Multiply | .Divide => count == 2,
+        _ => count == 1,
+    }
+    if !valid { fail DbFunctionError.Invalid("Invalid number of arguments ($count given).") }
+}
+
+priv fn db_function_symbol(op: DbFn) -> str fails { bsqlite.Error } {
+    match op {
+        .Abs => "ABS", .ACos => "ACOS", .ASin => "ASIN", .ATan => "ATAN", .ATan2 => "ATAN2",
+        .Ceil => "CEIL", .Cos => "COS", .Degrees => "DEGREES", .Exp => "EXP", .Floor => "FLOOR",
+        .Ln => "LN", .Log => "LOG", .Mod => "MOD", .Power => "POWER", .Radians => "RADIANS",
+        .Round => "ROUND", .Sign => "SIGN", .Sin => "SIN", .Sqrt => "SQRT", .Tan => "TAN",
+        .Greatest => "MAX", .Least => "MIN", .Coalesce => "COALESCE", .NullIf => "NULLIF",
+        .Lower => "LOWER", .Upper => "UPPER", .Length => "LENGTH", .Trim => "TRIM",
+        .LTrim => "LTRIM", .RTrim => "RTRIM", .Chr => "CHAR", .Ord => "UNICODE",
+        .StrIndex => "INSTR", .Replace => "REPLACE", .Substr => "SUBSTR", .Concat => "CONCAT",
+        _ => fail bsqlite.Error.Usage,
+    }
+}
+
+priv fn db_function_output(op: DbFn, input: FunctionType) -> FunctionType {
+    match op {
+        .AsDate | .AsDateTime | .AsTime | .AsText | .Binary | .NoCase | .Lower | .Upper | .Trim | .LTrim | .RTrim | .Chr |
+        .Concat | .Replace | .Substr | .Left | .Right | .Repeat | .LPad | .RPad => .Text,
+        .AsInteger | .Ord | .StrIndex | .Length => .Integer,
+        .Least | .Greatest | .Coalesce | .NullIf | .Abs | .Sign | .Ceil | .Floor | .Round |
+        .Add | .Subtract | .Multiply => input,
+        _ => .Real,
+    }
+}
+
+// Bound repeat and pad expansion. Use hexadecimal pairs as placeholders so
+// a multi-byte replacement is inserted once per repetition.
+priv fn db_expand_text(op: DbFn, text: str, width: str, fill: str) -> str {
+    if op == .Repeat {
+        return "(CASE WHEN $width BETWEEN 0 AND 1048576 AND LENGTH(CAST($text AS BLOB)) * $width <= 1048576 THEN REPLACE(HEX(ZEROBLOB($width)), '00', $text) END)"
+    }
+    let missing = "($width - LENGTH($text))"
+    let count = "(($missing + LENGTH($fill) - 1) / LENGTH($fill))"
+    let pad = "SUBSTR(REPLACE(HEX(ZEROBLOB($count)), '00', $fill), 1, $missing)"
+    let padded = if op == .LPad { "$pad || $text" } else { "$text || $pad" }
+    "(CASE WHEN $width BETWEEN 0 AND 1048576 THEN CASE WHEN LENGTH($text) >= $width THEN SUBSTR($text, 1, $width) WHEN LENGTH($fill) = 0 THEN $text WHEN LENGTH(CAST($fill AS BLOB)) * $count <= 4194304 THEN $padded END END)"
+}
+
+priv fn db_function_call(op: DbFn, parts: [FunctionPart]) -> FunctionPart fails { bsqlite.Error, DbFunctionError } {
+    db_function_arity(op, parts.len)?
+    if op == .Pi { return FunctionPart { sql: "PI()", kind: .Real } }
+    if op == .Random {
+        return FunctionPart { sql: "((RANDOM() & 9007199254740991) / 9007199254740992.0)", kind: .Real }
+    }
+    let x = parts[0].sql.clone()
+    let y = if parts.len >= 2 { parts[1].sql.clone() } else { "" }
+    if parts.len >= 2 && parts[1].literal is .Some(n) {
+        if (op == .Left || op == .Right) && n <= 0 { fail DbFunctionError.Invalid("'length' must be greater than 0") }
+        if op == .Substr && n <= 0 { fail DbFunctionError.Invalid("'pos' must be greater than 0") }
+        if op == .Repeat && n < 0 { fail DbFunctionError.Invalid("'number' must be greater or equal to 0.") }
+        if (op == .LPad || op == .RPad) && n < 0 { fail DbFunctionError.Invalid("'length' must be greater or equal to 0.") }
+        if op == .Round && n < 0 { fail DbFunctionError.Invalid("SQLite does not support negative precision.") }
+    }
+    let input = parts[0].kind
+    let terms: Vec<str> = []
+    for part in parts {
+        if input == .Null { input = part.kind }
+        if part.kind == .Real && (op == .Add || op == .Subtract || op == .Multiply) { input = .Real }
+        terms.push(part.sql.clone())
+    }
+    let kind = db_function_output(op, input)
+    if op == .Replace && terms.len() == 2 { terms.push("''") }
+    let sql = match op {
+        .AsDate => "DATE($x)",
+        .AsDateTime => "STRFTIME('%Y-%m-%dT%H:%M:%fZ', $x)",
+        .AsTime => "STRFTIME('%H:%M:%f', $x)",
+        .AsText => "CAST($x AS TEXT)",
+        .AsReal => "CAST($x AS REAL)",
+        .AsInteger => "CAST($x AS INTEGER)",
+        .Binary => "($x COLLATE BINARY)",
+        .NoCase => "($x COLLATE NOCASE)",
+        .Cot => "(1.0 / TAN($x))",
+        .Left => "SUBSTR($x, 1, $y)",
+        .Right => "(CASE WHEN $y = 0 THEN '' ELSE SUBSTR($x, -($y)) END)",
+        .LPad | .RPad | .Repeat => {
+            let fill = if parts.len == 3 { parts[2].sql.clone() } else { "' '" }
+            db_expand_text(op, x, y, fill)
+        }
+        .Add => "($x + $y)", .Subtract => "($x - $y)", .Multiply => "($x * $y)", .Divide => "(CAST($x AS REAL) / $y)",
+        _ => {
+            let symbol = db_function_symbol(op)?
+            let operands = std.text.join(terms, ", ")
+            let call = "$symbol($operands)"
+            match op {
+                .Ceil | .Floor | .Round | .Sign => if kind == .Integer { "CAST($call AS INTEGER)" } else { "CAST($call AS REAL)" },
+                .Mod => "CAST($call AS REAL)",
+                _ => move call,
+            }
+        }
+    }
+    if sql.len() > 262144 { fail bsqlite.Error.ResourceLimit }
+    FunctionPart { sql: move sql, kind }
+}
+
+priv fn db_function_compile(model: Model, expr: DbExpr, mut args: Vec<bsqlite.OwnedVal>)
+    -> FunctionPart fails { bsqlite.Error, DbFunctionError } {
+    let stack: Vec<FunctionPart> = []
+    for step in expr.steps {
+        match step {
+            .Column(name) => {
+                let field = model.field(name) ?? fail bsqlite.Error.Usage
+                let kind: FunctionType = if field.kind == .Text { .Text } else { .Integer }
+                stack.push(FunctionPart { sql: db_name(name)?, kind })
+            }
+            .Value(v) => {
+                let literal: Option<i64> = .None
+                let kind: FunctionType = match v {
+                    .Int(n) => {
+                        literal = .Some(n)
+                        .Integer
+                    }
+                    .Real(_) => .Real,
+                    .Text(_) => .Text,
+                    .Null => .Null,
+                    .Blob(_) => fail bsqlite.Error.Usage,
+                }
+                args.push(v.clone())
+                stack.push(FunctionPart { sql: "?${args.len()}", kind, literal })
+            }
+            .Apply(op, count) => {
+                if count > stack.len() { fail bsqlite.Error.Usage }
+                let start = stack.len() - count
+                let result = db_function_call(op, stack[start..stack.len()])?
+                for _ in 0..count { let _ = stack.pop() ?? fail bsqlite.Error.Usage }
+                stack.push(move result)
+            }
+        }
+    }
+    if stack.len() != 1 { fail bsqlite.Error.Usage }
+    stack.pop() ?? fail bsqlite.Error.Usage
+}
+

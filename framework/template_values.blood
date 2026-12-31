@@ -25,13 +25,13 @@ priv fn template_html(v: TemplateValue, escape: bool) -> str {
     if v.safe || !escape { v.text.clone() } else { html_escape(v.text) }
 }
 
-priv fn template_atom(s: str, ctx: Context, scope: [Record]) -> TemplateValue {
+priv fn template_atom(s: str, ctx: Context, scope: [Record]) -> TemplateValue fails { TemplateError } {
     if s.len() >= 2 && ((s.starts_with("'") && s.ends_with("'")) || (s.starts_with("\"") && s.ends_with("\""))) {
         let text = s[1..s.len() - 1].clone().replace("\\\"", "\"").replace("\\'", "'").replace("\\\\", "\\")
         return TemplateValue { text: move text, safe: true }
     }
     if s.starts_with("_(") && s.ends_with(")") && s.len() > 4 {
-        let message = template_atom(s[2..s.len()-1].clone(), ctx, scope)
+        let message = template_atom(s[2..s.len()-1].clone(), ctx, scope)?
         let translated = ctx.catalog.gettext(ctx.values.get("LANGUAGE_CODE"), message.text)
         return TemplateValue { text: move translated, safe: message.safe }
     }
@@ -43,8 +43,16 @@ priv fn template_atom(s: str, ctx: Context, scope: [Record]) -> TemplateValue {
     let i = scope.len()
     while i != 0 {
         i -= 1
+        if scope[i].list_refs.get_view(s) is .Some(target) && ctx.typed.lookup(target) is .Some(seq) { return seq }
         if scope[i].fields.lookup(s) is .Some(value) {
-            return TemplateValue { text: move value, safe: s == "block.super" && scope[i].parent_block }
+            let kind = scope[i].types.lookup(s) ?? if scope[i].numbers.contains(s) { "integer" } else { "text" }
+            return TemplateValue { text: move value, kind: move kind, safe: scope[i].trusted.contains(s) || (s == "block.super" && scope[i].parent_block) }
+        }
+    }
+    if !ctx.objects.is_empty() {
+        let path = s.split(".")
+        if !path.is_empty() && ctx.objects.get_view(path[0]) is .Some(obj) {
+            return tpl_object_value(obj, path)?
         }
     }
     if ctx.typed.lookup(s) is .Some(item) { return item }
@@ -122,10 +130,15 @@ priv fn template_plural(value: str, arg: str) -> str {
     forms[forms.len() - 1].clone()
 }
 
-priv fn template_expr(s: str, ctx: Context, scope: [Record], auto: bool = true, display: bool = false) -> TemplateValue fails { TemplateError } {
+priv fn template_expr(s: str, ctx: Context, scope: [Record], auto: bool = true, display: bool = false, translate: bool = false, context: str = "") -> TemplateValue fails { TemplateError } {
     let parts = template_split(s, '|')?
     if parts.is_empty() || parts[0].is_empty() { fail TemplateError.Syntax }
-    let value = template_atom(parts[0], ctx, scope)
+    let value = template_atom(parts[0], ctx, scope)?
+    if translate {
+        let translated = ctx.catalog.pgettext(ctx.values.get("LANGUAGE_CODE"), context, value.text)
+        if translated != value.text { value.safe = false }
+        value.text = move translated
+    }
     if display && value.missing && !ctx.invalid.is_empty() {
         return TemplateValue { text: ctx.invalid.replace("%s", parts[0]) }
     }
@@ -138,9 +151,18 @@ priv fn template_expr(s: str, ctx: Context, scope: [Record], auto: bool = true, 
         let words = template_split(parts[i], ':')?
         if words.is_empty() || words.len() > 2 { fail TemplateError.Syntax }
         let name = words[0].clone()
-        let arg = if words.len() == 2 { template_atom(words[1], ctx, scope) } else { TemplateValue { text: "" } }
+        let arg = if words.len() == 2 { template_atom(words[1], ctx, scope)? } else { TemplateValue { text: "" } }
         if tpl_registered_filter(scope, name) is .Some(custom) {
-            value = tpl_filter_call(custom, value, arg, words.len() == 2)?
+            let result = tpl_filter_call(custom, value, arg, words.len() == 2)?
+            if value.list && value.kind == result.kind && value.text == result.text {
+                value.safe = result.safe
+            } else { value = move result }
+            continue
+        }
+        if name == "language_name" || name == "language_name_local" || name == "language_name_translated" || name == "language_bidi" {
+            let field = name[9..].clone()
+            let row = template_language_info(ctx, value.text)
+            value = TemplateValue { text: row.get(field), kind: if field == "bidi" { "boolean" } else { "text" } }
             continue
         }
         if name == "json_script" {
@@ -266,8 +288,15 @@ priv fn template_if(s: str, ctx: Context, scope: [Record]) -> bool fails { Templ
     let words = template_split(s, ' ')?
     let i: u64 = 0
     let chain = true
-    let previous = false
     loop {
+        // The compiler has already checked the complete expression. Skip
+        // unreachable operands without performing lookups or filter calls.
+        if !chain {
+            while i < words.len() && words[i] != "or" { i += 1 }
+            if i == words.len() { return false }
+            i += 1
+            chain = true
+        }
         let negate = false
         while i < words.len() && words[i] == "not" { negate = !negate; i += 1 }
         if i >= words.len() { fail TemplateError.Syntax }
@@ -285,9 +314,9 @@ priv fn template_if(s: str, ctx: Context, scope: [Record]) -> bool fails { Templ
             i += 2
         }
         chain = chain && condition != negate
-        if i == words.len() { return previous || chain }
+        if i == words.len() { return chain }
         if words[i] == "or" {
-            previous = previous || chain
+            if chain { return true }
             chain = true
         } else if words[i] != "and" { fail TemplateError.Syntax }
         i += 1
@@ -295,12 +324,14 @@ priv fn template_if(s: str, ctx: Context, scope: [Record]) -> bool fails { Templ
 }
 
 priv fn template_bind(mut ctx: Context, key: str, move value: TemplateValue) {
+    let _ = ctx.objects.remove(key)
     let _ = ctx.lists.remove(key)
     let _ = ctx.values.fields.remove(key)
     if value.list {
         for item in value.items {
             let row = Record.new()
             row.set("", item.text)
+            row.scalar_kind = item.kind.clone()
             ctx.append(key, move row)
         }
     }

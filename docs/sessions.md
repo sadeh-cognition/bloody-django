@@ -38,6 +38,23 @@ In another view, use `session.get("language")` and match `.Some(.Text(value))`. 
 
 `set_expiry(.Seconds(n))` sets an idle lifetime in seconds. Zero requests a browser-session cookie while keeping the server's default timeout. `.At(timestamp)` fixes an absolute Unix deadline. `.Default` restores the configured lifetime. Call `clear_expired_sessions(mut db)?` periodically to remove expired rows. It returns the number deleted.
 
-This implementation loads eagerly and uses the SQLite backend. The persistence envelope is private to the server and has no signature. Never decode client-provided strings as session data. Django's file, cache, signed-cookie and asynchronous backends are outside this module.
+## Cache-only sessions
+
+Use one dedicated [local cache](cache.md) instance across requests. Treat a cache miss, eviction or restart as the loss of the visitor's session. Separate worker processes cannot see each other's entries. Use this backend for disposable anonymous state in one process. Keep authenticated accounts on the database-backed store.
+
+```blood
+let store = briar.LocMemCache.new(500,3,"anonymous")
+let session = briar.Session.new()
+session.set("colour",.Text("blue"))
+session.save_cached(mut store)?
+let next = briar.Session.open_cached(mut store,session.key())?
+assert next.get("colour") == .Some(.Text("blue"))
+next.cycle_cached(mut store)?
+next.flush_cached(mut store)
+```
+
+For HTTP use `Session.from_cache_request(req,mut store)?` and `session.finish_cached(mut store,move response)?`. A stale write after eviction, logout or rotation fails. A disabled cache cannot persist sessions. Server errors do not save pending changes. Synchronize shared access to the cache. Overlapping transactions that write the same live session still use the last saved value.
+
+The SQLite and cache backends load eagerly. Their persistence envelope is private to the server and has no signature. Never decode client-provided strings as session data. File-based sessions, combined database/cache storage and asynchronous stores remain unsupported.
 
 Run `blood test --frozen --engine native session*_tests.blood` from `framework/`.

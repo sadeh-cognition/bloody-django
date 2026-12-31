@@ -1,0 +1,211 @@
+namespace briar
+
+/// Syntax and render diagnostics complement the original compact error enum.
+/// Location refers to the source actually being compiled, including includes.
+@derive(Copy, std.Eq, std.Show)
+pub enum TemplateFailure { Syntax, Missing, Unpack, Request, Limit, Library, Lookup(TemplateLookupError) }
+
+@derive(std.Eq, std.Show)
+pub struct TemplateDiagnostic {
+    pub failure: TemplateFailure = .Syntax,
+    pub message: str = "",
+    pub source: str = "",
+    pub line: u64 = 1,
+}
+
+priv fn template_issue_finish(mut issue: TemplateDiagnostic, error: TemplateError) {
+    if error == .Missing { issue.failure = .Missing }
+    if error == .Limit { issue.failure = .Limit }
+    if error is .Lookup(reason) { issue.failure = .Lookup(reason) }
+    if !issue.message.is_empty() { return }
+    issue.message = match error {
+        .Syntax => "Invalid template syntax",
+        .UnknownFilter => "Unknown template filter",
+        .Missing => "Template or route not found",
+        .Limit => "Template limit exceeded",
+        .Lookup(_) => "Template object lookup failed",
+    }
+}
+
+pub fn Templates.check_template(engine: Templates, key: str) fails { TemplateDiagnostic } {
+    let issue = TemplateDiagnostic { source: key.clone() }
+    let .Some(source) = engine.sources.get_view(key) else {
+        template_issue_finish(mut issue, .Missing)
+        fail issue
+    }
+    let _ = template_compile_detail(source, key, engine.libraries, mut issue) catch {
+        error => { template_issue_finish(mut issue, error); fail issue }
+    }
+}
+
+priv fn tpl_library_error(words: [str], libraries: Map<str, TemplateLibrary>) -> str {
+    let n = words.len
+    let selected = n >= 3 && words[n-2] == "from"
+    for i in 0..n {
+        if selected && i != n-1 { continue }
+        let name = words[i].clone()
+        if libraries.lookup(name) is .Some(library) {
+            if selected {
+                for j in 0..n-2 {
+                    let key = words[j].clone()
+                    if !library.tags.contains(key) && !library.filters.contains(key) {
+                        return "'$key' is not a valid tag or filter in tag library '$name'"
+                    }
+                }
+            }
+        } else if name != "static" && name != "i18n" && name != "cache" && name != "humanize" {
+            let names = libraries.keys()
+            names.sort()
+            let choices = std.text.join(names, "\n")
+            return "'$name' is not a registered tag library. Must be one of:\n$choices"
+        }
+    }
+    ""
+}
+
+priv fn tpl_language_assignment(kind: str, words: [str], list: bool) -> str {
+    if list && words.len == 4 && words[0] == "for" && words[2] == "as" { return "" }
+    if !list && words.len == 2 && words[0] == "as" { return "" }
+    let values: Vec<str> = []
+    if !list { values.push("'$kind'") }
+    for word in words { values.push("'$word'") }
+    let actual = std.text.join(values, ", ")
+    let required = if !list { "as variable" } else if kind == "get_language_info" { "for string as variable" } else { "for sequence as variable" }
+    "'$kind' requires '$required' (got [$actual])"
+}
+
+priv fn tpl_translation_options(kind: str, args: [str]) -> str {
+    let block = kind == "blocktrans" || kind == "blocktranslate"
+    if !block && args.is_empty() { return "'$kind' takes at least one argument" }
+    let seen: Vec<str> = []
+    let i: u64 = if block { 0 } else { 1 }
+    while i < args.len {
+        let option = args[i].clone()
+        if seen.contains(option) {
+            let msg = "The '$option' option was specified more than once"
+            if !block { msg.push(".") }
+            return msg
+        }
+        seen.push(option.clone())
+        i += 1
+        if (!block && option == "noop") || (block && option == "trimmed") { continue }
+        if option == "context" || (!block && option == "as") || (block && option == "asvar") {
+            if block && option == "context" && i == args.len { return "\"context\" in '$kind' tag expected exactly one argument." }
+            if i == args.len { return "No argument provided to the '$kind' tag for the $option option." }
+            let value = args[i].clone()
+            if option == "context" && (value == "as" || value == "noop" || value == "context") {
+                return "Invalid argument '$value' provided to the '$kind' tag for the context option"
+            }
+            i += 1
+        } else if block && (option == "with" || option == "count") {
+            let n: u64 = 0
+            while i < args.len {
+                if args[i].contains("=") { i += 1 }
+                else if i+2 < args.len && args[i+1] == "as" {
+                    i += 3
+                    if i < args.len && args[i] == "and" { i += 1 }
+                } else { break }
+                n += 1
+            }
+            if option == "with" && n == 0 { return "\"with\" in '$kind' tag needs at least one keyword argument." }
+            if option == "count" && n != 1 { return "\"count\" in '$kind' tag expected exactly one keyword argument." }
+        } else if block { return "Unknown argument for '$kind' tag: '$option'." }
+        else { return "Unknown argument for '$kind' tag: '$option'" }
+    }
+    ""
+}
+
+priv fn tpl_for_words(body: str) -> Vec<str> fails { TemplateError } {
+    let words = template_split(body, ' ')?
+    let n = words.len()
+    if n < 3 { return [] }
+    let reversed = words[n-1] == "reversed"
+    if reversed { n -= 1 }
+    if n < 3 || words[n-2] != "in" { return [] }
+    let names = std.text.join(words[0..n-2].to_vec(), " ")
+    let targets: Vec<str> = []
+    for name in names.split(",") {
+        let key = name.trim()
+        if key.is_empty() || key.contains(" ") || key.contains("'") || key.contains("\"") || key.contains("|") {
+            return []
+        }
+        targets.push(move key)
+    }
+    let result: Vec<str> = [std.text.join(targets, ","), "in", words[n-1].clone()]
+    if reversed { result.push("reversed") }
+    result
+}
+
+priv fn tpl_tag_problem(kind: str, body: str, line: u64) -> str fails { TemplateError } {
+    if kind == "expr" || kind == "text" { return "" }
+    let args = template_split(body, ' ')?
+    let n = args.len()
+    match kind {
+        "for" => {
+            if n < 3 { return "'for' statements should have at least four words: for $body" }
+            let offset = if args[n-1] == "reversed" { 3u64 } else { 2u64 }
+            if args[n-offset] != "in" { return "'for' statements should use the format 'for x in y': for $body" }
+            if tpl_for_words(body)?.is_empty() { return "'for' tag received an invalid argument: for $body" }
+        },
+        "autoescape" => {
+            if n != 1 { return "'autoescape' tag requires exactly one argument." }
+            if body != "on" && body != "off" { return "'autoescape' argument should be 'on' or 'off'" }
+        },
+        "with" => if !(n == 3 && args[1] == "as") && (n == 0 || !args[0].contains("=")) {
+            return "'with' expected at least one variable assignment"
+        },
+        "else" => if n != 0 { return "Malformed template tag at line $line: \"else $body\"" },
+        "extends" => if n != 1 { return "'extends' takes one argument" },
+        "include" => if n == 0 { return "'include' tag takes at least one argument: the name of the template to be included." },
+        "static" => if n == 0 { return "'static' takes at least one argument (path to file)" },
+        "get_static_prefix" | "get_media_prefix" => if n > 0 && args[0] != "as" { return "First argument in '$kind' must be 'as'" },
+        "now" => if n != 1 && !(n == 3 && args[1] == "as") { return "'now' statement takes one argument" },
+        "lorem" => if n > 3 { return "Incorrect format for 'lorem' tag" },
+        "cycle" => {
+            if n == 0 { return "'cycle' tag requires at least two arguments" }
+            if n >= 4 && args[n-3] == "as" && args[n-1] != "silent" {
+                let flag = args[n-1].clone()
+                return "Only 'silent' flag is allowed after cycle's name, not '$flag'."
+            }
+            for word in args {
+                if word.starts_with("'") || word.starts_with("\"") { continue }
+                let index = word.find(",") ?? continue
+                let rest = word[index..].clone()
+                return "Could not parse the remainder: '$rest' from '$word'"
+            }
+        },
+        "trans" | "translate" | "blocktrans" | "blocktranslate" => return tpl_translation_options(kind, args),
+        "get_current_language" | "get_available_languages" | "get_current_language_bidi" => return tpl_language_assignment(kind, args, false),
+        "get_language_info" | "get_language_info_list" => return tpl_language_assignment(kind, args, true),
+        "language" => if n != 1 { return "'language' takes one argument (language)" },
+        _ => {},
+    }
+    ""
+}
+
+priv fn tpl_filter_problem(body: str, library: TemplateLibrary) -> str fails { TemplateError } {
+    let pieces = template_split(body, '|')?
+    for i in 1..pieces.len() {
+        let name = ""
+        for ch in pieces[i].chars() {
+            if ch != 95 && !std.text.is_alphanumeric(ch) { break }
+            std.text.push_char(mut name, ch)
+        }
+        if library.filters.contains(name) { continue }
+        match name {
+            "add" | "addslashes" | "capfirst" | "center" | "cut" | "date" | "default" |
+            "default_if_none" | "escape" | "escapejs" | "escapeseq" | "first" | "floatformat" |
+            "force_escape" | "get_digit" | "iriencode" | "join" | "json_script" | "last" |
+            "length" | "linebreaks" | "linebreaksbr" | "linenumbers" | "ljust" | "lower" |
+            "make_list" | "phone2numeric" | "pluralize" | "random" | "rjust" | "safe" |
+            "safeseq" | "slice" | "slugify" | "stringformat" | "striptags" | "time" |
+            "timesince" | "timeuntil" | "title" | "truncatechars" | "truncatechars_html" |
+            "truncatewords" | "truncatewords_html" | "unordered_list" | "upper" | "urlencode" |
+            "urlize" | "urlizetrunc" | "wordcount" | "wordwrap" | "yesno" | "intcomma" |
+            "ordinal" | "intword" | "apnumber" | "naturaltime" | "naturalday" |
+            "language_name" | "language_name_local" | "language_name_translated" | "language_bidi" => {},
+            _ => return "Invalid filter: '$name'",
+        }
+    }
+    ""
+}
