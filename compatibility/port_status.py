@@ -1,15 +1,15 @@
 """Cross-check named Blood ports with the source inventory and two native verdicts."""
 
 import argparse
-from collections import Counter
 import csv
 import hashlib
 import json
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter
+from pathlib import Path
 
 HOME = Path(__file__).resolve().parent
 FRAMEWORK = HOME.parent / "framework"
@@ -82,7 +82,7 @@ def native(destination):
         print(f"Native Blood {mode}", flush=True)
         with path.open("wb") as stream:
             p = subprocess.run(["blood", "test", "--frozen", "--engine", "native", *flags, "--json"],
-                               stdout=stream, cwd=FRAMEWORK)
+                               check=False, stdout=stream, cwd=FRAMEWORK)
         if p.returncode:
             try:
                 result = json.loads(path.read_text())
@@ -162,9 +162,9 @@ def check_source(root, version):
         for start in range(0, len(labels), 800):
             batch = [runnable(n) for n in labels[start:start + 800]]
             p = subprocess.run([sys.executable, "tests/runtests.py", "--parallel", "1", *batch],
-                               cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                               check=False, cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             print(p.stdout[-1800:])
-            if p.returncode or not re.search(rf"Ran {len(batch)} tests? in ", p.stdout) or not re.search(r"^OK$", p.stdout, re.M):
+            if p.returncode or not re.search(rf"Ran {len(batch)} tests? in ", p.stdout) or not re.search(r"^OK$", p.stdout, re.MULTILINE):
                 raise ValueError("Django did not pass every requested label, including skip checks")
         if digest != evidence_hash():
             raise ValueError("Source changed during upstream verification")

@@ -27,6 +27,12 @@ The [instrumented SQLite run](../compatibility/README.md#map-the-full-sqlite-run
 
 This run establishes a baseline for Django itself. The [Django test runner](https://docs.djangoproject.com/en/5.2/internals/contributing/writing-code/unit-tests/) uses Django's Python classes and database infrastructure. Its results cannot be counted as Blood test passes. The JavaScript suite, alternative database servers and optional integrations were outside this run.
 
+## Full PostgreSQL reference runs
+
+The [optional runner](../compatibility/README.md#compare-sqlite-and-postgresql-test-discovery) ran Django with four processes on two disposable PostgreSQL servers. Each run executed 18,205 tests. PostgreSQL 16 finished in 215.825 seconds and PostgreSQL 17 in 206.566 seconds. Both succeeded with 1,111 skip events and seven expected failures. The collector recorded 17,092 passing cases, 1,106 skipped methods, seven expected failures and one fixture skip in each file. The files were identical, with SHA-256 `65ecbd7ce073d6787425be2ec6cf4a6fa4affdf912a7c2679c8cd39cd05d445e`.
+
+Compared to SQLite, 923 skips and one expected failure became passes. Another 106 passes became skips, and three skips became expected failures. Of the 3,395 named ports verified against Django on SQLite, seven reference methods were skipped by PostgreSQL. Those cover database-specific collation, NULL behavior, rounding and window ranges. The [cross-backend report](porting.md#what-ran-in-django) counts each source definition once. These numbers measure Django's Python implementations. The native adapter has its own narrower PostgreSQL checks.
+
 ## Native tests on main
 
 [Briar's native report](../compatibility/reports/native.json) records 3,752 passing Blood tests in release mode and the same 3,752 with AddressSanitizer. These include 3,395 named Django ports, 83 partial adaptations and 274 additional tests. Each of the 3,395 named source methods also passed in the pinned Python implementation. No skips occurred in the named Python run. A separate default upstream sample ran 483 Python tests with seven skips.

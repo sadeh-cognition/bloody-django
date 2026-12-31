@@ -4,9 +4,7 @@ All listeners and credentials are temporary. No system configuration is changed.
 """
 import contextlib
 import http.client
-from http.cookies import SimpleCookie
 import os
-from pathlib import Path
 import re
 import secrets
 import shutil
@@ -17,6 +15,8 @@ import ssl
 import subprocess
 import tempfile
 import time
+from http.cookies import SimpleCookie
+from pathlib import Path
 from urllib.parse import urlencode
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -83,23 +83,23 @@ def check(work):
     env = {**os.environ, "BRIAR_HTTPS_HOST": authority, "BRIAR_HSTS_SECONDS": "3600", "BRIAR_WORKERS": "3"}
     base = {k: v for k, v in os.environ.items() if not k.startswith("BRIAR_")}
     for config, expected in ((base, {"W004", "W008", "W012", "W016"}), (env, {"W005", "W021"})):
-        result = subprocess.run([APP, "check", "--deploy"], cwd=work, env=config,
+        result = subprocess.run([APP, "check", "--deploy"], check=False, cwd=work, env=config,
                                 capture_output=True, text=True, timeout=5)
         assert result.returncode == 1, result
         assert set(re.findall(r"security\.([WE]\d+)", result.stderr)) == expected, result.stderr
-    assert subprocess.run([APP, "check", "--deploy"], cwd=work, env={**base, "BRIAR_HSTS_SECONDS": "3600"},
+    assert subprocess.run([APP, "check", "--deploy"], check=False, cwd=work, env={**base, "BRIAR_HSTS_SECONDS": "3600"},
                           timeout=5, capture_output=True).returncode == 2
     denylist = work / "denylist.txt"
-    assert subprocess.run(backend, cwd=work, env={**env, "BRIAR_PASSWORD_LIST": str(denylist)},
+    assert subprocess.run(backend, check=False, cwd=work, env={**env, "BRIAR_PASSWORD_LIST": str(denylist)},
                           timeout=5, capture_output=True).returncode == 2
     denylist.write_text("invalid-listed-value\n")
     for value in ("123456789012345", "invalid-listed-value", "exampleaccount"):
-        result = subprocess.run([APP, "createuser", db, "exampleaccount"], cwd=work, capture_output=True,
+        result = subprocess.run([APP, "createuser", db, "exampleaccount"], check=False, cwd=work, capture_output=True,
                                 text=True, timeout=5, env={**base, "BRIAR_PASSWORD": value,
                                                           "BRIAR_PASSWORD_LIST": str(denylist)})
         assert result.returncode == 2 and value not in result.stderr
     for bad in ("", "*.example.com", "user@example.com", "test/path", "example.com:0", "example.com\n"):
-        assert subprocess.run(backend, cwd=work, env={**env, "BRIAR_HTTPS_HOST": bad}, timeout=5).returncode == 2
+        assert subprocess.run(backend, check=False, cwd=work, env={**env, "BRIAR_HTTPS_HOST": bad}, timeout=5).returncode == 2
 
     def request(path, status=200, data=None, headers=None, cleartext=None, method=None):
         conn = (http.client.HTTPConnection(IP, cleartext, timeout=10) if cleartext else

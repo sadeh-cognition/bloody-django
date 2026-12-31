@@ -67,6 +67,28 @@ The [execution records](reports/django-runtime.csv) count concrete Python test c
 
 Use `--missing` to print the source method, current status, an example passing Python test label and a link to the original test. This view helps find reproducible cases to port. Every static source definition still participates in the strict audit.
 
+## Compare SQLite and PostgreSQL test discovery
+
+The default report uses SQLite. To include the PostgreSQL 16 and 17 reference runs, use these commands from the repository root.
+
+```sh
+python3 scripts/runtime_report.py --with-postgres
+python3 scripts/runtime_report.py --with-postgres --additional-only --missing
+```
+
+The two PostgreSQL files were byte-identical. Their sorted runtime labels and defining methods matched SQLite. The repository stores just the [1,033 changed outcomes](reports/postgres-changes.csv) alongside the full SQLite inventory. The report reconstructs the original PostgreSQL CSV and checks the SHA-256 recorded after both runs. The `--check` option verifies both full-file digests and the SQLite area summary. For a new Django version, rerun all three inventories and review labels, changed outcomes and digests before updating the recorded files.
+
+Run the following from the repository root with a local Docker image for PostgreSQL 17. The optional [PostgreSQL runner](../postgres/test_pg.py) starts a separate container on loopback with a temporary database volume capped at 1,536 MiB. It runs the full Django reference suite in four processes and the native adapter tests. For the shorter, targeted comparison, omit `--runtime-inventory` and use `--upstream` instead.
+
+```sh
+mkdir -p dist
+python3 postgres/test_pg.py --version 17 --runtime-inventory dist/django-5.2.20-postgres17.csv
+python3 scripts/runtime_report.py --runtime dist/django-5.2.20-postgres17.csv
+python3 scripts/runtime_report.py --additional-runtime dist/django-5.2.20-postgres17.csv --missing > dist/outstanding-both.tsv
+```
+
+The first report uses only the supplied file. The second includes the pinned SQLite results, with one entry per source definition that passed on at least one backend and still needs a port. Add `--additional-only` to the last command to see definitions with a passing example only in the extra files. Use the same command with two `--additional-runtime` arguments to include PostgreSQL 16 as well as 17. Backend results never promote a partial adaptation to a full port. A Python test passing on PostgreSQL provides no evidence that the Blood PostgreSQL adapter implements that behavior.
+
 ## Optional browser check
 
 [The browser test](browser_smoke.py) runs Chromium headlessly using the optional Playwright dependency. It creates a temporary database and editor account with a random password, then opens a disposable browser profile. It follows page links, submits the voting form, creates and edits a question through the generated admin, signs out and verifies that the protected list requires login again. It checks the public page for the edited text.

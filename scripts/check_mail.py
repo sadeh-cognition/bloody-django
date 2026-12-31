@@ -1,10 +1,10 @@
 """Parse a native MailDelivery independently without contacting a mail server."""
-from email import policy
-from email.parser import BytesParser
-from pathlib import Path
 import re
 import subprocess
 import tempfile
+from email import policy
+from email.parser import BytesParser
+from pathlib import Path
 
 from check_storage import copy_framework
 
@@ -62,7 +62,7 @@ def main() -> None:
         (work / CASE).write_text(BLOOD.replace("@ROOT@", str(root)), encoding="utf-8")
         result = subprocess.run(
             ["blood", "test", "--frozen", "--engine", "native", CASE],
-            cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600,
+            check=False, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600,
         )
         if result.returncode or "executed=1 passed=1 failed=0 skipped=0 refused=0" not in result.stdout:
             raise RuntimeError("Mail fixture failed\n" + result.stdout[-2000:])

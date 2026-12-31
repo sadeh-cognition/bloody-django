@@ -26,6 +26,7 @@ SAMPLE = (
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--postgres-inventory", type=Path, help="Full PostgreSQL inventory inside postgres/test_pg.py")
     parser.add_argument("--postgres-queries", action="store_true", help="Run the PostgreSQL query references inside postgres/test_pg.py")
     parser.add_argument("--runtime-inventory", type=Path, help="Record every original case in a full SQLite test run")
     parser.add_argument("--ports", action="store_true", help="Audit and run the original tests linked to native ports")
@@ -36,7 +37,9 @@ def main():
     )
     parser.add_argument("labels", nargs="*", help="Django test labels instead of the default sample")
     options = parser.parse_args()
-    if options.runtime_inventory and (options.ports or options.labels or options.full or options.inventory or options.postgres_queries):
+    if options.postgres_inventory and options.runtime_inventory:
+        parser.error("Choose one database for the inventory")
+    if (options.runtime_inventory or options.postgres_inventory) and (options.ports or options.labels or options.full or options.inventory or options.postgres_queries):
         parser.error("--runtime-inventory runs the full SQLite suite")
     if options.postgres_queries and (options.ports or options.labels or options.full or options.inventory):
         parser.error("--postgres-queries is a separate upstream test mode")
@@ -66,12 +69,18 @@ def main():
         root = Path(work) / f"django-{package['version']}"
         if (root / "LICENSE").read_text() != (ROOT / "LICENSE.Django").read_text():
             raise SystemExit("Review the upstream license before continuing")
-        if options.runtime_inventory:
+        if options.runtime_inventory or options.postgres_inventory:
             import os
-            destination = options.runtime_inventory.resolve()
+
+            if options.postgres_inventory and not all(os.getenv(key) for key in ("BRIAR_REFERENCE_PORT", "BRIAR_REFERENCE_PASSWORD")):
+                parser.error("Use postgres/test_pg.py --runtime-inventory with a disposable test instance")
+            settings = "runtime_postgres" if options.postgres_inventory else "runtime_sqlite"
+            destination = (options.runtime_inventory or options.postgres_inventory).resolve()
+            if options.postgres_inventory and destination == (ROOT / "reports/django-runtime.csv").resolve():
+                parser.error("Choose a separate output file for the PostgreSQL results")
             temporary = Path(work) / "runtime.csv"
             subprocess.run(
-                [sys.executable, "tests/runtests.py", "--parallel", "4", "--settings", "runtime_sqlite"],
+                [sys.executable, "tests/runtests.py", "--parallel", "4", "--settings", settings],
                 cwd=root, env={**os.environ, "PYTHONPATH": str(ROOT), "BRIAR_RUNTIME_CSV": str(temporary)},
                 check=True,
             )
@@ -80,6 +89,7 @@ def main():
         if options.postgres_queries:
             import os
             import re
+
             from port_status import port_index, runnable
 
             names = sorted(runnable(n) for n in port_index() if n.startswith(
@@ -89,11 +99,11 @@ def main():
                 parser.error("Use postgres/test_pg.py --upstream with a disposable test instance")
             run = subprocess.run(
                 [sys.executable, "tests/runtests.py", "--parallel", "1", "--settings", "pg_reference", *names],
-                cwd=root, env={**os.environ, "PYTHONPATH": str(ROOT)}, text=True,
+                check=False, cwd=root, env={**os.environ, "PYTHONPATH": str(ROOT)}, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )
             print(run.stdout[-1800:])
-            if run.returncode or not re.search(rf"Ran {len(names)} tests? in ", run.stdout) or not re.search(r"^OK$", run.stdout, re.M):
+            if run.returncode or not re.search(rf"Ran {len(names)} tests? in ", run.stdout) or not re.search(r"^OK$", run.stdout, re.MULTILINE):
                 raise SystemExit("PostgreSQL reference did not pass every requested test")
             print(f"Passed all {len(names)} original Django query tests on PostgreSQL")
             return 0

@@ -5,12 +5,12 @@ import gzip
 import hashlib
 import json
 import math
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tarfile
 import tempfile
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "dist"
@@ -27,7 +27,7 @@ PATTERNS = (
     "compatibility/polls/templates/polls/*.html", "compatibility/reports/comparison.json",
     "deploy/nginx.conf.in", "deploy/briar.service",
     "compatibility/reports/django-tests.csv", "compatibility/reports/django-ports.json",
-    "compatibility/reports/django-runtime.csv", "compatibility/reports/runtime-areas.csv",
+    "compatibility/reports/django-runtime.csv", "compatibility/reports/postgres-changes.csv", "compatibility/reports/runtime-areas.csv",
     "compatibility/reports/port-areas.csv", "compatibility/reports/port-status.csv", "compatibility/reports/template-audit.csv",
     "compatibility/reports/native.json", "compatibility/reports/load.json", "compatibility/reports/recovery.json",
     "compatibility/reports/comparison.querydict.json", "compatibility/reports/comparison.admin.json",
@@ -169,15 +169,18 @@ def main():
     name = f"{prefix}-linux-x86_64.tar.gz"
     with tempfile.TemporaryDirectory(dir=OUT) as work:
         path = Path(work) / name
-        with path.open("wb") as file, gzip.GzipFile(filename="", fileobj=file, mode="wb", mtime=0) as zipped:
-            with tarfile.open(fileobj=zipped, mode="w") as archive:
-                for relative in files:
-                    src = ROOT / relative
-                    info = tarfile.TarInfo(f"{prefix}/{relative}")
-                    info.size = src.stat().st_size
-                    info.mode = 0o755 if relative == "framework/polls" or relative.endswith(".sh") else 0o644
-                    with src.open("rb") as stream:
-                        archive.addfile(info, stream)
+        with (
+            path.open("wb") as file,
+            gzip.GzipFile(filename="", fileobj=file, mode="wb", mtime=0) as zipped,
+            tarfile.open(fileobj=zipped, mode="w") as archive,
+        ):
+            for relative in files:
+                src = ROOT / relative
+                info = tarfile.TarInfo(f"{prefix}/{relative}")
+                info.size = src.stat().st_size
+                info.mode = 0o755 if relative == "framework/polls" or relative.endswith(".sh") else 0o644
+                with src.open("rb") as stream:
+                    archive.addfile(info, stream)
         with tarfile.open(path) as archive:
             if archive.getnames() != [f"{prefix}/{item}" for item in files]:
                 raise SystemExit("Package inventory mismatch")

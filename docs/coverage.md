@@ -23,7 +23,7 @@ The reference is [Django 5.2.20 LTS](https://www.djangoproject.com/download/#sup
 - [HTTP account checks](../scripts/check_accounts.py) exercise a member account across password changes, two sessions, administrative activation and revocation, a server restart and worker mode.
 - [Application checks](../scripts/check_apps.py) cover migration generation, local mail, task dispatch, content negotiation, asset caching, XML publication, invalid input handling, restoring a database to a separate file and an independent Notebook server.
 - [PostgreSQL tests](../postgres/postgres_tests.blood) exercise the optional adapter against disposable servers. The [runner](../postgres/test_pg.py) also runs the linked Django compound query and aggregation methods with the PostgreSQL backend when passed `--upstream`. The HTTP comparison uses separate SQLite databases.
-- [Django's upstream Python tests](reference.md) measure the reference implementation. The runner imports Python classes, settings and backend internals. Python object identity, pickling and Python-only plugin hooks are outside the compatibility target.
+- [Full Django runs on SQLite and PostgreSQL](reference.md) measure the reference implementation. The runner imports Python classes, settings and backend internals. Python object identity, pickling and Python-only plugin hooks are outside the compatibility target.
 
 ## Rules for extending the comparison suite
 
