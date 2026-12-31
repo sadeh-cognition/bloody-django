@@ -64,6 +64,50 @@ The generated form submits the visible primary keys and editable values as a sin
 
 Use `AdminSite.save_list(mut db,actor,scope,data)?` to apply the same checks to an application-defined queryset. Pass `form-TOTAL_FORMS` and `form-INITIAL_FORMS` with the same count, `form-0-id`, `form-0-<field>` and the corresponding names for each index. The return value contains only changed IDs. Only existing records in the supplied scope can be updated. Custom submissions that omit `form-0-.stamp` and the corresponding stamps for other rows do not detect concurrent changes. A stamp is a conflict check. Authorization always uses the account and database.
 
+## Model options from JSON
+
+`site.register_json(model,source,"BookAdmin")?` accepts a trusted JSON object up to 64 KiB, checks its types, then validates field names against the model before registering it. Type failures include the option name, the admin class label and the diagnostic code. An invalid registration leaves the site unchanged. Use `ModelAdmin.from_json(source)?` to validate the input syntax separately. Unknown keys, duplicates and empty explicit field allowlists are rejected. Keep this configuration outside the request body.
+
+```json
+{
+  "fields": ["title", "state"],
+  "list_display": ["title", "state"],
+  "list_display_links": ["title"],
+  "search_fields": ["title"],
+  "list_per_page": 50,
+  "save_as": true,
+  "save_as_continue": false
+}
+```
+
+With `save_as` enabled, a user with add permission can create a new record from submitted form values. The original stays unchanged. After the copy, the default redirect opens the new record for users with change permission. Set `save_as_continue` to false to return to the list. A validation failure keeps the form in copy mode. Add-only users cannot read an existing record through this operation.
+
+## Edit child records
+
+Register both models before attaching a child editor. In this example each article has a foreign key called `section`.
+
+```blood
+let site = AdminSite.new()
+site.register(section)?
+site.register(article)?
+let options = InlineAdmin.from_json(r#"{"fk_name":"section","fields":["title"],"extra":3}"#)?
+site.add_inline(section,article,options)?
+```
+
+The child model's editable fields constrain the inline field list. The relationship comes from the registered foreign key. Additional foreign keys require a separate custom form. Only one editor per child model and parent is supported. For a self-reference, register the model once and pass it as both arguments. Use `options.factory(parent,child)?` when you need the underlying [model formset](model-formsets.md) outside the admin.
+
+The editor shows related rows in primary key order and includes a fingerprint of the original set. The commit rechecks the staff session and parent grant under the writer lock, validates the child forms against the final parent, and checks child add, change and delete permissions. The parent, child rows and history commit together. A stale selection or late database error rolls back all writes. The fingerprint detects concurrent changes. It grants no permissions.
+
+A child with only view access appears read-only. Staff with change permission on the parent may add or remove children according to the child permissions. Without child change permission, existing values come from the database, and posted edits to those values are ignored. Staff with add permission but no view access only see blank forms. Nested editors, multiple relationships to the same child and many-to-many controls remain unsupported. Keep form counts within the configured gateway limits.
+
+Set `view_on_change: true` on a `ModelAdmin` or in its JSON configuration to let staff with view permission open a read-only change page. The default still requires change permission to open that page. Writes require the relevant grant in both modes.
+
+## Confirm a deletion
+
+The single-object confirmation uses `site.deleted_objects(mut db, actor, model, ids)?`. The resulting plan lists related rows, counts by model, missing delete permissions and protected records. The SQLite collector follows cascading foreign keys, counting a row only once even in a cycle. It stops at 500 records or 64 relationships deep. A dependent on an unregistered model, an unsupported foreign key target, or a reference without a cascade blocks the operation. Related record labels require view access.
+
+The server checks the plan and all required permissions again inside the transaction. A changed confirmation fingerprint produces HTTP 409. A direct POST without the fingerprint is supported for existing clients and omits the stale confirmation check. Inline and bulk deletes refuse records with dependents.
+
 ## Bulk actions
 
 See [bulk actions](admin-actions.md) for site and model registration, snapshot validation, selection limits and transaction behavior. Existing sites opt in explicitly.

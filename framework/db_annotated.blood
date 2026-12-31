@@ -1,0 +1,299 @@
+namespace briar
+
+/// A lazy SQLite query with an independent selection mask. The source may
+/// contain expressions used only for conditions, ordering or later aliases.
+pub struct AnnotatedQuery {
+    priv source: SummaryQuery,
+    priv base: QuerySet,
+    priv selected: Vec<str>,
+    priv computed: Vec<str> = [],
+    priv hidden: Vec<str> = [],
+    priv transforms: Vec<(str, DbFn)> = [],
+    priv projected: bool = false,
+    priv writable: bool = true,
+}
+
+pub fn QuerySet.annotated(base: QuerySet, real_fields: [str] = []) -> AnnotatedQuery fails { bsqlite.Error } {
+    let source = base.summaries()?
+    for name in real_fields {
+        if summary_field(source, name)?.kind != .Integer || name == "id" || name == "pk" { fail bsqlite.Error.Mismatch }
+        source.reals.push(name.clone())
+    }
+    let selected = source.columns()
+    AnnotatedQuery { source: move source, base: base.clone(), selected: move selected,
+        writable: base.max_rows.is_none() && base.skip_rows == 0 && !base.distinct_rows }
+}
+
+pub fn AnnotatedQuery.columns(q: AnnotatedQuery) -> Vec<str> { q.selected.clone() }
+
+pub fn AnnotatedQuery.join(q: AnnotatedQuery, relation: DbRelation, parent: str = "")
+    -> AnnotatedQuery fails { bsqlite.Error } {
+    let out = q.clone()
+    out.source = q.source.join(relation, parent)?
+    out.writable = false
+    out
+}
+
+priv fn annotation_without(names: [str], name: str) -> Vec<str> {
+    let keep: Vec<str> = []
+    for key in names { if key != name { keep.push(key.clone()) } }
+    keep
+}
+
+priv fn annotation_mask(mut q: AnnotatedQuery, name: str, hidden: bool) fails { bsqlite.Error } {
+    let key = std.text.ascii_lower_str(name)
+    if key == "pk" || key == "id" { fail bsqlite.Error.Usage }
+    for field in q.base.model.fields {
+        if key == std.text.ascii_lower_str(field.name) { fail bsqlite.Error.Usage }
+    }
+    if !q.computed.contains(name) { q.computed.push(name.clone()) }
+    if hidden {
+        q.selected = annotation_without(q.selected, name)
+        if !q.hidden.contains(name) { q.hidden.push(name.clone()) }
+    } else {
+        q.hidden = annotation_without(q.hidden, name)
+        if !q.selected.contains(name) { q.selected.push(name.clone()) }
+    }
+}
+
+priv fn annotation_known(q: AnnotatedQuery, name: str) -> str fails { DbFunctionError } {
+    match try summary_column(q.source, name) {
+        .Ok(col) => col,
+        .Err(_) => fail DbFunctionError.Invalid("Cannot resolve keyword '$name' into field."),
+    }
+}
+
+/// Register a unary expression transform for this query's reference paths.
+pub fn AnnotatedQuery.transform(q: AnnotatedQuery, name: str, function: DbFn)
+    -> AnnotatedQuery fails { bsqlite.Error } {
+    let _ = db_name(name)?
+    if name.contains("__") { fail bsqlite.Error.Usage }
+    let out = q.clone()
+    for (prev, _) in q.transforms { if name == prev { fail bsqlite.Error.Usage } }
+    out.transforms.push((name.clone(), function))
+    out
+}
+
+/// Prefer an actual column, including joined fields, over a transform.
+pub fn AnnotatedQuery.reference(q: AnnotatedQuery, path: str) -> DbExpr fails { DbFunctionError } {
+    let parts = path.split("__")
+    let at = parts.len()
+    while at > 0 {
+        let prefix: Vec<str> = []
+        for i in 0..at { prefix.push(parts[i].clone()) }
+        let candidate = std.text.join(prefix, "__")
+        if (try summary_column(q.source, candidate)) is .Ok(col) {
+            let value = DbExpr.field(col)
+            for i in at..parts.len() {
+                let found = false
+                for (key, op) in q.transforms {
+                    if key == parts[i] {
+                        value = value.apply(op)
+                        found = true
+                    }
+                }
+                if !found { fail DbFunctionError.Invalid("Unknown transform '${parts[i]}'.") }
+            }
+            return value
+        }
+        at -= 1
+    }
+    fail DbFunctionError.Invalid("Cannot resolve keyword '$path' into field.")
+}
+
+priv fn annotation_expression(q: AnnotatedQuery, value: DbExpr) -> DbExpr fails { DbFunctionError } {
+    let out = DbExpr { steps: [] }
+    for step in value.steps {
+        if step is .Column(name) {
+            let field = q.reference(name)?
+            out.steps.append_cloned(field.steps)
+        } else { out.steps.push(step.clone()) }
+    }
+    out
+}
+
+priv fn annotation_add(q: AnnotatedQuery, name: str, expr: DbExpr, hidden: bool)
+    -> AnnotatedQuery fails { bsqlite.Error, DbFunctionError } {
+    let out = q.clone()
+    let resolved = annotation_expression(q, expr)?
+    if name == "pk" || name == "id" || q.base.model.field(name).is_some() {
+        fail DbFunctionError.Invalid("The annotation '$name' conflicts with a field on the model.")
+    }
+    if q.computed.contains(name) {
+        // Resolve against the old column first. Only the replacement goes
+        // into the new stage, avoiding SQLite's automatic duplicate renaming.
+        let replacement = metric_scalar(q.source, resolved, q.source.names, mut out.source.args)?
+        let terms: Vec<str> = []
+        for i in 0..q.source.names.len() {
+            let key = q.source.names[i]
+            let col = db_name(key)?
+            if key == name {
+                terms.push("${replacement.sql} AS $col")
+                out.source.fields[i].kind = if replacement.kind == .Text { .Text } else { .Integer }
+            } else { terms.push(col.clone()) }
+        }
+        out.source.reals = annotation_without(q.source.reals, name)
+        if replacement.kind == .Real { out.source.reals.push(name.clone()) }
+        let fields = std.text.join(terms, ", ")
+        out.source.sql = "SELECT $fields FROM (${q.source.sql}) AS s"
+    } else {
+        out.source = q.source.compute(name, resolved)?
+    }
+    annotation_mask(mut out, name, hidden)?
+    out
+}
+
+pub fn AnnotatedQuery.annotate(q: AnnotatedQuery, name: str, value: DbExpr)
+    -> AnnotatedQuery fails { bsqlite.Error, DbFunctionError } {
+    annotation_add(q, name, value, false)?
+}
+
+pub fn AnnotatedQuery.alias(q: AnnotatedQuery, name: str, value: DbExpr)
+    -> AnnotatedQuery fails { bsqlite.Error, DbFunctionError } {
+    annotation_add(q, name, value, true)?
+}
+
+pub fn AnnotatedQuery.flag(q: AnnotatedQuery, name: str, condition: DbCondition, hidden: bool = false)
+    -> AnnotatedQuery fails { bsqlite.Error, DbFunctionError } {
+    let out = q.clone()
+    out.source = q.source.mark(name, condition)?
+    annotation_mask(mut out, name, hidden)?
+    out
+}
+
+pub fn AnnotatedQuery.filter(q: AnnotatedQuery, condition: Q)
+    -> AnnotatedQuery fails { bsqlite.Error } {
+    let out = q.clone()
+    out.source = q.source.filter(condition)?
+    out
+}
+
+pub fn AnnotatedQuery.matching(q: AnnotatedQuery, condition: DbCondition)
+    -> AnnotatedQuery fails { bsqlite.Error, DbFunctionError } {
+    let out = q.clone()
+    out.source = q.source.matching(condition)?
+    out
+}
+
+/// Compare two resolved field paths or registered transforms.
+pub fn AnnotatedQuery.compare_fields(q: AnnotatedQuery, left: str, op: Lookup, right: str)
+    -> AnnotatedQuery fails { bsqlite.Error, DbFunctionError } {
+    let a = q.reference(left)?
+    let b = q.reference(right)?
+    q.matching(a.compare(op, b))?
+}
+
+pub fn AnnotatedQuery.choose(q: AnnotatedQuery, name: str, condition: DbCondition,
+    yes: DbExpr, no: DbExpr, hidden: bool = false) -> AnnotatedQuery fails { bsqlite.Error, DbFunctionError } {
+    let out = q.clone()
+    out.source = q.source.choose(name, condition, annotation_expression(q, yes)?, annotation_expression(q, no)?)?
+    annotation_mask(mut out, name, hidden)?
+    out
+}
+
+pub fn AnnotatedQuery.order_by(q: AnnotatedQuery, names: [str]) -> AnnotatedQuery fails { bsqlite.Error } {
+    let out = q.clone()
+    if names.len == 0 { out.source.ordering = []; return out }
+    out.source = q.source.order_by(names)?
+    out
+}
+
+pub fn AnnotatedQuery.values(q: AnnotatedQuery, names: [str])
+    -> AnnotatedQuery fails { DbFunctionError } {
+    let out = q.clone()
+    out.projected = true
+    if names.len == 0 { return out }
+    out.selected = []
+    for name in names {
+        let column = annotation_known(q, name)?
+        if q.hidden.contains(column) {
+            fail DbFunctionError.Invalid("Cannot select the '$name' alias. Use annotate() to promote it.")
+        }
+        if out.selected.contains(column) { fail DbFunctionError.Invalid("Duplicate result column '$name'.") }
+        out.selected.push(column.clone())
+    }
+    out
+}
+
+pub fn AnnotatedQuery.values_list(q: AnnotatedQuery, names: [str]) -> AnnotatedQuery fails { DbFunctionError } {
+    q.values(names)?
+}
+
+pub fn AnnotatedQuery.measures(q: AnnotatedQuery, terms: [(str, Metric)], hidden: bool = false)
+    -> AnnotatedQuery fails { bsqlite.Error, DbFunctionError } {
+    if terms.len == 0 { return q.clone() }
+    let keys = q.selected.clone()
+    if !q.projected {
+        keys = q.source.roots.clone()
+        for name in q.computed { if !keys.contains(name) { keys.push(name.clone()) } }
+    }
+    if keys.is_empty() { fail bsqlite.Error.Usage }
+    let out = q.clone()
+    out.source = q.source.group(keys, terms)?
+    out.source.roots = out.source.names.clone()
+    out.computed = []
+    out.hidden = []
+    for key in keys {
+        if q.computed.contains(key) { out.computed.push(key.clone()) }
+        if q.hidden.contains(key) { out.hidden.push(key.clone()) }
+    }
+    for (name, term) in terms {
+        let key = if name.is_empty() { term.alias(true)? } else { name.clone() }
+        annotation_mask(mut out, key, hidden)?
+    }
+    out.writable = false
+    out
+}
+
+pub fn AnnotatedQuery.metric(q: AnnotatedQuery, name: str, term: Metric, hidden: bool = false)
+    -> AnnotatedQuery fails { bsqlite.Error, DbFunctionError } {
+    q.measures([(name.clone(), term.clone())], hidden)?
+}
+
+priv fn annotation_aggregate_input(q: AnnotatedQuery, input: DbExpr) fails { DbFunctionError } {
+    for step in input.steps {
+        if step is .Column(name) && q.hidden.contains(name) {
+            fail DbFunctionError.Invalid("Cannot aggregate over the '$name' alias. Use annotate() to promote it.")
+        }
+    }
+}
+
+pub fn AnnotatedQuery.aggregate(q: AnnotatedQuery, mut db: bsqlite.Database, terms: [(str, Metric)])
+    -> Vec<(str, bsqlite.OwnedVal)> needs { std.sys.Fs } fails { bsqlite.Error, DbFunctionError } {
+    for (_, term) in terms {
+        for step in term.steps {
+            match step {
+                .Scalar(input) => annotation_aggregate_input(q, input)?,
+                .Reduce(input) => annotation_aggregate_input(q, input.value)?,
+                .Apply(_, _) => (),
+            }
+        }
+    }
+    q.source.aggregate(mut db, terms)?
+}
+
+pub fn AnnotatedQuery.result(q: AnnotatedQuery) -> SummaryQuery fails { bsqlite.Error } {
+    let out = q.source.project(q.selected)?
+    let terms: Vec<str> = []
+    for (name, descending) in q.source.ordering {
+        let col = db_name(summary_column(q.source, name)?)?
+        let dir = if descending { "DESC" } else { "ASC" }
+        terms.push("s.$col $dir")
+    }
+    if !terms.is_empty() {
+        let order = std.text.join(terms, ", ")
+        out.sql.push(" ORDER BY $order")
+    }
+    out
+}
+
+pub fn AnnotatedQuery.select(q: AnnotatedQuery, mut db: bsqlite.Database) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    q.result()?.select(mut db)?
+}
+
+pub fn AnnotatedQuery.count(q: AnnotatedQuery, mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    q.source.count(mut db)?
+}
+

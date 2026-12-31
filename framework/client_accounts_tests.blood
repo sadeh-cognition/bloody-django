@@ -1,0 +1,643 @@
+namespace briar
+
+// Native ports of Django 5.2.20 tests/test_client and tests/test_client_regress.
+// See compatibility/LICENSE.Django. The two session stores have distinct cookies.
+priv fn client_auth_models(mut db: bsqlite.Database, anonymous: bool = true)
+    needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error } {
+    let models = auth_models()
+    models.push(backend_session_model())
+    if anonymous { models.push(session_model()) }
+    db_migrate(mut db,[Migration { version: 1, models }],1)?
+    let _ = backend_principal(mut db,"testclient","password")?
+}
+
+priv fn client_auth_chain() -> AuthBackends fails { BackendError } {
+    AuthBackends.new([AuthBackend.database("django.contrib.auth.backends.ModelBackend"),
+        AuthBackend.database("test_client.auth_backends.TestClientBackend")])?
+}
+
+priv fn client_auth_session(req: WebRequest, mut db: bsqlite.Database)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let session = Session.from_request(req,mut db)?
+    let value = "NO"
+    if req.match_info.name == "set_session" {
+        session.set("session_var",.Text("YES"))
+        value = "set_session"
+    } else if req.match_info.name == "session_view" {
+        session.set("tobacconist",.Text("hovercraft"))
+        value = "saved"
+    } else if session.get("session_var") is .Some(.Text(text)) { value = text.clone() }
+    session.finish(mut db,http.Response.ok(move value))?
+}
+
+priv fn client_protected(policy: AccessPolicy, req: WebRequest, user: User, mut db: bsqlite.Database)
+    -> http.Response needs { std.sys.Fs, ClientProbe } fails { bsqlite.Error, AccessError } {
+    let decision = policy.authorize(mut db,req,user) catch {
+        AccessError.Denied(_) => return http.Response.status(403),
+        _ => ?
+    }
+    if decision is .Redirect(response) { return response.clone() }
+    if req.match_info.name == "login_protected_redirect_view" { return fixture_redirect("/get_view/") }
+    let engine = Templates.new()
+    engine.add("protected","{{ user.username }}")
+    let ctx = Context.new()
+    ctx.set("user.username",user.username)
+    page(200,engine.observe("protected",ctx) ?? "")
+}
+
+priv struct ClientMethodView { policy: AccessPolicy }
+
+priv fn ClientMethodView.get(view: ClientMethodView, req: WebRequest, user: User, mut db: bsqlite.Database)
+    -> http.Response needs { std.sys.Fs, ClientProbe } fails { bsqlite.Error, AccessError } {
+    client_protected(view.policy,req,user,mut db)?
+}
+
+priv layer TestLoginSite(move path: str): Site needs { ClientProbe, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn patterns() -> Vec<Route> {
+        let routes: Vec<Route> = [route("login","/accounts/login/",[.Get])]
+        for name in ["login_protected_view","login_protected_method_view","login_protected_view_custom_redirect",
+                "permission_protected_method_view","permission_protected_view","permission_protected_view_exception",
+                "login_protected_redirect_view","get_view","session_view","set_session","check_session"] {
+            routes.push(route(name,"/$name/",[.Get,.Post]))
+        }
+        routes
+    }
+    fn respond(req: WebRequest) -> http.Response {
+        let name = req.match_info.name.clone()
+        if name == "login" || name == "get_view" { return http.Response.ok("ok") }
+        let db = open_database(path) ?? return http.Response.status(500)
+        defer bsqlite.Database.close(move db)
+        if name == "session_view" || name == "set_session" || name == "check_session" {
+            return client_auth_session(req,mut db) ?? http.Response.status(500)
+        }
+        let chain = client_auth_chain() ?? return http.Response.status(500)
+        let user = chain.current_user(mut db,req.cookie("sessionid") ?? "") ?? return http.Response.status(500)
+        let policy = if name.starts_with("permission") {
+            AccessPolicy.decorator(.Permission("permission_not_granted"),name.ends_with("_exception"))
+        } else { AccessPolicy.decorator(.Login) }
+        if name.ends_with("_custom_redirect") { policy.redirect_parameter = "redirect_to" }
+        if name.contains("_method_") {
+            return ClientMethodView { policy: move policy }.get(req,user,mut db) ?? http.Response.status(500)
+        }
+        client_protected(policy,req,user,mut db) ?? http.Response.status(500)
+    }
+}
+
+priv fn client_check_redirect(mut c: TestClient, url: str, argument: str = "next")
+    needs { std.sys.Clock, std.sys.Random, Site, PasswordEngine } fails { ClientIssue } {
+    let response = c.send(.Get,url)?
+    c.assert_redirects(response,"/accounts/login/?$argument=$url")?
+}
+
+priv fn client_check_user(mut c: TestClient, url: str) needs { std.sys.Clock, std.sys.Random, ClientProbe, Site, PasswordEngine }
+    fails { ClientIssue } {
+    let response = c.observe(.Get,url)?
+    assert response.response.raw.status == 200
+    assert response.events.context.require("user.username")? == "testclient"
+}
+
+priv struct ClientListener { called: bool = false, sender: str = "", username: Option<str> = .None }
+
+priv fn client_listener(mut calls: ClientListener, sender: str, principal: Option<User>) -> Result<str,str> {
+    calls.called = true
+    calls.sender = sender.clone()
+    if principal is .Some(user) { calls.username = .Some(user.username.clone()) }
+    .Ok("received")
+}
+
+test "django test_client.tests.ClientTest.test_view_with_force_login" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let url = "/login_protected_view/"
+            client_check_redirect(mut c,url)?
+            let user = find_user(mut db,"testclient")? ?? fail MatchError.NotFound
+            let _ = c.force_login(mut db,chain,user)?
+            client_check_user(mut c,url)?
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_view_with_method_force_login" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let url = "/login_protected_method_view/"
+            client_check_redirect(mut c,url)?
+            let user = find_user(mut db,"testclient")? ?? fail MatchError.NotFound
+            let _ = c.force_login(mut db,chain,user)?
+            client_check_user(mut c,url)?
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_view_with_force_login_and_custom_redirect" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let url = "/login_protected_view_custom_redirect/"
+            client_check_redirect(mut c,url, "redirect_to")?
+            let user = find_user(mut db,"testclient")? ?? fail MatchError.NotFound
+            let _ = c.force_login(mut db,chain,user)?
+            client_check_user(mut c,url)?
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_logout_with_force_login" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let url = "/login_protected_view/"
+            let user = find_user(mut db,"testclient")? ?? fail MatchError.NotFound
+            let _ = c.force_login(mut db,chain,user)?
+            client_check_user(mut c,url)?
+            let _ = c.logout(mut db,chain)?
+            client_check_redirect(mut c,url)?
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_view_with_login" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let url = "/login_protected_view/"
+            client_check_redirect(mut c,url)?
+            assert c.login(mut db,chain,"testclient","password")?
+            client_check_user(mut c,url)?
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_view_with_method_login" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let url = "/login_protected_method_view/"
+            client_check_redirect(mut c,url)?
+            assert c.login(mut db,chain,"testclient","password")?
+            client_check_user(mut c,url)?
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_view_with_login_and_custom_redirect" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let url = "/login_protected_view_custom_redirect/"
+            client_check_redirect(mut c,url, "redirect_to")?
+            assert c.login(mut db,chain,"testclient","password")?
+            client_check_user(mut c,url)?
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_view_with_login_when_sessions_app_is_not_installed" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,false)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let url = "/login_protected_view/"
+            client_check_redirect(mut c,url)?
+            assert c.login(mut db,chain,"testclient","password")?
+            client_check_user(mut c,url)?
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_logout" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let url = "/login_protected_view/"
+            assert c.login(mut db,chain,"testclient","password")?
+            client_check_user(mut c,url)?
+            let _ = c.logout(mut db,chain)?
+            client_check_redirect(mut c,url)?
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_view_with_bad_login" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            assert !c.login(mut db,chain,"otheruser","nopassword")?
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_force_login_with_backend" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let url = "/login_protected_view/"
+            client_check_redirect(mut c,url)?
+            let user = find_user(mut db,"testclient")? ?? fail MatchError.NotFound
+            let backend = "test_client.auth_backends.TestClientBackend"
+            let identity = c.force_login(mut db,chain,user,.Some(backend.clone()))?
+            assert identity.backend == backend
+            client_check_user(mut c,url)?
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_force_login_without_backend" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let user = find_user(mut db,"testclient")? ?? fail MatchError.NotFound
+            let identity = c.force_login(mut db,chain,user)?
+            client_check_user(mut c,"/login_protected_view/")?
+            assert identity.backend == "django.contrib.auth.backends.ModelBackend"
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_force_login_with_backend_missing_get_user" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let user = find_user(mut db,"testclient")? ?? fail MatchError.NotFound
+            let configured = AuthBackends.new([AuthBackend { name: "permissions_only" },chain.entries[0].clone()])?
+            let identity = c.force_login(mut db,configured,user)?
+            assert identity.backend == "django.contrib.auth.backends.ModelBackend"
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_view_with_method_permissions" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let url = "/permission_protected_method_view/"
+            client_check_redirect(mut c,url)?
+            assert c.login(mut db,chain,"testclient","password")?
+            client_check_redirect(mut c,url)?
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_view_with_permissions" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let url = "/permission_protected_view/"
+            client_check_redirect(mut c,url)?
+            assert c.login(mut db,chain,"testclient","password")?
+            client_check_redirect(mut c,url)?
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_view_with_permissions_exception" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let url = "/permission_protected_view_exception/"
+            assert c.get(url)?.status == 403
+            assert c.login(mut db,chain,"testclient","password")?
+            assert c.get(url)?.status == 403
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_session_modifying_view" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let session = c.session(mut db)?
+            assert session.get("tobacconist").is_none()
+            let reply = c.send(.Post,"/session_view/",ClientOptions { auto_csrf: true })?
+            assert reply.raw.status == 200
+            let fresh = open_database(path)?
+            defer bsqlite.Database.close(move fresh)
+            let state = c.session(mut fresh)?
+            assert state.get("tobacconist") == .Some(.Text("hovercraft"))
+        }
+    }
+}
+
+test "django test_client_regress.tests.LoginTests.test_login_different_client" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let other = fixture_client()?
+            assert other.login(mut db,chain,"testclient","password")?
+            let response = other.send(.Get,"/login_protected_redirect_view/")?
+            assert c.cookie("sessionid").is_none()
+            other.assert_redirects(response,"/get_view/")?
+        }
+    }
+}
+
+test "django test_client_regress.tests.SessionTests.test_session" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let before = c.get("/check_session/")?
+            assert before.status == 200 && before.body_text()? == "NO"
+            let set = c.get("/set_session/")?
+            assert set.status == 200 && set.body_text()? == "set_session"
+            let now = c.get("/check_session/")?
+            assert now.status == 200 && now.body_text()? == "YES"
+            let current = open_database(path)?
+            defer bsqlite.Database.close(move current)
+            assert c.login(mut current,chain,"testclient","password")?
+            let after = c.get("/check_session/")?
+            assert after.status == 200 && after.body_text()? == "YES"
+        }
+    }
+}
+
+test "django test_client_regress.tests.SessionTests.test_session_initiated" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let state = c.session(mut db)?
+            state.set("session_var",.Text("foo"))
+            c.save_session(mut db,mut state)?
+            assert c.get("/check_session/")?.body_text()? == "foo"
+        }
+    }
+}
+
+test "django test_client_regress.tests.SessionTests.test_logout" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let _ = c.logout(mut db,chain)?
+            assert c.login(mut db,chain,"testclient","password")?
+            let _ = c.logout(mut db,chain)?
+            let _ = c.logout(mut db,chain)?
+        }
+    }
+}
+
+test "django test_client_regress.tests.SessionTests.test_login_with_user" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let signal = Signal.new<Option<User>,ClientListener>()
+            let events = ClientListener {}
+            assert signal.connect("listener",client_listener)
+            let _ = c.login_with_signal(mut db,chain,"testclient","password",signal,mut events)?
+            assert signal.disconnect("listener")
+            assert events.called && events.sender == "User" && events.username == .Some("testclient")
+        }
+    }
+}
+
+test "django test_client_regress.tests.SessionTests.test_login_without_signal" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let signal = Signal.new<Option<User>,ClientListener>()
+            let events = ClientListener {}
+            assert signal.connect("listener",client_listener)
+            let _ = c.login_with_signal(mut db,chain,"incorrect","password",signal,mut events)?
+            assert signal.disconnect("listener")
+            assert !events.called
+        }
+    }
+}
+
+test "django test_client_regress.tests.SessionTests.test_logout_with_user" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let signal = Signal.new<Option<User>,ClientListener>()
+            let events = ClientListener {}
+            assert signal.connect("listener",client_listener)
+            let _ = c.login(mut db,chain,"testclient","password")?
+            c.logout_with_signal(mut db,chain,signal,mut events)?
+            assert signal.disconnect("listener")
+            assert events.called && events.sender == "User" && events.username == .Some("testclient")
+        }
+    }
+}
+
+test "django test_client_regress.tests.SessionTests.test_logout_without_user" {
+    provide { std.sys.Host, PasswordEngine, ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("clientauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,true)?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { TestLoginSite(path.clone()) } {
+            let signal = Signal.new<Option<User>,ClientListener>()
+            let events = ClientListener {}
+            assert signal.connect("listener",client_listener)
+            let _ = c.login(mut db,chain,"incorrect","password")?
+            c.logout_with_signal(mut db,chain,signal,mut events)?
+            assert signal.disconnect("listener")
+            assert events.called && events.username.is_none()
+        }
+    }
+}
+
+
+test "forced fixture login cannot use an inactive, stale, or mismatched principal" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let chain = client_auth_chain()?
+        let user = backend_principal(mut db,"member")?
+        let c = fixture_client()?
+        let stale = user.clone()
+        stale.id = "99999"
+        let mismatch: Option<AuthIdentity> = try c.force_login(mut db,chain,stale)
+        assert mismatch.is_none() && c.cookie("sessionid").is_none()
+        let _ = db_exec(mut db,"UPDATE auth_user SET is_active=0 WHERE id=?",[user.id.clone()])?
+        let denied: Option<AuthIdentity> = try c.force_login(mut db,chain,user)
+        assert denied.is_none() && c.cookie("sessionid").is_none()
+    }
+}
+
+test "test client rotates login credentials and invalidates stored keys on logout" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let chain = client_auth_chain()?
+        let user = backend_principal(mut db,"member")?
+        let c = fixture_client()?
+        let _ = c.force_login(mut db,chain,user)?
+        let initial = c.cookie("sessionid") ?? fail MatchError.NotFound
+        let _ = c.force_login(mut db,chain,user)?
+        let current = c.cookie("sessionid") ?? fail MatchError.NotFound
+        assert current != initial && chain.resume(mut db,initial)?.is_none()
+        assert c.identity(mut db,chain)?.is_some()
+        let _ = c.logout(mut db,chain)?
+        assert c.cookie("sessionid").is_none() && chain.resume(mut db,current)?.is_none()
+    }
+}

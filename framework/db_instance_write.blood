@@ -1,0 +1,123 @@
+namespace briar
+
+priv fn instance_bind(slot: InstanceState, name: str) -> bsqlite.OwnedVal fails { bsqlite.Error } {
+    let field = slot.scope.model.field(name) ?? fail bsqlite.Error.Usage
+    let .Some(value) = instance_cell(slot, name)? else {
+        if !field.nullable { fail bsqlite.Error.Mismatch }
+        return .Null
+    }
+    db_bound(field.kind, value)?
+}
+
+priv fn instance_insert(mut row: DbInstance, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db_name(row.state.scope.model.table)?
+    let columns: Vec<str> = []
+    let slots: Vec<str> = []
+    let args: Vec<bsqlite.OwnedVal> = []
+    for key in prefetch_columns(row.state.scope.model) {
+        if key == "id" && row.state.id.is_none() { continue }
+        columns.push(db_name(key)?)
+        slots.push("?")
+        args.push(instance_bind(row.state, key)?)
+    }
+    let names = std.text.join(columns, ", ")
+    let params = std.text.join(slots, ", ")
+    let suffix = if columns.is_empty() { "DEFAULT VALUES" } else { "($names) VALUES ($params)" }
+    let _ = db.exec_params("INSERT INTO $table $suffix", args)?
+    row.writes += 1
+    let pk = db.last_insert_rowid()
+    row.state.id = .Some(pk)
+    instance_put(mut row.state, "id", .Some("$pk"))
+    row.state.persisted = true
+}
+
+pub fn Model.create_instance(model: Model, mut db: bsqlite.Database, values: [(str, str)] = [], nulls: [str] = [])
+    -> DbInstance needs { std.sys.Fs } fails { bsqlite.Error, InstanceError } {
+    let row = model.instance(values, [], nulls)?
+    instance_insert(mut row, mut db)?
+    row
+}
+
+priv fn instance_targets(model: Model, names: [str]) -> Vec<str> fails { InstanceError } {
+    let invalid: Vec<str> = []
+    let fields: Vec<str> = []
+    for name in names {
+        let field = instance_name(model, name) ?? ""
+        if field.is_empty() || field == "id" {
+            if !invalid.contains(name) { invalid.push(name.clone()) }
+        } else if !fields.contains(field) { fields.push(field.clone()) }
+    }
+    if !invalid.is_empty() {
+        let bad = std.text.join(invalid, ", ")
+        fail InstanceError.Invalid("The following fields do not exist in this model, are m2m fields, primary keys, or are non-concrete fields: $bad")
+    }
+    fields
+}
+
+// Put the original selection, including its limit and offset, inside the
+// write. A prior SELECT followed by a bare UPDATE by id could race or
+// resurrect a record that no longer belongs to the caller's scope.
+priv fn instance_where(slot: InstanceState, mut args: Vec<bsqlite.OwnedVal>) -> str fails { bsqlite.Error } {
+    let id = slot.id ?? fail bsqlite.Error.Usage
+    args.push(.Int(id))
+    let (select, params) = db_select_sql(slot.scope, ["id"], .SQLite)?
+    args.append_cloned(params)
+    " WHERE id = ? AND id IN ($select)"
+}
+
+/// Save exactly these fields. Explicitly including unloaded fields reads
+/// those fields first. An empty field list performs no I/O.
+pub fn DbInstance.save_fields(mut row: DbInstance, mut db: bsqlite.Database, names: [str])
+    needs { std.sys.Fs } fails { bsqlite.Error, InstanceError } {
+    if names.len == 0 { return }
+    let targets = instance_targets(row.state.scope.model, names)?
+    if row.state.id.is_none() { fail InstanceError.Invalid("Cannot force an update in save() with no primary key.") }
+    let missing: Vec<str> = []
+    for key in targets { if !row.state.keys.contains(key) { missing.push(key.clone()) } }
+    row.refresh_fields(mut db, missing)?
+    let terms: Vec<str> = []
+    let args: Vec<bsqlite.OwnedVal> = []
+    for name in targets {
+        let column = db_name(name)?
+        terms.push("$column = ?")
+        args.push(instance_bind(row.state, name)?)
+    }
+    let assignments = std.text.join(terms, ", ")
+    let table = db_name(row.state.scope.model.table)?
+    let suffix = instance_where(row.state, mut args)?
+    let affected = db.exec_params("UPDATE $table SET $assignments$suffix", args)?
+    row.writes += 1
+    if affected != 1 { fail InstanceError.NotFound }
+    row.state.persisted = true
+}
+
+/// New instances are inserted. Loaded instances update the concrete
+/// fields present in memory, including assignments to deferred columns.
+pub fn DbInstance.save(mut row: DbInstance, mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error, InstanceError } {
+    if !row.state.persisted {
+        instance_insert(mut row, mut db)?
+        return
+    }
+    let fields: Vec<str> = []
+    for field in row.state.scope.model.fields {
+        if row.state.keys.contains(field.name) { fields.push(field.name.clone()) }
+    }
+    row.save_fields(mut db, fields)?
+}
+
+pub fn DbInstance.delete(mut row: DbInstance, mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error, InstanceError } {
+    if !row.state.persisted { fail InstanceError.Invalid("Cannot delete an unsaved instance.") }
+    let args: Vec<bsqlite.OwnedVal> = []
+    let suffix = instance_where(row.state, mut args)?
+    let table = db_name(row.state.scope.model.table)?
+    let affected = db.exec_params("DELETE FROM $table$suffix", args)?
+    row.writes += 1
+    if affected != 1 { fail InstanceError.NotFound }
+    row.state.persisted = false
+    row.state.id = .None
+    row.related_rows = []
+    instance_put(mut row.state, "id", .None)
+}
+

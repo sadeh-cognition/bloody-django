@@ -1,0 +1,226 @@
+namespace briar
+
+priv struct InlineRegistration {
+    parent: str,
+    child: str,
+    factory: ModelFormSetFactory,
+}
+
+/// Editors are registered explicitly. A child field stays excluded if the
+/// child admin didn't allow it even when the inline requests all fields.
+pub fn AdminSite.add_inline(mut site: AdminSite, parent: Model, child: Model, options: InlineAdmin = InlineAdmin {})
+    fails { AdminCheck, AdminError } {
+    let source = admin_lookup(site,parent.table) ?? fail AdminError.NotRegistered(parent.table.clone())
+    let entry = admin_lookup(site,child.table) ?? fail AdminError.NotRegistered(child.table.clone())
+    if source.model != parent || entry.model != child { fail AdminError.Configuration("Inline model metadata changed.") }
+    let fk = inline_key(parent,child,options.fk_name,site.app) catch {
+        ModelFormError.Configuration(message) => fail admin_issue(options.name,"E202",message),
+        _ => fail admin_issue(options.name,"B017","Invalid inline relationship."),
+    }
+    let allowed: Vec<str> = []
+    for field in entry.options.form(child).fields {
+        if field.name != fk.name { allowed.push(field.name.clone()) }
+    }
+    let selected = match options.fields {
+        .Only(fields) => fields.clone(),
+        .All => allowed.clone(),
+        .Unspecified => fail AdminError.Configuration("Specify inline fields."),
+    }
+    if selected.is_empty() || repeated_admin_names(selected) { fail AdminError.Configuration("Invalid inline fields.") }
+    for field in selected {
+        if !allowed.contains(field) { fail AdminError.Configuration("Uneditable inline field '$field'.") }
+        let info = child.field(field) ?? fail AdminError.Configuration("Unknown inline field '$field'.")
+        if info.kind is .Foreign(_) { fail AdminError.Configuration("Additional inline relations require a custom form.") }
+    }
+    let opts = options.clone()
+    opts.fields = .Only(move selected)
+    let factory = opts.factory(parent,child,site.app)?
+    let prefix = factory.options().prefix
+    if !admin_action_key(prefix) { fail AdminError.Configuration("Invalid inline prefix.") }
+    for other in site.inlines {
+        if other.parent == parent.table && (other.child == child.table || other.factory.options().prefix == prefix) {
+            fail AdminError.Configuration("Duplicate inline child or prefix.")
+        }
+    }
+    site.inlines.push(InlineRegistration { parent: parent.table.clone(), child: child.table.clone(), factory: move factory })
+}
+
+priv struct InlineSections {
+    valid: bool = true,
+    body: str = "",
+}
+
+priv fn admin_inline_table(group: InlineRegistration, child: Model, rows: [Vec<str>], remove: bool) -> str {
+    let fields = group.factory.template.writable.clone()
+    let prefix = group.factory.config.prefix.clone()
+    let body = "<table class=\"inline-readonly\"><tbody>"
+    for i in 0..rows.len {
+        let row = rows[i]
+        body.push("<tr id=\"$prefix-$i\">")
+        for name in fields {
+            if name != group.factory.fk {
+                let value = html_escape(admin_value(child,row,name))
+                body.push("<td class=\"field-$name\"><p>$value</p></td>")
+            }
+        }
+        if remove {
+            let item = html_escape(row[0])
+            body.push("<td><input type=\"hidden\" name=\"$prefix-$i-id\" value=\"$item\">")
+            body.push("<label>Delete <input type=\"checkbox\" name=\"$prefix-$i-DELETE\" id=\"id_$prefix-$i-DELETE\"></label></td>")
+        }
+        body.push("</tr>")
+    }
+    body.push("</tbody></table>")
+    body
+}
+
+priv fn admin_inline_readonly(mut db: bsqlite.Database, group: InlineRegistration, child: Model, owner: i64)
+    -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let query = child.objects()
+    query.filter(group.factory.fk,.Eq,"$owner")
+    query.order_by("id",false)
+    query.limit(group.factory.config.absolute_max)
+    admin_inline_table(group,child,query.all(mut db)?,false)
+}
+
+/// Users allowed to add or delete without change access must never edit the
+/// existing rows. Rebuild them from the authorized snapshot, accepting only
+/// deletion markers that identify the exact displayed primary key.
+priv fn admin_fixed_rows(group: InlineRegistration, post: QueryDict, child: Model, snapshot: [Vec<str>],
+    add: bool, remove: bool) -> Option<Vec<(str,str)>> {
+    let prefix = group.factory.config.prefix.clone()
+    let count = formset_count(post.entries(),"$prefix-INITIAL_FORMS",true) ?? return .None
+    let total = formset_total(post.entries(),prefix,count) ?? return .None
+    if count != snapshot.len || total > group.factory.config.absolute_max { return .None }
+    let size = if add { total } else { count }
+    let pairs: Vec<(str,str)> = [("$prefix-TOTAL_FORMS","$size"),("$prefix-INITIAL_FORMS","$count")]
+    let buckets = formset_buckets(post.entries(),prefix,size)
+    for i in 0..count {
+        let row = snapshot[i]
+        let pk = row[0].clone()
+        let key = "$prefix-$i"
+        pairs.push(("$key-id",pk.clone()))
+        for name in group.factory.template.writable {
+            if name != group.factory.fk { pairs.push(("$key-$name",admin_value(child,row,name))) }
+        }
+        if remove && post.contains("$key-DELETE") {
+            if post.getlist("$key-id") != [pk.clone()] || post.getlist("$key-DELETE").len() != 1 { return .None }
+            pairs.push(("$key-DELETE",post.get("$key-DELETE") ?? ""))
+        }
+    }
+    for i in count..size {
+        for (name,value) in buckets[i] { pairs.push(("$prefix-$i-$name",value.clone())) }
+    }
+    .Some(move pairs)
+}
+
+priv fn inline_admin_store(mut batch: ModelBatch, mut db: bsqlite.Database, entry: AdminRegistration,
+    actor: User, can_add: bool, can_change: bool, can_delete: bool)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let draft = batch.save(mut db,false) ?? fail bsqlite.Error.Constraint
+    let report = draft.changes()
+    if (!can_delete && !report.deleted.is_empty()) || (!can_change && !report.updated.is_empty()) ||
+        (!can_add && draft.len() > report.updated.len()) { fail bsqlite.Error.Constraint }
+    let model = entry.model.clone()
+    let id = db_integer(actor.id)?
+    let deleted: Vec<(i64,str)> = []
+    let rows: Vec<Vec<str>> = []
+    for key in report.deleted {
+        let row = model.get(mut db,key)? ?? fail bsqlite.Error.Constraint
+        deleted.push((key,admin_history_label(entry,row)))
+        rows.push(move row)
+    }
+    if !rows.is_empty() && admin_action_referenced(mut db,model.table,rows)? { fail bsqlite.Error.Constraint }
+    let saved = draft.commit(mut db) ?? fail bsqlite.Error.Constraint
+    if !admin_log_installed(mut db)? { install_admin_log(mut db)? }
+    let _ = admin_log_actions(mut db,id,model,deleted,ADMIN_DELETION)?
+    for (flag,records) in [(ADMIN_ADDITION,saved.inserted.clone()),(ADMIN_CHANGE,saved.updated.clone())] {
+        let events: Vec<(i64,str)> = []
+        for key in records {
+            let row = model.get(mut db,key)? ?? fail bsqlite.Error.Constraint
+            events.push((key,admin_history_label(entry,row)))
+        }
+        let _ = admin_log_actions(mut db,id,model,events,flag,"Saved through inline editor.")?
+    }
+}
+
+/// A preview binds all submitted groups and returns field errors. The commit
+/// pass runs under the parent writer transaction with the final owner ID.
+priv fn admin_inline_sections(site: AdminSite, req: WebRequest, mut db: bsqlite.Database,
+    actor: User, parent: Model, owner: Option<i64>, adding: bool, copying: bool, writing: bool = false, readonly: bool = false)
+    -> InlineSections needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if writing && (!db.is_in_transaction() || owner.is_none()) { fail bsqlite.Error.Usage }
+    let output = InlineSections {}
+    for group in site.inlines {
+        if group.parent != parent.table { continue }
+        let entry = admin_lookup(site,group.child) ?? fail bsqlite.Error.Usage
+        let child = entry.model.clone()
+        let visible = admin_allowed(mut db,actor,child,.View)?
+        let add = admin_allowed(mut db,actor,child,.Add)?
+        let change = admin_allowed(mut db,actor,child,.Change)?
+        let remove = group.factory.config.can_delete && admin_allowed(mut db,actor,child,.Delete)?
+        let factory = group.factory.clone()
+        let prefix = factory.config.prefix.clone()
+        let title = html_escape(group.child)
+        let opening = "<fieldset class=\"inline-group\" id=\"$prefix-group\"><legend>$title</legend>"
+        let posted = req.post.contains("$prefix-TOTAL_FORMS")
+        let fixed = !adding && visible && !change && (add || remove)
+        let extras_only = !adding && !visible && add
+        if readonly || (adding && !add) || (!adding && !change && !fixed && !extras_only) {
+            if posted && !visible { output.valid = false }
+            if visible && !adding && !writing && owner is .Some(key) {
+                let text = admin_inline_readonly(mut db,group,child,key)?
+                output.body.push("$opening$text</fieldset>")
+            }
+            continue
+        }
+        factory.config.can_delete = remove
+        if !add {
+            factory.config.extra = 0
+            factory.edit_only = true
+        }
+        let batch = factory.open(mut db,owner,.None,[],copying || extras_only) ?? fail bsqlite.Error.Constraint
+        let snapshot = batch.records()
+        let stamp = admin_action_stamp(prefix,actor,child.table,snapshot)
+        let stamp_key = "$prefix-SNAPSHOT"
+        if req.method == .Post {
+            let pairs = if fixed {
+                admin_fixed_rows(group,req.post,child,snapshot,add,remove) ?? []
+            } else { req.post.entries().to_vec() }
+            batch.bind(mut db,pairs) ?? fail bsqlite.Error.Constraint
+            if !adding && (req.post.getlist(stamp_key) != [stamp.clone()] || batch.initial_count() != snapshot.len()) {
+                batch.errors.push("These records have changed. Reload this page and try again.")
+            }
+            if !add && batch.len() > snapshot.len() { batch.errors.push("Adding records is not permitted.") }
+            if !remove {
+                for i in 0..batch.len() {
+                    if req.post.contains("$prefix-$i-DELETE") { batch.errors.push("Deleting records is not permitted."); break }
+                }
+            }
+            if !batch.is_valid() { output.valid = false }
+        }
+        if writing {
+            if !output.valid { fail bsqlite.Error.Constraint }
+            inline_admin_store(mut batch,mut db,entry,actor,add,change,remove)?
+        } else {
+            let markup = if fixed {
+                let part = batch.management_form()
+                part.push(form_error_list(batch.errors,"nonform"))
+                part.push(admin_inline_table(group,child,snapshot,remove))
+                if batch.len() > snapshot.len() {
+                    for i in snapshot.len()..batch.len() {
+                        let presented = batch.present(i) ?? fail bsqlite.Error.Usage
+                        part.push(presented.render(.Div))
+                    }
+                }
+                move part
+            } else { batch.render() ?? fail bsqlite.Error.Usage }
+            output.body.push(opening)
+            output.body.push("<input type=\"hidden\" name=\"$stamp_key\" value=\"$stamp\">")
+            output.body.push(markup)
+            output.body.push("</fieldset>")
+        }
+    }
+    if writing && !output.valid { fail bsqlite.Error.Constraint }
+    output
+}

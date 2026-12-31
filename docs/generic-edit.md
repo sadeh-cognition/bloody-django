@@ -80,3 +80,21 @@ The route argument takes precedence over the same query parameter. A page value 
 The query-backed implementation counts the filtered collection and limits the data query to the selected slice. Without `paginate_by`, all selected rows are loaded. Use a deterministic ordering with a unique tie breaker for stable results.
 
 See the [gateway tests](../framework/generic_edit_forms_tests.blood), [scope and rollback cases](../framework/generic_edit_safety_tests.blood) and [list examples](../framework/generic_list_tests.blood). From the framework directory run `blood test --frozen --engine native --asan generic_*tests.blood views_tests.blood`.
+
+## Canonical URLs by model
+
+An application can register an absolute URL function for an `app_label.model_name`. The lookup uses a case-insensitive label. A duplicate registration is an error. Each function receives a record and can return a path or `.None`.
+
+```blood
+fn book_url(book: briar.Record) -> Option<str> {
+    let key = book.get("pk")
+    .Some("/library/$key/")
+}
+
+let urls = briar.AbsoluteUrls {}
+urls.register("catalog.book",book_url)?
+let view = briar.EditView { action: .Update }
+view.use_absolute_urls(urls,"catalog.Book")
+```
+
+Call `urls.get_absolute_url("catalog.Book",record)?` from an optional-returning function to get the same path directly. Pass a model's resolver as the optional third argument when it has a default. Configure a view after setting its default `absolute_url` callback. The matching override takes precedence over that callback. Explicit success URLs still win, and edit redirects still require a local target.

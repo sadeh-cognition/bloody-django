@@ -1,0 +1,158 @@
+namespace briar
+
+/// Text snapshots in render order. Later entries in each context override
+/// earlier entries, and the first matching context wins across renders.
+pub struct ContextList {
+    pub contexts: Vec<QueryDict> = [],
+}
+
+pub fn ContextList.append(mut list: ContextList, ctx: Context) {
+    let values: Vec<(str,str)> = [("None","None"),("True","True"),("False","False")]
+    for name in ctx.values.fields.keys() { values.push((name.clone(),ctx.values.get(name))) }
+    for name in ctx.typed.keys() {
+        if ctx.typed.lookup(name) is .Some(value) && !value.missing && value.kind != "null" {
+            values.push((name.clone(),value.text.clone()))
+        }
+    }
+    list.contexts.push(QueryDict.from_pairs(values))
+}
+
+pub fn ContextList.keys(list: ContextList) -> Vec<str> {
+    let names: Vec<str> = []
+    for ctx in list.contexts {
+        for name in ctx.keys() {
+            if !names.contains(name) { names.push(name.clone()) }
+        }
+    }
+    names
+}
+
+pub fn ContextList.get(list: ContextList, name: str, fallback: Option<str> = .None) -> Option<str> {
+    for ctx in list.contexts {
+        if ctx.get(name) is .Some(value) { return .Some(value.clone()) }
+    }
+    fallback.clone()
+}
+
+pub fn ContextList.require(list: ContextList, name: str) -> str fails { ClientIssue } {
+    list.get(name) ?? fail ClientIssue.Invalid(name.clone())
+}
+
+/// Project errors only, without retaining passwords, uploads, or validators.
+pub struct ObservedForm {
+    pub bound: bool,
+    pub fields: Vec<(str,Vec<str>)> = [],
+    pub non_field_errors: Vec<str>,
+}
+
+pub fn PresentedForm.observe(form: PresentedForm, name: str = "form") needs { ClientProbe } {
+    let errors = ObservedForm { bound: form.bound, non_field_errors: form.non_field_errors.clone() }
+    for key in form.names() {
+        let field = form.field(key) ?? continue
+        errors.fields.push((key.clone(),field.errors.clone()))
+    }
+    ClientProbe.record(ClientEvents { forms: [(name.clone(),move errors)] })
+}
+
+pub fn ObservedForm.assert_error(form: ObservedForm, field: str, message: str) fails { ClientIssue } {
+    if !form.bound { fail ClientIssue.Assertion("The form is not bound.") }
+    for (name,errors) in form.fields {
+        if field == name { return check_error_list(errors,[message.clone()],"Errors for $name don't match.","")? }
+    }
+    fail ClientIssue.Assertion("Unknown field: $field")
+}
+
+pub struct ObservedMail {
+    pub subject: str,
+    pub body: str,
+    pub from_email: str,
+    pub to: Vec<str>,
+}
+
+pub struct ClientEvents {
+    pub templates: Vec<str> = [],
+    pub context: ContextList = ContextList {},
+    pub forms: Vec<(str,ObservedForm)> = [],
+    pub outbox: Vec<ObservedMail> = [],
+}
+
+pub fn ClientEvents.form(events: ClientEvents, name: str = "form") -> ObservedForm fails { ClientIssue } {
+    for (key,form) in events.forms { if name == key { return form.clone() } }
+    fail ClientIssue.Invalid(name.clone())
+}
+
+pub fn ClientEvents.assert_used(events: ClientEvents, name: str, count: Option<u64> = .None,
+    prefix: str = "") fails { ClientIssue } {
+    let capture = TemplateCapture { engine: Templates.new(), rendered: events.templates.clone() }
+    capture.assert_used(name,0,count,prefix)?
+}
+
+pub fn ClientEvents.assert_not_used(events: ClientEvents, name: str, prefix: str = "") fails { ClientIssue } {
+    let capture = TemplateCapture { engine: Templates.new(), rendered: events.templates.clone() }
+    capture.assert_not_used(name,0,prefix)?
+}
+
+/// Scoped to one sequential test client. Nested requests push separate frames.
+/// The application chooses which contexts to expose to its tests.
+pub shareable service ClientProbe {
+    fn begin()
+    fn record(events: ClientEvents)
+    fn finish() -> ClientEvents
+}
+
+priv struct ClientFrames { frames: Vec<ClientEvents> = [] }
+
+priv fn probe_state() -> std.sync.Mutex<ClientFrames> { std.sync.Mutex.new<ClientFrames>(ClientFrames {}) }
+
+pub layer ClientRecorder: ClientProbe {
+    let state: std.sync.Mutex<ClientFrames> = probe_state()
+    fn begin() {
+        state.with(|mut store: ClientFrames| { store.frames.push(ClientEvents {}) })
+    }
+    fn finish() -> ClientEvents {
+        state.with(|mut store: ClientFrames| -> ClientEvents { store.frames.pop() ?? ClientEvents {} })
+    }
+    fn record(events: ClientEvents) {
+        state.with(|mut store: ClientFrames| {
+            if store.frames.is_empty() { return }
+            let last = store.frames.len()-1
+            for name in events.templates { store.frames[last].templates.push(name.clone()) }
+            for ctx in events.context.contexts { store.frames[last].context.contexts.push(ctx.clone()) }
+            for form in events.forms { store.frames[last].forms.push(form.clone()) }
+            for mail in events.outbox { store.frames[last].outbox.push(mail.clone()) }
+        })
+    }
+}
+
+/// Capture the successful renderer's actual template trace and a text
+/// snapshot of the supplied context for each frame in that trace.
+pub fn Templates.observe(engine: Templates, name: str, context: Context) -> str
+    needs { ClientProbe } fails { TemplateError } {
+    let capture = TemplateCapture.new(engine)
+    let text = capture.render(name,context)?
+    let events = ClientEvents { templates: capture.names() }
+    for _ in events.templates { events.context.append(context) }
+    ClientProbe.record(events)
+    text
+}
+
+pub layer CaptureMail: EnvelopeMail needs { ClientProbe } {
+    fn submit(delivery: MailDelivery) { ClientProbe.record(ClientEvents { outbox: [ObservedMail { subject: delivery.original.subject.clone(), body: delivery.original.body.clone(), from_email: delivery.original.from_email.clone(), to: delivery.original.to.clone() }] }) }
+}
+
+pub struct ObservedResponse {
+    pub response: ClientResponse,
+    pub events: ClientEvents,
+}
+
+pub fn TestClient.observe(mut client: TestClient, method: http.Method, path: str,
+    options: ClientOptions = ClientOptions {}) -> ObservedResponse
+    needs { Site, ClientProbe, PasswordEngine, std.sys.Clock, std.sys.Random } fails { ClientIssue } {
+    ClientProbe.begin()
+    let received = try client.send(method,path,options)
+    let events = ClientProbe.finish()
+    match received {
+        .Ok(result) => ObservedResponse { response: move result, events: move events },
+        .Err(reason) => fail move reason,
+    }
+}

@@ -143,6 +143,7 @@ def check_source(root, version):
         FILES.mkdir(exist_ok=True)
         write_inventory(root, version, FILES / "django-tests.csv")
         subprocess.run([sys.executable, HOME / "locale_data.py", "--check"], check=True)
+        subprocess.run([sys.executable, HOME / "unicode_norm.py", "--check"], check=True)
         generated = directory / "template.blood"
         subprocess.run([sys.executable, HOME / "port_templates.py", "--source", root / "tests/template_tests",
                         "--output", generated, "--audit", FILES / "template-audit.csv"], check=True)

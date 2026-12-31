@@ -23,7 +23,7 @@ Ran 18205 tests in 646.626s
 OK (skipped=1931, expected failures=5)
 ```
 
-The [instrumented SQLite run](../compatibility/README.md#map-the-full-sqlite-run-to-source-methods) repeated the suite with four processes in 220.542 seconds. It had the same totals and reproduced the committed runtime CSV byte for byte. The [collector](../compatibility/runtime_sqlite.py) recorded 16,274 passing concrete methods, 1,926 skipped methods and five expected failures. A fixture-level skip was recorded separately. Django counts skip events, which may include multiple subtests in one method. Each concrete pass maps to an inventory entry, with 14,674 distinct entries passing after accounting for inheritance. All 5,735 named ports also have an exact passing runtime label in this run.
+The [instrumented SQLite run](../compatibility/README.md#map-the-full-sqlite-run-to-source-methods) repeated the suite with four processes in 220.542 seconds. It had the same totals and reproduced the committed runtime CSV byte for byte. The [collector](../compatibility/runtime_sqlite.py) recorded 16,274 passing concrete methods, 1,926 skipped methods and five expected failures. A fixture-level skip was recorded separately. Django counts skip events, which may include multiple subtests in one method. Each concrete pass maps to an inventory entry, with 14,674 distinct entries passing after accounting for inheritance. All 6,171 named ports also have an exact passing runtime label in this run.
 
 This run establishes a baseline for Django itself. The [Django test runner](https://docs.djangoproject.com/en/5.2/internals/contributing/writing-code/unit-tests/) uses Django's Python classes and database infrastructure. Its results cannot be counted as Blood test passes. The JavaScript suite, alternative database servers and optional integrations were outside this run.
 
@@ -31,13 +31,13 @@ This run establishes a baseline for Django itself. The [Django test runner](http
 
 The [optional runner](../compatibility/README.md#compare-sqlite-and-postgresql-test-discovery) ran Django with four processes on two disposable PostgreSQL servers. Each run executed 18,205 tests. PostgreSQL 16 finished in 215.825 seconds and PostgreSQL 17 in 206.566 seconds. Both succeeded with 1,111 skip events and seven expected failures. The collector recorded 17,092 passing cases, 1,106 skipped methods, seven expected failures and one fixture skip in each file. The files were identical, with SHA-256 `65ecbd7ce073d6787425be2ec6cf4a6fa4affdf912a7c2679c8cd39cd05d445e`.
 
-Compared to SQLite, 923 skips and one expected failure became passes. Another 106 passes became skips, and three skips became expected failures. Of the 5,735 named ports verified against Django on SQLite, 15 reference methods were skipped by PostgreSQL. Those cover database-specific collation, NULL behavior, duration extraction, rounding, virtual generated columns, JSON containment and window ranges. The [cross-backend report](porting.md#what-ran-in-django) counts each source definition once. These numbers measure Django's Python implementations. The native adapter has its own narrower PostgreSQL checks.
+Compared to SQLite, 923 skips and one expected failure became passes. Another 106 passes became skips, and three skips became expected failures. Of the 6,171 named ports verified against Django on SQLite, 15 reference methods were skipped by PostgreSQL. Those cover database-specific collation, NULL behavior, duration extraction, rounding, virtual generated columns, JSON containment and window ranges. The [cross-backend report](porting.md#what-ran-in-django) counts each source definition once. These numbers measure Django's Python implementations. The native adapter has its own narrower PostgreSQL checks.
 
 ## Native tests on main
 
-[Briar's native report](../compatibility/reports/native.json) records 6,326 passing Blood tests in release mode and the same 6,326 with AddressSanitizer. These include 5,735 named Django ports, 118 partial adaptations and 473 additional tests. Each of the 5,735 named source methods also passed in the pinned Python implementation. No skips occurred in the named Python run. A separate default upstream sample ran 483 Python tests with seven skips.
+[Briar's native report](../compatibility/reports/native.json) records 6,808 passing Blood tests in release mode and the same 6,808 with AddressSanitizer. These include 6,171 named Django ports, 120 partial adaptations and 517 additional tests. Each of the 6,171 named source methods also passed in the pinned Python implementation. No skips occurred in the named Python run. A separate default upstream sample ran 483 Python tests with seven skips.
 
-The [method review](porting.md) and [mapping](../compatibility/reports/port-status.csv) account for all 16,802 inventory entries. The strict completeness check still fails on 11,067 unresolved entries. Applicability has not been determined for all of them.
+The [method review](porting.md) and [mapping](../compatibility/reports/port-status.csv) account for all 16,802 inventory entries. The strict completeness check still fails on 10,631 unresolved entries. Applicability has not been determined for all of them.
 
 ## Blood comparisons
 
@@ -62,13 +62,13 @@ The member account test checked login, denial of administrator access, site and 
 
 The [interrupted-write test](../scripts/check_recovery.py) ran five trials against disposable databases. Each trial stopped a backend with four requests outstanding and then checked liveness, readiness, the displayed vote count, a new vote, foreign keys and integrity. Every acknowledged write persisted. The [results](../compatibility/reports/recovery.json) distinguish interrupted requests whose final status the client could not determine. Simulated process loss is a narrower test than power or disk failure.
 
-A separate [user systemd recovery drill](../scripts/check_supervision.py) ran the Linux build on loopback with the example service's two-second restart delay. After one acknowledged vote the test killed the backend. A different process became ready on the same port after 2.229 seconds. Both the earlier vote and a second vote after restart were present. The integrity and foreign key checks passed. The system-wide service, proxy and operating-system sandbox were outside this drill.
+A separate [user systemd recovery drill](../scripts/check_supervision.py) ran the Linux build on loopback with the example service's two-second restart delay. After one acknowledged vote the test killed the backend. A different process became ready on the same port after 2.212 seconds. Both the earlier vote and a second vote after restart were present. The integrity and foreign key checks passed. The system-wide service, proxy and operating-system sandbox were outside this drill.
 
-The [two-minute mixed workload](../compatibility/reports/load.json) ran six clients against four workers. It checked 15,209 requests, including 1,901 successful votes and 1,901 expected CSRF denials. All 1,901 votes persisted. Integrity checks and restart passed. Median latency was 15.79 ms, p95 was 149.60 ms and p99 was 310.82 ms. Other build and test work ran concurrently on the same host. This was a bounded exercise, without production traffic or fault injection during a transaction.
+The [two-minute mixed workload](../compatibility/reports/load.json) ran six clients against four workers. It checked 12,794 requests, including 1,599 successful votes and 1,599 expected CSRF denials. All 1,599 votes persisted. Integrity checks and restart passed. Median latency was 28.42 ms, p95 was 132.87 ms and p99 was 211.38 ms. Other build and test work ran concurrently on the same host. This was a bounded exercise, without production traffic or fault injection during a transaction.
 
-Across 122 server samples, resident memory went from 7,376 to 14,256 KiB with a high-water mark of 14,672 KiB. File descriptors went from 8 to 7 and peaked at 20. Thread counts started at 7 and ended at 7. A short run cannot distinguish allocator warmup from slower memory growth.
+Across 122 server samples, resident memory went from 8,956 to 14,588 KiB with a high-water mark of 14,712 KiB. File descriptors went from 7 to 7 and peaked at 20. Thread counts started at 7 and ended at 7. A short run cannot distinguish allocator warmup from slower memory growth.
 
-The Linux x86-64 binary had SHA-256 `18983813f5e1573b9d69ee49e42519152c817c176d678622e0466b9e6049b924`. The [local timing report](benchmark.json) and workload report identify the same executable.
+The Linux x86-64 binary had SHA-256 `08e18a500eb549eda16c43b35bdb85991c208e72495399addbac3535368a2f90`. The [local timing report](benchmark.json) and workload report identify the same executable.
 
 ## Local smoke benchmark
 
@@ -76,8 +76,8 @@ The [benchmark](../compatibility/benchmark.py) used four concurrent clients, 150
 
 | Route | Blood round 1 | Django round 1 | Blood round 2 | Django round 2 |
 | --- | ---: | ---: | ---: | ---: |
-| Poll list | 4.42 | 25.75 | 6.66 | 22.90 |
-| Poll detail | 4.35 | 41.43 | 5.21 | 34.91 |
-| Vote | 73.83 | 69.71 | 71.36 | 90.72 |
+| Poll list | 3.99 | 27.53 | 19.38 | 21.10 |
+| Poll detail | 5.31 | 44.10 | 19.04 | 34.63 |
+| Vote | 101.63 | 56.40 | 131.19 | 95.97 |
 
 The timings include connection setup, the client, the native HTTP reactor or Django’s threaded WSGI server, and synchronous database writes. Vote latency varied substantially between rounds. Investigate file-backed writes and contention before using this build for a write-heavy service. The host was shared with other work. These results cannot establish capacity for another environment.

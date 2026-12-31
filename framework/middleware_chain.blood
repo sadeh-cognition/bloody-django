@@ -1,0 +1,243 @@
+namespace briar
+
+/// App failures are converted to public status codes. Keep internal diagnostics
+/// outside these responses and outside the template context.
+@derive(Copy, std.Eq, std.Show)
+pub enum MiddlewareFault { BadRequest, Suspicious, PermissionDenied, NotFound, Render, Internal }
+
+pub fn MiddlewareFault.status(fault: MiddlewareFault) -> u16 {
+    match fault {
+        .BadRequest | .Suspicious => 400, .PermissionDenied => 403,
+        .NotFound => 404, .Render | .Internal => 500,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum MiddlewareError { Configuration(str), MissingResponse(str), NotUsed(str) }
+
+pub enum MiddlewareReply {
+    Ready(HttpResponse),
+    Deferred(TemplateResponse),
+    Error(MiddlewareFault),
+    Missing,
+}
+
+pub enum MiddlewareSetup { Use, Skip(str), Missing }
+
+pub struct MiddlewareState {
+    pub request: WebRequest,
+    pub notes: Vec<str> = [],
+    pub values: Record = Record.new(),
+}
+
+pub struct MiddlewareHook {
+    pub name: str,
+    pub initialize: Option<fn() -> MiddlewareSetup> = .None,
+    pub process_request: Option<fn(mut MiddlewareState) -> Option<MiddlewareReply>> = .None,
+    pub process_view: Option<fn(mut MiddlewareState) -> Option<MiddlewareReply>> = .None,
+    pub process_exception: Option<fn(mut MiddlewareState,MiddlewareFault) -> Option<MiddlewareReply>> = .None,
+    pub process_template_response: Option<fn(mut MiddlewareState,TemplateResponse) -> Option<TemplateResponse>> = .None,
+    pub process_response: Option<fn(mut MiddlewareState,mut HttpResponse) -> Option<MiddlewareFault>> = .None,
+    pub sync_capable: bool = true,
+    pub async_capable: bool = false,
+}
+
+pub fn MiddlewareHook.check(hook: MiddlewareHook) fails { MiddlewareError } {
+    let name = hook.name.clone()
+    if name.is_empty() { fail MiddlewareError.Configuration("Middleware requires a name.") }
+    if !hook.sync_capable && !hook.async_capable {
+        fail MiddlewareError.Configuration("Middleware $name must have at least one of sync_capable/async_capable set to True.")
+    }
+    if !hook.sync_capable { fail MiddlewareError.Configuration("Middleware $name requires asynchronous dispatch.") }
+    if hook.initialize is .Some(setup) {
+        match setup() {
+            .Skip(reason) => fail MiddlewareError.NotUsed(reason.clone()),
+            .Missing => fail MiddlewareError.Configuration("Middleware factory $name returned None."),
+            .Use => {},
+        }
+    }
+}
+
+pub struct MiddlewareDiagnostic { pub logger: str = "django.request", pub level: str = "DEBUG", pub message: str }
+
+pub struct MiddlewareChain {
+    priv hooks: Vec<MiddlewareHook>,
+    pub diagnostics: Vec<MiddlewareDiagnostic>,
+    pub error_handler: Option<fn(WebRequest,MiddlewareFault) -> MiddlewareReply> = .None,
+}
+
+/// Load once and retain diagnostics for the application's logging adapter.
+/// Disabled middleware is excluded before the first request.
+pub fn MiddlewareChain.load(hooks: [MiddlewareHook], debug: bool = false) -> MiddlewareChain
+    fails { MiddlewareError } {
+    let chain = MiddlewareChain { hooks: [], diagnostics: [] }
+    // Initialize from the innermost hook out, then restore request order.
+    let enabled: Vec<u64> = []
+    let i = hooks.len()
+    while i > 0 {
+        i -= 1
+        let hook = hooks[i].clone()
+        hook.check() catch {
+            MiddlewareError.NotUsed(reason) => {
+                if debug {
+                    let name = hook.name.clone()
+                    let message = if reason.is_empty() { "MiddlewareNotUsed: '$name'" }
+                        else { "MiddlewareNotUsed('$name'): $reason" }
+                    chain.diagnostics.push(MiddlewareDiagnostic { message: move message })
+                }
+                continue
+            },
+            _ => ?
+        }
+        enabled.push(i)
+    }
+    i = enabled.len()
+    while i > 0 {
+        i -= 1
+        chain.hooks.push(hooks[enabled[i]].clone())
+    }
+    chain
+}
+
+pub struct MiddlewareResult {
+    pub response: HttpResponse,
+    pub cookies: ResponseCookies = ResponseCookies {},
+    pub state: MiddlewareState,
+}
+
+pub fn MiddlewareResult.to_http(move result: MiddlewareResult) -> http.Response fails { ResponseCookieError } {
+    result.cookies.apply(HttpResponse.to_http(move result.response))?
+}
+
+/// Records how much of the request chain was entered, so only matching
+/// response hooks run on a short circuit. State is private to one request.
+pub struct MiddlewareCall {
+    pub state: MiddlewareState,
+    priv chain: MiddlewareChain,
+    priv active: u64 = 0,
+    priv early: Option<MiddlewareReply> = .None,
+}
+
+pub fn MiddlewareCall.needs_view(call: MiddlewareCall) -> bool { call.early.is_none() }
+
+pub fn MiddlewareChain.begin(chain: MiddlewareChain, req: WebRequest) -> MiddlewareCall {
+    let call = MiddlewareCall { chain: chain.clone(), state: MiddlewareState { request: req.clone() } }
+    for hook in chain.hooks {
+        if hook.process_request is .Some(before) {
+            let early = before(mut call.state).clone()
+            if early.is_some() {
+                call.early = move early
+                return call
+            }
+        }
+        call.active += 1
+    }
+    for hook in chain.hooks {
+        if hook.process_view is .Some(before) {
+            let early = before(mut call.state).clone()
+            if early.is_some() {
+                call.early = move early
+                break
+            }
+        }
+    }
+    call
+}
+
+priv struct MiddlewareBody { response: HttpResponse, cookies: ResponseCookies = ResponseCookies {} }
+
+priv fn middleware_render(mut pending: TemplateResponse, engines: TemplateEngines) -> Option<MiddlewareBody> {
+    let reply: Option<HttpResponse> = try pending.render(engines)
+    let rendered = reply ?? return .None
+    .Some(MiddlewareBody { response: move rendered, cookies: pending.cookies.clone() })
+}
+
+/// A failing error handler never re-enters itself.
+priv fn middleware_failure(call: MiddlewareCall, fault: MiddlewareFault, engines: TemplateEngines) -> MiddlewareBody {
+    if call.chain.error_handler is .Some(handler) {
+        let custom = handler(call.state.request.clone(),fault).clone()
+        match custom {
+            .Ready(reply) => return MiddlewareBody { response: reply.clone() },
+            .Deferred(template) => {
+                let pending = template.clone()
+                if middleware_render(mut pending,engines) is .Some(result) { return result.clone() }
+            },
+            _ => {},
+        }
+        return MiddlewareBody { response: HttpResponse { status: 500 } }
+    }
+    MiddlewareBody { response: HttpResponse { status: fault.status() } }
+}
+
+priv fn middleware_exception(mut call: MiddlewareCall, fault: MiddlewareFault) -> MiddlewareReply {
+    let i = call.active
+    while i > 0 {
+        i -= 1
+        if call.chain.hooks[i].process_exception is .Some(handle) {
+            let replacement = handle(mut call.state,fault).clone()
+            if replacement is .Some(value) { return value.clone() }
+        }
+    }
+    .Error(fault)
+}
+
+priv fn middleware_body(mut call: MiddlewareCall, move outcome: MiddlewareReply, engines: TemplateEngines,
+    from_view: bool) -> MiddlewareBody fails { MiddlewareError } {
+    if from_view && outcome is .Error(fault) { outcome = middleware_exception(mut call,fault) }
+    match outcome {
+        .Ready(reply) => MiddlewareBody { response: reply.clone() },
+        .Missing => {
+            let name = call.state.request.match_info.name.clone()
+            fail MiddlewareError.MissingResponse("The view $name didn't return an HttpResponse object. It returned None instead.")
+        },
+        .Error(fault) => middleware_failure(call,fault,engines),
+        .Deferred(template) => {
+            let pending = template.clone()
+            let i = call.active
+            while i > 0 {
+                i -= 1
+                let hook = call.chain.hooks[i].clone()
+                if hook.process_template_response is .Some(transform) {
+                    let updated = transform(mut call.state,pending).clone()
+                    pending = updated ?? fail MiddlewareError.MissingResponse("${hook.name}.process_template_response didn't return an HttpResponse object. It returned None instead.")
+                }
+            }
+            if middleware_render(mut pending,engines) is .Some(output) { return output.clone() }
+            match middleware_exception(mut call,.Render) {
+                .Ready(reply) => MiddlewareBody { response: reply.clone() },
+                .Deferred(alternate) => {
+                    let retry = alternate.clone()
+                    middleware_render(mut retry,engines) ?? middleware_failure(call,.Render,engines)
+                },
+                .Error(fault) => middleware_failure(call,fault,engines),
+                .Missing => middleware_failure(call,.Internal,engines),
+            }
+        },
+    }
+}
+
+/// Use begin/finish around views that need database access or other services.
+/// A response already produced by middleware takes precedence over the view.
+pub fn MiddlewareCall.finish(move call: MiddlewareCall, move outcome: MiddlewareReply = .Missing,
+    engines: TemplateEngines = TemplateEngines.new()) -> MiddlewareResult fails { MiddlewareError } {
+    let from_view = call.needs_view()
+    if call.early is .Some(early) { outcome = early.clone() }
+    let body = middleware_body(mut call,move outcome,engines,from_view)?
+    let i = call.active
+    while i > 0 {
+        i -= 1
+        if call.chain.hooks[i].process_response is .Some(after) {
+            if after(mut call.state,mut body.response) is .Some(fault) {
+                body = middleware_failure(call,fault,engines)
+            }
+        }
+    }
+    MiddlewareResult { response: move body.response, cookies: move body.cookies, state: move call.state }
+}
+
+pub fn MiddlewareChain.dispatch(chain: MiddlewareChain, req: WebRequest, handler: fn(WebRequest) -> MiddlewareReply,
+    engines: TemplateEngines = TemplateEngines.new()) -> MiddlewareResult fails { MiddlewareError } {
+    let call = chain.begin(req)
+    let value = if call.needs_view() { handler(call.state.request.clone()).clone() } else { MiddlewareReply.Missing }
+    MiddlewareCall.finish(move call,move value,engines)?
+}

@@ -1,0 +1,210 @@
+namespace briar
+
+pub fn AnnotatedQuery.year(q: AnnotatedQuery, name: str, column: str, hidden: bool = false)
+    -> AnnotatedQuery fails { bsqlite.Error } {
+    let source = summary_field(q.source, column)?
+    if source.kind != .Text { fail bsqlite.Error.Mismatch }
+    let out = q.clone()
+    summary_output(mut out.source, name, .Integer)?
+    let field = db_name(source.name)?
+    let dest = db_name(name)?
+    out.source.sql = "SELECT s.*, CAST(strftime('%Y', s.$field) AS INTEGER) AS $dest FROM (${q.source.sql}) AS s"
+    annotation_mask(mut out, name, hidden)?
+    out
+}
+
+/// Add an interval in integer seconds to an ISO timestamp.
+pub fn AnnotatedQuery.add_seconds(q: AnnotatedQuery, name: str, timestamp: str, seconds: str)
+    -> AnnotatedQuery fails { bsqlite.Error } {
+    let time = summary_field(q.source, timestamp)?
+    let duration = summary_field(q.source, seconds)?
+    if time.kind != .Text || duration.kind != .Integer || q.source.reals.contains(seconds) {
+        fail bsqlite.Error.Mismatch
+    }
+    let out = q.clone()
+    summary_output(mut out.source, name, .Text)?
+    let start = db_name(time.name)?
+    let amount = db_name(duration.name)?
+    let dest = db_name(name)?
+    out.source.sql = "SELECT s.*, datetime(s.$start, s.$amount || ' seconds') AS $dest FROM (${q.source.sql}) AS s"
+    annotation_mask(mut out, name, false)?
+    out
+}
+
+priv fn annotation_dates(q: AnnotatedQuery, alias: str, kind: str, descending: bool, timestamp: bool, offset: i64)
+    -> DateSeries fails { bsqlite.Error, CalendarError } {
+    let field = summary_field(q.source, alias)?
+    if field.kind != .Text { fail bsqlite.Error.Mismatch }
+    let name = db_name(field.name)?
+    let bucket = calendar_bucket(name, kind, timestamp, offset)?
+    let sql = "SELECT DISTINCT $bucket AS bucket FROM (${q.source.sql}) AS s WHERE $bucket IS NOT NULL"
+    DateSeries { sql, args: q.source.args.clone(), descending }
+}
+
+pub fn AnnotatedQuery.dates(q: AnnotatedQuery, alias: str, kind: str, descending: bool = false)
+    -> DateSeries fails { bsqlite.Error, CalendarError } {
+    annotation_dates(q, alias, kind, descending, false, 0)?
+}
+
+pub fn AnnotatedQuery.datetimes(q: AnnotatedQuery, alias: str, kind: str, descending: bool = false, offset: i64 = 0)
+    -> DateSeries fails { bsqlite.Error, CalendarError } {
+    annotation_dates(q, alias, kind, descending, true, offset)?
+}
+
+/// Correlations are (outer, inner) names in the respective source schemas.
+/// This allows an inner grouping key to be used without projecting it.
+pub fn AnnotatedQuery.subquery(q: AnnotatedQuery, name: str, inner: AnnotatedQuery, on: [(str, str)],
+    field: str, order: [str] = [], hidden: bool = false) -> AnnotatedQuery fails { bsqlite.Error } {
+    if !inner.selected.contains(summary_column(inner.source, field)?) { fail bsqlite.Error.Usage }
+    let out = q.clone()
+    out.source = q.source.lookup(name, inner.source, on, field, order)?
+    annotation_mask(mut out, name, hidden)?
+    out.writable = false
+    out
+}
+
+pub fn AnnotatedQuery.mark_exists(q: AnnotatedQuery, name: str, inner: AnnotatedQuery, on: [(str, str)],
+    hidden: bool = false) -> AnnotatedQuery fails { bsqlite.Error } {
+    let out = q.clone()
+    out.source = q.source.mark_exists(name, inner.source, on)?
+    annotation_mask(mut out, name, hidden)?
+    out.writable = false
+    out
+}
+
+pub fn AnnotatedQuery.in_query(q: AnnotatedQuery, name: str, inner: AnnotatedQuery, field: str = "pk")
+    -> AnnotatedQuery fails { bsqlite.Error } {
+    if !inner.selected.contains(summary_column(inner.source, field)?) { fail bsqlite.Error.Usage }
+    let out = q.clone()
+    out.source = q.source.in_query(name, inner.source, field)?
+    out
+}
+
+/// SQL IN as a nullable Boolean column. SQL preserves NULLs when the
+/// right-hand side contains NULL and there is no match.
+pub fn AnnotatedQuery.mark_in(q: AnnotatedQuery, name: str, field: str, inner: AnnotatedQuery,
+    selected: str = "pk", hidden: bool = false) -> AnnotatedQuery fails { bsqlite.Error } {
+    let left = summary_field(q.source, field)?
+    let right = summary_field(inner.source, selected)?
+    if !inner.selected.contains(right.name) { fail bsqlite.Error.Usage }
+    if (left.kind == .Text) != (right.kind == .Text) { fail bsqlite.Error.Mismatch }
+    let out = q.clone()
+    summary_register(mut out.source, Field { name: name.clone(), kind: .Boolean, nullable: true })?
+    let key = db_name(left.name)?
+    let column = db_name(right.name)?
+    let alias = db_name(name)?
+    let nested = summary_nested(inner.source, mut out.source.args)?
+    let expr = "s.$key IN (SELECT i.$column FROM ($nested) AS i)"
+    out.source.sql = "SELECT s.*, ($expr) AS $alias FROM (${q.source.sql}) AS s"
+    annotation_mask(mut out, name, hidden)?
+    out.writable = false
+    out
+}
+
+// SQLite promotes overflowing integer arithmetic to REAL. Check the
+// actual value as well as the inferred expression type before a write.
+priv fn annotation_storage(field: Field, real: bool, value: bsqlite.OwnedVal) -> bool {
+    match value {
+        .Null => field.nullable,
+        .Int(n) => field.kind != .Text && (field.kind != .Boolean || n == 0 || n == 1),
+        .Real(n) => real && n.is_finite(),
+        .Text(_) => field.kind == .Text,
+        .Blob(_) => false,
+    }
+}
+
+/// Atomic update from a scoped snapshot. Joins, grouping and slices are excluded so there
+/// can only be one update expression per primary key.
+pub fn AnnotatedQuery.update_from(q: AnnotatedQuery, mut db: bsqlite.Database, target: str, source: str) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if target == "id" || !q.writable || !q.computed.contains(source) { fail bsqlite.Error.Usage }
+    let field = q.base.model.field(target) ?? fail bsqlite.Error.Usage
+    let value = summary_field(q.source, source)?
+    if (field.kind == .Text) != (value.kind == .Text) { fail bsqlite.Error.Mismatch }
+    if q.source.reals.contains(source) && !q.source.reals.contains(target) { fail bsqlite.Error.Mismatch }
+    let real = q.source.reals.contains(target)
+    let table = db_name(q.base.model.table)?
+    let col = db_name(target)?
+    let input = q.source.project(["id", source.clone()])?
+    let sql = "UPDATE $table SET $col = ? WHERE id = ?"
+    db_atomic(mut db, |mut tx: bsqlite.Database| -> i64 {
+        // Read a consistent set of old values before executing any write.
+        let rows = input.select(mut tx)?
+        let changes: i64 = 0
+        for row in rows.rows {
+            if !annotation_storage(field, real, row.vals[1]) { fail bsqlite.Error.Mismatch }
+            let args: Vec<bsqlite.OwnedVal> = [row.vals[1].clone(), row.vals[0].clone()]
+            if tx.exec_params(sql, args)? != 1 { fail bsqlite.Error.Usage }
+            changes += 1
+        }
+        changes
+    })?
+}
+
+priv fn annotation_fields(q: AnnotatedQuery, names: [str], only: bool)
+    -> AnnotatedQuery fails { DbFunctionError } {
+    if q.projected { fail DbFunctionError.Invalid("Cannot call only() or defer() after .values() or .values_list()") }
+    let requested: Vec<str> = []
+    for name in names {
+        if name == "pk" || name == "id" { continue }
+        if q.base.model.field(name).is_none() {
+            fail DbFunctionError.Invalid("${q.base.model.table} has no field named '$name'")
+        }
+        requested.push(name.clone())
+    }
+    let out = q.clone()
+    out.selected = ["id"]
+    for field in q.base.model.fields {
+        let include = if only { requested.contains(field.name) || requested.is_empty() }
+            else { q.selected.contains(field.name) && !requested.contains(field.name) }
+        if include { out.selected.push(field.name.clone()) }
+    }
+    for key in q.computed { if !q.hidden.contains(key) { out.selected.push(key.clone()) } }
+    out
+}
+
+pub fn AnnotatedQuery.only(q: AnnotatedQuery, names: [str]) -> AnnotatedQuery fails { DbFunctionError } {
+    annotation_fields(q, names, true)?
+}
+
+pub fn AnnotatedQuery.defer_fields(q: AnnotatedQuery, names: [str]) -> AnnotatedQuery fails { DbFunctionError } {
+    annotation_fields(q, names, false)?
+}
+
+pub struct AnnotationRow {
+    priv base: QuerySet,
+    priv id: i64,
+    priv names: Vec<str>,
+    priv cells: Vec<bsqlite.OwnedVal>,
+    priv reads: u64,
+}
+
+/// Fetch exactly one model result, retaining selected annotations and a
+/// scoped query for any deferred model fields. Slices stay inside the scope.
+pub fn AnnotatedQuery.get(q: AnnotatedQuery, mut db: bsqlite.Database) -> AnnotationRow
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if q.projected || q.selected.is_empty() || q.selected[0] != "id" { fail bsqlite.Error.Usage }
+    let plan = q.result()?
+    plan.sql.push(" LIMIT 2")
+    let rows = plan.select(mut db)?
+    if rows.rows.len() != 1 { fail bsqlite.Error.Usage }
+    let .Some(.Int(id)) = rows.cell(0, 0) else { fail bsqlite.Error.Mismatch }
+    AnnotationRow { base: q.base.clone(), id, names: q.selected.clone(), cells: rows.rows[0].vals.clone(), reads: 1 }
+}
+
+pub fn AnnotationRow.read_count(row: AnnotationRow) -> u64 { row.reads }
+
+pub fn AnnotationRow.load(mut row: AnnotationRow, mut db: bsqlite.Database, name: str) -> bsqlite.OwnedVal
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let field = if name == "pk" { "id" } else { name.clone() }
+    for i in 0..row.names.len() { if row.names[i] == field { return row.cells[i].clone() } }
+    if row.base.model.field(field).is_none() { fail bsqlite.Error.Usage }
+    let plan = row.base.summaries()?.filter(Q.compare("id", .Eq, "${row.id}"))?.project([field.clone()])?
+    let rows = plan.select(mut db)?
+    row.reads += 1
+    if rows.rows.len() != 1 { fail bsqlite.Error.Usage }
+    row.cells.push(rows.rows[0].vals[0].clone())
+    row.names.push(field.clone())
+    rows.rows[0].vals[0].clone()
+}
+

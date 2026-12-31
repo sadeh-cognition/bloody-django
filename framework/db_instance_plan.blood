@@ -1,0 +1,226 @@
+namespace briar
+
+@derive(Copy, std.Eq)
+pub enum InstanceDatePart { Year, Month, Day, WeekDay, Hour, Minute, Second }
+
+/// Immutable model-loading plan. The base QuerySet defines the persistent
+/// scope. Extra filters on the plan apply to the initial selection only.
+pub struct InstancePlan {
+    priv base: QuerySet,
+    priv relations: Vec<DbRelation>,
+    priv names: Vec<str> = [],
+    priv inclusive: bool = false,
+    priv traversals: Vec<str> = [],
+    priv automatic: bool = false,
+    priv pinned: Vec<str> = [],
+    priv extras: Vec<(str, DbExpr)> = [],
+    priv conditions: Vec<Q> = [],
+    priv dates: Vec<(str, InstanceDatePart, i64)> = [],
+    priv restriction: Option<QuerySet> = .None,
+    priv load_together: bool = false,
+}
+
+pub fn QuerySet.load_plan(q: QuerySet, relations: [DbRelation] = []) -> InstancePlan fails { InstanceError } {
+    let names: Vec<str> = []
+    for edge in relations {
+        if edge.owner != q.model || names.contains(edge.name) {
+            fail InstanceError.Invalid("Conflicting relation '${edge.name}' for ${q.model.table}.")
+        }
+        names.push(edge.name.clone())
+    }
+    InstancePlan { base: q.clone(), relations: relations.to_vec() }
+}
+
+pub fn InstancePlan.filter(q: InstancePlan, condition: Q) -> InstancePlan {
+    let out = q.clone()
+    out.conditions.push(condition.clone())
+    out
+}
+
+/// Pin the known side of a reverse foreign-key query even under only(pk).
+pub fn InstancePlan.for_parent(q: InstancePlan, name: str, pk: i64) -> InstancePlan fails { InstanceError } {
+    let key = instance_key(q.base.model, name)?
+    if !(q.base.model.field(key) is .Some(field) && field.kind is .Foreign(_)) {
+        fail InstanceError.Invalid("Expected a foreign key.")
+    }
+    let out = q.clone()
+    out.base.filter(key, .Eq, "$pk")
+    out.pinned.push(key.clone())
+    out
+}
+
+pub fn InstancePlan.extra(q: InstancePlan, name: str, expr: DbExpr) -> InstancePlan {
+    let out = q.clone()
+    out.extras.push((name.clone(), expr.clone()))
+    out
+}
+
+pub fn InstancePlan.fetch_deferred_together(q: InstancePlan) -> InstancePlan {
+    let out = q.clone()
+    out.load_together = true
+    out
+}
+
+priv fn instance_path(q: InstancePlan, path: str) -> str fails { InstanceError } {
+    let parts = path.split("__")
+    if parts.len() > 2 || parts.is_empty() { fail InstanceError.Invalid("Expected a field or one relation and a field.") }
+    for link in q.relations {
+        if parts[0] != link.name { continue }
+        if parts.len() == 1 {
+            if link.edge is .Forward(fk) { return fk.clone() }
+            return link.name.clone()
+        }
+        let name = instance_key(link.target, parts[1])?
+        return "${link.name}__$name"
+    }
+    let key = instance_key(q.base.model, parts[0])?
+    if parts.len() > 1 { fail InstanceError.Invalid("Cannot resolve keyword '${parts[1]}' into field.") }
+    key
+}
+
+pub fn InstancePlan.load_all(q: InstancePlan) -> InstancePlan {
+    let out = q.clone()
+    out.inclusive = false
+    out.names = []
+    out
+}
+
+/// Replace an earlier only list and respect fields explicitly deferred.
+pub fn InstancePlan.only(q: InstancePlan, fields: [str]) -> InstancePlan fails { InstanceError } {
+    let out = q.load_all()
+    for path in fields {
+        let name = instance_path(q, path)?
+        if !q.inclusive && q.names.contains(name) { continue }
+        if !out.names.contains(name) { out.names.push(name.clone()) }
+    }
+    out.inclusive = !out.names.is_empty()
+    out
+}
+
+pub fn InstancePlan.only_optional(q: InstancePlan, fields: Option<Vec<str>>) -> InstancePlan fails { InstanceError } {
+    let list = fields ?? fail InstanceError.Invalid("Cannot pass None as an argument to only().")
+    q.only(list)?
+}
+
+pub fn InstancePlan.defer_fields(q: InstancePlan, fields: [str]) -> InstancePlan fails { InstanceError } {
+    let out = q.clone()
+    let fresh: Vec<str> = []
+    for path in fields {
+        let name = instance_path(q, path)?
+        if name != "id" && !fresh.contains(name) { fresh.push(name.clone()) }
+    }
+    if !q.inclusive {
+        for name in fresh { if !out.names.contains(name) { out.names.push(name.clone()) } }
+        return out
+    }
+    out.names = []
+    for name in q.names { if !fresh.contains(name) { out.names.push(name.clone()) } }
+    if out.names.is_empty() {
+        out.inclusive = false
+        for name in fresh { if !q.names.contains(name) { out.names.push(name.clone()) } }
+    }
+    out
+}
+
+priv fn instance_selected(q: InstancePlan, key: str) -> bool {
+    if key == "id" || q.pinned.contains(key) { return true }
+    if q.inclusive {
+        for edge in q.relations {
+            if edge.edge is .Forward(fk) && key == fk {
+                for name in q.names { if name.starts_with("${edge.name}__") { return true } }
+            }
+        }
+    }
+    q.names.contains(key) == q.inclusive
+}
+
+priv fn instance_path_columns(q: InstancePlan, link: DbRelation) -> Vec<str> {
+    let narrowed = false
+    for name in q.names {
+        if name.starts_with("${link.name}__") { narrowed = true }
+    }
+    let columns: Vec<str> = ["id"]
+    for field in link.target.fields {
+        let include = q.names.contains("${link.name}__${field.name}") == q.inclusive
+        if !narrowed || include { columns.push(field.name.clone()) }
+    }
+    columns
+}
+
+priv fn instance_join_check(q: InstancePlan) fails { InstanceError } {
+    for name in q.traversals {
+        let found = false
+        for link in q.relations {
+            if name != link.name { continue }
+            if link.edge is .Forward(key) {
+                if !q.automatic && !instance_selected(q, key) {
+                    fail InstanceError.Invalid("Field ${q.base.model.table}.$name cannot be both deferred and traversed using select_related at the same time.")
+                }
+                found = true
+            } else if link.edge is .Reverse(_, true) { found = true }
+        }
+        if !found { fail InstanceError.Invalid("Unknown or multi-valued select_related field '$name'.") }
+    }
+}
+
+/// No names means all registered non-null forward foreign keys.
+pub fn InstancePlan.select_related(q: InstancePlan, names: [str] = []) -> InstancePlan fails { InstanceError } {
+    let out = q.clone()
+    out.automatic = names.len == 0
+    out.traversals = []
+    if out.automatic {
+        for edge in q.relations {
+            if edge.edge is .Forward(fk) && q.base.model.field(fk) is .Some(field) && !field.nullable {
+                out.traversals.push(edge.name.clone())
+            }
+        }
+    } else {
+        for name in names { if !out.traversals.contains(name) { out.traversals.push(name.clone()) } }
+    }
+    instance_join_check(out)?
+    out
+}
+
+/// Match a component of a local ISO date or timestamp. Strip fractional
+/// seconds before SQLite can round the last microsecond into the next day.
+pub fn InstancePlan.date_part(q: InstancePlan, name: str, part: InstanceDatePart, value: i64)
+    -> InstancePlan fails { InstanceError } {
+    let field = instance_key(q.base.model, name)?
+    if !(q.base.model.field(field) is .Some(defn) && defn.kind == .Text) {
+        fail InstanceError.Invalid("Expected a text date or timestamp.")
+    }
+    let out = q.clone()
+    out.dates.push((field.clone(), part, value))
+    out
+}
+
+priv fn instance_source(q: InstancePlan) -> SummaryQuery fails { bsqlite.Error, DbFunctionError } {
+    let src = q.base.summaries()?
+    if q.restriction is .Some(scope) { src = src.in_query("id", scope.summaries()?, "id")? }
+    for (field, part, value) in q.dates {
+        let fmt = match part {
+            .Year => "%Y", .Month => "%m", .Day => "%d", .WeekDay => "%w",
+            .Hour => "%H", .Minute => "%M", .Second => "%S",
+        }
+        let key = db_name(field)?
+        let shift: i64 = if part == .WeekDay { 1 } else { 0 }
+        src.args.push(.Int(value))
+        let expr = "CAST(strftime('$fmt', substr(s.$key, 1, 19)) AS INTEGER) + $shift"
+        src.sql = "SELECT s.* FROM (${src.sql}) AS s WHERE $expr = ?${src.args.len()}"
+    }
+    for condition in q.conditions { src = src.filter(condition)? }
+    for (name, value) in q.extras {
+        if instance_name(q.base.model, name).is_some() { fail bsqlite.Error.Usage }
+        src = src.compute(name, value)?
+    }
+    src
+}
+
+/// Value projections have no deferred attributes.
+pub fn InstancePlan.values(q: InstancePlan, fields: [str] = []) -> SummaryQuery
+    fails { bsqlite.Error, DbFunctionError } {
+    let src = instance_source(q)?
+    if fields.len == 0 { return src }
+    src.project(fields)?
+}
+

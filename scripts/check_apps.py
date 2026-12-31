@@ -143,6 +143,9 @@ def tooling(work):
 def project(work):
     root = work / "journal"
     command(POLLS, "startproject", root)
+    for notice in ("LICENSE.Unicode", "LICENSE.Django"):
+        expected = (FRAMEWORK.parent / "compatibility" / notice).read_bytes()
+        assert expected and (root / "vendor/briar" / notice).read_bytes() == expected
     sentinel = root / "app/main.blood"
     content = sentinel.read_bytes()
     result = subprocess.run([POLLS, "startproject", root], cwd=FRAMEWORK, timeout=10)

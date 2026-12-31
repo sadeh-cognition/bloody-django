@@ -1,0 +1,163 @@
+namespace briar
+
+/// The delete collector follows SQLite's cascading foreign keys, including
+/// cycles. Never include a record label without view permission.
+pub struct DeletionItem {
+    pub table: str,
+    pub key: i64,
+    pub label: str,
+    pub url: Option<str> = .None,
+    pub depth: u64,
+    priv fingerprint: str,
+}
+
+pub struct DeletionPlan {
+    pub items: Vec<DeletionItem> = [],
+    pub summary: Vec<(str,u64)> = [],
+    pub permissions_needed: Vec<str> = [],
+    pub blocked: bool = false,
+    pub protected_objects: Vec<DeletionItem> = [],
+    priv stamp: str = "",
+}
+
+pub fn DeletionPlan.allowed(plan: DeletionPlan) -> bool {
+    !plan.items.is_empty() && !plan.blocked && plan.permissions_needed.is_empty()
+}
+
+priv struct DeletionEdge {
+    child: str,
+    parent: str,
+    column: str,
+    cascade: bool,
+    primary: bool,
+}
+
+priv fn deletion_edges(mut db: bsqlite.Database) -> Vec<DeletionEdge> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let output: Vec<DeletionEdge> = []
+    for row in db_rows(mut db,"SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name",[])? {
+        let table = db_name(row[0])?
+        for relation in db_rows(mut db,"PRAGMA foreign_key_list($table)",[])? {
+            if relation.len() < 7 { fail bsqlite.Error.Corrupt }
+            let primary = relation[1] == "0" && (relation[4].is_empty() || std.text.eq_ignore_ascii_case(relation[4],"id"))
+            output.push(DeletionEdge { child: row[0].clone(), parent: relation[2].clone(),
+                column: relation[3].clone(), cascade: relation[6] == "CASCADE", primary })
+        }
+    }
+    output
+}
+
+priv fn deletion_visit(mut plan: DeletionPlan, mut db: bsqlite.Database, actor: User, entry: AdminRegistration,
+    key: i64, depth: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = entry.model.table.clone()
+    for item in plan.items { if item.table == table && item.key == key { return } }
+    if plan.items.len() >= 500 || depth > 64 { plan.blocked = true; return }
+    let row = entry.model.get(mut db,key)? ?? fail bsqlite.Error.NotFound
+    let visible = admin_allowed(mut db,actor,entry.model,.View)?
+    let deletion = admin_allowed(mut db,actor,entry.model,.Delete)?
+    if !deletion && !plan.permissions_needed.contains(table) { plan.permissions_needed.push(table.clone()) }
+    let name = if visible { admin_history_label(entry,row) } else { table.clone() }
+    let link: Option<str> = if visible && (entry.options.view_on_change || admin_allowed(mut db,actor,entry.model,.Change)?) { .Some("/admin/$table/$key/change/") } else { .None }
+    let fingerprint = std.enc.hex_str(std.hash.blake3(std.json.encode(row)))
+    plan.items.push(DeletionItem { table: table.clone(), key, label: move name, url: move link, depth, fingerprint: move fingerprint })
+    for i in 0..plan.summary.len() {
+        let (name,count) = plan.summary[i].clone()
+        if name == table { plan.summary[i] = (name.clone(),count+1); return }
+    }
+    plan.summary.push((table.clone(),1))
+}
+
+/// Restrict collection to registered models with a single ID key. Treat an
+/// unregistered dependent, unsupported FK target or protected row as a veto.
+pub fn AdminSite.deleted_objects(site: AdminSite, mut db: bsqlite.Database, actor: User,
+    model: Model, ids: [i64]) -> DeletionPlan needs { std.sys.Fs } fails { bsqlite.Error } {
+    let root = admin_lookup(site,model.table) ?? fail bsqlite.Error.Usage
+    let plan = DeletionPlan {}
+    if model != root.model || !actor.active || !actor.staff || ids.len == 0 || ids.len > 500 ||
+        db_rows(mut db,"SELECT id FROM auth_user WHERE id=? AND is_staff=1 AND is_active=1",[actor.id.clone()])?.is_empty() ||
+        !admin_allowed(mut db,actor,model,.Delete)? {
+        plan.blocked = true
+        return plan
+    }
+    let edges = deletion_edges(mut db)?
+    for id in ids { deletion_visit(mut plan,mut db,actor,root,id,0)? }
+    let pos: u64 = 0
+    while pos < plan.items.len() && !plan.blocked {
+        let item = plan.items[pos].clone()
+        pos += 1
+        for edge in edges {
+            if !std.text.eq_ignore_ascii_case(edge.parent,item.table) { continue }
+            if !edge.primary { plan.blocked = true; break }
+            let child = db_name(edge.child)?
+            let column = db_name(edge.column)?
+            let target = "${item.key}"
+            let registered = admin_lookup(site,edge.child)
+            if registered.is_none() {
+                if !db_rows(mut db,"SELECT 1 FROM $child WHERE $column=? LIMIT 1",[target.clone()])?.is_empty() {
+                    plan.blocked = true
+                    break
+                }
+                continue
+            }
+            let entry = registered ?? fail bsqlite.Error.Usage
+            let rows = db_rows(mut db,"SELECT id FROM $child WHERE $column=? ORDER BY id LIMIT 501",[target.clone()])?
+            if rows.len() > 500 { plan.blocked = true; break }
+            if !edge.cascade && !rows.is_empty() {
+                let locks = DeletionPlan {}
+                for row in rows {
+                    deletion_visit(mut locks,mut db,actor,entry,db_integer(row[0])?,item.depth+1)?
+                }
+                plan.blocked = true
+                plan.protected_objects = move locks.items
+                break
+            }
+            for row in rows {
+                deletion_visit(mut plan,mut db,actor,entry,db_integer(row[0])?,item.depth+1)?
+                if plan.blocked { break }
+            }
+        }
+    }
+    let payload: Vec<str> = [actor.id.clone()]
+    for item in plan.items { payload.push("${item.table}:${item.key}:${item.fingerprint}") }
+    plan.stamp = std.enc.hex_str(std.hash.blake3(std.json.encode(payload)))
+    plan
+}
+
+priv fn admin_deletion_page(req: WebRequest, plan: DeletionPlan) -> http.Response {
+    let html = "<h2>Summary</h2><ul>"
+    for (name,count) in plan.summary {
+        let label = std.text.upper(name[0..1])
+        let tail = name[1..name.len()].clone().replace("_"," ")
+        html.push("<li>${html_escape(label)}${html_escape(tail)}s: $count</li>")
+    }
+    html.push("</ul><h2>Objects</h2><ul>")
+    for item in plan.items { html.push(deletion_link(item)) }
+    html.push("</ul>")
+    if plan.blocked {
+        html.push("<p>This would require deleting the following protected related objects.</p><ul>")
+        for item in plan.protected_objects { html.push(deletion_link(item)) }
+        html.push("</ul>")
+    }
+    if !plan.permissions_needed.is_empty() {
+        html.push("<p>Deletion is unavailable because your account doesn't have permission to delete the following types of objects.</p><ul>")
+        for table in plan.permissions_needed {
+            let text = html_escape(table.replace("_"," "))
+            html.push("<li>$text</li>")
+        }
+        html.push("</ul>")
+    }
+    if plan.allowed() {
+        let fields = "<input type=\"hidden\" name=\"_deletion_stamp\" value=\"${plan.stamp}\"><p>This will also delete related records.</p>"
+        html.push(post_form(req,fields,"Confirm deletion"))
+    }
+    admin_page(req,"Delete",html)
+}
+
+priv fn deletion_link(item: DeletionItem) -> str {
+    let title = html_escape(modelset_title(item.table))
+    let text = html_escape(item.label)
+    if item.url is .Some(url) {
+        let url_text = html_escape(url)
+        return "<li>$title: <a href=\"$url_text\">$text</a></li>"
+    }
+    "<li>$title: $text</li>"
+}

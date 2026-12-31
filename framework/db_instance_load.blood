@@ -1,0 +1,168 @@
+namespace briar
+
+priv struct InstanceJoin { link: DbRelation, fields: Vec<str> }
+
+priv fn instance_from_cells(scope: QuerySet, names: [str], raw: bsqlite.RowSet,
+    text: [str], index: u64, offset: u64, together: bool) -> InstanceState fails { bsqlite.Error } {
+    let .Some(.Int(pk)) = raw.cell(index, offset) else { fail bsqlite.Error.Mismatch }
+    let slot = InstanceState { scope: scope.clone(), id: .Some(pk), persisted: true, load_together: together }
+    for j in 0..names.len {
+        instance_put(mut slot, names[j], instance_decode(raw, text, index, offset + j))
+    }
+    slot
+}
+
+priv fn instance_target(link: DbRelation) -> QuerySet {
+    let query = link.target.objects()
+    query.where_q(link.scope)
+    query
+}
+
+priv fn instance_fetch(q: InstancePlan, mut db: bsqlite.Database, limit: u64) -> Vec<DbInstance>
+    needs { std.sys.Fs } fails { bsqlite.Error, InstanceError, DbFunctionError } {
+    instance_join_check(q)?
+    let src = instance_source(q)?
+    let root: Vec<str> = ["id"]
+    for field in q.base.model.fields {
+        if instance_selected(q, field.name) { root.push(field.name.clone()) }
+    }
+    for (name, _) in q.extras { root.push(name.clone()) }
+    let names = root.clone()
+    let joins: Vec<InstanceJoin> = []
+    for link in q.relations {
+        if !q.traversals.contains(link.name) { continue }
+        src = src.join(link)?
+        let fields = instance_path_columns(q, link)
+        for name in fields { names.push("${link.name}__$name") }
+        joins.push(InstanceJoin { link: link.clone(), fields: move fields })
+    }
+    let projection = src.project(names)?
+    let order: Vec<str> = []
+    for (name, desc) in src.ordering {
+        let key = db_name(summary_column(src, name)?)?
+        let dir = if desc { "DESC" } else { "ASC" }
+        order.push("s.$key $dir")
+    }
+    if order.is_empty() { order.push("s.id ASC") }
+    let terms = std.text.join(order, ", ")
+    projection.sql.push(" ORDER BY $terms")
+    if limit > 0 { projection.sql.push(" LIMIT $limit") }
+    let raw = projection.select(mut db)?
+    let text = db_strings(raw)?
+    let output: Vec<DbInstance> = []
+    for i in 0..text.len() {
+        let state = instance_from_cells(q.base, root, raw, text[i], i, 0, q.load_together)?
+        let row = DbInstance { state: move state, links: q.relations.clone(), reads: 1 }
+        let offset = root.len()
+        for join in joins {
+            let item: Option<InstanceState> = .None
+            if !(raw.cell(i, offset) is .Some(.Null)) {
+                let target = instance_target(join.link)
+                item = .Some(instance_from_cells(target, join.fields, raw, text[i], i, offset, q.load_together)?)
+            }
+            row.related_rows.push((join.link.name.clone(), move item))
+            offset += join.fields.len()
+        }
+        output.push(move row)
+    }
+    output
+}
+
+pub fn InstancePlan.all(q: InstancePlan, mut db: bsqlite.Database) -> Vec<DbInstance>
+    needs { std.sys.Fs } fails { bsqlite.Error, InstanceError, DbFunctionError } {
+    instance_fetch(q, mut db, 0)?
+}
+
+pub fn InstancePlan.first(q: InstancePlan, mut db: bsqlite.Database) -> Option<DbInstance>
+    needs { std.sys.Fs } fails { bsqlite.Error, InstanceError, DbFunctionError } {
+    let rows = instance_fetch(q, mut db, 1)?
+    if rows.is_empty() { return .None }
+    .Some(rows.pop() ?? fail bsqlite.Error.Usage)
+}
+
+pub fn InstancePlan.get(q: InstancePlan, mut db: bsqlite.Database) -> DbInstance
+    needs { std.sys.Fs } fails { bsqlite.Error, InstanceError, DbFunctionError } {
+    let rows = instance_fetch(q, mut db, 21)?
+    let n = rows.len()
+    if n > 1 {
+        let count = if n > 20 { "more than 20" } else { "$n" }
+        fail InstanceError.Multiple("get() returned more than one ${q.base.model.table} -- it returned $count!")
+    }
+    rows.pop() ?? fail InstanceError.Missing("${q.base.model.table} matching query does not exist.")
+}
+
+pub fn InstancePlan.by_pk(q: InstancePlan, mut db: bsqlite.Database, id: i64) -> DbInstance
+    needs { std.sys.Fs } fails { bsqlite.Error, InstanceError, DbFunctionError } {
+    q.filter(Q.compare("id", .Eq, "$id")).get(mut db)?
+}
+
+pub fn InstancePlan.contains(q: InstancePlan, mut db: bsqlite.Database, row: DbInstance) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error, DbFunctionError } {
+    let .Some(id) = row.pk() else { return false }
+    if row.state.scope.model != q.base.model { return false }
+    instance_source(q)?.filter(Q.compare("id", .Eq, "$id"))?.exists(mut db)?
+}
+
+/// Single-valued relation access. An eager join or prior lookup is reused,
+/// including a cached miss. Returned records are independent snapshots.
+pub fn DbInstance.related(mut row: DbInstance, mut db: bsqlite.Database, name: str)
+    -> Option<DbInstance> needs { std.sys.Fs } fails { bsqlite.Error, InstanceError } {
+    for (key, cached) in row.related_rows {
+        if key != name { continue }
+        let .Some(item) = cached else { return .None }
+        return .Some(DbInstance { state: item.clone() })
+    }
+    for link in row.links {
+        if link.name != name { continue }
+        let target = instance_target(link)
+        let query = target.clone()
+        match link.edge {
+            .Forward(key) => {
+                let .Some(id) = row.load(mut db, key)? else {
+                    row.related_rows.push((name.clone(), .None))
+                    return .None
+                }
+                query.filter("id", .Eq, id)
+            }
+            .Reverse(key, true) => {
+                let pk = row.state.id ?? fail InstanceError.NotFound
+                query.filter(key, .Eq, "$pk")
+            }
+            _ => fail InstanceError.Invalid("Use prefetch_related for a collection."),
+        }
+        query.limit(2)
+        let names = prefetch_columns(link.target)
+        let raw = query.select(mut db, names)?
+        row.reads += 1
+        if raw.rows.is_empty() {
+            row.related_rows.push((name.clone(), .None))
+            return .None
+        }
+        if raw.rows.len() != 1 { fail bsqlite.Error.Mismatch }
+        let text = db_strings(raw)?
+        let state = instance_from_cells(target, names, raw, text[0], 0, 0, row.state.load_together)?
+        row.related_rows.push((name.clone(), .Some(state.clone())))
+        return .Some(DbInstance { state: move state })
+    }
+    fail InstanceError.Invalid("Unknown relation '$name'.")
+}
+
+
+/// Merge freshly selected fields into an existing instance. An explicit
+/// field list takes precedence over the incoming plan's projection.
+pub fn DbInstance.refresh_via(mut row: DbInstance, mut db: bsqlite.Database, from_plan: InstancePlan,
+    fields: [str] = []) needs { std.sys.Fs } fails { bsqlite.Error, InstanceError, DbFunctionError } {
+    let pk = row.state.id ?? fail InstanceError.NotFound
+    if row.state.scope.model != from_plan.base.model { fail bsqlite.Error.Mismatch }
+    let plan = from_plan.clone()
+    if fields.len > 0 { plan = from_plan.load_all().only(fields)? }
+    plan.restriction = .Some(row.state.scope.clone())
+    let fresh = plan.by_pk(mut db, pk)?
+    row.reads += 1
+    for i in 0..fresh.state.keys.len() {
+        instance_put(mut row.state, fresh.state.keys[i], fresh.state.cells[i])
+    }
+    row.state.persisted = true
+    row.related_rows = fresh.related_rows.clone()
+    if !plan.relations.is_empty() { row.links = plan.relations.clone() }
+}

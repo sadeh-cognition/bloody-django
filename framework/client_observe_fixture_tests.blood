@@ -1,0 +1,163 @@
+namespace briar
+
+// Native router and endpoint equivalents from the Django 5.2.20
+// tests/test_client and tests/test_client_regress fixtures.
+priv fn observation_templates() -> Templates {
+    let templates = Templates.new()
+    templates.add("GET Template","This is a test. {{ var }} is the value.")
+    templates.add("Empty GET Template","Viewing GET page.")
+    templates.add("Empty POST Template","Viewing POST page.")
+    templates.add("POST Template","Data received: {{ data }} is the value.")
+    templates.add("PUT Template","Data received: {{ data }} is the body.")
+    templates.add("TRACE Template","{{ method }} {{ uri }} {{ version }}")
+    templates.add("Book template","{{ title }} - {{ author }}")
+    templates.add("JSON Template","Viewing {{ method }} page. With data {{ data }}.")
+    templates.add("Form GET Template","Viewing base form. {{ errors }}")
+    templates.add("Valid POST Template","Valid POST data.")
+    templates.add("Invalid POST Template","Invalid POST data. {{ errors }}")
+    templates.add("base.html","{% block body %}{{ data }}{% endblock %}")
+    templates.add("form_view.html","{% extends \"base.html\" %}{% block body %}{{ message }} {{ errors }}{% endblock %}")
+    templates.add("request_data.html","{{ data }}")
+    templates.add("extended.html","{% extends \"base.html\" %}")
+    templates.add("path.html","Path: {{ path }}")
+    templates.add("nested.html","{{ nested }}")
+    templates
+}
+
+priv fn observation_form(req: WebRequest, mut ctx: Context) -> str needs { ClientProbe } {
+    let choices: Vec<(str,str)> = [("a","First Choice"),("b","Second Choice"),("c","Third Choice"),
+        ("d","Fourth Choice"),("e","Fifth Choice")]
+    let spec = FormPresentation.new("TestForm")
+    spec.add(FormField { name: "text" })
+    spec.add(FormField { name: "email", kind: .Email })
+    spec.add(FormField { name: "value", kind: .Integer })
+    spec.add(FormField { name: "single", kind: .Select, choices: choices.clone() })
+    spec.add(FormField { name: "multi", kind: .MultipleSelect, choices: move choices })
+    let data = if req.method == .Post { req.post.clone() } else { req.query.clone() }
+    let form = spec.present(.Some(move data)) ?? return ""
+    form.observe()
+    let errors: Vec<str> = []
+    for key in form.names() {
+        let field = form.field(key) ?? continue
+        for message in field.errors { errors.push(message.clone()) }
+    }
+    ctx.set("errors",std.text.join(errors," "))
+    if req.match_info.name == "form_view_with_template" {
+        ctx.set("message",if form.is_valid() { "POST data OK" } else { "POST data has errors" })
+        return "form_view.html"
+    }
+    if req.method != .Post { return "Form GET Template" }
+    if form.is_valid() { "Valid POST Template" } else { "Invalid POST Template" }
+}
+
+priv fn observation_mail(mass: bool) -> http.Response
+    needs { EnvelopeMail, std.sys.Clock, std.sys.Random } {
+    let first = EmailMessage { subject: if mass { "First Test message" } else { "Test message" },
+        body: if mass { "This is the first test email" } else { "This is a test email" },
+        from_email: "from@example.com", to: ["first@example.com","second@example.com"] }
+    let _ = first.send() ?? return http.Response.status(500)
+    if mass {
+        let second = EmailMessage { subject: "Second Test message", body: "This is the second test email",
+            from_email: "from@example.com", to: ["second@example.com","third@example.com"] }
+        let _ = second.send() ?? return http.Response.status(500)
+    }
+    http.Response.ok("Mail sent")
+}
+
+priv fn observed_book(node: MarkupNode, mut ctx: Context) {
+    if node.name == "title" || node.name == "author" {
+        ctx.set(node.name,node.text)
+    } else {
+        for child in node.children { observed_book(child,mut ctx) }
+    }
+}
+
+priv fn observed_nested() -> bool needs { ClientProbe, std.sys.Random, std.sys.Clock, PasswordEngine } {
+    provide { DjangoClientFixture } {
+        let other = fixture_client() ?? return false
+        let child = other.observe(.Get,"/get_view/") ?? return false
+        child.response.raw.status == 200
+    }
+}
+
+priv layer ObservedClientSite: Site needs { ClientProbe, std.sys.Clock, std.sys.Random, PasswordEngine } {
+    fn patterns() -> Vec<Route> {
+        let routes: Vec<Route> = []
+        for name in ["get_view","post_view","put_view","trace_view","json_view","raw_post_view",
+            "mail_sending_view","mass_mail_sending_view","form_view","form_view_with_template",
+            "request_data","request_data_extended","no_template_view","render_template_multiple_times",
+            "request_context_view","nested_view"] {
+            routes.push(route(name,"/$name/",client_verbs()))
+        }
+        routes
+    }
+    fn respond(req: WebRequest) -> http.Response {
+        let engine = observation_templates()
+        let ctx = Context.new()
+        let name = req.match_info.name.clone()
+        let template = match name {
+            "get_view" => { ctx.set("var",req.query.get("var") ?? "42"); "GET Template" },
+            "post_view" => {
+                if req.method != .Post { "Empty GET Template" }
+                else if req.post.len() == 0 { "Empty POST Template" }
+                else { ctx.set("data",req.post.get("value") ?? ""); "POST Template" }
+            },
+            "put_view" => {
+                ctx.set("data",std.text.from_utf8_lossy(req.body))
+                ctx.set("Content-Length",req.header("Content-Length") ?? "")
+                "PUT Template"
+            },
+            "json_view" => {
+                let value = std.json.decode<std.json.Value>(std.text.from_utf8_lossy(req.body)) ?? return http.Response.status(400)
+                ctx.set("data",std.json.encode(value))
+                ctx.set("method",client_method_name(req.method))
+                "JSON Template"
+            },
+            "trace_view" => {
+                if req.method != .Trace || !req.body.is_empty() { return http.Response.status(400) }
+                ctx.set("method",client_method_name(req.method))
+                ctx.set("uri",req.path)
+                ctx.set("version","HTTP/1.1")
+                "TRACE Template"
+            },
+            "raw_post_view" => {
+                let tree = parse_xml_fragment(std.text.from_utf8_lossy(req.body)) ?? return http.Response.status(400)
+                observed_book(tree,mut ctx)
+                "Book template"
+            },
+            "mail_sending_view" | "mass_mail_sending_view" => return provide { CaptureMail } { observation_mail(name.starts_with("mass")) },
+            "form_view" | "form_view_with_template" => observation_form(req,mut ctx),
+            "request_data" | "request_data_extended" => {
+                for (key,value) in req.query.items() { ctx.set("get-$key",value) }
+                for (key,value) in req.post.items() { ctx.set("post-$key",value) }
+                if name == "request_data" { ctx.set("data","sausage"); "request_data.html" }
+                else { ctx.set("data","bacon"); "extended.html" }
+            },
+            "render_template_multiple_times" => {
+                let _ = engine.observe("base.html",ctx) ?? return http.Response.status(500)
+                "base.html"
+            },
+            "request_context_view" => { ctx.set("path",req.path); "path.html" },
+            "nested_view" => {
+                if !observed_nested() { return http.Response.status(500) }
+                ctx.set("nested","yes")
+                "nested.html"
+            },
+            _ => return http.Response.ok("No template used.")
+        }
+        let output = engine.observe(template,ctx) ?? return http.Response.status(500)
+        page(200,move output)
+    }
+}
+
+priv fn observed_form_options(email: str = "foo@example.com", incomplete: bool = false) -> ClientOptions {
+    let fields: Vec<(str,str)> = [("text","Hello World"),("value","37")]
+    if !incomplete {
+        fields.push(("email",email.clone()))
+        fields.push(("single","b"))
+        for value in ["b","c","e"] { fields.push(("multi",value.clone())) }
+    }
+    let opts = ClientOptions.form(fields)
+    opts.auto_csrf = true
+    opts
+}

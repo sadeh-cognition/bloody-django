@@ -21,6 +21,7 @@ PATTERNS = (
     "postgres/*.blood", "postgres/package.lock", "postgres/test_pg.py",
     "scripts/*.py", "scripts/*.sh", "scripts/consumer_tests.blood", "docs/*.md", "docs/benchmark.json",
     "notices/blood/LICENSE", "notices/blood/THIRD-PARTY-NOTICES.md", "notices/blood/UNICODE-LICENSE.txt",
+    "compatibility/.python-version", "compatibility/LICENSE.Unicode",
     "compatibility/.gitignore", "compatibility/README.md", "compatibility/LICENSE.Django",
     "compatibility/*.py", "compatibility/pyproject.toml", "compatibility/uv.lock",
     "compatibility/fixtures/querydict.json", "compatibility/polls/**/*.py",

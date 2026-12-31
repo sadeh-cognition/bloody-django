@@ -1,0 +1,194 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum InstanceError { Invalid(str), NotFound, Missing(str), Multiple(str) }
+
+// The presence of a column and the nullability of its value are independent.
+// The original scope is reapplied to every lazy read and write.
+priv struct InstanceState {
+    scope: QuerySet,
+    keys: Vec<str> = [],
+    cells: Vec<Option<str>> = [],
+    id: Option<i64> = .None,
+    persisted: bool = false,
+    load_together: bool = false,
+}
+
+pub struct DbInstance {
+    priv state: InstanceState,
+    priv links: Vec<DbRelation> = [],
+    priv related_rows: Vec<(str, Option<InstanceState>)> = [],
+    priv reads: u64 = 0,
+    priv writes: u64 = 0,
+}
+
+priv fn instance_name(model: Model, raw: str) -> Option<str> {
+    if raw == "pk" { return .Some("id") }
+    if model.field(raw).is_some() { return .Some(raw.clone()) }
+    let fk = "${raw}_id"
+    if model.field(fk) is .Some(field) && field.kind is .Foreign(_) { return .Some(fk.clone()) }
+    .None
+}
+
+priv fn instance_key(model: Model, raw: str) -> str fails { InstanceError } {
+    instance_name(model, raw) ?? fail InstanceError.Invalid("${model.table} has no field named '$raw'")
+}
+
+priv fn instance_put(mut slot: InstanceState, key: str, value: Option<str>) {
+    for i in 0..slot.keys.len() {
+        if slot.keys[i] == key { slot.cells[i] = value.clone(); return }
+    }
+    slot.keys.push(key.clone())
+    slot.cells.push(value.clone())
+}
+
+priv fn instance_cell(slot: InstanceState, key: str) -> Option<str> fails { bsqlite.Error } {
+    for i in 0..slot.keys.len() { if slot.keys[i] == key { return slot.cells[i].clone() } }
+    fail bsqlite.Error.Usage
+}
+
+/// The argument order is id followed by the declared fields. None denotes
+/// an explicit SQL NULL. Named values cannot overwrite positional values.
+pub fn Model.instance(model: Model, values: [(str, str)] = [], positional: [Option<str>] = [], nulls: [str] = [])
+    -> DbInstance fails { bsqlite.Error, InstanceError } {
+    let _ = model.create_sql()?
+    let slot = InstanceState { scope: model.objects() }
+    let names = prefetch_columns(model)
+    if positional.len > names.len() { fail InstanceError.Invalid("Number of args exceeds number of fields") }
+    for i in 0..positional.len { instance_put(mut slot, names[i], positional[i]) }
+    let invalid: Vec<str> = []
+    let named: Vec<(str, Option<str>)> = []
+    for (name, value) in values { named.push((name.clone(), .Some(value.clone()))) }
+    for name in nulls { named.push((name.clone(), .None)) }
+    for (name, cell) in named {
+        let .Some(key) = instance_name(model, name) else { invalid.push("'$name'"); continue }
+        if slot.keys.contains(key) {
+            fail InstanceError.Invalid("${model.table}() got both positional and keyword arguments for field '$key'.")
+        }
+        instance_put(mut slot, key, cell)
+    }
+    if !invalid.is_empty() {
+        let items = std.text.join(invalid, ", ")
+        fail InstanceError.Invalid("${model.table}() got unexpected keyword arguments: $items")
+    }
+    if !slot.keys.contains("id") { instance_put(mut slot, "id", .None) }
+    if instance_cell(slot, "id")? is .Some(id) { slot.id = .Some(db_integer(id)?) }
+    for field in model.fields {
+        if slot.keys.contains(field.name) { continue }
+        let value = field.default_value.clone()
+        if value.is_none() && field.kind == .Text && !field.nullable { value = .Some("") }
+        instance_put(mut slot, field.name, value)
+    }
+    DbInstance { state: move slot }
+}
+
+pub fn DbInstance.pk(row: DbInstance) -> Option<i64> { row.state.id }
+pub fn DbInstance.persisted(row: DbInstance) -> bool { row.state.persisted }
+pub fn DbInstance.queries(row: DbInstance) -> u64 { row.reads + row.writes }
+pub fn DbInstance.writes_count(row: DbInstance) -> u64 { row.writes }
+
+/// Compare persistent identity. Two rows without a key never identify the same record.
+pub fn DbInstance.same_record(row: DbInstance, other: DbInstance) -> bool {
+    row.state.id.is_some() && row.state.id == other.state.id && row.state.scope.model == other.state.scope.model
+}
+
+pub fn DbInstance.deferred(row: DbInstance) -> Vec<str> {
+    let names: Vec<str> = []
+    for field in row.state.scope.model.fields {
+        if !row.state.keys.contains(field.name) { names.push(field.name.clone()) }
+    }
+    names
+}
+
+priv fn instance_invalidate(mut row: DbInstance, field: str) {
+    let keep: Vec<(str, Option<InstanceState>)> = []
+    for (name, state) in row.related_rows {
+        let discard = false
+        for edge in row.links {
+            if edge.name == name && edge.edge is .Forward(fk) && fk == field { discard = true }
+        }
+        if !discard { keep.push((name.clone(), state.clone())) }
+    }
+    row.related_rows = move keep
+}
+
+pub fn DbInstance.assign(mut row: DbInstance, name: str, value: str) fails { InstanceError } {
+    let key = instance_key(row.state.scope.model, name)?
+    if key == "id" { fail InstanceError.Invalid("Primary keys cannot be reassigned.") }
+    instance_put(mut row.state, key, .Some(value.clone()))
+    instance_invalidate(mut row, key)
+}
+
+pub fn DbInstance.set_null(mut row: DbInstance, name: str) fails { InstanceError } {
+    let key = instance_key(row.state.scope.model, name)?
+    if key == "id" { fail InstanceError.Invalid("Primary keys cannot be reassigned.") }
+    instance_put(mut row.state, key, .None)
+    instance_invalidate(mut row, key)
+}
+
+pub fn DbInstance.forget(mut row: DbInstance, name: str) fails { InstanceError } {
+    let key = instance_key(row.state.scope.model, name)?
+    if key == "id" || !row.state.persisted { fail InstanceError.Invalid("Only saved non-key fields can be deferred.") }
+    let keys: Vec<str> = []
+    let cells: Vec<Option<str>> = []
+    for i in 0..row.state.keys.len() {
+        if row.state.keys[i] == key { continue }
+        keys.push(row.state.keys[i].clone())
+        cells.push(row.state.cells[i].clone())
+    }
+    row.state.keys = move keys
+    row.state.cells = move cells
+    instance_invalidate(mut row, key)
+}
+
+priv fn instance_decode(rows: bsqlite.RowSet, text: [str], i: u64, j: u64) -> Option<str> {
+    if rows.cell(i, j) is .Some(.Null) { return .None }
+    .Some(text[j].clone())
+}
+
+pub fn DbInstance.refresh_fields(mut row: DbInstance, mut db: bsqlite.Database, names: [str])
+    needs { std.sys.Fs } fails { bsqlite.Error, InstanceError } {
+    if names.len == 0 { return }
+    let fields: Vec<str> = []
+    for name in names {
+        if name.contains("__") {
+            fail InstanceError.Invalid("Found \"__\" in fields argument. Relations and transforms are not allowed in fields.")
+        }
+        let key = instance_key(row.state.scope.model, name)?
+        if !fields.contains(key) { fields.push(key.clone()) }
+    }
+    let id = row.state.id ?? fail InstanceError.NotFound
+    let scoped = row.state.scope.summaries()?.filter(Q.compare("id", .Eq, "$id"))?.project(fields)?
+    let rows = scoped.select(mut db)?
+    row.reads += 1
+    if rows.rows.len() != 1 { fail InstanceError.NotFound }
+    let text = db_strings(rows)?
+    for j in 0..fields.len() {
+        instance_put(mut row.state, fields[j], instance_decode(rows, text[0], 0, j))
+        instance_invalidate(mut row, fields[j])
+    }
+    row.state.persisted = true
+}
+
+pub fn DbInstance.refresh(mut row: DbInstance, mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error, InstanceError } {
+    let fields: Vec<str> = ["id"]
+    for field in row.state.scope.model.fields {
+        if row.state.keys.contains(field.name) { fields.push(field.name.clone()) }
+    }
+    row.refresh_fields(mut db, fields)?
+    row.related_rows = []
+}
+
+pub fn DbInstance.load(mut row: DbInstance, mut db: bsqlite.Database, name: str) -> Option<str>
+    needs { std.sys.Fs } fails { bsqlite.Error, InstanceError } {
+    if row.state.keys.contains(name) { return instance_cell(row.state, name)? }
+    let key = instance_key(row.state.scope.model, name)?
+    if !row.state.keys.contains(key) {
+        let fields: Vec<str> = [key.clone()]
+        if row.state.load_together { fields = row.deferred() }
+        row.refresh_fields(mut db, fields)?
+    }
+    instance_cell(row.state, key)?
+}
+

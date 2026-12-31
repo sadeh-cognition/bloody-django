@@ -39,13 +39,21 @@ priv fn sign_in(req: WebRequest, mut db: bsqlite.Database, staff_only: bool) -> 
     if req.method == .Post {
         form.bind(req.post.pairs)
         if form.is_valid() {
-            if authenticate(mut db, form.cleaned("username"), form.cleaned("password"))? is .Some(user) {
-                if !staff_only || user.staff {
-                    let csrf = random_token() catch { _ => fail bsqlite.Error.Io }
-                    let key = start_session(mut db, user, req.cookie("sessionid") ?? "")?
-                    let target = if staff_only { "/admin/" } else { "/accounts/" }
-                    return add_csrf_cookie(session_redirect(target, key, req.secure), csrf, req.secure)
+            let login = AuthForm.login()
+            login.bind(mut db,req.post.entries()) catch {
+                AuthFormError.Invalid | AuthFormError.Stale | AuthFormError.NotAuthorized | AuthFormError.AlreadySaved | AuthFormError.NestedTransaction => fail bsqlite.Error.Usage,
+                other => fail other,
+            }
+            if login.user() is .Some(user) && (!staff_only || user.staff) {
+                let csrf = random_token() ?? fail bsqlite.Error.Io
+                let previous = req.cookie("sessionid") ?? ""
+                let key = auth_start_verified(login,mut db,previous,staff_only) catch {
+                    AuthFormError.Stale => return http.Response.status(403),
+                    AuthFormError.Invalid | AuthFormError.NotAuthorized | AuthFormError.AlreadySaved | AuthFormError.NestedTransaction => fail bsqlite.Error.Usage,
+                    other => fail other,
                 }
+                let target = if staff_only { "/admin/" } else { "/accounts/" }
+                return add_csrf_cookie(session_redirect(target,key,req.secure),csrf,req.secure)
             }
             form.add_error("", if staff_only { "Enter a valid staff username and password." } else { "Enter a valid username and password." })
         }
@@ -86,6 +94,38 @@ priv fn admin_dashboard(req: WebRequest, mut db: bsqlite.Database, user: User, s
     admin_page(req, "Administration", body)
 }
 
+/// Re-read session and permission state under the same writer lock used
+/// to save the model and history. None means authorization was lost.
+priv fn admin_commit(req: WebRequest, mut db: bsqlite.Database, actor: User,
+    entry: AdminRegistration, operation: AdminWrite, fields: [(str,str)], site: Option<AdminSite> = .None) -> Option<i64>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let required: AdminPermission = match operation {
+        .Add => .Add,
+        .Change(_) => .Change,
+        .Delete(_) => .Delete,
+    }
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> Option<i64> {
+        let session = req.cookie("sessionid") ?? return .None
+        let current = session_user(mut tx,session)? ?? return .None
+        if current.id != actor.id || !current.staff || !admin_allowed(mut tx,current,entry.model,required)? {
+            return .None
+        }
+        if operation is .Delete(key) {
+            let registry = site ?? return .None
+            let plan = registry.deleted_objects(mut tx,current,entry.model,[key])?
+            if !plan.permissions_needed.is_empty() { return .None }
+            if !plan.allowed() || (req.post.contains("_deletion_stamp") &&
+                req.post.getlist("_deletion_stamp") != [plan.stamp.clone()]) { return .Some(-1) }
+        }
+        let owner = admin_mutate(mut tx,current,entry,operation,fields)?
+        if owner > 0 && required != .Delete && site is .Some(registry) {
+            let _ = admin_inline_sections(registry,req,mut tx,current,entry.model,.Some(owner),
+                operation is .Add,req.post.contains("_saveasnew"),true)?
+        }
+        .Some(owner)
+    })?
+}
+
 priv fn admin_editor(req: WebRequest, mut db: bsqlite.Database, user: User, site: AdminSite, entry: AdminRegistration, action: str)
     -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let model = entry.model.clone()
@@ -93,39 +133,91 @@ priv fn admin_editor(req: WebRequest, mut db: bsqlite.Database, user: User, site
     let table = model.table.clone()
     let base = "/admin/$table/"
     let destination = if req.method == .Post && !admin_allowed(mut db,user,model,.View)? { "/admin/" } else { base.clone() }
+    let copy_allowed = action == "change" && config.save_as && admin_allowed(mut db,user,model,.Add)?
+    let copy_requested = req.method == .Post && req.post.contains("_saveasnew")
+    if copy_requested && !copy_allowed { return http.Response.status(403) }
+    if copy_requested && req.post.getlist("_saveasnew").len() != 1 { return http.Response.status(400) }
     let form = config.form(model)
     let original: Vec<str> = []
     let id = std.num.parse_i64(req.match_info.args.get("id") ?? "") ?? 0
-    if action != "add" {
+    if action != "add" && !copy_requested {
         if id <= 0 { return http.Response.status(404) }
         let .Some(row) = model.get(mut db, id)? else { return http.Response.status(404) }
         if action == "delete" {
+            let plan = site.deleted_objects(mut db,user,model,[id])?
+            if req.method == .Post && plan.blocked { return admin_deletion_page(req,plan) }
             if req.method == .Post {
-                if admin_mutate(mut db, user, entry, .Delete(id), [])? == 0 { return http.Response.status(404) }
+                let deleted = admin_commit(req,mut db,user,entry,.Delete(id),[],.Some(site.clone())) catch {
+                    bsqlite.Error.NotFound => return http.Response.status(404),
+                    bsqlite.Error.Constraint => return http.Response.status(409),
+                    other => fail other,
+                }
+                let key = deleted ?? return http.Response.status(403)
+                if key < 0 { return http.Response.status(409) }
+                if key == 0 { return http.Response.status(404) }
                 return redirect_to(destination)
             }
-            return admin_page(req, "Delete $table #$id", post_form(req, "<p>This will also delete related records.</p>", "Confirm deletion"))
+            return admin_deletion_page(req,plan)
         }
         let initial: Vec<(str,str)> = []
         for i in 0..model.fields.len() { initial.push((model.fields[i].name.clone(), row[i+1].clone())) }
         form.initial(initial)
         original = row.clone()
     }
+    if action == "change" && req.method != .Post && !admin_allowed(mut db,user,model,.Change)? {
+        let content = ""
+        for field in admin_fields(config,model) {
+            if config.exclude.contains(field) { continue }
+            if model.field(field) is .Some(spec) && spec.kind is .Foreign(target) {
+                let other = admin_lookup(site,target) ?? continue
+                if !admin_allowed(mut db,user,other.model,.View)? { continue }
+            }
+            let value = html_escape(admin_value(model,original,field))
+            let label = html_escape(field.replace("_"," "))
+            content.push("<div class=\"field-$field\"><label>$label</label><div class=\"readonly\">$value</div></div>")
+        }
+        let sections = admin_inline_sections(site,req,mut db,user,model,.Some(id),false,false,false,true)?
+        content.push(sections.body)
+        content.push("<a href=\"$base\" class=\"closelink\">Close</a>")
+        return admin_page(req,"View $table",content)
+    }
+    let adding = action == "add" || copy_requested
+    let owner: Option<i64> = if adding { .None } else { .Some(id) }
+    let inlines = admin_inline_sections(site,req,mut db,user,model,owner,adding,copy_requested)?
     if req.method == .Post {
         form.bind(req.post.pairs)
-        if form.is_valid() {
+        if form.is_valid() && inlines.valid {
             let fields = form.values()
-            let operation: AdminWrite = if action == "add" { .Add } else { .Change(id) }
-            let saved = try admin_mutate(mut db, user, entry, operation, fields)
-            if saved is .Ok(0) { return http.Response.status(404) }
-            if saved is .Ok(_) { return redirect_to(destination) }
+            let operation: AdminWrite = if action == "add" || copy_requested { .Add } else { .Change(id) }
+            let saved = admin_commit(req,mut db,user,entry,operation,fields,.Some(site.clone())) catch {
+                bsqlite.Error.Constraint | bsqlite.Error.Mismatch => .Some(-1),
+                other => fail other,
+            }
+            let created = saved ?? return http.Response.status(403)
+            if created == 0 { return http.Response.status(404) }
+            if created > 0 {
+                if copy_requested && config.save_as_continue && admin_allowed(mut db,user,model,.Change)? {
+                    return redirect_to("$base$created/change/")
+                }
+                return redirect_to(destination)
+            }
             form.add_error("", "Could not save this record. Check related fields and unique values.")
         }
     }
     let title = table.replace("_", " ")
-    let rendered = admin_render_form(site, mut db, user, entry, form, original)?
+    let display = entry.clone()
+    if copy_requested { display.options.save_on_top = false }
+    let rendered = admin_render_form(site, mut db, user, display, form, original)?
+    rendered.push(inlines.body)
     let link = if action == "change" { "<p><a href=\"$base$id/history/\">History</a></p>" } else { "" }
-    let body = post_form(req, rendered, "Save")
+    let body = if copy_allowed {
+        let path = html_escape(req.path)
+        let token = html_escape(req.csrf_token)
+        let warning = if copy_requested { "<p>Please correct the errors below.</p>" } else { "" }
+        let save = if copy_requested { "" } else { "<button type=\"submit\">Save</button>" }
+        let clone = "<button type=\"submit\" name=\"_saveasnew\" value=\"1\">Save as new</button>"
+        "<form method=\"post\" action=\"$path\"><input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"$token\">$warning$rendered$save$clone</form>"
+    } else { post_form(req, rendered, "Save") }
     admin_page(req, "$action $title", "$link$body")
 }
 
@@ -167,7 +259,9 @@ priv fn admin_dispatch(site: AdminSite, req: WebRequest, mut db: bsqlite.Databas
     let .Some(entry) = admin_lookup(site, table) else { return http.Response.status(404) }
     let required: AdminPermission = match action {
         "view" | "history" => .View,
-        "change" => .Change,
+        "change" => if entry.options.view_on_change && (req.method == .Get || req.method == .Head) { .View }
+            else if req.method == .Post && req.post.contains("_saveasnew") && entry.options.save_as { .Add }
+            else { .Change },
         "add" => .Add,
         "delete" => .Delete,
         _ => return http.Response.status(404),

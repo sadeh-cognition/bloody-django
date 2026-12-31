@@ -1,0 +1,156 @@
+namespace briar
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TextEncoding { Utf8, Ascii, Latin1 }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum EncodingPolicy { Strict, Ignore, Replace }
+
+@derive(std.Eq, std.Show)
+pub enum ConversionError { Type(str), Decode(str), Encode(u64), UnknownMessage, Translation }
+
+/// Handles refer to the messages registered on this codec. A smart
+/// conversion preserves the handle; a forced conversion translates it.
+@derive(Copy, std.Eq, std.Show)
+pub struct TextPromise { priv index: u64 }
+
+pub enum StringSource {
+    Text(str), Bytes(Vec<u8>), Value(FormValue), Promise(TextPromise),
+    Display(fn() -> DataValue), Exception(str),
+}
+
+@derive(std.Eq, std.Show)
+pub enum ConvertedValue { Text(str), Bytes(Vec<u8>), Value(FormValue), Promise(TextPromise) }
+
+pub struct TextCodec {
+    pub encoding: TextEncoding = .Utf8,
+    pub errors: EncodingPolicy = .Strict,
+    pub strings_only: bool = false,
+    pub translator: Translator,
+    priv messages: Vec<LazyMessage> = [],
+}
+
+pub fn TextCodec.new(encoding: TextEncoding = .Utf8, errors: EncodingPolicy = .Strict,
+        strings_only: bool = false, translator: Option<Translator> = .None) -> TextCodec {
+    TextCodec { encoding, errors, strings_only, translator: translator.clone() ?? Translator.new(Catalog.new()) }
+}
+
+pub fn TextCodec.register(mut codec: TextCodec, move message: LazyMessage) -> TextPromise {
+    let promise = TextPromise { index: codec.messages.len() }
+    codec.messages.push(move message)
+    promise
+}
+
+pub fn get_system_encoding(read_locale: fn() -> Result<str,str>) -> str {
+    let .Ok(name) = read_locale() else { return "ascii" }
+    if name.is_empty() { "ascii" } else { name.clone() }
+}
+
+priv fn encoding_protected(value: FormValue) -> bool {
+    match value {
+        .Null | .Date(_) | .DateTime(_) | .Time(_) | .Float(_) | .Integer(_) | .Decimal(_) | .Boolean(_) => true,
+        _ => false,
+    }
+}
+
+priv fn conversion_error(codec: TextEncoding, bytes: [u8], at: u64, reason: str) -> ConversionError {
+    let name = if codec == .Ascii { "ascii" } else { "utf-8" }
+    let raw = DataValue.Bytes(bytes.to_vec()).repr()
+    let hex = std.enc.hex_str([bytes[at]])
+    .Decode("'$name' codec can't decode byte 0x$hex in position $at: $reason. You passed in $raw (<class 'bytes'>)")
+}
+
+priv fn conversion_decode(codec: TextEncoding, bytes: [u8], errors: EncodingPolicy) -> str fails { ConversionError } {
+    if codec == .Utf8 && (try std.text.from_utf8_slice(bytes)) is .Ok(text) { return text.clone() }
+    let text = ""
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c < 128 || codec == .Latin1 {
+            text.push(std.text.from_scalar(c.to_u32()))
+            i += 1
+            continue
+        }
+        let length: u64 = if c >= 194 && c <= 223 { 2 } else if c >= 224 && c <= 239 { 3 }
+            else if c >= 240 && c <= 244 { 4 } else { 0 }
+        let reason = "invalid start byte"
+        let consumed: u64 = 1
+        if codec == .Ascii { reason = "ordinal not in range(128)" }
+        else if length > 0 {
+            while consumed < length && i+consumed < bytes.len() {
+                let b = bytes[i+consumed]
+                if b < 128 || b > 191 { break }
+                if consumed == 1 && ((c == 224 && b < 160) || (c == 237 && b > 159) ||
+                    (c == 240 && b < 144) || (c == 244 && b > 143)) { break }
+                consumed += 1
+            }
+            if consumed == length && (try std.text.from_utf8_slice(bytes[i..i+length])) is .Ok(piece) {
+                text.push(piece)
+                i += length
+                continue
+            }
+            reason = if i+consumed == bytes.len() { "unexpected end of data" } else { "invalid continuation byte" }
+        }
+        if errors == .Strict { fail conversion_error(codec,bytes,i,reason) }
+        if errors == .Replace { text.push("�") }
+        i += consumed
+    }
+    text
+}
+
+priv fn conversion_encode(codec: TextEncoding, text: str, errors: EncodingPolicy) -> Vec<u8> fails { ConversionError } {
+    if codec == .Utf8 { return std.bytes.of_str(text) }
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    for ch in text.chars() {
+        let n: u32 = ch
+        if n < 128 || (n < 256 && codec == .Latin1) { bytes.push(n.to_u8()) }
+        else if errors == .Strict { fail ConversionError.Encode(i) }
+        else if errors == .Replace { bytes.push(63) }
+        i += 1
+    }
+    bytes
+}
+
+pub fn TextCodec.force_str(codec: TextCodec, source: StringSource) -> ConvertedValue fails { ConversionError } {
+    match source {
+        .Text(text) | .Exception(text) => .Text(text.clone()),
+        .Bytes(bytes) => .Text(conversion_decode(codec.encoding,bytes,codec.errors)?),
+        .Value(value) => {
+            if codec.strings_only && encoding_protected(value) { return .Value(value.clone()) }
+            .Text(FormField { name: "" }.prepare_value(value) ?? value.repr())
+        },
+        .Promise(handle) => {
+            let item = codec.messages.get_cloned(handle.index) ?? fail ConversionError.UnknownMessage
+            .Text(item.format(codec.translator) ?? fail ConversionError.Translation)
+        },
+        .Display(display) => {
+            let .Text(text) = display() else { fail ConversionError.Type("Display callback must return a string.") }
+            .Text(text.clone())
+        },
+    }
+}
+
+pub fn TextCodec.force_bytes(codec: TextCodec, source: StringSource) -> ConvertedValue fails { ConversionError } {
+    if source is .Bytes(bytes) {
+        if codec.encoding == .Utf8 { return .Bytes(bytes.clone()) }
+        let text = conversion_decode(.Utf8,bytes,codec.errors)?
+        return .Bytes(conversion_encode(codec.encoding,text,codec.errors)?)
+    }
+    let value = codec.force_str(source)?
+    if value is .Text(text) { return .Bytes(conversion_encode(codec.encoding,text,codec.errors)?) }
+    value
+}
+
+/// Materialize a borrowed memory view without transcoding its contents.
+pub fn TextCodec.force_view(_codec: TextCodec, view: [u8]) -> ConvertedValue { .Bytes(view.to_vec()) }
+
+pub fn TextCodec.smart_str(codec: TextCodec, source: StringSource) -> ConvertedValue fails { ConversionError } {
+    if source is .Promise(handle) { return .Promise(handle) }
+    codec.force_str(source)?
+}
+
+pub fn TextCodec.smart_bytes(codec: TextCodec, source: StringSource) -> ConvertedValue fails { ConversionError } {
+    if source is .Promise(handle) { return .Promise(handle) }
+    codec.force_bytes(source)?
+}

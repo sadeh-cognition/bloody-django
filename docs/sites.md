@@ -13,7 +13,15 @@ let sites = briar.SiteDirectory.new(.Some(1),["example.com"])
 let message = sites.create_default(mut db)?
 ```
 
-`create_default` issues one conditional insert. The returned message is empty when there was no change or verbosity is disabled. Print it in a management command if needed. The default ID is 1 when no fixed site is configured. To limit initialization by database alias, pass a trusted `fn(str) -> bool` as the final argument to `sites.create_default(mut db, false, .Some(allow_migrate))?`. Each directory belongs to a single database. Run this explicitly after migration. No migration signal is installed automatically.
+`create_default` issues one conditional insert. The returned message is empty when there was no change or verbosity is disabled. Print it in a management command if needed. The default ID is 1 when no fixed site is configured. To limit initialization by database alias, pass a trusted `fn(str) -> bool` as the final argument to `sites.create_default(mut db, false, .Some(allow_migrate))?`. Each directory belongs to a single database. To enable post-migration initialization, register the receiver once and use the signal-aware migration entry point.
+
+```blood
+let hooks = briar.PostMigrate {}
+let connected = hooks.connect_sites()
+let messages = hooks.migrate(mut db,history,target,mut sites)?
+```
+
+The `sites` sender runs after a successful migration, including an unchanged target. The receiver checks for the site table and honors `hooks.allow_migrate`, the configured site ID and directory alias. A receiver failure stops site initialization. Already committed schema changes remain in place. Calling `hooks.send(mut db,mut sites,"sites",0)?` separately runs the same receivers without a creation message. Plain `db_migrate` has no implicit receivers.
 
 Replace the example domain before enabling the site. `sites.save(mut db, record)?` creates a site when its ID is zero and updates an existing site otherwise. The returned record includes its primary key. Domain names are stored in lowercase with the DNS root dot removed. Use ASCII or punycode host names. An explicit port is significant. The database enforces uniqueness of canonical entries. Admin or raw SQL writes bypass the directory's normalization, validation and invalidation.
 

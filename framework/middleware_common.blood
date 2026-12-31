@@ -1,0 +1,165 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum CommonError { Forbidden(str), UnsafeRedirect(str), InvalidPattern(str), InvalidHost }
+
+/// Route-aware canonicalization. The routes override belongs to one dispatch
+/// and never mutates the application's default URL configuration.
+pub struct CommonMiddleware {
+    pub routes: Vec<Route> = [],
+    pub allowed_hosts: Vec<str> = ["localhost","127.0.0.1"],
+    pub append_slash: bool = true,
+    pub prepend_www: bool = false,
+    pub debug: bool = false,
+    pub disallowed_user_agents: Vec<str> = [],
+    pub no_append_slash: Vec<str> = [],
+    pub redirect: RedirectOptions = RedirectOptions { permanent: true },
+}
+
+priv fn middleware_pattern(patterns: [str], text: str) -> bool fails { CommonError } {
+    for source in patterns {
+        let matcher = regex.Matcher.compile(source,regex.CompileOptions { ucp: true })
+            ?? fail CommonError.InvalidPattern(source.clone())
+        if regex.is_match(matcher,text) { return true }
+    }
+    false
+}
+
+priv fn middleware_host(req: WebRequest, allowed: [str]) -> str fails { CommonError } {
+    let source = RequestAuthority { host: req.header("Host"), secure: req.secure }
+    let raw = source.get_host(allowed) ?? fail CommonError.InvalidHost
+    let (domain,port) = split_domain_port(raw)
+    if port.is_empty() { domain } else { "$domain:$port" }
+}
+
+priv fn middleware_append(config: CommonMiddleware, routes: [Route], path: str) -> bool {
+    if !config.append_slash || path.ends_with("/") || !path.starts_with("/") { return false }
+    if resolve(routes,path).is_some() { return false }
+    let .Some(match_info) = resolve(routes,"$path/") else { return false }
+    !config.no_append_slash.contains(match_info.name)
+}
+
+pub fn CommonMiddleware.should_redirect_with_slash(config: CommonMiddleware, req: WebRequest,
+    urlconf: Option<Vec<Route>> = .None) -> bool {
+    let path = req.path_info.clone() ?? req.path.clone()
+    if urlconf is .Some(routes) { return middleware_append(config,routes,path) }
+    middleware_append(config,config.routes,path)
+}
+
+pub fn CommonMiddleware.get_full_path_with_slash(config: CommonMiddleware, req: WebRequest)
+    -> str fails { CommonError } {
+    let path = escape_leading_slashes(req.get_full_path(true))
+    if !path.starts_with("/") { fail CommonError.UnsafeRedirect("Expected a root-relative request path.") }
+    if config.debug && (req.method == .Delete || req.method == .Post || req.method == .Patch || req.method == .Put) {
+        let method = match req.method { .Post => "POST", .Put => "PUT", .Patch => "PATCH", _ => "DELETE" }
+        let host = middleware_host(req,config.allowed_hosts)?
+        fail CommonError.UnsafeRedirect("You called this URL via $method, but the URL doesn't end in a slash and you have APPEND_SLASH set. Django can't redirect to the slash URL while maintaining $method data. Change your form to point to $host$path (note the trailing slash), or set APPEND_SLASH=False in your Django settings.")
+    }
+    path
+}
+
+pub fn CommonMiddleware.process_request(config: CommonMiddleware, req: WebRequest, urlconf: Option<Vec<Route>> = .None)
+    -> Option<HttpResponse> fails { CommonError, ResponseError } {
+    if req.header("User-Agent") is .Some(agent) && middleware_pattern(config.disallowed_user_agents,agent)? {
+        fail CommonError.Forbidden("Forbidden user agent")
+    }
+    let host = middleware_host(req,config.allowed_hosts)?
+    if !config.prepend_www || host.starts_with("www.") { return .None }
+    let (domain,_) = split_domain_port(host)
+    if domain.starts_with("[") || !validate_host("www.$domain",config.allowed_hosts) { fail CommonError.InvalidHost }
+    let scheme = if req.secure { "https" } else { "http" }
+    let path = if config.should_redirect_with_slash(req,urlconf) { config.get_full_path_with_slash(req)? }
+        else { escape_leading_slashes(req.get_full_path()) }
+    if !path.starts_with("/") { fail CommonError.UnsafeRedirect("Expected a root-relative request path.") }
+    .Some(HttpResponse.redirect("$scheme://www.$host$path",config.redirect)?)
+}
+
+/// A successful or non-404 application response always wins over a slash
+/// suggestion. Transport framing remains the HTTP server's responsibility.
+pub fn CommonMiddleware.process_response(config: CommonMiddleware, req: WebRequest, move response: HttpResponse,
+    urlconf: Option<Vec<Route>> = .None) -> HttpResponse fails { CommonError, ResponseError } {
+    if response.status_code() == 404 && config.should_redirect_with_slash(req,urlconf) {
+        return HttpResponse.redirect(config.get_full_path_with_slash(req)?,config.redirect)?
+    }
+    move response
+}
+
+pub fn CommonMiddleware.dispatch(config: CommonMiddleware, req: WebRequest, handler: fn(WebRequest) -> HttpResponse,
+    urlconf: Option<Vec<Route>> = .None) -> HttpResponse fails { CommonError, ResponseError } {
+    if config.process_request(req,urlconf)? is .Some(early) { return early.clone() }
+    let response = handler(req.clone()).clone()
+    config.process_response(req,move response,urlconf)?
+}
+
+/// Streaming responses retain their source and headers. Return an optional
+/// replacement redirect instead of reading or buffering the body.
+pub fn CommonMiddleware.process_stream(config: CommonMiddleware, req: WebRequest,
+    response: StreamingHttpResponse, urlconf: Option<Vec<Route>> = .None)
+    -> Option<HttpResponse> fails { CommonError, ResponseError } {
+    if response.head.status_code() == 404 && config.should_redirect_with_slash(req,urlconf) {
+        return .Some(HttpResponse.redirect(config.get_full_path_with_slash(req)?,config.redirect)?)
+    }
+    .None
+}
+
+/// Only portable settings cross the shareable Site boundary. Path converter
+/// callbacks stay local to each worker and are read from the wrapped Site.
+pub struct CommonSitePolicy {
+    pub allowed_hosts: Vec<str> = ["localhost","127.0.0.1"],
+    pub append_slash: bool = true,
+    pub prepend_www: bool = false,
+    pub debug: bool = false,
+    pub disallowed_user_agents: Vec<str> = [],
+    pub no_append_slash: Vec<str> = [],
+    pub redirect: RedirectOptions = RedirectOptions { permanent: true },
+}
+
+pub fn CommonSitePolicy.with_routes(policy: CommonSitePolicy, move routes: Vec<Route>) -> CommonMiddleware {
+    CommonMiddleware { routes: move routes, allowed_hosts: policy.allowed_hosts.clone(),
+        append_slash: policy.append_slash, prepend_www: policy.prepend_www, debug: policy.debug,
+        disallowed_user_agents: policy.disallowed_user_agents.clone(),
+        no_append_slash: policy.no_append_slash.clone(), redirect: policy.redirect }
+}
+
+/// Optional gateway integration. Literal and converter routes receive
+/// lower-priority slashless aliases. Existing patterns always win, and a
+/// synthetic alias can only redirect or fail. It cannot execute the view.
+/// Disable Settings.append_slash when this layer owns canonicalization.
+pub layer CommonSite(move policy: CommonSitePolicy): Site needs { Site } {
+    fn patterns() -> Vec<Route> {
+        let routes = Site.patterns()
+        let count = routes.len()
+        if policy.append_slash {
+            for i in 0..count {
+                let item = routes[i].clone()
+                if !item.expression.is_empty() || item.pattern.len() <= 1 || !item.pattern.ends_with("/") { continue }
+                item.pattern = item.pattern[0..item.pattern.len()-1].clone()
+                item.name = "__common_slash__"
+                routes.push(move item)
+            }
+        }
+        routes
+    }
+
+    fn respond(req: WebRequest) -> http.Response {
+        let current = policy.with_routes(Site.patterns())
+        common_site_reply(current,req) ?? http.Response.status(500)
+    }
+}
+
+priv fn common_site_reply(current: CommonMiddleware, req: WebRequest) -> http.Response
+    needs { Site } fails { CommonError, ResponseError } {
+    let before = current.process_request(req) catch {
+        CommonError.Forbidden(_) => return http.Response.status(403),
+        CommonError.InvalidHost => return http.Response.status(400),
+        CommonError.UnsafeRedirect(_) => return http.Response.status(400),
+        _ => ?
+    }
+    if before is .Some(redirect) { return HttpResponse.to_http(redirect.clone()) }
+    if resolve(current.routes,req.path).is_some() { return Site.respond(req) }
+    let after = current.process_response(req,HttpResponse { status: 404 }) catch {
+        CommonError.UnsafeRedirect(_) => return http.Response.status(400),
+        _ => ?
+    }
+    HttpResponse.to_http(move after)
+}

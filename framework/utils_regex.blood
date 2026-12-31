@@ -1,0 +1,208 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum RegexHelperError { Syntax, Alternation, Limit, Flags(str) }
+
+/// Delay compiling an application pattern until the first search. Supplying
+/// matching flags together with an existing compiled matcher is an error.
+pub struct LazyRegex {
+    priv pattern: str,
+    priv matcher: Option<regex.Matcher> = .None,
+    priv ignore_case: bool = false,
+    priv compiled: bool = false,
+}
+
+pub fn LazyRegex.new(pattern: str, ignore_case: bool = false) -> LazyRegex {
+    LazyRegex { pattern: pattern.clone(), ignore_case }
+}
+
+pub fn LazyRegex.precompiled(move matcher: regex.Matcher, ignore_case: bool = false) -> LazyRegex {
+    LazyRegex { pattern: "", matcher: .Some(move matcher), compiled: true, ignore_case }
+}
+
+pub fn LazyRegex.search(mut re: LazyRegex, text: str) -> bool fails { RegexHelperError } {
+    if re.compiled && re.ignore_case { fail RegexHelperError.Flags("flags must be empty if regex is passed pre-compiled") }
+    if re.matcher.is_none() {
+        let pattern = if re.ignore_case { "(?i)${re.pattern}" } else { re.pattern.clone() }
+        let compiled = regex.Matcher.compile(pattern,regex.CompileOptions {}) ?? fail RegexHelperError.Syntax
+        re.matcher = .Some(move compiled)
+    }
+    let .Some(matcher) = re.matcher else { fail RegexHelperError.Syntax }
+    regex.is_match(matcher,text)
+}
+
+priv struct RegexScan {
+    priv chars: Vec<str>,
+    priv pos: u64 = 0,
+    priv number: u64 = 0,
+    priv steps: u64 = 1048576,
+}
+
+priv struct RegexPiece {
+    priv text: str = "",
+    priv params: Vec<str> = [],
+    priv grouped: bool = false,
+}
+
+priv fn RegexScan.peek(scan: RegexScan) -> str { scan.chars.get_cloned(scan.pos) ?? "" }
+priv fn RegexScan.take(mut scan: RegexScan) -> str fails { RegexHelperError } {
+    let c = scan.chars.get_cloned(scan.pos) ?? fail RegexHelperError.Syntax
+    scan.pos += 1
+    c
+}
+
+priv fn regex_escape_sample(code: str) -> str {
+    match code {
+        "A" | "b" | "B" | "Z" => "",
+        "d" => "0", "D" | "S" | "w" => "x",
+        "s" => " ", "W" => "!",
+        _ => code.clone(),
+    }
+}
+
+priv fn regex_skip_capture(mut scan: RegexScan) fails { RegexHelperError } {
+    let nesting: u64 = 1
+    let in_class = false
+    while nesting != 0 {
+        let c = scan.take()?
+        if c == "\\" { let _ = scan.take()?; continue }
+        if in_class { if c == "]" { in_class = false }; continue }
+        if c == "[" { in_class = true }
+        if c == "(" { nesting += 1 }
+        if c == ")" { nesting -= 1 }
+    }
+}
+
+priv fn regex_class_sample(mut scan: RegexScan) -> str fails { RegexHelperError } {
+    let c = scan.take()?
+    if c == "\\" { c = regex_escape_sample(scan.take()?) }
+    loop {
+        let next = scan.take()?
+        if next == "]" { break }
+        if next == "\\" { let _ = scan.take()? }
+    }
+    c
+}
+
+priv fn regex_min_count(mut scan: RegexScan) -> u64 fails { RegexHelperError } {
+    let c = scan.peek()
+    if c != "{" && c != "?" && c != "+" && c != "*" { return 1 }
+    scan.pos += 1
+    let count: u64 = if c == "+" { 1 } else { 0 }
+    if c == "{" {
+        let value = ""
+        let first = true
+        loop {
+            let item = scan.take()?
+            if item == "}" { break }
+            if item == "," && first { first = false; continue }
+            if item.len() != 1 || !std.text.is_ascii_digit(item.byte(0)) { fail RegexHelperError.Syntax }
+            if first { value.push(item) }
+        }
+        count = std.num.parse_u64(value) ?? fail RegexHelperError.Syntax
+        if count > 4096 { fail RegexHelperError.Limit }
+    }
+    if scan.peek() == "?" { scan.pos += 1 }
+    count
+}
+
+// Consume one reversible unit. A capture replaces its contents with a named
+// slot. A backreference writes the slot again without claiming a parameter.
+priv fn regex_reverse_atom(mut scan: RegexScan, depth: u64) -> Vec<RegexPiece> fails { RegexHelperError } {
+    let c = scan.take()?
+    if c == "|" { fail RegexHelperError.Alternation }
+    if c == "^" { return [RegexPiece {}] }
+    if c == "\\" { return [RegexPiece { text: regex_escape_sample(scan.take()?) }] }
+    if c == "[" { return [RegexPiece { text: regex_class_sample(mut scan)? }] }
+    if c != "(" { return [RegexPiece { text: move c }] }
+    let key = ""
+    if scan.peek() == "?" {
+        scan.pos += 1
+        let marker = scan.take()?
+        if marker == ":" { return regex_reverse_sequence(mut scan,depth+1)? }
+        if marker == "<" || marker == "=" || marker == "!" {
+            regex_skip_capture(mut scan)?
+            return [RegexPiece {}]
+        }
+        if marker != "P" { fail RegexHelperError.Syntax }
+        let delimiter = scan.take()?
+        if delimiter != "<" && delimiter != "=" { fail RegexHelperError.Syntax }
+        let end = if delimiter == "=" { ")" } else { ">" }
+        loop {
+            let ch = scan.take()?
+            if ch == end { break }
+            key.push(ch)
+        }
+        if key.is_empty() { fail RegexHelperError.Syntax }
+        if delimiter == "=" { return [RegexPiece { text: "%($key)s", grouped: true }] }
+    } else {
+        key = "_${scan.number}"
+        scan.number += 1
+    }
+    regex_skip_capture(mut scan)?
+    [RegexPiece { text: "%($key)s", params: [move key], grouped: true }]
+}
+
+priv fn regex_combine(mut scan: RegexScan, mut prefixes: Vec<RegexPiece>, next: [RegexPiece], optional: bool)
+    fails { RegexHelperError } {
+    let alternatives = next.len + (if optional { 1 } else { 0 })
+    if alternatives == 0 || prefixes.len() > 1024/alternatives { fail RegexHelperError.Limit }
+    let output: Vec<RegexPiece> = []
+    for i in 0..prefixes.len() {
+        if optional { output.push(prefixes[i].clone()) }
+        for item in next {
+            let charge = item.text.len()+item.params.len()+1 + (if alternatives > 1 { prefixes[i].text.len()+prefixes[i].params.len() } else { 0 })
+            if scan.steps < charge { fail RegexHelperError.Limit }
+            scan.steps -= charge
+            if alternatives > 1 {
+                let piece = prefixes[i].clone()
+                piece.text.push(item.text)
+                piece.grouped = piece.grouped || item.grouped
+                for name in item.params { piece.params.push(name.clone()) }
+                output.push(move piece)
+            } else {
+                prefixes[i].text.push(item.text)
+                if item.grouped { prefixes[i].grouped = true }
+                for name in item.params { prefixes[i].params.push(name.clone()) }
+            }
+        }
+    }
+    if alternatives > 1 { prefixes = move output }
+}
+
+priv fn regex_reverse_sequence(mut scan: RegexScan, depth: u64) -> Vec<RegexPiece> fails { RegexHelperError } {
+    if depth >= 64 { fail RegexHelperError.Limit }
+    let values: Vec<RegexPiece> = [RegexPiece {}]
+    while scan.pos < scan.chars.len() {
+        if scan.peek() == "$" && depth == 0 { return values }
+        if scan.peek() == ")" {
+            if depth == 0 { fail RegexHelperError.Syntax }
+            scan.pos += 1
+            return values
+        }
+        let items = regex_reverse_atom(mut scan,depth)?
+        let count = regex_min_count(mut scan)?
+        if count == 0 {
+            let capture = for item in items { if item.grouped { break true } } else { false }
+            if capture { regex_combine(mut scan,mut values,items,true)? }
+        } else {
+            for _i in 0..count { regex_combine(mut scan,mut values,items,false)? }
+        }
+    }
+    if depth > 0 { fail RegexHelperError.Syntax }
+    values
+}
+
+/// Representative reverse URL forms, ordered with optional captures omitted
+/// first. Use a forward matcher to validate substitutions before dispatch.
+pub fn normalize_regex(pattern: str) -> Vec<(str,Vec<str>)> fails { RegexHelperError } {
+    if pattern.len() > 65536 { fail RegexHelperError.Limit }
+    let scan = RegexScan { chars: tpl_chars(pattern) }
+    let forms = regex_reverse_sequence(mut scan,0) catch {
+        RegexHelperError.Alternation => return [("",[])],
+        e => fail e,
+    }
+    let rows: Vec<(str,Vec<str>)> = []
+    for form in forms { rows.push((form.text.clone(),form.params.clone())) }
+    rows
+}
