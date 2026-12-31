@@ -1,0 +1,32 @@
+# Framework coverage
+
+The reference is [Django 5.2.20 LTS](https://www.djangoproject.com/download/#supported-versions), with selected later features implemented independently. This is a local development release. It does not provide complete Django feature parity or production assurance. A passing comparison covers the concrete scenario defined in that test.
+
+## Briar 0.2.0 by phase
+
+| Phase | Working in this release | Important gaps |
+| --- | --- | --- |
+| 0. Foundation | Blood 0.0.26, locked packages, Django reference server, generated examples, versioned reports and Linux verification workflow | The hosted CI job has not run. No published distribution or maintained compatibility policy. |
+| 1. Web core | HTTP/1.1 loopback server, worker pool, concurrent view tasks, cooperative read deadlines, list and detail views, named converters, mounted URL groups, regex routes, reversal, conditional GET, buffered gzip, transport security and frame headers, form and JSON requests, multipart, CSRF, redirects and common error statuses | Limited regex reversal. Missing class-based view hierarchy, streaming application API, ASGI/WSGI bridge, full middleware ordering or project-wide Django settings catalog. |
+| 2. Database | Typed structs, automatic model metadata, integer keys, foreign keys, SQLite many-to-many relations, filtering, sorting, joins, aggregates, compound predicates, selected F expressions and subqueries, pagination, commit hooks, nested transactions, named indexes and reversible schema steps. Separate PostgreSQL adapter tested on 16 and 17. | Missing arbitrary expressions, full correlated subqueries, model inheritance, schema alterations beyond documented operations, multi-database routing, GIS, MySQL/MariaDB and Oracle. PostgreSQL does not cover every SQLite operation. |
+| 3. Presentation | Escaping, filters, loops, includes, inheritance, URL and translation tags, registered libraries, humanize filters, typed fields, model forms, ordered and deletable formsets, private uploads and static asset export | Limited expression syntax and tag set. Missing full widget support and automatic model formset persistence, template loader discovery and interchangeable storage implementations. |
+| 4. Authentication | Argon2id through libsodium, authenticated sessions, anonymous SQLite sessions, configurable password validators, expiry, logout and rotation, group and user grants, CSRF masking, member sign-in, self-service password changes and session revocation | No interchangeable auth backends, signed-cookie and cache session stores, email recovery views, production abuse controls or independent security review. Stored hashes and sessions use Briar formats. |
+| 5. Admin | Registered models generate staff lists, forms, search, pagination, edit, add and delete flows. Real browser test and permission checks. | No full inline formsets, customizable bulk actions, history log, object-level rules or full accessibility review. Only explicitly registered models are exposed. |
+| 6. Other features | Standalone project generator, native test client, commands, versioned in-memory cache, file and console email, optional sendmail interface, local task queue, translations, session-backed messages, typed signals, flat pages, local redirects, sitemaps and feeds | Missing general app/plugin installation, automatic model signals, many bundled apps and integrations, advanced localization, full template partials, SMTP, distributed caches and task services. Sendmail is untested against an external MTA. |
+| 7. Release engineering | Linux archive, optimized executable, offline restore, native and AddressSanitizer tests, startup and shutdown checks, browser and database comparisons, local benchmark, mixed requests, loopback TLS and process restart, deployment checks, CI definition and operating guidance | No independent audit, long-running production load evidence, public TLS deployment, HA failover or multi-platform support. The production gate remains open. |
+
+## Evidence
+
+- [408 checks](reference.md) cover 339 comparisons with Django and 69 additional admin checks. The same 65 HTTP/database comparisons also run under the worker pool. Repeated runs do not increase the unique total.
+- The [port report](porting.md) distinguishes named upstream ports, partial adaptations and outstanding definitions. The [native tests](../framework) also exercise Blood-specific behavior. The [generated app tests](../framework/starter/site_tests.in) exercise the public API from a different package.
+- [The HTTPS test](../scripts/check_deployment.py) checks redirects, allowed hosts, session protection, rate limiting, database integrity and recovery on loopback. [The load test](../scripts/check_load.py) compares confirmed writes with persisted votes.
+- [HTTP account checks](../scripts/check_accounts.py) exercise a member account across password changes, two sessions, administrative activation and revocation, a server restart and worker mode.
+- [Application checks](../scripts/check_apps.py) cover migration generation, local mail, task dispatch, content negotiation, asset caching, XML publication, invalid input handling, restoring a database to a separate file and an independent Notebook server.
+- [PostgreSQL tests](../postgres/postgres_tests.blood) exercise the optional adapter against disposable servers. The HTTP comparison uses separate SQLite databases.
+- [Django's upstream Python tests](reference.md) measure the reference implementation. The runner imports Python classes, settings and backend internals. Python object identity, pickling and Python-only plugin hooks are outside the compatibility target.
+
+## Rules for extending the comparison suite
+
+For each addition, identify the Django release, source test or documented behavior, input, expected result and database assumptions. Keep version-sensitive expectations in the compatibility directory. Add both valid and invalid cases. Inspect changes to saved output when changing the pinned release. A skip stays visible until supported, explicitly out of scope, or replaced by a native test with an explanation.
+
+For HTTP workflows, issue requests against two isolated processes and check persisted outcomes. Compare the meaning of markup, redirects, cookies and tokens, allowing individual random secrets to differ. For Python implementation details, test the corresponding Blood invariant directly. Record untested behavior separately from verified behavior. Do not derive a compatibility percentage from unrelated test counts.

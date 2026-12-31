@@ -1,0 +1,155 @@
+namespace briar
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PublishError {
+    Origin,
+    Path,
+    Date,
+    Invalid,
+    Limit,
+    Page,
+}
+
+/// Configure the origin once. Never infer it from untrusted Host or Forwarded
+/// headers. The path separately carries a reversed route and optional query.
+priv fn publish_origin(origin: str) -> str fails { PublishError } {
+    if !origin.starts_with("https://") && !origin.starts_with("http://") { fail PublishError.Origin }
+    let url = std.url.parse(origin) catch { _ => fail PublishError.Origin }
+    let base = url.origin()
+    if base != origin && "$base/" != origin { fail PublishError.Origin }
+    base
+}
+
+priv fn publish_url(base: str, path: str) -> str fails { PublishError } {
+    if !path.starts_with("/") || path.starts_with("//") || path.contains("\\") || path.contains("#") {
+        fail PublishError.Path
+    }
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c <= 32 || c >= 127 { fail PublishError.Path }
+        if c == '%' && (i + 2 >= path.len() || !std.text.is_ascii_hexdigit(path.byte(i + 1)) ||
+            !std.text.is_ascii_hexdigit(path.byte(i + 2))) { fail PublishError.Path }
+    }
+    let raw = "$base$path"
+    let url = std.url.parse(raw) catch { _ => fail PublishError.Path }
+    if url.origin() != base || url.href() != raw { fail PublishError.Path }
+    raw
+}
+
+/// Permit XML 1.0 character data only. HTML's five escaped characters use
+/// predefined entities or numeric references that are legal in XML as well.
+priv fn publish_escape(s: str) -> str fails { PublishError } {
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c == 65534 || c == 65535 || (c < 32 && c != 9 && c != 10 && c != 13) {
+            fail PublishError.Invalid
+        }
+    }
+    html_escape(s)
+}
+
+priv fn publish_response(xml: str, media: str, if_none_match: str) -> http.Response {
+    let digest = std.enc.hex_str(std.hash.blake3(xml))
+    let tag = "\"$digest\""
+    let resp = if static_fresh(if_none_match, tag) {
+        http.Response.empty(304)
+    } else {
+        http.Response.text(200, xml.clone()).with_content_type(media)
+    }
+    resp.with_header("ETag", tag)
+        .with_header("Cache-Control", "public, max-age=0, must-revalidate")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv const XML_DECLARATION: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+
+pub struct SitemapPage {
+    pub path: str,
+    pub lastmod: str = "",
+    pub changefreq: str = "",
+    pub priority: str = "",
+}
+
+pub struct Sitemap {
+    pub origin: str,
+    pub pages: Vec<SitemapPage> = [],
+}
+
+priv fn sitemap_priority(value: str) -> bool {
+    if value == "0" || value == "1" { return true }
+    if value.len() < 3 || (!value.starts_with("0.") && !value.starts_with("1.")) { return false }
+    for i in 2..value.len() {
+        if !std.text.is_ascii_digit(value.byte(i)) || (value.byte(0) == '1' && value.byte(i) != '0') { return false }
+    }
+    true
+}
+
+priv fn sitemap_entry(mut out: str, base: str, entry: SitemapPage, index: bool) fails { PublishError } {
+    let link = publish_url(base, entry.path)?
+    if link.len() >= 2048 { fail PublishError.Limit }
+    let location = publish_escape(link)?
+    let tag = if index { "sitemap" } else { "url" }
+    out.push("<$tag><loc>$location</loc>")
+    if !entry.lastmod.is_empty() {
+        let stamp = entry.lastmod.clone()
+        if (try std.time.parse_date(stamp)).is_err() && (try std.time.parse_rfc3339(stamp)).is_err() {
+            fail PublishError.Date
+        }
+        let date = publish_escape(stamp)?
+        out.push("<lastmod>$date</lastmod>")
+    }
+    if index && (!entry.changefreq.is_empty() || !entry.priority.is_empty()) { fail PublishError.Invalid }
+    if !entry.changefreq.is_empty() {
+        let freq = entry.changefreq.clone()
+        match freq {
+            "always" | "hourly" | "daily" | "weekly" | "monthly" | "yearly" | "never" => {},
+            _ => fail PublishError.Invalid,
+        }
+        out.push("<changefreq>$freq</changefreq>")
+    }
+    if !entry.priority.is_empty() {
+        let value = entry.priority.clone()
+        if !sitemap_priority(value) { fail PublishError.Invalid }
+        out.push("<priority>$value</priority>")
+    }
+    out.push("</$tag>\n")
+}
+
+priv fn sitemap_generate(map: Sitemap, index: bool, page: u64, per_page: u64) -> str fails { PublishError } {
+    let base = publish_origin(map.origin)?
+    if per_page == 0 || per_page > 50000 { fail PublishError.Limit }
+    let size = map.pages.len()
+    let last = if size == 0 { 1u64 } else { (size - 1) / per_page + 1 }
+    if page == 0 || page > last { fail PublishError.Page }
+    let start = (page - 1) * per_page
+    let end = std.num.min<u64>(size, start + per_page)
+    let name = if index { "sitemapindex" } else { "urlset" }
+    let xml = XML_DECLARATION.clone()
+    xml.push("<$name xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n")
+    for i in start..end {
+        sitemap_entry(mut xml, base, map.pages[i], index)?
+        if xml.len() > 52428800 { fail PublishError.Limit }
+    }
+    xml.push("</$name>")
+    if xml.len() > 52428800 { fail PublishError.Limit }
+    xml
+}
+
+pub fn Sitemap.xml(map: Sitemap, page: u64 = 1, per_page: u64 = 50000) -> str fails { PublishError } {
+    sitemap_generate(map, false, page, per_page)?
+}
+
+/// Use a second Sitemap whose entries identify the sitemap pages themselves.
+pub fn Sitemap.index_xml(map: Sitemap) -> str fails { PublishError } {
+    if map.pages.len() > 50000 { fail PublishError.Limit }
+    sitemap_generate(map, true, 1, 50000)?
+}
+
+pub fn Sitemap.response(map: Sitemap, if_none_match: str = "", page: u64 = 1, per_page: u64 = 50000)
+    -> http.Response fails { PublishError } {
+    publish_response(map.xml(page, per_page)?, "application/xml; charset=utf-8", if_none_match)
+}
+
+pub fn Sitemap.index_response(map: Sitemap, if_none_match: str = "") -> http.Response fails { PublishError } {
+    publish_response(map.index_xml()?, "application/xml; charset=utf-8", if_none_match)
+}

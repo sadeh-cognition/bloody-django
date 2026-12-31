@@ -1,0 +1,223 @@
+namespace briar
+
+/// Numeric levels and tags are independent of the order in the MessageLevel enum.
+pub fn MessageLevel.number(level: MessageLevel) -> i64 {
+    match level { .Debug => 10, .Info => 20, .Success => 25, .Warning => 30, .Error => 40 }
+}
+
+pub fn default_message_levels() -> Vec<(str,i64)> {
+    [("DEBUG",10),("INFO",20),("SUCCESS",25),("WARNING",30),("ERROR",40)]
+}
+
+pub struct MessageOptions {
+    pub minimum: i64 = 20,
+    pub tags: Vec<(i64,str)> = [],
+    pub enabled: bool = true,
+}
+
+pub fn MessageOptions.level_tag(options: MessageOptions, level: i64) -> str {
+    for (number,tag) in options.tags {
+        if level == number { return tag.clone() }
+    }
+    match level { 10 => "debug", 20 => "info", 25 => "success", 30 => "warning", 40 => "error", _ => "" }
+}
+
+@derive(std.Json, std.Show)
+pub struct Message {
+    pub level: i64,
+    pub text: str,
+    pub extra_tags: str = "",
+    priv translate: bool = false,
+}
+
+pub fn Message.new(level: i64, text: str, extra_tags: str = "") -> Message {
+    Message { level, text: text.clone(), extra_tags: extra_tags.clone() }
+}
+
+pub fn Message.tags(message: Message, options: MessageOptions = MessageOptions {}) -> str {
+    let extra = message.extra_tags.clone()
+    let level = options.level_tag(message.level)
+    if extra.is_empty() { return level }
+    if level.is_empty() { return extra }
+    "$extra $level"
+}
+
+/// Message comparison follows Django's message identity. Tags only affect display.
+pub fn Message.matches(message: Message, other: Message) -> bool {
+    message.level == other.level && message.text == other.text
+}
+
+priv fn message_quoted(text: str) -> str {
+    let escaped = text.replace("\\","\\\\").replace("\n","\\n").replace("\r","\\r").replace("\t","\\t")
+    if text.contains("'") && !text.contains("\"") { return "\"$escaped\"" }
+    let quoted = escaped.replace("'","\\'")
+    "'$quoted'"
+}
+
+pub fn Message.repr(message: Message) -> str {
+    let number = message.level
+    let text = message_quoted(message.text)
+    if message.extra_tags.is_empty() { return "Message(level=$number, message=$text)" }
+    let extra = message_quoted(message.extra_tags)
+    "Message(level=$number, message=$text, extra_tags=$extra)"
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MessageError { MissingStorage, InvalidData }
+
+/// One store per request. A read marks the current prefix as consumed but
+/// leaves it available for repeated iteration during the same request.
+pub struct MessageStorage {
+    pub used: bool = false,
+    pub added_new: bool = false,
+    priv consumed: u64 = 0,
+    priv entries: Vec<Message> = [],
+    priv options: MessageOptions,
+    priv override_level: Option<i64> = .None,
+    priv localization: Option<(Catalog,str)> = .None,
+}
+
+pub fn MessageStorage.new(options: MessageOptions = MessageOptions {}) -> MessageStorage {
+    MessageStorage { options: options.clone() }
+}
+
+pub fn MessageStorage.from_session(mut session: Session, options: MessageOptions = MessageOptions {})
+    -> MessageStorage fails { MessageError } {
+    let storage = MessageStorage.new(options)
+    if !options.enabled { return storage }
+    if session.get("_messages") is .Some(data) {
+        let .Json(text) = data else { fail MessageError.InvalidData }
+        storage.entries = std.json.decode<Vec<Message>>(text) ?? fail MessageError.InvalidData
+    }
+    storage
+}
+
+pub fn MessageStorage.len(storage: MessageStorage) -> u64 { storage.entries.len() }
+pub fn MessageStorage.is_empty(storage: MessageStorage) -> bool { storage.entries.is_empty() }
+pub fn MessageStorage.level(storage: MessageStorage) -> i64 { storage.override_level ?? storage.options.minimum }
+
+pub fn MessageStorage.set_level(mut storage: MessageStorage, level: Option<i64>) -> bool {
+    if !storage.options.enabled { return false }
+    storage.override_level = level
+    true
+}
+
+pub fn MessageStorage.add_at(mut storage: MessageStorage, level: i64, text: str,
+        extra_tags: str = "", fail_silently: bool = false) fails { MessageError } {
+    if !storage.options.enabled {
+        if !fail_silently { fail MessageError.MissingStorage }
+        return
+    }
+    if text.is_empty() || level < storage.level() { return }
+    storage.added_new = true
+    storage.entries.push(Message.new(level,text,extra_tags))
+}
+
+pub fn MessageStorage.add(mut storage: MessageStorage, level: MessageLevel, text: str,
+        extra_tags: str = "", fail_silently: bool = false) fails { MessageError } {
+    storage.add_at(level.number(),text,extra_tags,fail_silently)?
+}
+
+pub fn MessageStorage.localize(mut storage: MessageStorage, catalog: Catalog, language: str) {
+    storage.localization = .Some((catalog.clone(),language.clone()))
+}
+
+/// Resolve the translation on read or storage, using the active request catalog.
+pub fn MessageStorage.add_translated(mut storage: MessageStorage, level: MessageLevel, id: str,
+        extra_tags: str = "") fails { MessageError } {
+    let before = storage.len()
+    storage.add(level,id,extra_tags)?
+    if storage.len() > before { storage.entries[before].translate = true }
+}
+
+priv fn message_prepare(mut storage: MessageStorage) {
+    for entry in mut storage.entries {
+        if entry.translate {
+            if storage.localization is .Some((catalog,language)) {
+                entry.text = catalog.gettext(language,entry.text)
+            }
+            entry.translate = false
+        }
+    }
+}
+
+pub fn MessageStorage.read(mut storage: MessageStorage) -> Vec<Message> {
+    message_prepare(mut storage)
+    storage.used = true
+    storage.consumed = storage.len()
+    storage.entries.clone()
+}
+
+/// Store only the unread suffix. If no messages were read or added, leave
+/// session data untouched. Call before Session.finish or Session.save.
+pub fn MessageStorage.update(mut storage: MessageStorage, mut session: Session) {
+    if !storage.options.enabled || (!storage.used && !storage.added_new) { return }
+    message_prepare(mut storage)
+    let start = if storage.used { storage.consumed } else { 0 }
+    let next: Vec<Message> = []
+    for i in start..storage.entries.len() { next.push(storage.entries[i].clone()) }
+    if next.is_empty() {
+        let _ = session.pop("_messages",.Some(.Null)) ?? .Null
+    } else {
+        session.set_json("_messages",next)
+    }
+}
+
+/// Persist through the session middleware. A failed response leaves stored
+/// messages available for the next successful request.
+pub fn MessageStorage.finish(mut storage: MessageStorage, mut session: Session, mut db: bsqlite.Database,
+        move response: http.Response) -> http.Response
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    if response.status < 500 { storage.update(mut session) }
+    session.finish(mut db,move response)?
+}
+
+/// Add escaped-by-default rows for the template loop. Calling this consumes
+/// messages even if the caller subsequently renders a different template.
+pub fn MessageStorage.context(mut storage: MessageStorage, mut ctx: Context) {
+    if !storage.options.enabled { return }
+    let _ = ctx.lists.remove("messages")
+    let _ = ctx.values.fields.remove("messages")
+    let _ = ctx.typed.remove("messages")
+    let empty: Vec<Record> = []
+    let _ = ctx.lists.insert("messages",move empty)
+    let levels = default_message_levels()
+    for (name,number) in levels { ctx.set_int("DEFAULT_MESSAGE_LEVELS.$name",number) }
+    let messages = storage.read()
+    for message in messages {
+        let row = Record.new()
+        let number = message.level
+        row.set("",message.text)
+        row.set("message",message.text)
+        row.set("level","$number")
+        row.set("level_tag",storage.options.level_tag(number))
+        row.set("extra_tags",message.extra_tags)
+        row.set("tags",message.tags(storage.options))
+        ctx.append("messages",move row)
+    }
+}
+
+/// Transfer the existing lightweight template queue to a session-backed store.
+pub fn MessageStorage.extend(mut storage: MessageStorage, messages: Messages) fails { MessageError } {
+    for item in messages.items { storage.add(item.level,item.text)? }
+}
+
+/// Compare complete message collections, counting duplicate entries separately.
+pub fn messages_match(actual: [Message], expected: [Message], ordered: bool = true) -> bool {
+    if actual.len != expected.len { return false }
+    if ordered {
+        for i in 0..actual.len { if !actual[i].matches(expected[i]) { return false } }
+        return true
+    }
+    let matched: Vec<bool> = Vec.filled(expected.len,false)
+    for entry in actual {
+        let found = for i in 0..expected.len {
+            if !matched[i] && entry.matches(expected[i]) {
+                matched[i] = true
+                break true
+            }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}

@@ -1,0 +1,189 @@
+namespace briar
+
+/// A snapshot contains every model owned by this application at one version.
+/// Keep old snapshots immutable. Versions start at 1 and have no gaps.
+pub struct Migration {
+    pub version: u64,
+    pub models: Vec<Model>,
+    pub renames: Vec<RenameField> = [],
+    pub indexes: Vec<DbIndex> = [],
+}
+
+/// Renames are explicit. A missing field and a new field may hold unrelated data.
+@derive(std.Json)
+pub struct RenameField {
+    pub table: str,
+    pub old: str,
+    pub new: str,
+}
+
+priv fn db_table_index(models: [Model], table: str) -> Option<u64> {
+    for i in 0..models.len {
+        if models[i].table == table { return .Some(i) }
+    }
+    .None
+}
+
+/// Foreign keys are deployed parent first, independent of registration order.
+priv fn db_order(models: [Model]) -> Vec<u64> fails { bsqlite.Error } {
+    let order: Vec<u64> = []
+    let tables: Vec<str> = []
+    for model in models {
+        let name = std.text.ascii_lower_str(model.table)
+        if name == "briar_migrations" || tables.contains(name) { fail bsqlite.Error.Usage }
+        tables.push(move name)
+        let _ = model.create_sql()?
+    }
+    while order.len() < models.len {
+        let before = order.len()
+        for i in 0..models.len {
+            if order.contains(i) { continue }
+            let ready = true
+            for field in models[i].fields {
+                if field.kind is .Foreign(parent) {
+                    let .Some(k) = db_table_index(models, parent) else { fail bsqlite.Error.Usage }
+                    if k != i && !order.contains(k) { ready = false }
+                }
+            }
+            if ready { order.push(i) }
+        }
+        if before == order.len() { fail bsqlite.Error.Unsupported }
+    }
+    order
+}
+
+priv fn db_snapshot(step: Migration, dialect: DbDialect) -> str fails { bsqlite.Error } {
+    let tables: Vec<str> = []
+    for i in db_order(step.models)? { tables.push(step.models[i].create_sql_for(dialect)?) }
+    if !step.renames.is_empty() { tables.push(std.json.encode(step.renames)) }
+    if !step.indexes.is_empty() { tables.push(std.json.encode(db_indexes(step, dialect)?)) }
+    std.json.encode(tables)
+}
+
+/// Preview the forward or reverse operations for one additive schema change.
+/// Reverse operations intentionally discard data held by the added fields.
+/// A removed, retyped or renamed field in a forward migration is rejected.
+pub fn db_plan(older: [Model], newer: [Model], reverse: bool) -> Vec<str> fails { bsqlite.Error } {
+    db_plan_for(older, newer, reverse, .SQLite)?
+}
+
+pub fn db_plan_for(older: [Model], newer: [Model], reverse: bool, dialect: DbDialect) -> Vec<str> fails { bsqlite.Error } {
+    let _ = db_order(older)?
+    let order = db_order(newer)?
+    for model in older {
+        let .Some(i) = db_table_index(newer, model.table) else { fail bsqlite.Error.Unsupported }
+        for f in model.fields {
+            if newer[i].field(f.name) != .Some(f.clone()) { fail bsqlite.Error.Unsupported }
+        }
+    }
+    let sql: Vec<str> = []
+    for i in order {
+        let model = newer[i].clone()
+        let table = db_name(model.table)?
+        let .Some(old) = db_table_index(older, model.table) else {
+            sql.push(if reverse { "DROP TABLE $table" } else { model.create_sql_for(dialect)? })
+            continue
+        }
+        for field in model.fields {
+            if older[old].field(field.name).is_some() { continue }
+            if field.unique { fail bsqlite.Error.Unsupported }
+            if reverse {
+                let col = db_name(field.name)?
+                sql.push("ALTER TABLE $table DROP COLUMN $col")
+            } else {
+                let definition = field.definition_for(dialect)?
+                sql.push("ALTER TABLE $table ADD COLUMN $definition")
+            }
+        }
+    }
+    if !reverse { return sql }
+    let reverse_sql: Vec<str> = []
+    for i in 0..sql.len() { reverse_sql.push(sql[sql.len() - 1 - i].clone()) }
+    reverse_sql
+}
+
+/// Prepare a single version, including explicit column renames. Apply renames
+/// before additions. Undo additions before renaming columns in reverse order.
+pub fn Migration.plan(step: Migration, older: [Model], reverse: bool, dialect: DbDialect)
+    -> Vec<str> fails { bsqlite.Error } {
+    step.plan_after(Migration { version: 0, models: older.to_vec() }, reverse, dialect)?
+}
+
+priv fn db_table_changes(step: Migration, older: [Model], reverse: bool, dialect: DbDialect)
+    -> Vec<str> fails { bsqlite.Error } {
+    if step.renames.is_empty() { return db_plan_for(older, step.models, reverse, dialect)? }
+    let before = older.to_vec()
+    let renamed: Vec<str> = []
+    for change in step.renames {
+        let .Some(i) = db_table_index(before, change.table) else { fail bsqlite.Error.Usage }
+        if change.old == "id" || before[i].field(change.new).is_some() { fail bsqlite.Error.Usage }
+        let table = db_name(change.table)?
+        let src = db_name(change.old)?
+        let dst = db_name(change.new)?
+        if dialect == .PostgreSQL && change.new.len() > 63 { fail bsqlite.Error.Usage }
+        for j in 0..before[i].fields.len() {
+            if before[i].fields[j].name == change.old {
+                before[i].fields[j].name = change.new.clone()
+                break
+            }
+        }
+        else { fail bsqlite.Error.Usage }
+        if reverse { renamed.push("ALTER TABLE $table RENAME COLUMN $dst TO $src") }
+        else { renamed.push("ALTER TABLE $table RENAME COLUMN $src TO $dst") }
+    }
+    let delta = db_plan_for(before, step.models, reverse, dialect)?
+    if reverse {
+        for i in 0..renamed.len() { delta.push(renamed[renamed.len() - 1 - i].clone()) }
+        return delta
+    }
+    for op in delta { renamed.push(op.clone()) }
+    renamed
+}
+
+priv fn db_step(history: [Migration], i: u64, reverse: bool, dialect: DbDialect) -> Vec<str> fails { bsqlite.Error } {
+    if i == 0 { return history[i].plan([], reverse, dialect)? }
+    history[i].plan_after(history[i - 1], reverse, dialect)?
+}
+
+priv fn db_apply(mut db: bsqlite.Database, history: [Migration], target: u64)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS briar_migrations (version INTEGER PRIMARY KEY, snapshot TEXT NOT NULL)")?
+    let rows = db_strings(db.query("SELECT version, snapshot FROM briar_migrations ORDER BY version")?)?
+    if rows.len() > history.len { fail bsqlite.Error.Mismatch }
+    for i in 0..rows.len() {
+        let version = i + 1
+        if rows[i][0] != "$version" || rows[i][1] != db_snapshot(history[i], .SQLite)? {
+            fail bsqlite.Error.Mismatch
+        }
+    }
+    let current = rows.len()
+    while current > target {
+        for statement in db_step(history, current - 1, true, .SQLite)? {
+            let _ = db.exec(statement)?
+        }
+        let _ = db_exec(mut db, "DELETE FROM briar_migrations WHERE version = ?", ["$current"])?
+        current -= 1
+    }
+    while current < target {
+        for statement in db_step(history, current, false, .SQLite)? {
+            let _ = db.exec(statement)?
+        }
+        let snapshot = db_snapshot(history[current], .SQLite)?
+        current += 1
+        let _ = db_exec(mut db, "INSERT INTO briar_migrations(version,snapshot) VALUES (?,?)", ["$current", snapshot])?
+    }
+}
+
+/// Move to an explicit target, checking the historical schema before writing.
+/// All steps, including the ledger, commit together or roll back together.
+pub fn db_migrate(mut db: bsqlite.Database, history: [Migration], target: u64)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if target > history.len { fail bsqlite.Error.Usage }
+    for i in 0..history.len {
+        if history[i].version != i + 1 { fail bsqlite.Error.Usage }
+    }
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        db_apply(mut tx, history, target)?
+    })?
+}
+

@@ -1,0 +1,143 @@
+namespace briar
+
+pub fn user_model() -> Model {
+    Model { table: "auth_user", fields: [
+        Field { name: "username", kind: .Text, unique: true, max_length: 150 },
+        Field { name: "password", kind: .Text, max_length: 128 },
+        Field { name: "is_staff", kind: .Boolean, default_value: .Some("0") },
+        Field { name: "is_superuser", kind: .Boolean, default_value: .Some("0") },
+        Field { name: "is_active", kind: .Boolean, default_value: .Some("1") },
+    ]}
+}
+
+pub fn auth_models() -> Vec<Model> {
+    let models: Vec<Model> = [
+        user_model(),
+        Model { table: "auth_permission", fields: [
+            Field { name: "user_id", kind: .Foreign("auth_user") },
+            Field { name: "permission", kind: .Text, max_length: 200 },
+        ]},
+        Model { table: "web_session", fields: [
+            Field { name: "session_key", kind: .Text, unique: true, max_length: 32 },
+            Field { name: "user_id", kind: .Foreign("auth_user") },
+            Field { name: "expires", kind: .Integer },
+            Field { name: "data", kind: .Text, default_value: .Some("{}") },
+        ]},
+    ]
+    for model in group_models() { models.push(model.clone()) }
+    models
+}
+
+@derive(Copy, std.Eq)
+pub enum UserRole { Member, Staff, Superuser }
+
+pub struct User {
+    pub id: str,
+    pub username: str,
+    pub staff: bool,
+    pub superuser: bool,
+    pub active: bool = true,
+}
+
+priv fn user_from_row(row: [str]) -> User {
+    User { id: row[0].clone(), username: row[1].clone(), staff: row[3] == "1", superuser: row[4] == "1", active: row[5] == "1" }
+}
+
+/// Administrative account lookup. Includes inactive accounts and never
+/// reads the password hash. Use authenticate() or session_user() for login.
+pub fn find_user(mut db: bsqlite.Database, username: str) -> Option<User>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db_rows(mut db, "SELECT id,username,'',is_staff,is_superuser,is_active FROM auth_user WHERE username=?", [username.clone()])?
+    if rows.is_empty() { return .None }
+    .Some(user_from_row(rows[0]))
+}
+
+pub fn create_user(mut db: bsqlite.Database, username: str, password: str, role: UserRole) -> i64
+    needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error } {
+    if username.trim().is_empty() || username.len() > 150 || password.len() < 12 { fail bsqlite.Error.Usage }
+    let .Some(hash) = hash_password(password) else { fail bsqlite.Error.Usage }
+    let s = if role != .Member { "1" } else { "0" }
+    let admin = if role == .Superuser { "1" } else { "0" }
+    user_model().insert(mut db, [("username", username.clone()), ("password", move hash), ("is_staff", s), ("is_superuser", admin)])?
+}
+
+pub fn authenticate(mut db: bsqlite.Database, name: str, password: str) -> Option<User>
+    needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error } {
+    let q = user_model().objects()
+    q.filter("username", .Eq, name)
+    let .Some(row) = q.first(mut db)? else {
+        // Spend the normal password hashing cost even for a missing user.
+        let _ = hash_password(password)
+        return .None
+    }
+    if !check_password(password, row[2]) || row[5] != "1" { return .None }
+    .Some(user_from_row(row))
+}
+
+pub fn User.can(user: User, mut db: bsqlite.Database, permission: str) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !user.active || !valid_permission(permission) { return false }
+    // Read the current role on every check. A User may predate a demotion
+    // or an account deactivation.
+    let account = db_rows(mut db, "SELECT is_superuser FROM auth_user WHERE id=? AND is_active=1", [user.id.clone()])?
+    if account.is_empty() { return false }
+    if account[0][0] == "1" { return true }
+    let direct = db_rows(mut db, "SELECT id FROM auth_permission WHERE user_id=? AND permission=? LIMIT 1", [user.id.clone(), permission.clone()])?
+    if !direct.is_empty() { return true }
+    let inherited = db_rows(mut db, "SELECT m.id FROM auth_membership m JOIN auth_group_permission p ON p.group_id=m.group_id WHERE m.user_id=? AND p.permission=? LIMIT 1", [user.id.clone(), permission.clone()])?
+    !inherited.is_empty()
+}
+
+pub fn end_session(mut db: bsqlite.Database, session_key: str)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db_exec(mut db, "DELETE FROM web_session WHERE session_key=?", [session_key.clone()])?
+}
+
+pub fn start_session(mut db: bsqlite.Database, user: User, previous: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    let key = random_token() catch { _ => fail bsqlite.Error.Io }
+    let expiry = now_seconds() + 1209600
+    if !user.active { fail bsqlite.Error.Usage }
+    db_atomic(mut db, |mut tx: bsqlite.Database| {
+        let eligible = db_rows(mut tx, "SELECT id FROM auth_user WHERE id=? AND is_active=1", [user.id.clone()])?
+        if eligible.is_empty() { fail bsqlite.Error.Usage }
+        end_session(mut tx, previous)?
+        let _ = db_exec(mut tx, "INSERT INTO web_session (session_key, user_id, expires) VALUES (?, ?, ?)", [key.clone(), user.id.clone(), "$expiry"])?
+    })?
+    key
+}
+
+pub fn session_user(mut db: bsqlite.Database, key: str) -> Option<User>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !token_valid(key) { return .None }
+    let t = now_seconds()
+    let rows = db_rows(mut db, "SELECT u.id,u.username,'',u.is_staff,u.is_superuser,u.is_active FROM auth_user u JOIN web_session s ON s.user_id=u.id WHERE s.session_key=? AND s.expires>CAST(? AS INTEGER) AND u.is_active=1", [key.clone(), "$t"])?
+    if rows.is_empty() { return .None }
+    .Some(user_from_row(rows[0]))
+}
+
+pub fn session_data(mut db: bsqlite.Database, key: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let t = now_seconds()
+    let rows = db_rows(mut db, "SELECT s.data FROM web_session s JOIN auth_user u ON s.user_id=u.id WHERE s.session_key=? AND s.expires>CAST(? AS INTEGER) AND u.is_active=1", [key.clone(), "$t"])?
+    if rows.is_empty() { return .None }
+    .Some(rows[0][0].clone())
+}
+
+pub fn set_session_data(mut db: bsqlite.Database, key: str, data: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let t = now_seconds()
+    db_exec(mut db, "UPDATE web_session SET data=? WHERE session_key=? AND expires>CAST(? AS INTEGER) AND user_id IN (SELECT id FROM auth_user WHERE is_active=1)", [data.clone(), key.clone(), "$t"])? == 1
+}
+
+pub fn clear_sessions(mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let t = now_seconds()
+    db_exec(mut db, "DELETE FROM web_session WHERE expires<=CAST(? AS INTEGER)", ["$t"])?
+}
+
+pub fn session_redirect(location: str, key: str, secure: bool = false) -> http.Response {
+    let age = if key.is_empty() { "0" } else { "1209600" }
+    let suffix = if secure { "; Secure" } else { "" }
+    redirect_to(location).with_added_header("Set-Cookie", "sessionid=$key; HttpOnly; Max-Age=$age; Path=/; SameSite=Lax$suffix")
+}

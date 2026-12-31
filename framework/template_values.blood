@@ -1,0 +1,302 @@
+namespace briar
+
+pub struct TemplateItem {
+    pub text: str,
+    pub safe: bool = false,
+    pub kind: str = "text",
+}
+
+priv struct TemplateValue {
+    priv kind: str = "text",
+    priv items: Vec<TemplateItem> = [],
+    priv text: str,
+    priv safe: bool = false,
+    priv missing: bool = false,
+    priv list: bool = false,
+    priv tuple: bool = false,
+}
+
+priv fn template_truth(v: TemplateValue) -> bool {
+    !v.missing && v.kind != "none" && !(v.kind == "boolean" && v.text == "False") && !(v.kind == "integer" && v.text == "0") && !v.text.is_empty() && (!v.list || v.text != "0")
+}
+
+priv fn template_html(v: TemplateValue, escape: bool) -> str {
+    if v.safe || !escape { v.text.clone() } else { html_escape(v.text) }
+}
+
+priv fn template_atom(s: str, ctx: Context, scope: [Record]) -> TemplateValue {
+    if s.len() >= 2 && ((s.starts_with("'") && s.ends_with("'")) || (s.starts_with("\"") && s.ends_with("\""))) {
+        let text = s[1..s.len() - 1].clone().replace("\\\"", "\"").replace("\\'", "'").replace("\\\\", "\\")
+        return TemplateValue { text: move text, safe: true }
+    }
+    if s.starts_with("_(") && s.ends_with(")") && s.len() > 4 {
+        let message = template_atom(s[2..s.len()-1].clone(), ctx, scope)
+        let translated = ctx.catalog.gettext(ctx.values.get("LANGUAGE_CODE"), message.text)
+        return TemplateValue { text: move translated, safe: message.safe }
+    }
+    let numeric: Option<i64> = try std.num.parse_i64(s)
+    if s.contains(".") && (try std.num.parse_f64(s)).is_ok() { return TemplateValue { text: s.clone(), kind: "number" } }
+    if numeric.is_some() { return TemplateValue { text: s.clone(), kind: "integer" } }
+    if s == "True" || s == "False" { return TemplateValue { text: s.clone(), kind: "boolean" } }
+    if s == "None" { return TemplateValue { text: "None", kind: "none" } }
+    let i = scope.len()
+    while i != 0 {
+        i -= 1
+        if scope[i].fields.lookup(s) is .Some(value) {
+            return TemplateValue { text: move value, safe: s == "block.super" && scope[i].parent_block }
+        }
+    }
+    if ctx.typed.lookup(s) is .Some(item) { return item }
+    let point: Option<u64> = try s.find(".")
+    if point is .Some(dot) {
+        let path = s.split(".")
+        if ctx.typed.lookup(s[0..dot]) is .Some(seq) && path.len() > 1 {
+            let item = seq.clone()
+            for step in 1..path.len() {
+                let k = std.num.parse_u64(path[step]) ?? return TemplateValue { text: "", missing: true }
+                if item.list && k < item.items.len() {
+                    let child = item.items[k].clone()
+                    item = TemplateValue { text: child.text.clone(), safe: child.safe, kind: child.kind.clone() }
+                } else if !item.list && item.kind == "text" {
+                    let letters = tpl_chars(item.text)
+                    if k >= letters.len() { return TemplateValue { text: "", missing: true } }
+                    item = TemplateValue { text: letters[k].clone() }
+                } else { return TemplateValue { text: "", missing: true } }
+            }
+            return item
+        }
+    }
+    if ctx.values.fields.lookup(s) is .Some(value) {
+        return TemplateValue { text: move value }
+    }
+    if ctx.lists.get_view(s) is .Some(rows) {
+        let count = rows.len()
+        return TemplateValue { text: "$count", list: true }
+    }
+    TemplateValue { text: "", missing: true }
+}
+
+priv fn template_add(x: str, y: str) -> str {
+    let first: Option<i64> = try std.num.parse_i64(x)
+    let second: Option<i64> = try std.num.parse_i64(y)
+    if first is .Some(a) && second is .Some(b) {
+        let .Ok(result) = try std.i64.checked_add(a, b) else { return "" }
+        return "$result"
+    }
+    "$x$y"
+}
+
+priv fn template_plural(value: str, arg: str) -> str {
+    let forms = arg.split(",")
+    if forms.len() > 2 || forms.is_empty() { return "" }
+    if value == "" { return "" }
+    if value == "1" {
+        return if forms.len() == 2 { forms[0].clone() } else { "" }
+    }
+    forms[forms.len() - 1].clone()
+}
+
+priv fn template_expr(s: str, ctx: Context, scope: [Record], auto: bool = true, display: bool = false) -> TemplateValue fails { TemplateError } {
+    let parts = template_split(s, '|')?
+    if parts.is_empty() || parts[0].is_empty() { fail TemplateError.Syntax }
+    let value = template_atom(parts[0], ctx, scope)
+    if display && value.missing && !ctx.invalid.is_empty() {
+        return TemplateValue { text: ctx.invalid.replace("%s", parts[0]) }
+    }
+    if display && parts.len() == 1 && (value.kind == "number" || value.kind == "decimal" || value.kind == "integer") {
+        if ctx.typed.get_view("_group_numbers") is .Some(group) && group.text == "True" {
+            value.text = human_group(value.text, language_primary(ctx.values.get("LANGUAGE_CODE")), true, true)
+        }
+    }
+    for i in 1..parts.len() {
+        let words = template_split(parts[i], ':')?
+        if words.is_empty() || words.len() > 2 { fail TemplateError.Syntax }
+        let name = words[0].clone()
+        let arg = if words.len() == 2 { template_atom(words[1], ctx, scope) } else { TemplateValue { text: "" } }
+        if tpl_registered_filter(scope, name) is .Some(custom) {
+            value = tpl_filter_call(custom, value, arg, words.len() == 2)?
+            continue
+        }
+        if name == "random" {
+            value = tpl_random(value, ctx, scope)
+            continue
+        }
+        if name == "default" || name == "default_if_none" {
+            if words.len() != 2 { fail TemplateError.Syntax }
+            if (value.missing && !display) || value.kind == "none" || (name == "default" && !template_truth(value)) { value = move arg }
+            continue
+        }
+        let t = value.text.clone()
+        let kind = value.kind.clone()
+        value.kind = "text"
+        match name {
+            "escape" | "force_escape" => {
+                if !value.safe || name == "force_escape" { value.text = html_escape(t) }
+                value.safe = true
+            },
+            "safe" => value.safe = true,
+            "upper" => {
+                value.text = std.text.upper(t)
+                value.safe = false
+            },
+            "lower" => value.text = std.text.lower(t),
+            "length" => {
+                if !value.list {
+                    let n = if kind == "text" { std.text.char_count(t) } else { 0u64 }
+                    value.text = "$n"
+                } else if !value.items.is_empty() {
+                    let n = value.items.len()
+                    value.text = "$n"
+                }
+                value.kind = "integer"
+            },
+            "pluralize" => {
+                value.text = template_plural(t, if words.len() == 2 { arg.text.clone() } else { "s" })
+                value.safe = arg.safe
+            },
+            "add" => {
+                if value.list && arg.list {
+                    if value.tuple != arg.tuple { value = TemplateValue { text: "" }; continue }
+                    for item in arg.items { value.items.push(item.clone()) }
+                    value.text = tpl_repr(value.items)
+                    if value.tuple {
+                        let contents = value.text[1..value.text.len()-1].clone()
+                        value.text = if value.items.len() == 1 { "($contents,)" } else { "($contents)" }
+                    }
+                    value.safe = false
+                    continue
+                }
+                let first: Option<i64> = try std.num.parse_i64(t)
+                let second: Option<i64> = try std.num.parse_i64(arg.text)
+                if first.is_some() && second.is_some() { value.kind = "integer" }
+                value.text = if value.kind == "integer" || kind == arg.kind { template_add(t, arg.text) } else { "" }
+                value.safe = false
+            },
+            "cut" => if !arg.text.is_empty() {
+                value.text = t.replace(arg.text, "")
+                if arg.text == ";" { value.safe = false }
+            },
+            "wordcount" => {
+                let n = t.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ")
+                let count: u64 = 0
+                for item in n { if !item.is_empty() { count += 1 } }
+                value.text = "$count"
+                value.kind = "integer"
+            },
+            "linebreaksbr" => {
+                let text = template_html(value, auto)
+                value.text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>")
+                value.safe = true
+            },
+            "urlencode" => {
+                let encoded = ""
+                std.url.encode_component(mut encoded, t)
+                value.text = if words.len() == 2 && arg.text.is_empty() { encoded.clone() } else { encoded.replace("%2F", "/") }
+            },
+            _ => {
+                value.kind = kind.clone()
+                template_extra(mut value, name, arg, words.len() == 2, auto, ctx)?
+                continue
+            },
+        }
+        value.missing = false
+        value.list = false
+        if value.text.len() > 8388608 { fail TemplateError.Limit }
+    }
+    value
+}
+
+priv fn template_compare(a: TemplateValue, op: str, b: TemplateValue) -> bool fails { TemplateError } {
+    match op {
+        "==" | "is" => return a.text == b.text && a.missing == b.missing,
+        "!=" => return a.text != b.text || a.missing != b.missing,
+        "in" => {
+            if !b.list { return b.text.contains(a.text) }
+            for item in b.items { if item.text == a.text { return true } }
+            return false
+        },
+        ">=" | ">" | "<=" | "<" => {},
+        _ => fail TemplateError.Syntax,
+    }
+    let first: Option<i64> = try std.num.parse_i64(a.text)
+    let second: Option<i64> = try std.num.parse_i64(b.text)
+    let .Some(x) = first else { return false }
+    let .Some(y) = second else { return false }
+    match op {
+        ">" => x > y,
+        "<" => x < y,
+        ">=" => x >= y,
+        _ => x <= y,
+    }
+}
+
+/// Resolve comparisons with Django's not, and, or precedence.
+priv fn template_if(s: str, ctx: Context, scope: [Record]) -> bool fails { TemplateError } {
+    let words = template_split(s, ' ')?
+    let i: u64 = 0
+    let chain = true
+    let previous = false
+    loop {
+        let negate = false
+        while i < words.len() && words[i] == "not" { negate = !negate; i += 1 }
+        if i >= words.len() { fail TemplateError.Syntax }
+        let lhs = template_expr(words[i], ctx, scope)?
+        let condition = template_truth(lhs)
+        i += 1
+        if i < words.len() && words[i] != "and" && words[i] != "or" {
+            if i + 1 >= words.len() { fail TemplateError.Syntax }
+            let inv = (words[i] == "is" && words[i + 1] == "not") || (words[i] == "not" && words[i + 1] == "in")
+            let op = if words[i] == "not" { "in" } else { words[i].clone() }
+            if inv { i += 1 }
+            if i + 1 >= words.len() { fail TemplateError.Syntax }
+            let rhs = template_expr(words[i + 1], ctx, scope)?
+            condition = template_compare(lhs, op, rhs)? != inv
+            i += 2
+        }
+        chain = chain && condition != negate
+        if i == words.len() { return previous || chain }
+        if words[i] == "or" {
+            previous = previous || chain
+            chain = true
+        } else if words[i] != "and" { fail TemplateError.Syntax }
+        i += 1
+    }
+}
+
+priv fn template_bind(mut ctx: Context, key: str, move value: TemplateValue) {
+    let _ = ctx.lists.remove(key)
+    let _ = ctx.values.fields.remove(key)
+    if value.list {
+        for item in value.items {
+            let row = Record.new()
+            row.set("", item.text)
+            ctx.append(key, move row)
+        }
+    }
+    let _ = ctx.typed.insert(key.clone(), move value)
+}
+
+pub fn Context.set_int(mut ctx: Context, key: str, number: i64) {
+    template_bind(mut ctx, key, TemplateValue { text: "$number", kind: "integer" })
+}
+
+pub fn Context.set_bool(mut ctx: Context, key: str, yes: bool) {
+    template_bind(mut ctx, key, TemplateValue { text: if yes { "True" } else { "False" }, kind: "boolean" })
+}
+
+pub fn Context.set_null(mut ctx: Context, key: str) {
+    template_bind(mut ctx, key, TemplateValue { text: "None", kind: "none" })
+}
+
+pub fn Context.set_safe(mut ctx: Context, key: str, trusted_html: str) {
+    template_bind(mut ctx, key, TemplateValue { text: trusted_html.clone(), safe: true })
+}
+
+priv fn template_sequence(items: [TemplateItem], tuple: bool = false) -> TemplateValue {
+    let n = items.len
+    TemplateValue { text: "$n", list: true, tuple, items: items.to_vec() }
+}
+
+pub fn Context.set_sequence(mut ctx: Context, key: str, items: [TemplateItem]) {
+    template_bind(mut ctx, key, template_sequence(items))
+}

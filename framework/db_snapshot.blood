@@ -1,0 +1,191 @@
+namespace briar
+
+/// Preview and result for the next migration. With no changes, version is
+/// the current revision, path is empty and no file is created.
+pub struct MigrationDraft {
+    pub version: u64,
+    pub changed: bool,
+    pub path: str,
+    pub statements: Vec<str>,
+}
+
+// Freeze the JSON format independently of the runtime structures. A future
+// code-only change to Model must not silently change old on-disk files.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SavedField {
+    name: str,
+    kind: str,
+    references: Option<str>,
+    unique: bool,
+    nullable: bool,
+    default_value: Option<str>,
+    max_length: u64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SavedModel {
+    table: str,
+    fields: Vec<SavedField>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SavedRename {
+    table: str,
+    old: str,
+    new: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SavedMigration {
+    format: u64,
+    version: u64,
+    models: Vec<SavedModel>,
+    renames: Vec<SavedRename>,
+    indexes: Option<Vec<DbIndex>>,
+}
+
+priv const SNAPSHOT_MAX_BYTES: u64 = 16777216
+
+priv fn snapshot_text(step: Migration) -> str {
+    let saved = SavedMigration { format: 1, version: step.version, models: [], renames: [], indexes: .Some(step.indexes.clone()) }
+    for model in step.models {
+        let table = SavedModel { table: model.table.clone(), fields: [] }
+        for f in model.fields {
+            let kind = match f.kind {
+                .Integer => "integer", .Text => "text", .Boolean => "boolean", .Foreign(_) => "foreign",
+            }
+            let parent: Option<str> = if f.kind is .Foreign(name) { .Some(name.clone()) } else { .None }
+            table.fields.push(SavedField {
+                name: f.name.clone(), kind, references: parent,
+                unique: f.unique, nullable: f.nullable, default_value: f.default_value.clone(), max_length: f.max_length,
+            })
+        }
+        saved.models.push(move table)
+    }
+    for change in step.renames {
+        saved.renames.push(SavedRename { table: change.table.clone(), old: change.old.clone(), new: change.new.clone() })
+    }
+    let text = std.json.encode_pretty(saved)
+    text.push("\n")
+    text
+}
+
+priv fn snapshot_decode(text: str, expected: u64) -> Migration fails { bsqlite.Error } {
+    let saved = std.json.decode<SavedMigration>(text) ?? fail bsqlite.Error.Corrupt
+    if saved.format != 1 { fail bsqlite.Error.Unsupported }
+    if saved.version != expected { fail bsqlite.Error.Mismatch }
+    let step = Migration { version: saved.version, models: [], indexes: saved.indexes.clone() ?? [] }
+    for table in saved.models {
+        let model = Model { table: table.table.clone(), fields: [] }
+        for f in table.fields {
+            if (f.kind == "foreign") != f.references.is_some() { fail bsqlite.Error.Corrupt }
+            let kind: FieldKind = match f.kind {
+                "integer" => .Integer, "boolean" => .Boolean, "text" => .Text,
+                "foreign" => .Foreign(f.references.clone() ?? fail bsqlite.Error.Corrupt),
+                _ => fail bsqlite.Error.Corrupt,
+            }
+            model.fields.push(Field {
+                name: f.name.clone(), kind, unique: f.unique,
+                nullable: f.nullable, default_value: f.default_value.clone(), max_length: f.max_length,
+            })
+        }
+        step.models.push(move model)
+    }
+    for change in saved.renames {
+        step.renames.push(RenameField { table: change.table.clone(), old: change.old.clone(), new: change.new.clone() })
+    }
+    step
+}
+
+priv fn snapshot_filename(version: u64) -> str {
+    let number = "$version"
+    let prefix = ""
+    if number.len() < 4 {
+        for _ in number.len()..4 { prefix.push("0") }
+    }
+    "$prefix$number.json"
+}
+
+/// Load one application's contiguous snapshot history. Dedicated directories
+/// may contain documentation, but every JSON file must be a migration.
+pub fn load_migrations(directory: str) -> Vec<Migration> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if directory.is_empty() { fail bsqlite.Error.Usage }
+    let history: Vec<Migration> = []
+    let present = std.sys.Fs.exists(directory) ?? fail bsqlite.Error.Io
+    if !present { return history }
+    let entries = std.sys.Fs.list(directory) ?? fail bsqlite.Error.Io
+    let ids: Vec<u64> = []
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        if entry.kind != .File { fail bsqlite.Error.Usage }
+        let number = entry.name[0..entry.name.len() - 5]
+        let n = std.num.parse_u64(number) ?? fail bsqlite.Error.Mismatch
+        if entry.name != snapshot_filename(n) { fail bsqlite.Error.Mismatch }
+        ids.push(n)
+    }
+    ids.sort()
+    for i in 0..ids.len() {
+        if ids[i] != i + 1 { fail bsqlite.Error.Mismatch }
+        let path = std.path.join(directory, snapshot_filename(ids[i]))
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, SNAPSHOT_MAX_BYTES) ?? fail bsqlite.Error.Io
+        let text = bytes.to_str() ?? fail bsqlite.Error.Corrupt
+        let step = snapshot_decode(text, ids[i])?
+        history.push(move step)
+        let ops = db_step(history, i, false, .SQLite)?
+        if ops.is_empty() { fail bsqlite.Error.Mismatch }
+    }
+    history
+}
+
+// Publish the complete temporary file by creating a new name. The link fails
+// if another process has already saved that version. No existing file is
+// replaced. The deferred abort drops only our temporary name.
+priv fn snapshot_publish(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create(path, 420)?
+    defer std.sys.AtomicFile.abort(move staged)
+    staged.write_all(body)?
+    std.sys.Fs.link_os(staged.temp_path(), std.path.OsPath.from_str(path))?
+}
+
+pub fn make_renamed_migration(directory: str, models: [Model], renames: [RenameField], dry_run: bool) -> MigrationDraft
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    snapshot_generate(directory, models, renames, .None, dry_run)?
+}
+
+/// Supply the complete desired list. Omitted indexes are removed.
+pub fn make_indexed_migration(directory: str, models: [Model], renames: [RenameField], indexes: [DbIndex], dry_run: bool) -> MigrationDraft
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    snapshot_generate(directory, models, renames, .Some(indexes.to_vec()), dry_run)?
+}
+
+priv fn snapshot_generate(directory: str, models: [Model], renames: [RenameField], indexes: Option<Vec<DbIndex>>, dry_run: bool)
+    -> MigrationDraft needs { std.sys.Fs } fails { bsqlite.Error } {
+    let history = load_migrations(directory)?
+    let current = history.len()
+    let step = Migration { version: current + 1, models: models.to_vec(), renames: renames.to_vec() }
+    if indexes is .Some(explicit) { step.indexes = explicit.clone() }
+    else if current > 0 { step.indexes = history[current - 1].indexes.clone() }
+    let ops = if current == 0 { step.plan([], false, .SQLite)? }
+        else { step.plan_after(history[current - 1], false, .SQLite)? }
+    if ops.is_empty() {
+        return MigrationDraft { version: current, changed: false, path: "", statements: [] }
+    }
+    let path = std.path.join(directory, snapshot_filename(step.version))
+    let body = snapshot_text(step)
+    if body.len() > SNAPSHOT_MAX_BYTES { fail bsqlite.Error.ResourceLimit }
+    if !dry_run {
+        std.sys.Fs.make_dir_all(directory) catch { _ => fail bsqlite.Error.Io }
+        snapshot_publish(path, body) catch { _ => fail bsqlite.Error.Io }
+    }
+    MigrationDraft { version: step.version, changed: true, path, statements: ops }
+}
+
+pub fn make_migration(directory: str, models: [Model], dry_run: bool) -> MigrationDraft
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    make_renamed_migration(directory, models, [], dry_run)?
+}
+

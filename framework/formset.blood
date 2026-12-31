@@ -1,0 +1,318 @@
+namespace briar
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FormSetError {
+    Configuration,
+    TooManyInitial,
+}
+
+/// Request data never sets these limits. absolute_max applies before allocation,
+/// including deleted and blank extra forms.
+pub struct FormSetOptions {
+    pub prefix: str = "form",
+    pub extra: u64 = 1,
+    pub min_num: u64 = 0,
+    pub max_num: u64 = 1000,
+    pub absolute_max: u64 = 2000,
+    pub can_delete: bool = false,
+    pub can_delete_extra: bool = true,
+    pub can_order: bool = false,
+}
+
+/// Keep the original display index even when ordering moves a row. A view can
+/// use index to find the corresponding trusted object in its initial collection.
+pub struct FormSetRow {
+    pub index: u64,
+    pub initial: bool,
+    pub changed: bool,
+    pub order: Option<i64>,
+    pub values: Vec<(str, str)>,
+}
+
+priv struct FormSetState {
+    priv form: Form,
+    priv changed: bool = false,
+    priv deleted: bool = false,
+    priv empty: bool = false,
+    priv order: Option<i64> = .None,
+    priv order_raw: str = "",
+}
+
+pub struct FormSet {
+    priv options: FormSetOptions,
+    priv prototype: Vec<FormField>,
+    priv initial_rows: Vec<Vec<(str, str)>> = [],
+    priv rows: Vec<FormSetState> = [],
+    priv errors: Vec<str> = [],
+    priv bound: bool = false,
+}
+
+priv fn formset_allowed_delete(options: FormSetOptions, initial: bool) -> bool {
+    options.can_delete && (initial || options.can_delete_extra)
+}
+
+priv fn formset_make(fields: [FormField], options: FormSetOptions, initial: [Vec<(str, str)>],
+    index: u64) -> FormSetState {
+    let form = Form.new()
+    form.fields = fields.to_vec()
+    if index < initial.len { form.initial(initial[index]) }
+    let position = index + 1
+    let label = if options.can_order && index < initial.len { "$position" } else { "" }
+    FormSetState { form: move form, order_raw: label }
+}
+
+priv fn formset_unbound(mut group: FormSet) {
+    group.rows.clear()
+    group.errors.clear()
+    group.bound = false
+    let initial = group.initial_rows.len()
+    let required = std.num.max<u64>(initial, group.options.min_num)
+    let available = group.options.max_num - std.num.min<u64>(group.options.max_num, required)
+    let count = required + std.num.min<u64>(group.options.extra, available)
+    for i in 0..count {
+        let row = formset_make(group.prototype, group.options, group.initial_rows, i)
+        group.rows.push(move row)
+    }
+}
+
+/// A prototype contributes its field definitions only, never prior POST values.
+pub fn FormSet.new(prototype: Form, options: FormSetOptions = FormSetOptions {}) -> FormSet fails { FormSetError } {
+    if options.prefix.is_empty() || options.prefix.contains("\0") || options.min_num > options.max_num ||
+        options.max_num > options.absolute_max || options.absolute_max > 10000 { fail FormSetError.Configuration }
+    let names: Vec<str> = []
+    for field in prototype.fields {
+        if field.name.is_empty() || names.contains(field.name) || field.name == "DELETE" || field.name == "ORDER" {
+            fail FormSetError.Configuration
+        }
+        names.push(field.name.clone())
+    }
+    let group = FormSet { options: options.clone(), prototype: prototype.fields.clone() }
+    formset_unbound(mut group)
+    group
+}
+
+/// Call before binding on both GET and POST, reloading the same authorized
+/// records in the same order. Initial row count is checked against the POST.
+pub fn FormSet.initial(mut group: FormSet, rows: [Vec<(str, str)>]) fails { FormSetError } {
+    if rows.len > group.options.absolute_max { fail FormSetError.TooManyInitial }
+    group.initial_rows = rows.to_vec()
+    formset_unbound(mut group)
+}
+
+priv fn formset_count(pairs: [(str, str)], key: str, required: bool) -> Option<u64> {
+    let seen = false
+    let value: u64 = 0
+    for (name, raw) in pairs {
+        if key != name { continue }
+        if seen { return .None }
+        seen = true
+        if !required && raw.is_empty() { continue }
+        if raw.is_empty() || raw.len() > 20 { return .None }
+        for i in 0..raw.len() {
+            if !std.text.is_ascii_digit(raw.byte(i)) { return .None }
+        }
+        value = std.num.parse_u64(raw) ?? return .None
+    }
+    if required && !seen { return .None }
+    .Some(value)
+}
+
+priv fn formset_total(pairs: [(str, str)], prefix: str, initial: u64) -> Option<u64> {
+    let .Some(count) = formset_count(pairs, "$prefix-TOTAL_FORMS", true) else { return .None }
+    let .Some(existing) = formset_count(pairs, "$prefix-INITIAL_FORMS", true) else { return .None }
+    if existing != initial || count < existing { return .None }
+    // Browser hints are optional. Validate their shape but do not use their
+    // values as authority for the server's minimum or maximum.
+    if formset_count(pairs, "$prefix-MIN_NUM_FORMS", false).is_none() ||
+        formset_count(pairs, "$prefix-MAX_NUM_FORMS", false).is_none() { return .None }
+    .Some(count)
+}
+
+/// Distribute once so each form scans only inputs with its own prefix.
+priv fn formset_buckets(pairs: [(str, str)], prefix: str, total: u64) -> Vec<Vec<(str, str)>> {
+    let groups: Vec<Vec<(str, str)>> = []
+    for _ in 0..total { groups.push([]) }
+    let head = "$prefix-"
+    for (name, value) in pairs {
+        if !name.starts_with(head) { continue }
+        let start = head.len()
+        let split = name.find_from("-", start) ?? continue
+        if split == start || split + 1 == name.len() { continue }
+        let index = std.num.parse_u64(name[start..split]) ?? continue
+        if index >= total || name[start..split] != "$index" { continue }
+        groups[index].push((name[split+1..name.len()].clone(), value.clone()))
+    }
+    groups
+}
+
+priv fn formset_input(pairs: [(str, str)], key: str) -> str {
+    for n in 0..pairs.len {
+        let (name, value) = pairs[pairs.len - n - 1]
+        if name == key { return value.clone() }
+    }
+    ""
+}
+
+priv fn formset_changed(fields: [FormField], pairs: [(str, str)]) -> bool {
+    for field in fields {
+        if field.kind == .MultipleSelect {
+            let inputs: Vec<str> = []
+            for (key,value) in pairs {
+                if key == field.name { inputs.push(value.clone()) }
+            }
+            let initial: Vec<str> = []
+            if !field.initial.is_empty() { initial.push(field.initial.clone()) }
+            if field.changed_many(initial, inputs) { return true }
+            continue
+        }
+        let raw = formset_input(pairs, field.name)
+        if field.has_changed(field.initial, raw) { return true }
+    }
+    false
+}
+
+priv fn formset_bind_row(mut row: FormSetState, options: FormSetOptions,
+    pairs: [(str, str)], initial: bool, index: u64) {
+    if formset_allowed_delete(options, initial) {
+        row.deleted = form_checked(formset_input(pairs, "DELETE"))
+    }
+    row.changed = row.deleted || formset_changed(row.form.fields, pairs)
+    let order_error = ""
+    if options.can_order {
+        let raw = formset_input(pairs, "ORDER")
+        if raw != row.order_raw { row.changed = true }
+        row.order_raw = raw.clone()
+        let order = FormField { name: "ORDER", kind: .Integer, signed_64: true, required: false }
+        order_error = order.error(raw)
+        if order_error.is_empty() && !raw.is_empty() {
+            let parsed: Option<i64> = try std.num.parse_i64(order.clean(raw))
+            row.order = parsed
+        }
+    }
+    row.empty = !initial && !row.changed
+    if row.empty && index >= options.min_num { return }
+    row.form.bind(pairs)
+    if row.deleted { row.form.messages = Record.new() }
+    else if !order_error.is_empty() { row.form.add_error("ORDER", order_error) }
+}
+
+priv fn formset_limit(count: u64, upper: bool) -> str {
+    let direction = if upper { "at most" } else { "at least" }
+    let suffix = if count == 1 { "" } else { "s" }
+    "Please submit $direction $count form$suffix."
+}
+
+pub fn FormSet.bind(mut group: FormSet, pairs: [(str, str)]) {
+    group.rows.clear()
+    group.errors.clear()
+    group.bound = true
+    let prefix = group.options.prefix.clone()
+    let existing = group.initial_rows.len()
+    let .Some(count) = formset_total(pairs, prefix, existing) else {
+        group.errors.push("Missing or invalid management information for $prefix.")
+        return
+    }
+    if count > group.options.absolute_max {
+        group.errors.push(formset_limit(group.options.max_num, true))
+        return
+    }
+    let buckets = formset_buckets(pairs, prefix, count)
+    let surviving: u64 = 0
+    let nonempty: u64 = 0
+    for i in 0..count {
+        let row = formset_make(group.prototype, group.options, group.initial_rows, i)
+        formset_bind_row(mut row, group.options, buckets[i], i < existing, i)
+        if !row.deleted {
+            surviving += 1
+            if !row.empty { nonempty += 1 }
+        }
+        group.rows.push(move row)
+    }
+    if surviving > group.options.max_num { group.errors.push(formset_limit(group.options.max_num, true)) }
+    if nonempty < group.options.min_num { group.errors.push(formset_limit(group.options.min_num, false)) }
+}
+
+pub fn FormSet.form_count(group: FormSet) -> u64 { group.rows.len() }
+pub fn FormSet.initial_count(group: FormSet) -> u64 { group.initial_rows.len() }
+
+pub fn FormSet.is_valid(group: FormSet) -> bool {
+    if !group.bound || !group.errors.is_empty() { return false }
+    for row in group.rows {
+        if !row.deleted && !row.form.messages.fields.is_empty() { return false }
+    }
+    true
+}
+
+pub fn FormSet.non_form_errors(group: FormSet) -> Vec<str> {
+    group.errors.clone()
+}
+
+pub fn FormSet.field_error(group: FormSet, index: u64, name: str) -> str {
+    if index >= group.rows.len() { return "" }
+    group.rows[index].form.errors(name)
+}
+
+pub fn FormSet.add_error(mut group: FormSet, index: u64, name: str, message: str) {
+    if index >= group.rows.len() || group.rows[index].deleted { return }
+    group.rows[index].form.add_error(name, message)
+}
+
+pub fn FormSet.add_non_form_error(mut group: FormSet, message: str) {
+    group.errors.push(message.clone())
+}
+
+pub fn FormSet.cleaned_rows(group: FormSet) -> Vec<FormSetRow> {
+    let result: Vec<FormSetRow> = []
+    if !group.is_valid() { return result }
+    for i in 0..group.rows.len() {
+        let row = group.rows[i]
+        if row.deleted || row.empty { continue }
+        result.push(FormSetRow {
+            index: i,
+            initial: i < group.initial_rows.len(),
+            changed: row.changed,
+            order: row.order,
+            values: row.form.values(),
+        })
+    }
+    if group.options.can_order {
+        result.sort_by { a, b =>
+            if a.order is .Some(x) {
+                if b.order is .Some(y) {
+                    if x != y { std.Ord.cmp(x, y) } else { std.Ord.cmp(a.index, b.index) }
+                } else { Ordering.Less }
+            } else if b.order.is_some() { Ordering.Greater }
+            else { std.Ord.cmp(a.index, b.index) }
+        }
+    }
+    result
+}
+
+/// Only existing rows identify objects that could be deleted. A removed extra
+/// form is simply omitted. Invalid groups never yield deletion instructions.
+pub fn FormSet.deleted_indices(group: FormSet) -> Vec<u64> {
+    let result: Vec<u64> = []
+    if group.is_valid() {
+        for i in 0..group.initial_rows.len() {
+            if group.rows[i].deleted { result.push(i) }
+        }
+    }
+    result
+}
+
+pub fn FormSet.has_changed(group: FormSet) -> bool {
+    for row in group.rows { if row.changed { return true } }
+    false
+}
+
+pub fn FormSet.row_changed(group: FormSet, index: u64) -> bool {
+    index < group.rows.len() && group.rows[index].changed
+}
+
+/// Return one entry per displayed form, including untouched blank extras.
+pub fn FormSet.cleaned_data(group: FormSet) -> Vec<Vec<(str, str)>> {
+    let result: Vec<Vec<(str, str)>> = []
+    if !group.is_valid() { return result }
+    for row in group.rows { result.push(row.form.values()) }
+    result
+}

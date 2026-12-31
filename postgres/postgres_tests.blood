@@ -1,0 +1,206 @@
+namespace briar
+
+@derive(DBRecord, std.Eq, std.Show)
+@DBRecord(table: "pg_polls")
+priv struct PgPoll {
+    @DBRecord(unique: true)
+    priv question: str,
+    priv published: bool,
+}
+
+@derive(DBRecord, std.Eq, std.Show)
+@DBRecord(table: "pg_choices")
+priv struct PgChoice {
+    @DBRecord(references: "pg_polls")
+    priv question_id: i64,
+    priv label: str,
+    priv votes: i64,
+}
+
+priv fn pg_scenarios() needs { sql.Db } fails { sql.Error, bsqlite.Error } {
+    let v2 = PgChoice.model()
+    v2.fields.push(Field { name: "notes", kind: .Text, default_value: .Some(" 'pending' ") })
+    let v3 = v2.clone()
+    v3.fields[1].name = "caption"
+    let index = DbIndex { name: "choice_score", table: "pg_choices", fields: ["question_id", "-votes"] }
+    let history: Vec<Migration> = [
+        Migration { version: 1, models: [PgChoice.model(), PgPoll.model()] },
+        Migration { version: 2, models: [v2.clone(), PgPoll.model()], indexes: [index.clone()] },
+        Migration { version: 3, models: [v3.clone(), PgPoll.model()], indexes: [index.clone()], renames: [
+            RenameField { table: "pg_choices", old: "label", new: "caption" },
+        ] },
+    ]
+    pg_migrate(history, 1)?
+    let question = PgPoll { question: "What's next?", published: true }
+    let id = pg_insert_record(question)?
+    let choice = PgChoice { question_id: id, label: "Experiment", votes: 0 }
+    let choice_id = pg_insert_record(choice)?
+    let duplicate = try pg_insert_record(question)
+    assert duplicate is .Err(.UniqueViolation)
+    let query = PgChoice.model().objects()
+    query.filter("question_id", .Eq, "$id")
+    query.filter("label", .IContains, "PERI")
+    assert query.pg_increment("votes", 1)? == 1
+    let row = pg_find<PgChoice>(choice_id)?
+    choice.votes = 1
+    assert row == .Some(choice.clone())
+    choice.label = "It's ready"
+    assert pg_update_record(choice_id, choice)? == 1
+    assert pg_find<PgChoice>(choice_id)? == .Some(choice.clone())
+    let grouped = PgChoice.model().objects()
+    grouped.where_q(Q.compare("label", .IContains, "READY").xor_q(Q.one_of("id", [])))
+    grouped.exclude(Q.compare("votes", .Gt, "2"))
+    let polls = PgPoll.model().objects()
+    polls.filter("published", .Eq, "1")
+    grouped.filter_query("question_id", .In, polls, "id")?
+    assert grouped.pg_update_f([("votes", F.field("votes").calc(.Add, F.number(3)))])? == 1
+    let label = F.field("label").slice(5, .None)?.upper()
+    assert grouped.pg_all()?.is_empty()
+    assert PgChoice.model().objects().pg_values_f([("status", label), ("votes", F.field("votes"))])? == [["READY", "4"]]
+    assert PgChoice.model().objects().pg_increment("votes", -3)? == 1
+    pg_migrate(history, 2)?
+    pg_migrate(history, 2)?
+    let probe = "SELECT indexname FROM pg_indexes WHERE tablename = ? AND indexname = ?"
+    assert pg_strings(pg_read(.Query, probe, [sql.text("pg_choices"), sql.text("choice_score")])?)? == [["choice_score"]]
+    let q = v2.objects()
+    q.filter("votes", .Gte, "1")
+    q.order_by("id", true)
+    q.limit(1)
+    assert q.pg_values(["label", "notes"])? == [["It's ready", " 'pending' "]]
+    pg_migrate(history, 3)?
+    assert v3.objects().pg_values(["caption"])? == [["It's ready"]]
+    pg_migrate(history, 1)?
+    assert pg_find<PgChoice>(choice_id)? == .Some(choice.clone())
+    assert pg_strings(pg_read(.Query, probe, [sql.text("pg_choices"), sql.text("choice_score")])?)?.is_empty()
+    assert PgPoll.model().pg_delete(id)? == 1
+    assert PgChoice.model().objects().pg_all()?.is_empty()
+    pg_migrate(history, 0)?
+}
+
+priv fn pg_nested_batch() needs { sql.Db } fails { sql.Error } {
+    let m = PgPoll.model()
+    let _ = m.pg_insert([("question", "outer"), ("published", "0")])?
+    let duplicate = try m.pg_bulk_insert([
+        [("question", "child"), ("published", "0")],
+        [("question", "outer"), ("published", "1")],
+    ])
+    assert duplicate is .Err(.UniqueViolation)
+    let partial = m.objects()
+    partial.filter("question", .Eq, "child")
+    assert !partial.pg_exists()?
+    let _ = m.pg_insert([("question", "after"), ("published", "1")])?
+}
+
+priv fn pg_abort_batch() needs { sql.Db } fails { sql.Error } {
+    let polls = PgPoll.model()
+    let ids = polls.pg_bulk_insert([
+        [("question", "rolled back"), ("published", "1")],
+        [("question", "also rolled back"), ("published", "1")],
+    ])?
+    assert ids.len() == 2
+    assert polls.objects().pg_count()? == 4
+    fail sql.Error.Transaction
+}
+
+priv fn pg_atomic_scenarios() needs { sql.Db } fails { sql.Error } {
+    let m = PgPoll.model()
+    assert m.pg_bulk_insert([])?.is_empty()
+    let duplicate = try pg_bulk_insert_records<PgPoll>([
+        PgPoll { question: "duplicate", published: true },
+        PgPoll { question: "duplicate", published: false },
+    ])
+    assert duplicate is .Err(.UniqueViolation)
+    assert m.objects().pg_count()? == 0
+    sql.tx(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } { pg_nested_batch()? }
+    })?
+    assert m.objects().pg_count()? == 2
+    let aborted = try sql.tx(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } { pg_abort_batch()? }
+    })
+    assert aborted is .Err(.Transaction)
+    let committed = m.objects()
+    committed.order_by("id", false)
+    assert committed.pg_values(["question"])? == [["outer"], ["after"]]
+    assert committed.pg_delete()? == 2
+}
+
+priv fn pg_query_scenarios() needs { sql.Db } fails { sql.Error, bsqlite.Error, MatchError } {
+    let choice = PgChoice.model()
+    let annotated = choice.clone()
+    annotated.fields.push(Field { name: "notes", kind: .Text, nullable: true })
+    let history = [Migration { version: 1, models: [PgPoll.model(), annotated.clone()] }]
+    pg_migrate(history, 1)?
+    pg_atomic_scenarios()?
+    let id = pg_insert_record(PgPoll { question: "Choose fruit", published: true })?
+    let apples = PgChoice { question_id: id, label: "Apples", votes: 5 }
+    let pears = PgChoice { question_id: id, label: "Pears", votes: 8 }
+    let plums = PgChoice { question_id: id, label: "Plums", votes: 5 }
+    let ids = pg_bulk_insert_records<PgChoice>([apples.clone(), pears.clone(), plums.clone()])?
+    assert ids.len() == 3 && ids[0] < ids[1] && ids[1] < ids[2]
+    assert pg_find<PgChoice>(ids[1])? == .Some(pears.clone())
+    let all = choice.children(PgPoll.model(), "question_id", id)?
+    all.order_by("votes", true)
+    all.order_by("id", false)
+    assert all.pg_count()? == 3 && all.pg_exists()?
+    assert pg_records<PgChoice>(all)? == [pears, apples, plums]
+    assert (try pg_records<PgPoll>(all)) is .Err(.Usage)
+    assert all.pg_first()? == .Some(["${ids[1]}", "$id", "Pears", "8"])
+    let multiple = all.pg_one() catch { MatchError.Multiple => [], e => fail e }
+    assert multiple.is_empty()
+    assert all.pg_aggregate(.Sum, "votes")? == .Some("18")
+    assert all.pg_aggregate(.Average, "votes")? == .Some("6")
+    assert all.pg_aggregate(.Minimum, "votes")? == .Some("5")
+    assert all.pg_aggregate(.Maximum, "votes")? == .Some("8")
+    assert all.pg_aggregate(.Count, "label")? == .Some("3")
+    assert (try all.pg_aggregate(.Sum, "label")) is .Err(.Usage)
+    let unique = choice.objects()
+    unique.distinct()
+    assert unique.pg_aggregate(.Sum, "votes")? == .Some("13")
+    assert unique.pg_aggregate(.Average, "votes")? == .Some("6.5")
+    let slice = all.clone()
+    slice.limit(1)
+    slice.offset(1)
+    assert slice.pg_count()? == 1 && slice.pg_exists()?
+    assert slice.pg_one()?[2] == "Apples"
+    assert slice.pg_aggregate(.Sum, "votes")? == .Some("5")
+    assert slice.pg_select_related("question_id", PgPoll.model())? == [
+        ["${ids[0]}", "$id", "Apples", "5", "$id", "Choose fruit", "1"],
+    ]
+    assert (try slice.pg_delete()) is .Err(.Usage)
+    assert (try slice.pg_update([("label", .Some("unsafe"))])) is .Err(.Usage)
+    slice.limit(0)
+    assert slice.pg_count()? == 0 && !slice.pg_exists()? && slice.pg_first()?.is_none()
+    let none = slice.pg_one() catch { MatchError.NotFound => [], e => fail e }
+    assert none.is_empty()
+    assert slice.pg_aggregate(.Sum, "votes")?.is_none()
+    assert slice.pg_aggregate(.Count, "votes")? == .Some("0")
+    let edit = annotated.objects()
+    edit.where_q(Q.one_of("label", ["Apples", "Plums"]))
+    assert edit.pg_update([("notes", .Some("It's fresh")), ("votes", .Some("10"))])? == 2
+    assert annotated.objects().pg_aggregate(.Count, "notes")? == .Some("2")
+    assert edit.pg_values(["notes"])? == [["It's fresh"], ["It's fresh"]]
+    assert edit.pg_update([("notes", .None)])? == 2
+    assert annotated.objects().pg_aggregate(.Count, "notes")? == .Some("0")
+    assert (try edit.pg_update([("label", .None)])) is .Err(.Usage)
+    assert edit.pg_delete()? == 2
+    assert all.pg_one()?[2] == "Pears"
+    assert PgPoll.model().pg_delete(id)? == 1
+    assert !all.pg_exists()?
+    pg_migrate(history, 0)?
+}
+
+test "PostgreSQL migrations, typed records, bound queries and cascades" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("BRIAR_PG_TEST_URL") ?? ""
+        assert url.starts_with("postgres://postgres:")
+        assert url.contains("@127.0.0.1:")
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            pg_scenarios()?
+            pg_query_scenarios()?
+        }
+    }
+}
+

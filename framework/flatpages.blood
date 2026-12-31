@@ -1,0 +1,107 @@
+namespace briar
+
+/// Include these optional models in the application's migrations and admin registry.
+pub fn flatpage_model() -> Model {
+    Model { table: "flatpages_flatpage", fields: [
+        Field { name: "path", kind: .Text, unique: true, max_length: 2048 },
+        Field { name: "title", kind: .Text, max_length: 200 },
+        Field { name: "content", kind: .Text },
+    ] }
+}
+
+pub fn redirect_model() -> Model {
+    Model { table: "redirects_redirect", fields: [
+        Field { name: "old_path", kind: .Text, unique: true, max_length: 2048 },
+        Field { name: "new_path", kind: .Text, nullable: true, max_length: 2048 },
+    ] }
+}
+
+/// Append after explicit application and admin routes. The gateway decodes the path once.
+pub fn flatpage_patterns(mut routes: Vec<Route>) {
+    routes.push(route("flatpages:root", "/", [.Get]))
+    routes.push(route("flatpages:page", "/<path:path>", [.Get]))
+}
+
+priv fn content_path(path: str) -> bool {
+    if path.len() > 2048 || path.contains("?") || path.contains("#") || path.contains("%")
+        || path.contains("\\") || path.contains("//") || (try html.Url.parse_local(path)).is_err() {
+        return false
+    }
+    for part in path.split("/") {
+        if part == "." || part == ".." { return false }
+    }
+    true
+}
+
+/// Check the decoded destination as well as the raw value. This also rejects
+/// nested path escapes and redirects back to the same query-independent lookup.
+priv fn redirect_location(source: str, target: str) -> Option<str> {
+    if target.is_empty() { return .Some("") }
+    if target.len() > 2048 || target.contains("#") || target.contains("\\")
+        || (try html.Url.parse_local(target)).is_err() { return .None }
+    let decoded = ""
+    if (try std.enc.push_percent_decode(mut decoded, target)).is_err()
+        || (try html.Url.parse_local(decoded)).is_err() { return .None }
+    let boundary = target.find("?") ?? target.len()
+    let path = ""
+    if (try std.enc.push_percent_decode(mut path, target[0..boundary].clone())).is_err()
+        || !content_path(path) || path == source { return .None }
+    let base = "https://briar.invalid"
+    let url = std.url.resolve("$base/", target) ?? return .None
+    if url.origin() != base { return .None }
+    let location = url.path.clone()
+    if url.query is .Some(query) { location.push("?$query") }
+    .Some(move location)
+}
+
+pub fn create_flatpage(mut db: bsqlite.Database, path: str, title: str, content: str) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !content_path(path) || title.trim().is_empty() { fail bsqlite.Error.Usage }
+    flatpage_model().insert(mut db, [
+        ("path", path.clone()), ("title", title.clone()), ("content", content.clone()),
+    ])?
+}
+
+pub fn create_redirect(mut db: bsqlite.Database, old_path: str, new_path: str) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !content_path(old_path) || redirect_location(old_path, new_path).is_none() {
+        fail bsqlite.Error.Usage
+    }
+    redirect_model().insert(mut db, [("old_path", old_path.clone()), ("new_path", new_path.clone())])?
+}
+
+pub fn flatpage_view(req: WebRequest, mut db: bsqlite.Database) -> http.Response
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if req.method != .Get && req.method != .Head { return http.Response.wrong_method("GET, HEAD") }
+    if !content_path(req.path) { return http.Response.status(404) }
+    let pages = flatpage_model().objects()
+    pages.filter("path", .Eq, req.path)
+    let .Some(row) = pages.first(mut db)? else { return http.Response.status(404) }
+    let ctx = Context.new()
+    ctx.set("title", row[2])
+    ctx.set("body", row[3])
+    let source = r#"<!doctype html><html><head><meta charset="utf-8"><title>{{ title }}</title></head><body><main><h1>{{ title }}</h1><article>{{ body|linebreaksbr }}</article></main></body></html>"#
+    let rendered = render_template(source, ctx) ?? return http.Response.status(500)
+    page(200, move rendered)
+}
+
+pub fn redirect_view(req: WebRequest, mut db: bsqlite.Database) -> http.Response
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if req.method != .Get && req.method != .Head { return http.Response.wrong_method("GET, HEAD") }
+    if !content_path(req.path) { return http.Response.status(404) }
+    let entries = redirect_model().objects()
+    entries.filter("old_path", .Eq, req.path)
+    let .Some(row) = entries.first(mut db)? else { return http.Response.status(404) }
+    // Admin and raw ORM writes may bypass create_redirect. Validate again before emission.
+    let .Some(location) = redirect_location(req.path, row[2]) else { return http.Response.status(404) }
+    if location.is_empty() { return http.Response.empty(410) }
+    http.Response.empty(301).with_header("Location", location)
+}
+
+/// Prefer live pages. Only a genuine miss falls back to the local redirect table.
+pub fn flatpage_or_redirect(req: WebRequest, mut db: bsqlite.Database) -> http.Response
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let response = flatpage_view(req, mut db)?
+    if response.status == 404 { return redirect_view(req, mut db)? }
+    response
+}

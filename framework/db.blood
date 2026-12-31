@@ -1,0 +1,233 @@
+namespace briar
+
+/// Create an independent writer with OS-randomized internal hash keys.
+/// SQLite starts with foreign keys disabled on every connection.
+pub fn open_database(path: str) -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    let key = std.crypto.SipKey.random() catch { std.os.Errno { .. } => fail bsqlite.Error.Io }
+    let db = if path == ":memory:" {
+        bsqlite.Database.open_memory_rw_with_key(key)?
+    } else {
+        bsqlite.Database.open_rw_with_key(path, key)?
+    }
+    errdefer bsqlite.Database.close(move db)
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let _ = db.exec("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL")?
+    db
+}
+
+/// Raw SQL helpers accept one trusted statement and bind its text parameters.
+/// For typed results, including the distinction between NULL and "", call
+/// db.query_params() directly.
+priv fn db_text_args(values: [str]) -> Vec<bsqlite.OwnedVal> {
+    let params: Vec<bsqlite.OwnedVal> = []
+    for value in values { params.push(.Text(std.bytes.of_str(value))) }
+    params
+}
+
+pub fn db_exec(mut db: bsqlite.Database, statement: str, values: [str]) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.exec_params(statement, db_text_args(values))?
+}
+
+pub fn db_rows(mut db: bsqlite.Database, statement: str, values: [str]) -> Vec<Vec<str>>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_strings(db.query_params(statement, db_text_args(values))?)?
+}
+
+priv fn db_strings(result: bsqlite.RowSet) -> Vec<Vec<str>> fails { bsqlite.Error } {
+    let output: Vec<Vec<str>> = []
+    for row in result.rows {
+        let cells: Vec<str> = []
+        for value in row.vals {
+            let text: str = match value {
+                .Null => "",
+                .Int(i) => "$i",
+                .Real(f) => "$f",
+                .Text(bytes) => std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail bsqlite.Error.Mismatch },
+                .Blob(bytes) => std.enc.hex_str(bytes)
+            }
+            cells.push(move text)
+        }
+        output.push(move cells)
+    }
+    output
+}
+
+@derive(std.Eq, std.Show)
+pub enum FieldKind { Text, Integer, Boolean, Foreign(str) }
+
+@derive(std.Eq, std.Show)
+pub struct Field {
+    pub name: str,
+    pub kind: FieldKind,
+    pub unique: bool = false,
+    pub nullable: bool = false,
+    pub default_value: Option<str> = .None,
+    pub max_length: u64 = 0,
+}
+
+/// User fields do not include the automatic integer primary key 'id'.
+@derive(std.Eq, std.Show)
+pub struct Model {
+    pub table: str,
+    pub fields: Vec<Field>,
+}
+
+priv fn db_name(s: str) -> str fails { bsqlite.Error } {
+    if s.is_empty() || s.len() > 128 { fail bsqlite.Error.Usage }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alpha(b) || b == '_' || (i > 0 && std.text.is_ascii_digit(b))) {
+            fail bsqlite.Error.Usage
+        }
+    }
+    "\"$s\""
+}
+
+pub fn Model.field(m: Model, name: str) -> Option<Field> {
+    if name == "id" { return .Some(Field { name: "id", kind: .Integer }) }
+    for f in m.fields {
+        if f.name == name { return .Some(f.clone()) }
+    }
+    .None
+}
+
+pub fn Model.column(m: Model, name: str) -> str fails { bsqlite.Error } {
+    if m.field(name).is_none() { fail bsqlite.Error.Usage }
+    db_name(name)?
+}
+
+priv fn db_integer(s: str) -> i64 fails { bsqlite.Error } {
+    let parsed: Option<i64> = try std.num.parse_i64(s)
+    let .Some(n) = parsed else { fail bsqlite.Error.Mismatch }
+    n
+}
+
+priv fn db_bound(kind: FieldKind, s: str) -> bsqlite.OwnedVal fails { bsqlite.Error } {
+    match kind {
+        .Text => .Text(std.bytes.of_str(s)),
+        .Integer | .Foreign(_) => .Int(db_integer(s)?),
+        .Boolean => {
+            if s != "0" && s != "1" { fail bsqlite.Error.Mismatch }
+            .Int(db_integer(s)?)
+        }
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum DbDialect { SQLite, PostgreSQL }
+
+pub fn Field.definition(f: Field) -> str fails { bsqlite.Error } {
+    f.definition_for(.SQLite)?
+}
+
+pub fn Field.definition_for(f: Field, dialect: DbDialect) -> str fails { bsqlite.Error } {
+    if dialect == .PostgreSQL && f.name.len() > 63 { fail bsqlite.Error.Usage }
+
+    let name = db_name(f.name)?
+    let out = name.clone()
+    out.push(if f.kind == .Text { " TEXT" } else if dialect == .PostgreSQL { " BIGINT" } else { " INTEGER" })
+    if !f.nullable { out.push(" NOT NULL") }
+    if f.unique { out.push(" UNIQUE") }
+    if f.default_value is .Some(value) {
+        if f.kind == .Text {
+            if value.contains("\0") { fail bsqlite.Error.Usage }
+            let escaped = value.replace("'", "''")
+            out.push(" DEFAULT '$escaped'")
+        } else {
+            let _ = db_bound(f.kind, value)?
+            let num = db_integer(value)?
+            out.push(" DEFAULT $num")
+        }
+    }
+    if f.kind is .Foreign(parent) {
+        let table = db_name(parent)?
+        out.push(" REFERENCES $table(id) ON DELETE CASCADE")
+    }
+    if f.kind == .Boolean { out.push(" CHECK ($name IN (0,1))") }
+    if f.max_length != 0 {
+        if f.kind != .Text { fail bsqlite.Error.Usage }
+        out.push(" CHECK (length($name) <= ${f.max_length})")
+    }
+    out
+}
+
+pub fn Model.create_sql(m: Model) -> str fails { bsqlite.Error } {
+    m.create_sql_for(.SQLite)?
+}
+
+pub fn Model.create_sql_for(m: Model, dialect: DbDialect) -> str fails { bsqlite.Error } {
+    if dialect == .PostgreSQL && m.table.len() > 63 { fail bsqlite.Error.Usage }
+
+    let table = db_name(m.table)?
+    let key = if dialect == .PostgreSQL {
+        "id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"
+    } else {
+        "id INTEGER PRIMARY KEY AUTOINCREMENT"
+    }
+    let columns: Vec<str> = [key]
+    let seen: Vec<str> = ["id"]
+    for field in m.fields {
+        let n = std.text.ascii_lower_str(field.name)
+        if seen.contains(n) { fail bsqlite.Error.Usage }
+        seen.push(move n)
+        columns.push(field.definition_for(dialect)?)
+    }
+    let body = std.text.join(columns, ", ")
+    "CREATE TABLE $table ($body)"
+}
+
+pub fn Model.create(m: Model, mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(m.create_sql()?)?
+}
+
+priv fn db_write_sql(m: Model, target: Option<i64>, values: [(str, str)]) -> (str, Vec<bsqlite.OwnedVal>)
+    fails { bsqlite.Error } {
+    let table = db_name(m.table)?
+    let names: Vec<str> = []
+    let slots: Vec<str> = []
+    let sets: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    for (name, value) in values {
+        let .Some(field) = m.field(name) else { fail bsqlite.Error.Usage }
+        let col = db_name(name)?
+        if names.contains(col) || (name == "id" && target.is_some()) { fail bsqlite.Error.Usage }
+        sets.push("$col = ?")
+        names.push(move col)
+        slots.push("?")
+        params.push(db_bound(field.kind, value)?)
+    }
+    if target is .Some(id) {
+        if sets.is_empty() { fail bsqlite.Error.Usage }
+        let changes = std.text.join(sets, ", ")
+        params.push(.Int(id))
+        return ("UPDATE $table SET $changes WHERE id = ?", move params)
+    }
+    let columns = std.text.join(names, ", ")
+    let vals = std.text.join(slots, ", ")
+    let sql = if names.is_empty() { "INSERT INTO $table DEFAULT VALUES" } else { "INSERT INTO $table ($columns) VALUES ($vals)" }
+    (move sql, move params)
+}
+
+pub fn Model.insert(m: Model, mut db: bsqlite.Database, values: [(str, str)]) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (sql, args) = db_write_sql(m, .None, values)?
+    let _ = db.exec_params(sql, args)?
+    db.last_insert_rowid()
+}
+
+pub fn Model.update(m: Model, mut db: bsqlite.Database, id: i64, values: [(str, str)]) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (sql, args) = db_write_sql(m, .Some(id), values)?
+    db.exec_params(sql, args)?
+}
+
+pub fn Model.delete(m: Model, mut db: bsqlite.Database, id: i64) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db_name(m.table)?
+    let args: Vec<bsqlite.OwnedVal> = [.Int(id)]
+    db.exec_params("DELETE FROM $table WHERE id = ?", args)?
+}
+

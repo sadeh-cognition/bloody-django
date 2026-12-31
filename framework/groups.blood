@@ -1,0 +1,126 @@
+namespace briar
+
+/// User, group and permission assignments have independent lifetimes.
+/// Removing a membership leaves direct permissions intact.
+pub fn group_models() -> Vec<Model> {
+    [
+        Model { table: "auth_group", fields: [
+            Field { name: "name", kind: .Text, unique: true, max_length: 150 },
+        ]},
+        Model { table: "auth_membership", fields: [
+            Field { name: "user_id", kind: .Foreign("auth_user") },
+            Field { name: "group_id", kind: .Foreign("auth_group") },
+        ]},
+        Model { table: "auth_group_permission", fields: [
+            Field { name: "group_id", kind: .Foreign("auth_group") },
+            Field { name: "permission", kind: .Text, max_length: 200 },
+        ]},
+    ]
+}
+
+pub fn create_group(mut db: bsqlite.Database, name: str) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if name.trim().is_empty() || name.contains("\0") { fail bsqlite.Error.Usage }
+    let models = group_models()
+    models[0].insert(mut db, [("name", name.clone())])?
+}
+
+pub fn group_names(mut db: bsqlite.Database, user_id: i64) -> Vec<str>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db_rows(mut db, "SELECT DISTINCT g.name FROM auth_group g JOIN auth_membership m ON g.id=m.group_id WHERE m.user_id=? ORDER BY g.name", ["$user_id"])?
+    let names: Vec<str> = []
+    for row in rows { names.push(row[0].clone()) }
+    names
+}
+
+priv fn valid_permission(permission: str) -> bool {
+    if permission.is_empty() || permission.len() > 200 || permission.trim() != permission { return false }
+    for i in 0..permission.len() {
+        let c = permission.byte(i)
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+@derive(Copy, std.Eq)
+priv enum Assignment { Membership, DirectGrant, GroupGrant }
+
+/// Hold a writer transaction across the existence check and insert. The
+/// underlying database need not support a multi-column ON CONFLICT target.
+priv fn change_assignment(mut db: bsqlite.Database, relation: Assignment, owner: i64, value: str, assign: bool)
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if relation != .Membership && !valid_permission(value) { fail bsqlite.Error.Usage }
+    let (table, key, attr) = match relation {
+        .Membership => ("auth_membership", "user_id", "group_id"),
+        .DirectGrant => ("auth_permission", "user_id", "permission"),
+        .GroupGrant => ("auth_group_permission", "group_id", "permission"),
+    }
+    let clause = "$table WHERE $key=? AND $attr=?"
+    let args: Vec<str> = ["$owner", value.clone()]
+    if !assign { return db_exec(mut db, "DELETE FROM $clause", args)? > 0 }
+    db_atomic(mut db, |mut tx: bsqlite.Database| -> bool {
+        if !db_rows(mut tx, "SELECT id FROM $clause LIMIT 1", args)?.is_empty() { return false }
+        db_exec(mut tx, "INSERT INTO $table ($key, $attr) VALUES (?, ?)", args)? == 1
+    })?
+}
+
+pub fn add_to_group(mut db: bsqlite.Database, user_id: i64, group_id: i64) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    change_assignment(mut db, .Membership, user_id, "$group_id", true)?
+}
+
+pub fn remove_from_group(mut db: bsqlite.Database, user_id: i64, group_id: i64) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    change_assignment(mut db, .Membership, user_id, "$group_id", false)?
+}
+
+pub fn grant_group(mut db: bsqlite.Database, group_id: i64, permission: str) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    change_assignment(mut db, .GroupGrant, group_id, permission, true)?
+}
+
+pub fn revoke_group(mut db: bsqlite.Database, group_id: i64, permission: str) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    change_assignment(mut db, .GroupGrant, group_id, permission, false)?
+}
+
+pub fn grant_user(mut db: bsqlite.Database, user_id: i64, permission: str) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    change_assignment(mut db, .DirectGrant, user_id, permission, true)?
+}
+
+pub fn revoke_user(mut db: bsqlite.Database, user_id: i64, permission: str) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    change_assignment(mut db, .DirectGrant, user_id, permission, false)?
+}
+
+pub fn revoke_sessions(mut db: bsqlite.Database, user_id: i64) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_exec(mut db, "DELETE FROM web_session WHERE user_id=?", ["$user_id"])?
+}
+
+/// Trusted administrative operation. Disabling an account signs out every
+/// existing session, including expired rows. Returns the session count.
+pub fn set_user_active(mut db: bsqlite.Database, user_id: i64, active: bool) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let flag = if active { "1" } else { "0" }
+    db_atomic(mut db, |mut tx: bsqlite.Database| -> i64 {
+        if user_model().update(mut tx, user_id, [("is_active", flag.clone())])? != 1 { fail bsqlite.Error.NotFound }
+        if active { return 0 }
+        revoke_sessions(mut tx, user_id)?
+    })?
+}
+
+/// Trusted administrative operation. Authorize the operator before calling.
+/// Validation and hashing happen before opening the writer transaction.
+/// A failed update or revocation never leaves a half-applied password reset.
+pub fn reset_password(mut db: bsqlite.Database, user_id: i64, new_password: str) -> i64
+    needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error } {
+    if new_password.len() < 12 { fail bsqlite.Error.Usage }
+    let .Some(hash) = hash_password(new_password) else { fail bsqlite.Error.Usage }
+    db_atomic(mut db, |mut tx: bsqlite.Database| -> i64 {
+        if user_model().update(mut tx, user_id, [("password", hash.clone())])? != 1 { fail bsqlite.Error.NotFound }
+        revoke_sessions(mut tx, user_id)?
+    })?
+}
+

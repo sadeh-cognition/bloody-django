@@ -1,0 +1,168 @@
+namespace briar
+
+/// A directed relation. One owner can have many targets, and a target can
+/// appear under many owners. Both endpoints use Briar integer primary keys.
+pub struct ManyToMany {
+    priv owner: Model,
+    priv target: Model,
+    priv link: Model,
+    priv local: str,
+    priv remote: str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct RelationChange {
+    pub added: u64,
+    pub removed: u64,
+}
+
+/// Create the two-column intermediary model. Include through() in migrations.
+pub fn ManyToMany.new(owner: Model, target: Model, table: str) -> ManyToMany fails { bsqlite.Error } {
+    let link = Model { table: table.clone(), fields: [
+        Field { name: "source_id", kind: .Foreign(owner.table.clone()) },
+        Field { name: "target_id", kind: .Foreign(target.table.clone()) },
+    ] }
+    ManyToMany.via(owner, target, link, "source_id", "target_id")?
+}
+
+/// Use an existing intermediary, possibly with additional fields. Endpoint
+/// columns must be distinct, required and must reference the correct tables.
+pub fn ManyToMany.via(owner: Model, target: Model, through: Model, source_column: str, target_column: str)
+    -> ManyToMany fails { bsqlite.Error } {
+    let _ = owner.create_sql()?
+    let _ = target.create_sql()?
+    let _ = through.create_sql()?
+    let table = std.text.ascii_lower_str(through.table)
+    if table == std.text.ascii_lower_str(owner.table) || table == std.text.ascii_lower_str(target.table) ||
+        source_column == target_column { fail bsqlite.Error.Usage }
+    let .Some(a) = through.field(source_column) else { fail bsqlite.Error.Usage }
+    let .Some(b) = through.field(target_column) else { fail bsqlite.Error.Usage }
+    if a.kind != .Foreign(owner.table.clone()) || b.kind != .Foreign(target.table.clone()) ||
+        a.unique || b.unique || a.nullable || b.nullable { fail bsqlite.Error.Usage }
+    ManyToMany {
+        owner: owner.clone(), target: target.clone(), link: through.clone(),
+        local: source_column.clone(), remote: target_column.clone(),
+    }
+}
+
+pub fn ManyToMany.through(r: ManyToMany) -> Model { r.link.clone() }
+
+pub fn ManyToMany.reverse(r: ManyToMany) -> ManyToMany {
+    ManyToMany {
+        owner: r.target.clone(), target: r.owner.clone(), link: r.link.clone(),
+        local: r.remote.clone(), remote: r.local.clone(),
+    }
+}
+
+/// Call after applying migrations. The index names use validated identifiers
+/// in a stable order so both sides of the relation use the same two indexes.
+pub fn ManyToMany.ensure_indexes(r: ManyToMany, mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db_name(r.link.table)?
+    let forward = r.local < r.remote
+    let a = if forward { r.local.clone() } else { r.remote.clone() }
+    let b = if forward { r.remote.clone() } else { r.local.clone() }
+    let left = db_name(a)?
+    let right = db_name(b)?
+    let key = "briar_m2m_${r.link.table.len()}_${r.link.table}_${a.len()}_${a}_$b"
+    db_atomic(mut db, |mut tx: bsqlite.Database| {
+        let _ = tx.exec("CREATE UNIQUE INDEX IF NOT EXISTS \"${key}_pair\" ON $table ($left,$right)")?
+        let _ = tx.exec("CREATE INDEX IF NOT EXISTS \"${key}_back\" ON $table ($right,$left)")?
+    })?
+}
+
+pub fn ManyToMany.contains(r: ManyToMany, mut db: bsqlite.Database, owner_id: i64, target_id: i64) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let links = r.link.objects()
+    links.filter(r.local, .Eq, "$owner_id")
+    links.filter(r.remote, .Eq, "$target_id")
+    links.exists(mut db)?
+}
+
+pub fn ManyToMany.count(r: ManyToMany, mut db: bsqlite.Database, owner_id: i64) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let links = r.link.objects()
+    links.filter(r.local, .Eq, "$owner_id")
+    links.distinct()
+    let count = links.aggregate(mut db, .Count, r.remote)? ?? "0"
+    db_integer(count)?
+}
+
+pub fn ManyToMany.ids(r: ManyToMany, mut db: bsqlite.Database, owner_id: i64) -> Vec<i64>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let links = r.link.objects()
+    links.filter(r.local, .Eq, "$owner_id")
+    links.order_by(r.remote, false)
+    links.distinct()
+    let ids: Vec<i64> = []
+    for row in links.values(mut db, [r.remote.clone()])? { ids.push(db_integer(row[0])?) }
+    ids
+}
+
+/// Use target QuerySet filters, ordering and slicing after restricting the
+/// target table to rows linked to this owner. The first parameter always
+/// belongs to the owner, followed by any bindings supplied by the query.
+pub fn ManyToMany.values(r: ManyToMany, mut db: bsqlite.Database, owner_id: i64, query: QuerySet, columns: [str])
+    -> Vec<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if query.model != r.target || columns.len == 0 { fail bsqlite.Error.Usage }
+    let table = db_name(r.target.table)?
+    let link = db_name(r.link.table)?
+    let local = db_name(r.local)?
+    let remote = db_name(r.remote)?
+    let names: Vec<str> = []
+    for name in columns { names.push(r.target.column(name)?) }
+    let select = std.text.join(names, ", ")
+    let distinct = if query.distinct_rows { "DISTINCT " } else { "" }
+    let args: Vec<bsqlite.OwnedVal> = [.Int(owner_id)]
+    let suffix = db_suffix(query, .SQLite, mut args)?
+    let subset = "SELECT * FROM $table WHERE id IN (SELECT $remote FROM $link WHERE $local=?)"
+    let statement = "SELECT $distinct$select FROM ($subset) AS related$suffix"
+    db_strings(db.query_params(statement, args)?)?
+}
+
+pub fn ManyToMany.all(r: ManyToMany, mut db: bsqlite.Database, owner_id: i64) -> Vec<Vec<str>>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let query = r.target.objects()
+    query.order_by("id", false)
+    let cols: Vec<str> = ["id"]
+    for field in r.target.fields { cols.push(field.name.clone()) }
+    r.values(mut db, owner_id, query, cols)?
+}
+
+pub fn related_records<T: DBRecord>(mut db: bsqlite.Database, relation: ManyToMany, owner_id: i64) -> Vec<T>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if relation.target != T.model() { fail bsqlite.Error.Mismatch }
+    let records: Vec<T> = []
+    for row in relation.all(mut db, owner_id)? { records.push(T.decode_record(row)?) }
+    records
+}
+
+/// Fetch every requested owner's related target rows in one query. A known
+/// owner with no links receives an empty list, as does a missing owner.
+pub fn ManyToMany.prefetch(r: ManyToMany, mut db: bsqlite.Database, owner_ids: [i64])
+    -> Map<i64, Vec<Vec<str>>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let grouped: Map<i64, Vec<Vec<str>>> = Map.new()
+    if owner_ids.len == 0 { return grouped }
+    if owner_ids.len > 32766 { fail bsqlite.Error.ResourceLimit }
+    let slots: Vec<str> = []
+    let args: Vec<bsqlite.OwnedVal> = []
+    for id in owner_ids {
+        if grouped.contains(id) { continue }
+        grouped.insert(id, [])
+        slots.push("?")
+        args.push(.Int(id))
+    }
+    let params = std.text.join(slots, ", ")
+    let table = db_name(r.target.table)?
+    let link = db_name(r.link.table)?
+    let local = db_name(r.local)?
+    let remote = db_name(r.remote)?
+    let projection = db_projection(r.target, "t")?
+    let statement = "SELECT j.$local, $projection FROM $link j JOIN $table t ON j.$remote=t.id WHERE j.$local IN ($params) ORDER BY j.$local, t.id"
+    for row in db_strings(db.query_params(statement, args)?)? {
+        let id = db_integer(row[0])?
+        grouped.push_entry(id, row.slice(1, row.len()))
+    }
+    grouped
+}
+

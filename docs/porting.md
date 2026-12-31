@@ -1,0 +1,55 @@
+# Django test port review
+
+Briar 0.2.0 targets the behavior of Django 5.2.20 LTS. It remains a development build. The [coverage table](coverage.md) describes the implemented APIs. The [method report](../compatibility/reports/port-status.csv) lists every inventoried source definition with a direct link to Django, the matching Blood file and line if present, and separate Python, release and sanitizer outcomes. The [area summary](../compatibility/reports/port-areas.csv) groups the records by Django test directory.
+
+## Reading the evidence
+
+| Classification | Definitions | Evidence required |
+| --- | ---: | --- |
+| Ported | 1,267 | A named Blood adaptation, passing native tests in both configurations and a successful run of the original method under Python. |
+| Partial | 40 | A related Blood test passes in both configurations, but some inputs, outputs, provider behavior or diagnostics differ. |
+| Unreviewed | 15,353 | No accepted test port. This includes cases outside the current generators' capabilities, missing features and methods whose applicability still needs review. |
+| Total | 16,660 | Static method definitions across 812 source files in 208 areas. |
+
+**15,393 definitions remain unresolved.** There is no defensible count of all *applicable* methods yet. Methods can be inherited by multiple backends or depend on Python's runtime. The inventory includes them. None have been excluded wholesale. Two areas, `conditional_processing` and `xor_lookups`, have a named case for every inventoried method. This says nothing about untested behavior elsewhere.
+
+The label on a native method is a reviewable assertion about its scope. The audit verifies the source mapping and execution. It cannot prove that a translation captures every implication of a Python test. A test of equivalent behavior through a Blood API does not imply compatibility with Python imports, subclassing, third-party packages, exceptions or on-disk formats.
+
+### Examples
+
+| Area | Named ports | Partial | Source definitions |
+| --- | ---: | ---: | ---: |
+| Templates | 674 | 0 | 1,441 |
+| Forms | 117 | 13 | 822 |
+| Middleware | 60 | 0 | 106 |
+| Cache | 51 | 0 | 200 |
+| System checks | 49 | 3 | 205 |
+| Sessions | 47 | 4 | 126 |
+| Authentication | 35 | 8 | 687 |
+| Messages | 26 | 6 | 62 |
+| URL patterns | 25 | 0 | 40 |
+| Conditional responses | 24 | 0 | 24 |
+| Pagination | 21 | 2 | 23 |
+
+Of the 1,267 methods, 815 come from three generators for templates, fields and conditional requests. The [template audit](../compatibility/reports/template-audit.csv) identifies 525 further methods with unsupported fixtures or assertions and 242 outside the syntax and filter groups. The [upstream manifest](../compatibility/reports/django-ports.json) identifies 98 source methods run via a concrete subclass. Running one backend does not verify every backend. Separate application comparisons, browser checks, property trials and a second run under AddressSanitizer do not increase the method count.
+
+## Reproduce the review
+
+Follow the [compatibility instructions](../compatibility/README.md#run-the-named-blood-ports) to rebuild the evidence. Run these commands from the project root to inspect the existing reports.
+
+```sh
+python3 scripts/port_report.py
+python3 scripts/port_report.py --area conditional_processing --require-complete
+python3 scripts/port_report.py --area forms_tests
+python3 scripts/port_report.py --require-complete
+```
+
+The last command intentionally exits unsuccessfully while any definition is unresolved. The report checker compares source fingerprints, inventory lengths and hashes, individual labels, file locations, statuses and summary counts. It cannot substitute for executing the native binaries. The release packaging script checks this consistency but allows incomplete development archives.
+
+## Remaining work in priority order
+
+1. **Database and migrations.** The migrations area has 784 unmatched definitions. The queries area has 481. Extend schema evolution, historical state, relation loading, inheritance, expression support, multi-database routing and backend-specific behavior. Test rollback, data preservation and failure modes on each supported database.
+2. **Forms, templates and admin.** The forms area has 705 unresolved methods. The admin views area has 471. Implement model formset persistence, widgets, loaders, translation and timezone behavior, action handling, inlines and admin history. Reuse browser and database comparisons where output crosses several APIs.
+3. **Authentication and web behavior.** The authentication area has 652 unresolved methods. Expand authentication backends, recovery views, session storage, streaming, async behavior, validators and authorization tests. Include failure cases and review security boundaries independently.
+4. **Remaining packages and test applicability.** Review each unassigned source method, including the PostgreSQL, GIS, localization, utility and backend suites. For Python-specific mechanics, state which public invariant can be exercised in Blood. Preserve distinct records for genuinely inapplicable tests, unsupported features and incomplete ports. The current strict checker gives no automatic exemptions.
+5. **Operational evidence.** Qualify the target platform, storage and failover arrangements with its operators. The [operating guide](operations.md) separates reproducible local checks from deployment-dependent work. Passing the test inventory alone cannot establish production readiness.

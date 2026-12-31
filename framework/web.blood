@@ -1,0 +1,202 @@
+namespace briar
+
+pub struct Settings {
+    pub allowed_hosts: Vec<str> = ["127.0.0.1", "localhost"],
+    pub scheme: str = "http",
+    pub proxy_authority: str = "",
+    pub policy: SecurityPolicy = SecurityPolicy {},
+    pub canonical_origin: str = "",
+    pub max_fields: u64 = 1000,
+    pub append_slash: bool = true,
+    pub trusted_origins: Vec<str> = [],
+    pub csrf_header: str = "x-csrftoken",
+    pub max_body: u64 = 1048576,
+}
+
+pub struct WebRequest {
+    pub method: http.Method,
+    pub origin: str = "",
+    pub raw_headers: Vec<u8> = [],
+    pub path: str,
+    pub match_info: Resolution,
+    pub query: QueryDict,
+    pub post: QueryDict,
+    pub csrf_secret: str,
+    pub csrf_token: str,
+    pub cookies: str,
+    pub content_type: str,
+    pub body: Vec<u8>,
+    pub files: Vec<UploadedFile> = [],
+    pub language: str,
+    pub if_none_match: str = "",
+    pub secure: bool = false,
+}
+
+pub fn WebRequest.header(req: WebRequest, name: str) -> Option<str> {
+    let len = req.raw_headers.len()
+    if len > std.u32.MAX.to_u64() { return .None }
+    let lines = std.bytes.Span { off: 0, len: len.to_u32() }
+    let .Ok(span) = try http.header_in(req.raw_headers, lines, name) else { return .None }
+    let off = span.off.to_u64()
+    let bytes = req.raw_headers.view_of()
+    let text: Option<str> = try std.text.from_utf8_slice(bytes[off..off+span.len.to_u64()])
+    text
+}
+
+pub fn WebRequest.json<T: std.Json>(req: WebRequest) -> T fails { std.Malformed, std.json.Bad } {
+    std.json.decode<T>(std.text.from_utf8_slice(req.body)?)?
+}
+
+pub fn WebRequest.cookie(req: WebRequest, name: str) -> Option<str> {
+    http.Cookie.get(req.cookies, name)
+}
+
+pub shareable service Site {
+    fn patterns() -> Vec<Route>
+    fn respond(req: WebRequest) -> http.Response
+}
+
+pub fn page(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("text/html; charset=utf-8")
+}
+
+pub fn redirect_to(location: str) -> http.Response {
+    if !location.starts_with("/") || location.starts_with("//") || location.contains("\\") ||
+       location.contains("\r") || location.contains("\n") { return http.Response.status(400) }
+    http.Response.empty(302).with_header("Location", location)
+}
+
+pub fn add_csrf_cookie(move response: http.Response, secret: str, secure: bool = false) -> http.Response {
+    let extra = if secure { "; Secure" } else { "" }
+    patch_vary_headers(move response, ["Cookie"]).with_added_header("Set-Cookie", "csrftoken=$secret; Max-Age=31449600; Path=/; SameSite=Lax$extra")
+}
+
+priv fn check_host(settings: Settings, host: str) -> bool {
+    if !settings.proxy_authority.is_empty() && (host != settings.proxy_authority || settings.scheme != "https") { return false }
+    if !valid_authority(host) { return false }
+    let parts = std.text.ascii_lower_str(host).split(":")
+    if parts.len() == 0 || parts.len() > 2 || !settings.allowed_hosts.contains(parts[0]) { return false }
+    if parts.len() == 2 && (std.num.parse_u16(parts[1]) ?? 0) == 0 { return false }
+    true
+}
+
+priv fn check_origin(settings: Settings, req: http.Request, host: str) -> bool {
+    if req.header("origin") is .Some(value) { return trusted_source(settings, host, value) }
+    if settings.scheme != "https" { return true }
+    let ref = req.header("referer") ?? return false
+    if !ref.starts_with("https://") || ref.contains("\\") { return false }
+    let parts = ref.split("/")
+    if parts.len() < 3 || !valid_authority(parts[2]) { return false }
+    trusted_source(settings, host, "https://${parts[2]}")
+}
+
+priv fn field_count_ok(raw: str, limit: u64) -> bool {
+    if raw.is_empty() { return true }
+    let count: u64 = 1
+    for i in 0..raw.len() {
+        if raw.byte(i) == '&' { count += 1 }
+        if count > limit { return false }
+    }
+    true
+}
+
+priv fn dispatch_view(req: http.Request, settings: Settings) -> http.Response
+    needs { Site, PasswordEngine, std.sys.Random } {
+    let host = req.header("host") ?? ""
+    if !check_host(settings, host) { return http.Response.status(400) }
+    let method = req.method()
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, std.text.from_utf8_lossy(req.path()))
+    if !path.starts_with("/") || path.starts_with("//") || path.contains("\\") { return http.Response.status(400) }
+    if settings.policy.ssl_redirect {
+        let uri = std.text.from_utf8_lossy(req.path())
+        let query = std.text.from_utf8_lossy(req.query())
+        let target = if query.is_empty() { uri.clone() } else { "$uri?$query" }
+        if settings.policy.upgrade(host, path, target, settings.scheme == "https") is .Some(redir) { return redir }
+    }
+    let patterns = Site.patterns()
+    let .Some(info) = resolve(patterns, path) else {
+        if settings.append_slash && !path.ends_with("/") && (method == .Get || method == .Head) {
+            if resolve(patterns, "$path/").is_some() {
+                let uri = std.text.from_utf8_lossy(req.path())
+                let qs = std.text.from_utf8_lossy(req.query())
+                let suffix = if qs.is_empty() { "" } else { "?$qs" }
+                return http.Response.empty(301).with_header("Location", "$uri/$suffix")
+            }
+        }
+        return http.Response.status(404)
+    }
+    if !info.methods.contains(method) && !(method == .Head && info.methods.contains(.Get)) {
+        let methods: Vec<str> = []
+        for m in info.methods {
+            if m == .Get { methods.push("GET"); methods.push("HEAD") }
+            if m == .Post { methods.push("POST") }
+            if m == .Put { methods.push("PUT") }
+            if m == .Delete { methods.push("DELETE") }
+            if m == .Patch { methods.push("PATCH") }
+            if m == .Options { methods.push("OPTIONS") }
+        }
+        return http.Response.wrong_method(std.text.join(methods, ", "))
+    }
+    if req.body_bytes().len > settings.max_body { return http.Response.status(413) }
+    let raw = std.text.from_utf8_lossy(req.query())
+    if !field_count_ok(raw, settings.max_fields) { return http.Response.status(400) }
+    let content_type = req.header("content-type") ?? ""
+    let media = std.text.ascii_lower_str(content_type.split(";").get_cloned(0) ?? "").trim()
+    let uploads: Vec<UploadedFile> = []
+    let form = if method == .Post && media == "application/x-www-form-urlencoded" {
+        let payload = std.text.from_utf8_lossy(req.body_bytes())
+        if !field_count_ok(payload, settings.max_fields) { return http.Response.status(400) }
+        QueryDict.parse(payload)
+    } else if method == .Post && media == "multipart/form-data" {
+        let parsed = parse_multipart(content_type, req.body_bytes(), settings.max_fields, settings.max_body) catch {
+            UploadError.Limit => return http.Response.status(413),
+            UploadError.Invalid => return http.Response.status(400),
+            UploadError.Storage => return http.Response.status(500)
+        }
+        uploads = move parsed.files
+        QueryDict { pairs: move parsed.pairs }
+    } else { QueryDict {} }
+    let cookies = req.header("cookie") ?? ""
+    let existing = http.Cookie.get(cookies, "csrftoken") ?? ""
+    if method != .Get && method != .Head && method != .Options && method != .Trace {
+        let posted = form.get("csrfmiddlewaretoken") ?? ""
+        let token = if posted.is_empty() { req.header(settings.csrf_header) ?? "" } else { posted.clone() }
+        if !check_origin(settings, req, host) || !csrf_matches(existing, token) { return http.Response.status(403) }
+    }
+    let csrf = CsrfState { secret: csrf_secret(existing) ?? "" }
+    let token = csrf.token() ?? return http.Response.status(500)
+    let secret = move csrf.secret
+    let start = req.head.headers.off.to_u64()
+    let end = start + req.head.headers.len.to_u64()
+    if end > req.rx.len() { return http.Response.status(400) }
+    let scheme = settings.scheme.clone()
+    Site.respond(WebRequest {
+        origin: if settings.canonical_origin.is_empty() { "$scheme://$host" } else { settings.canonical_origin.clone() }, raw_headers: req.rx.view_of()[start..end].to_vec(),
+        method, path: move path, match_info: move info, query: QueryDict.parse(raw), post: move form,
+        csrf_secret: move secret, csrf_token: move token, cookies: move cookies,
+        content_type: move content_type, body: req.body_bytes().to_vec(), files: move uploads, language: req.header("accept-language") ?? "",
+        if_none_match: req.header("if-none-match") ?? "", secure: settings.scheme == "https"
+    })
+}
+
+/// Use the transport's parser with our ordered URL patterns for dispatch.
+pub layer Gateway(move settings: Settings): http.App needs { Site, PasswordEngine, std.sys.Random } {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut req: http.Request) -> http.Response {
+        settings.policy.apply(dispatch_view(req, settings), settings.scheme == "https")
+    }
+}
+
+pub fn run_server(port: u16, config: Settings)
+    needs { Site, PasswordEngine, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict } {
+    provide { Gateway(config.clone()) } {
+        let listener = http.listen(port)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let options = http.ServeOptions { config: http.Config { max_body: config.max_body } }
+        http.serve_on_signals(listener, signals, options, { _ => .Continue })?
+    }
+}

@@ -1,0 +1,99 @@
+"""Audit recorded Django ports without compiling or reusing verdicts to certify a build."""
+import argparse
+from collections import Counter, defaultdict
+import csv
+import json
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "compatibility"))
+
+import port_status as ports
+
+
+def audit():
+    def read(name):
+        return json.loads((ports.FILES / name).read_text(encoding="utf-8"))
+
+    results = read("native.json")
+    original = read("django-ports.json")
+    source = ports.evidence_hash()
+    if not (source == results["source_sha256"] == original["source_sha256"]
+            and results["django"] == original["django"] == "5.2.20"
+            and ports.inventory_hashes() == original["inventory_sha256"]):
+        raise ValueError("Source, inventory or evidence changed. Run scripts/verify.sh")
+    names = ports.port_index()
+    labels = sorted(n for n, (kind, _, _) in names.items() if kind == "django")
+    inherited = {n: ports.runnable(n) for n in labels if ports.runnable(n) != n}
+    if not labels or original["labels"] != labels or original["inherited"] != inherited:
+        raise ValueError("Django labels or inherited methods differ from source")
+    if results["release_passed"] != results["asan_passed"] or results["release_passed"] < len(names):
+        raise ValueError("Native verdict counts disagree")
+
+    def rows(name):
+        with (ports.FILES / name).open(encoding="utf-8", newline="") as stream:
+            return list(csv.DictReader(stream))
+
+    evidence = rows("port-status.csv")
+    definitions = rows("django-tests.csv")
+    templates = {r["source_name"]: r["status"] for r in rows("template-audit.csv")}
+    if not len(evidence) == len(definitions) == results["definitions"]:
+        raise ValueError("Missing or unexpected inventory records")
+    if set(names) - {r["source_name"] for r in definitions}:
+        raise ValueError("Unknown Blood port label")
+    areas = defaultdict(Counter)
+    statuses = Counter()
+    for item, verdict in zip(definitions, evidence, strict=True):
+        name = item["source_name"]
+        kind, path, line = names.get(name, ("", "", ""))
+        note = templates.get(name, "")
+        state = {"django": "ported", "related": "partial"}.get(kind, "unreviewed")
+        if not kind and note in ("known failing native behavior", "unresolved native behavior"):
+            state = "known gap"
+        blood = "pass" if kind else ""
+        python = "pass" if kind == "django" else ""
+        expected = dict(source_name=name, status=state, native_file=path, line=str(line),
+                        release=blood, asan=blood, python=python, note=note, upstream=item["upstream"])
+        if verdict != expected:
+            raise ValueError(f"Unmatched test evidence for {name}")
+        statuses[state] += 1
+        areas[item["area"]][state] += 1
+    if dict(statuses) != results["statuses"]:
+        raise ValueError("Summary counts do not match test records")
+    return areas
+
+
+def table(areas):
+    for area, counts in sorted(areas.items()):
+        total = sum(counts.values())
+        yield (area, total, counts["ported"], counts["partial"], counts["known gap"],
+               counts["unreviewed"], total - counts["ported"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--csv", type=Path, help="Write one row per Django test area")
+    parser.add_argument("--area", help="Limit terminal output to a single area")
+    parser.add_argument("--require-complete", action="store_true", help="Fail for any unresolved method in scope")
+    args = parser.parse_args()
+    areas = audit()
+    if args.csv:
+        with args.csv.open("w", newline="", encoding="utf-8") as file:
+            output = csv.writer(file, lineterminator="\n")
+            output.writerow(["area", "definitions", "ported", "partial", "known_gap", "unreviewed", "remaining"])
+            output.writerows(table(areas))
+    if args.area:
+        if args.area not in areas:
+            parser.error("Unknown Django source area")
+        areas = {args.area: areas[args.area]}
+    counts = sum(areas.values(), Counter())
+    total = sum(counts.values())
+    print(f"{len(areas)} areas, {total} source definitions, {counts['ported']} named ports, "
+          f"{counts['partial']} partial, {counts['known gap']} known gaps, {counts['unreviewed']} unreviewed")
+    if args.require_complete and counts["ported"] != total:
+        raise SystemExit(f"Incomplete Django coverage. {total-counts['ported']} definitions remain unresolved.")
+
+
+if __name__ == "__main__":
+    main()

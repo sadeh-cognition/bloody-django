@@ -1,0 +1,187 @@
+namespace briar
+
+/// Only explicitly registered models are visible. User and session data are never
+/// discovered by scanning the database.
+pub fn admin_patterns(mut patterns: Vec<Route>) {
+    patterns.push(route("admin:index", "/admin/", [.Get]))
+    patterns.push(route("admin:login", "/admin/login/", [.Get, .Post]))
+    patterns.push(route("admin:logout", "/admin/logout/", [.Post]))
+    patterns.push(route("admin:view", "/admin/<slug:model>/", [.Get]))
+    patterns.push(route("admin:add", "/admin/<slug:model>/add/", [.Get, .Post]))
+    patterns.push(route("admin:change", "/admin/<slug:model>/<int:id>/change/", [.Get, .Post]))
+    patterns.push(route("admin:delete", "/admin/<slug:model>/<int:id>/delete/", [.Get, .Post]))
+}
+
+priv fn admin_page(req: WebRequest, title: str, content: str) -> http.Response {
+    let source = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }} · Administration</title><link rel="stylesheet" href="/static/site.css"></head><body><header><nav><a href="/admin/">Briar / Administration</a><a href="/">View site</a></nav></header><main><h1>{{ title }}</h1>{{ content|safe }}</main></body></html>"#
+    let ctx = Context.new()
+    ctx.set("title", title)
+    ctx.set("content", content)
+    let html = render_template(source, ctx) ?? return http.Response.status(500)
+    add_csrf_cookie(page(200, move html), req.csrf_secret, req.secure)
+}
+
+priv fn post_form(req: WebRequest, fields: str, button: str) -> str {
+    let ctx = Context.new()
+    ctx.set("action", req.path)
+    ctx.set("csrf_token", req.csrf_token)
+    ctx.set("fields", fields)
+    ctx.set("button", button)
+    render_template(r#"<form method="post" action="{{ action }}">{% csrf_token %}{{ fields|safe }}<button type="submit">{{ button }}</button></form>"#, ctx) ?? ""
+}
+
+priv fn sign_in(req: WebRequest, mut db: bsqlite.Database, staff_only: bool) -> http.Response
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PasswordEngine } fails { bsqlite.Error } {
+    let form = Form.new()
+    form.add(FormField { name: "username", label: "Username", max_length: 150 })
+    form.add(FormField { name: "password", label: "Password", kind: .Password, strip: false })
+    if req.method == .Post {
+        form.bind(req.post.pairs)
+        if form.is_valid() {
+            if authenticate(mut db, form.cleaned("username"), form.cleaned("password"))? is .Some(user) {
+                if !staff_only || user.staff {
+                    let csrf = random_token() catch { _ => fail bsqlite.Error.Io }
+                    let key = start_session(mut db, user, req.cookie("sessionid") ?? "")?
+                    let target = if staff_only { "/admin/" } else { "/accounts/" }
+                    return add_csrf_cookie(session_redirect(target, key, req.secure), csrf, req.secure)
+                }
+            }
+            form.add_error("", if staff_only { "Enter a valid staff username and password." } else { "Enter a valid username and password." })
+        }
+    }
+    let content = post_form(req, form.render(), "Sign in")
+    if staff_only { return admin_page(req, "Staff sign in", content) }
+    account_page(req, "Sign in", content)
+}
+
+priv fn admin_dashboard(req: WebRequest, mut db: bsqlite.Database, user: User, models: [Model])
+    -> http.Response needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ctx = Context.new()
+    ctx.set("username", user.username)
+    ctx.set("csrf_token", req.csrf_token)
+    for model in models {
+        let table = model.table.clone()
+        if user.can(mut db, "$table.view")? {
+            let item = Record.new()
+            item.set("table", table)
+            item.set("name", table.replace("_", " "))
+            ctx.append("models", move item)
+        }
+    }
+    let source = r#"<p>Signed in as {{ username }}</p><ul>{% for m in models %}<li><a href="/admin/{{ m.table }}/">{{ m.name }}</a></li>{% empty %}<li>No models available.</li>{% endfor %}</ul><form method="post" action="/admin/logout/">{% csrf_token %}<button type="submit">Sign out</button></form>"#
+    admin_page(req, "Administration", render_template(source, ctx) ?? "")
+}
+
+priv fn admin_list(req: WebRequest, mut db: bsqlite.Database, user: User, model: Model)
+    -> http.Response needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = model.table.clone()
+    let base = "/admin/$table/"
+    let content = ""
+    if user.can(mut db, "$table.add")? { content.push("<a href=\"${base}add/\">Add record</a>") }
+    let search = req.query.get("q") ?? ""
+    let q = model.objects()
+    for field in model.fields {
+        if field.kind == .Text {
+            let value = html_escape(search)
+            content.push("<form method=\"get\"><input name=\"q\" aria-label=\"Search\" value=\"$value\"><button>Search</button></form>")
+            if !search.is_empty() { q.filter(field.name, .Contains, search) }
+            break
+        }
+    }
+    q.order_by("id", false)
+    let results = q.get_page(mut db, 50, req.query.get("page") ?? "1")?
+    let n = results.range.number
+    let rows = move results.rows
+    let can_edit = user.can(mut db, "$table.change")?
+    let can_delete = user.can(mut db, "$table.delete")?
+    content.push("<section><table><thead><tr><th>ID</th>")
+    for f in model.fields {
+        let label = html_escape(f.name.replace("_", " "))
+        content.push("<th>$label</th>")
+    }
+    content.push("<th>Actions</th></tr></thead><tbody>")
+    for i in 0..std.num.min<u64>(50, rows.len()) {
+        let cells = rows[i].clone()
+        let id = cells[0].clone()
+        content.push("<tr>")
+        for cell in cells {
+            let value = html_escape(cell)
+            content.push("<td>$value</td>")
+        }
+        content.push("<td>")
+        if can_edit { content.push("<a href=\"$base$id/change/\">Change</a> ") }
+        if can_delete { content.push("<a href=\"$base$id/delete/\">Delete</a>") }
+        content.push("</td></tr>")
+    }
+    content.push("</tbody></table></section>")
+    let encoded = ""
+    std.url.encode_component(mut encoded, search)
+    if n > 1 {
+        let previous = n-1
+        content.push("<a href=\"?page=$previous&amp;q=$encoded\">Previous</a> ")
+    }
+    if results.range.has_next() {
+        let next = n+1
+        content.push("<a href=\"?page=$next&amp;q=$encoded\">Next</a>")
+    }
+    admin_page(req, table.replace("_", " "), content)
+}
+
+priv fn admin_editor(req: WebRequest, mut db: bsqlite.Database, model: Model, action: str)
+    -> http.Response needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = model.table.clone()
+    let base = "/admin/$table/"
+    let form = Form.for_model(model)
+    let id = std.num.parse_i64(req.match_info.args.get("id") ?? "") ?? 0
+    if action != "add" {
+        if id <= 0 { return http.Response.status(404) }
+        let .Some(row) = model.get(mut db, id)? else { return http.Response.status(404) }
+        if action == "delete" {
+            if req.method == .Post {
+                let _ = model.delete(mut db, id)?
+                return redirect_to(base)
+            }
+            return admin_page(req, "Delete $table #$id", post_form(req, "<p>This will also delete related records.</p>", "Confirm deletion"))
+        }
+        let initial: Vec<(str,str)> = []
+        for i in 0..model.fields.len() { initial.push((model.fields[i].name.clone(), row[i+1].clone())) }
+        form.initial(initial)
+    }
+    if req.method == .Post {
+        form.bind(req.post.pairs)
+        if form.is_valid() {
+            let fields = form.values()
+            let saved = if action == "add" { try model.insert(mut db, fields) } else { try model.update(mut db, id, fields) }
+            if saved is .Ok(_) { return redirect_to(base) }
+            form.add_error("", "Could not save this record. Check related fields and unique values.")
+        }
+    }
+    let title = table.replace("_", " ")
+    admin_page(req, "$action $title", post_form(req, form.render(), "Save"))
+}
+
+pub fn admin_view(req: WebRequest, mut db: bsqlite.Database, models: [Model]) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine } fails { bsqlite.Error } {
+    let name = req.match_info.name.clone()
+    if name == "admin:login" { return sign_in(req, mut db, true)? }
+    let key = req.cookie("sessionid") ?? ""
+    let .Some(user) = session_user(mut db, key)? else { return redirect_to("/admin/login/") }
+    if !user.staff { return http.Response.status(403) }
+    if name == "admin:logout" {
+        end_session(mut db, key)?
+        return session_redirect("/admin/login/", "", req.secure)
+    }
+    if name == "admin:index" { return admin_dashboard(req, mut db, user, models)? }
+    let action = name.split(":").get_cloned(1) ?? ""
+    let table = req.match_info.args.get("model") ?? ""
+    for model in models {
+        if model.table != table { continue }
+        if !user.can(mut db, "$table.$action")? { return http.Response.status(403) }
+        if action == "view" { return admin_list(req, mut db, user, model)? }
+        return admin_editor(req, mut db, model, action)?
+    }
+    http.Response.status(404)
+}
+
+
+

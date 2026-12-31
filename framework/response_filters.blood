@@ -1,0 +1,118 @@
+namespace briar
+
+// For comma-separated lists only. Do not combine independent Set-Cookie lines.
+priv fn combined_fields(reply: http.Response, key: str) -> str {
+    let values: Vec<str> = []
+    for line in reply.headers.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.eq_ignore_ascii_case(line[0..colon], key) {
+            values.push(line[colon+1..line.len()].trim())
+        }
+    }
+    std.text.join(values,", ")
+}
+
+pub fn has_vary_header(reply: http.Response, key: str) -> bool {
+    let current = combined_fields(reply, "Vary")
+    for part in current.split(",") {
+        if std.text.eq_ignore_ascii_case(part.trim(), key) { return true }
+    }
+    false
+}
+
+pub fn patch_vary_headers(move reply: http.Response, extra: [str]) -> http.Response {
+    let all = combined_fields(reply, "Vary").split(",")
+    for item in extra { all.push(item.clone()) }
+    let names: Vec<str> = []
+    let seen: Vec<str> = []
+    for part in all {
+        let field = part.trim()
+        if field == "*" { return reply.with_header("Vary","*") }
+        let key = std.text.ascii_lower_str(field)
+        if key.is_empty() || seen.contains(key) { continue }
+        if !http.is_valid_header(field, "ok") { return http.Response.status(500) }
+        seen.push(move key)
+        names.push(field.clone())
+    }
+    if names.is_empty() { return reply }
+    reply.with_header("Vary",std.text.join(names,", "))
+}
+
+pub fn frame_options(move response: http.Response, policy: str = "DENY", exempt: bool = false) -> http.Response {
+    if exempt || policy.is_empty() { return response }
+    let value = if std.text.eq_ignore_ascii_case(policy, "sameorigin") { "SAMEORIGIN" } else { "DENY" }
+    default_header(move response, "X-Frame-Options", value)
+}
+
+priv fn accepts_gzip(value: str) -> bool {
+    let wildcard = false
+    for item in value.split(",") {
+        let fields = item.split(";")
+        if fields.is_empty() { continue }
+        let name = std.text.ascii_lower_str(fields[0].trim())
+        if name != "gzip" && name != "*" { continue }
+        let allowed = true
+        for i in 1..fields.len() {
+            let kv = fields[i].split("=")
+            if kv.len() != 2 || !std.text.eq_ignore_ascii_case(kv[0].trim(), "q") { return false }
+            let weight = std.num.parse_f64(kv[1].trim()) ?? return false
+            allowed = weight > 0.0 && weight <= 1.0
+        }
+        if name == "gzip" { return allowed }
+        wildcard = allowed
+    }
+    wildcard
+}
+
+priv fn gzip_payload(input: [u8], padding: u8) -> Vec<u8> {
+    let encoded = std.compress.gzip.compress(input)
+    if padding == 0 { return encoded }
+    // RFC 1952 FNAME. Use only 'a' bytes, terminated by a NUL.
+    let result: Vec<u8> = []
+    for i in 0..10 { result.push(if i == 3 { 8 } else { encoded[i] }) }
+    for _ in 0..padding.to_u64() { result.push(97) }
+    result.push(0)
+    for i in 10..encoded.len() { result.push(encoded[i]) }
+    result
+}
+
+priv fn gzip_if_smaller(move response: http.Response, padding: u8) -> http.Response {
+    let encoded = gzip_payload(response.body.as_bytes(), padding)
+    if encoded.len() >= response.body.len() { return response }
+    response.body = .Bytes(move encoded)
+    if response.header("ETag") is .Some(tag) && tag.starts_with("\"") {
+        response = response.with_header("ETag", "W/$tag")
+    }
+    // Blood's HTTP writer computes Content-Length from the final body.
+    response.with_header("Content-Encoding","gzip")
+}
+
+/// Explicit opt-in for public representations. Keep responses containing
+/// secrets or personalized data outside the compression layer.
+pub fn gzip_response(move response: http.Response, accept_encoding: str, max_random_bytes: u8 = 100)
+    -> http.Response needs { std.sys.Random } {
+    if response.status == 304 { return patch_vary_headers(move response, ["Accept-Encoding"]) }
+    if response.body.len() < 200 || response.header("Content-Encoding").is_some() ||
+       response.status == 206 || response.header("Content-Range").is_some() { return response }
+    response = patch_vary_headers(move response, ["Accept-Encoding"])
+    if !accepts_gzip(accept_encoding) { return response }
+    let padding: u8 = 0
+    if max_random_bytes > 0 {
+        // If entropy is unavailable, transmit the original uncompressed representation.
+        let bytes = std.sys.Random.bytes(1) ?? return response
+        padding = bytes[0] % max_random_bytes
+    }
+    gzip_if_smaller(move response, padding)
+}
+
+pub layer GZip: Site needs { Site, std.sys.Random } {
+    fn patterns() -> Vec<Route> { Site.patterns() }
+    fn respond(req: WebRequest) -> http.Response {
+        let reply = Site.respond(req)
+        let control = std.text.ascii_lower_str(combined_fields(reply, "Cache-Control"))
+        if control.contains("private") || control.contains("no-store") || control.contains("no-transform") ||
+           reply.header("Set-Cookie").is_some() || !req.cookies.is_empty() ||
+           req.header("Authorization").is_some() { return reply }
+        gzip_response(move reply, req.header_list("Accept-Encoding"))
+    }
+}

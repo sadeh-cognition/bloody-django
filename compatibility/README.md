@@ -1,0 +1,110 @@
+# Compatibility checks
+
+Briar's runtime is Blood. Python lives in this directory to provide a Django reference, drive HTTP clients and inspect the resulting databases. All commands below run from `compatibility/` on Linux or WSL with [uv](https://docs.astral.sh/uv/). Build the project's `framework/polls` executable first, or pass `--blood /path/to/polls`.
+
+## Run the checks
+
+```sh
+# Optional on WSL. Keep the environment on Linux storage for faster imports.
+export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
+
+uv run --locked python check.py --report reports/comparison.json
+```
+
+The command runs four suites. A failure in any suite causes a nonzero exit status. The JSON report covers the HTTP comparison. The other suites write results alongside it as `comparison.querydict.json`, `comparison.admin.json` and `comparison.contracts.json`. Each database is temporary and independent. No personal credentials, existing server or database are needed.
+
+| Suite | Coverage |
+| --- | --- |
+| [QueryDict](querydict.py) | Compare [38 saved cases](fixtures/querydict.json) with Django and Blood. Check ordered pairs, keys, lists and final values. Includes duplicates, empty values, malformed percent escapes and invalid UTF-8. |
+| [Polls](compare.py) | Compare both applications with explicit expectations and with each other over loopback HTTP. Check rendered links and controls, publication order, escaping, redirects, CSRF, headers, validation, atomic votes, persisted rows, restart, schema upgrade, rollback and reapplication. |
+| [Admin](admin_checks.py) | Exercise the Blood admin independently. Verify anonymous and nonstaff denials, view-only and administrator permissions, login, session cookies, CSRF, generated forms, related choices, create/read/update/delete, migration, logout, expiration and cleanup. Test accounts and random passwords are discarded with the database. |
+| [Generated tests](contracts.py) | Evaluate 71 form inputs, 36 formsets, 50 pagination cases, 39 templates and 40 route lookups or reversals in Django. Generate matching native Blood assertions and run them against a temporary copy of the framework source. |
+
+The Polls client extracts each app's CSRF cookie and hidden token separately. It compares semantic results, allowing different styling and token values. Independent servers read distinct SQLite files. The harness stops each server before using Python's SQLite library to inspect every Polls row and run `PRAGMA integrity_check`. Eight simultaneous submissions vote for the same choice by default.
+
+```sh
+uv run --locked python compare.py --concurrency 16 --report reports/parallel.json
+uv run --locked python admin_checks.py
+uv run --locked python querydict.py
+uv run --locked python contracts.py --report reports/contracts.json
+```
+
+The generated tests require the Blood compiler and the framework's locked dependencies on the local machine. They use `blood test --frozen` and verify that the runner selected every case. The report includes the generated assertions. For another checkout, pass both `--blood` for the executable and `--framework` for the source directory to `check.py`.
+
+To test the harness before building Blood, run `uv run --locked python check.py --self-test`. This validates the fixtures against Django, then runs the Polls checks against two Django instances. It skips admin and generated tests and makes no claim about Blood.
+
+## Run the named Blood ports
+
+Run both commands from `compatibility` using the pinned environment. The compiler must be on the path.
+
+```sh
+uv run --locked python upstream.py --ports
+uv run --locked python port_status.py
+python3 ../scripts/port_report.py --csv reports/port-areas.csv
+```
+
+[The upstream runner](upstream.py) verifies the Django source archive, license and version. Pass `--archive /path/to/django.tar.gz` for a local copy with the exact digest from `uv.lock`. It regenerates the source inventory and three sets of checked-in native assertions using [template](port_templates.py), [form](port_forms.py) and [conditional HTTP](port_conditions.py) generators. It then runs each method labelled `django` using Django's own runner, mapping inherited methods to a concrete test class. A skip, unexpected count, failure or changed generator output fails the check. The [manifest](reports/django-ports.json) records the source fingerprint and any concrete test substitutions.
+
+[The native runner](port_status.py) launches a fresh release build with 100 property trials and a separate AddressSanitizer run. It verifies individual verdicts and selection, rejects skipped, failed or refused tests, and joins the results to the source inventory. `django` labels identify translated behavior. A `related` label records a partial adaptation. Neither label automatically proves semantic equivalence. See [the port review](../docs/porting.md) for limitations.
+
+The [area report](reports/port-areas.csv) summarizes the [method report](reports/port-status.csv). To check existing reports without another build, run `python3 ../scripts/port_report.py --require-complete`. It fails while any definition is unresolved. Use `--area pagination` to inspect one area. Run `uv run --locked python port_status.py --require-complete` to rebuild both native configurations and enforce the same strict rule globally.
+
+## Optional browser check
+
+[The browser test](browser_smoke.py) runs Chromium headlessly using the optional Playwright dependency. It creates a temporary database and editor account with a random password, then opens a disposable browser profile. It follows page links, submits the voting form, creates and edits a question through the generated admin, signs out and verifies that the protected list requires login again. It checks the public page for the edited text.
+
+Use the following commands for a dedicated browser cache. Installing Chromium is a one-time step per browser version. On a host with Chromium already installed, omit the install step and pass `--chromium /path/to/chromium` to the Python script.
+
+```sh
+export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/browser"
+export PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/briar/playwright"
+uv run --locked --extra browser playwright install --only-shell chromium
+uv run --locked --extra browser python browser_smoke.py
+```
+
+## Source and upgrades
+
+[The upstream test runner](https://docs.djangoproject.com/en/5.2/internals/contributing/writing-code/unit-tests/) exercises Django's own Python implementation. Run it independently or add `--upstream` to `check.py` for the sample. The upstream script downloads the exact source archive listed in [uv.lock](uv.lock), verifies its SHA-256 digest and license, and extracts it into a temporary directory. To work offline, pass `--archive /path/to/django-5.2.20.tar.gz` with dependencies already installed.
+
+```sh
+uv run --locked python upstream.py
+uv run --locked python upstream.py httpwrappers.tests.QueryDictTests.test_multiple_keys
+uv run --locked python upstream.py --full
+```
+
+The default sample covers URL patterns, template escaping, HTTP wrappers, integer form fields, basic model operations, transactions and migration operations. The full command runs the available Python tests with SQLite. Optional packages, browser tests and additional backends require their own configurations. Upstream JavaScript tests are separate.
+
+See the archived [reference results](../docs/reference.md) for the distinction between upstream counts and the checks run against Blood.
+
+When updating Django, change [pyproject.toml](pyproject.toml), run `uv lock`, review the upstream release notes and license, then run `querydict.py --self-test`. Regenerate expected data with `uv run --locked python querydict.py --update` only after reviewing changes. Commit the reviewed lockfile and fixture together.
+
+The [reference app](polls/) adapts Django's [Polls tutorial](https://docs.djangoproject.com/en/5.2/intro/tutorial04/) and [publication checks](https://docs.djangoproject.com/en/5.2/intro/tutorial05/). Query cases include [Django's repeated-key regression](https://github.com/django/django/blob/5.2.20/tests/httpwrappers/tests.py#L186-L199). For adapted code and tests see [Django's BSD license](LICENSE.Django).
+
+## Local performance check
+
+```sh
+uv run --locked python benchmark.py --requests 100 --workers 4 --rounds 2 --report reports/timing.json
+```
+
+Each round measures a published list, an individual question with a form, and a CSRF-protected vote. The script reverses app order between rounds, opens one HTTP connection per request and excludes warm-up traffic from timing. It checks status codes, key content, redirect destinations and the final number of votes including warm-ups. Reports include throughput, median latency, p95 and p99 latency. Timing covers the local client, HTTP server and database together. Django uses a threaded Python WSGI server for this test. Use the results for local regression tracking only, since the two server stacks differ and machine load varies.
+
+## Find more Django cases
+
+```sh
+uv run --locked python upstream.py --inventory reports/django-tests.csv
+```
+
+The [source inventory](reports/django-tests.csv) lists 16,660 Python test definitions in 812 files across 208 top-level areas in the pinned Django 5.2.20 archive. Each record links to the definition. The script skips the deliberately invalid syntax fixture at `tests/test_runner_apps/tagged/tests_syntax_error.py` and reports any additional parse failures. Source names can help select upstream test labels. Inheritance, abstract bases, decorators, generated cases and runtime skips affect discovery. The CSV measures source definitions only.
+
+Use the following table to find relevant upstream examples and the local tests for the same topic. The examples identify related behavior. A link does not mean that every assertion in that Python method was ported.
+
+| Django 5.2.20 example | Briar test or comparison |
+| --- | --- |
+| [Repeated query keys](https://github.com/django/django/blob/5.2.20/tests/httpwrappers/tests.py#L186) | [QueryDict fixtures](fixtures/querydict.json) and [runner](querydict.py) |
+| [Typed URL captures](https://github.com/django/django/blob/5.2.20/tests/urlpatterns/tests.py#L50) | [Generated routing cases](contracts.py) and [native round trips](../framework/urls_tests.blood) |
+| [Escaping](https://github.com/django/django/blob/5.2.20/tests/template_tests/filter_tests/test_escape.py#L16) | [Generated templates](contracts.py) and [renderer tests](../framework/template_tests.blood) |
+| [Integer fields](https://github.com/django/django/blob/5.2.20/tests/forms_tests/field_tests/test_integerfield.py#L9) and [formsets](https://github.com/django/django/blob/5.2.20/tests/forms_tests/tests/test_formsets.py#L120) | [Form and formset generators](contracts.py) and [management data tests](../framework/formset_tests.blood) |
+| [Invalid page numbers](https://github.com/django/django/blob/5.2.20/tests/pagination/tests.py#L117) | [Pagination generator](contracts.py) and [view tests](../framework/views_tests.blood) |
+| [Rollback](https://github.com/django/django/blob/5.2.20/tests/transactions/tests.py#L80) and [adding a field](https://github.com/django/django/blob/5.2.20/tests/migrations/test_operations.py#L1431) | [Database operations](../framework/db_operations_tests.blood) and [migration tests](../framework/db_migrations_tests.blood) |
+| [Many-to-many additions](https://github.com/django/django/blob/5.2.20/tests/many_to_many/tests.py#L41) | [Relationship tests](../framework/db_many_tests.blood) |
+| [Redirect handling](https://github.com/django/django/blob/5.2.20/tests/redirects_tests/tests.py#L27) | [Page and redirect tests](../framework/flatpages_tests.blood) |

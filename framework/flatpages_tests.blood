@@ -1,0 +1,135 @@
+namespace briar
+
+priv layer PagesTestSite(move file: str): Site needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PasswordEngine } {
+    fn patterns() -> Vec<Route> {
+        let routes = [route("explicit", "/manual/", [.Get])]
+        admin_patterns(mut routes)
+        flatpage_patterns(mut routes)
+        routes
+    }
+
+    fn respond(req: WebRequest) -> http.Response {
+        if req.match_info.name == "explicit" { return http.Response.ok("manual route") }
+        let db = open_database(file) ?? return http.Response.status(500)
+        defer bsqlite.Database.close(move db)
+        if req.match_info.name.starts_with("admin:") {
+            return admin_view(req, mut db, [flatpage_model(), redirect_model()]) ?? http.Response.status(500)
+        }
+        flatpage_or_redirect(req, mut db) ?? http.Response.status(500)
+    }
+}
+
+priv fn pages_test_setup(file: str, password: str = "")
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PasswordEngine } fails { bsqlite.Error } {
+    let db = open_database(file)?
+    defer bsqlite.Database.close(move db)
+    let models = auth_models()
+    models.push(flatpage_model())
+    models.push(redirect_model())
+    db_migrate(mut db, [Migration { version: 1, models: move models }], 1)?
+    if !password.is_empty() { let _ = create_user(mut db, "author", password, .Superuser)? }
+    let _ = create_flatpage(mut db, "/", "Home", "Hello")?
+    let _ = create_flatpage(mut db, "/manual/", "Ignored", "Use the explicit route")?
+    let _ = create_flatpage(mut db, "/terms/", "Terms & <Conditions>", "Read <b>first</b>.\n{{ title }}")?
+    let _ = create_flatpage(mut db, "/café/", "Bonjour", "Café")?
+    let _ = create_redirect(mut db, "/terms/", "/")?
+    let _ = create_redirect(mut db, "/old/", "/terms/?from=old")?
+    let _ = create_redirect(mut db, "/retired/", "")?
+    let _ = create_redirect(mut db, "/coffee/", "/café/")?
+    let _ = redirect_model().insert(mut db, [("old_path", "/unchecked/"), ("new_path", "//bad.invalid")])?
+}
+
+test "flat pages match exact decoded paths and escape titles, markup and template delimiters" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("flatpages")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("pages.db")?
+        pages_test_setup(file)?
+        provide { PagesTestSite(move file) } {
+            let client = TestClient.new()?
+            assert client.get("/")?.body_text()?.contains("<h1>Home</h1>")
+            assert client.get("/manual/")?.body_text()? == "manual route"
+            let terms = client.get("/terms/?lang=en")?
+            assert terms.status == 200
+            let body = terms.body_text()?
+            assert body.contains("<h1>Terms &amp; &lt;Conditions&gt;</h1>")
+            assert body.contains("Read &lt;b&gt;first&lt;/b&gt;.<br>{{ title }}")
+            assert !body.contains("<b>first</b>")
+            assert client.get("/terms")?.status == 404
+            assert client.get("/Terms/")?.status == 404
+            assert client.get("/terms/other")?.status == 404
+            assert client.post("/terms/", [])?.status == 405
+            let head = client.request(.Head, "/terms/")?
+            assert head.status == 200 && head.body.is_empty()
+        }
+    }
+}
+
+test "redirects return local permanent destinations, gone and fail closed on invalid stored values" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("redirects")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("pages.db")?
+        pages_test_setup(file)?
+        provide { PagesTestSite(move file) } {
+            let client = TestClient.new()?
+            let moved = client.get("/old/?ignore=1")?
+            assert moved.status == 301 && moved.header("Location") == .Some("/terms/?from=old")
+            assert client.get("/old/", true)?.status == 200
+            assert client.redirects.len() == 1
+            assert client.get("/coffee/", true)?.body_text()?.contains("Bonjour")
+            assert client.path == "/caf%C3%A9/"
+            let gone = client.get("/retired/")?
+            assert gone.status == 410 && gone.header("Location").is_none()
+            assert client.get("/missing/")?.status == 404
+            let bad = client.get("/unchecked/")?
+            assert bad.status == 404 && bad.header("Location").is_none()
+        }
+    }
+}
+
+test "local redirect policy rejects external, ambiguous and self-referencing paths before insert" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        redirect_model().create(mut db)?
+        for target in ["http://example.org", "//example.org", "/\\example.org", "/%2Fexample.org",
+            "/%5Cexample.org", "/%252Fexample.org", "/a/../b", "/%2e%2e/unsafe", "/bad%ZZ",
+            "/bad\r\nvalue", "/%0Avalue", "/source?x", "/source", "relative"] {
+            assert (try create_redirect(mut db, "/source", target)) is .Err(.Usage)
+        }
+        assert redirect_model().objects().count(mut db)? == 0
+        flatpage_model().create(mut db)?
+        for bad in ["about", "/docs?x", "/a#link", "//two", "/%20"] {
+            assert (try create_flatpage(mut db, bad, "Page", "body")) is .Err(.Usage)
+        }
+        let _ = create_flatpage(mut db, "/about", "About", "body")?
+        assert (try create_flatpage(mut db, "/about", "Duplicate", "body")).is_err()
+    }
+}
+
+test "the admin registers both optional models and supports a blank redirect destination" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("flatpages-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("pages.db")?
+        let password = random_token()?
+        pages_test_setup(file, password)?
+        provide { PagesTestSite(move file) } {
+            let c = TestClient.new()?
+            let login = c.get("/admin/login/")?
+            let dashboard = c.submit("/admin/login/", login, [("username","author"), ("password",password)], true)?
+            let html = dashboard.body_text()?
+            assert html.contains("/admin/flatpages_flatpage/") && html.contains("/admin/redirects_redirect/")
+            let pages = "/admin/flatpages_flatpage/add/"
+            let form = c.get(pages)?
+            let saved = c.submit(pages, form, [("path","/help/"),("title","Help"),("content","Try again")])?
+            assert saved.status == 302
+            assert c.get("/help/")?.body_text()?.contains("Try again")
+            let redirects = "/admin/redirects_redirect/add/"
+            let mapping = c.get(redirects)?
+            assert c.submit(redirects, mapping, [("old_path","/obsolete/"),("new_path","")])?.status == 302
+            assert c.get("/obsolete/")?.status == 410
+        }
+    }
+}

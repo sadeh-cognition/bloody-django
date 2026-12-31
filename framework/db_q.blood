@@ -1,0 +1,148 @@
+namespace briar
+
+@derive(Copy, std.Eq, std.Json)
+pub enum Connector { And, Or, Xor }
+
+@derive(std.Eq, std.Json)
+priv enum QToken {
+    Compare(Predicate),
+    CompareF(str, Lookup, F),
+    OneOf(str, Vec<str>),
+    Between(str, str, str),
+    Join(Connector),
+    Negate,
+    All,
+}
+
+/// Reusable, unevaluated predicate. Postfix form avoids recursion in copies
+/// and serialization. Only validated identifiers and bound values reach SQL.
+@derive(std.Eq, std.Json)
+pub struct Q { priv code: Vec<QToken> }
+
+pub fn Q.empty() -> Q { Q { code: [] } }
+pub fn Q.is_empty(q: Q) -> bool { q.code.is_empty() }
+
+pub fn Q.compare(column: str, op: Lookup, value: str) -> Q {
+    Q { code: [.Compare(Predicate { column: column.clone(), op, value: value.clone() })] }
+}
+
+/// All supplied field/value pairs must match.
+pub fn Q.equals(values: [(str, str)]) -> Q {
+    let q = Q.empty()
+    for (column, value) in values { q.extend(.And, Q.compare(column, .Eq, value)) }
+    q
+}
+
+pub fn Q.expression(column: str, op: Lookup, expr: F) -> Q {
+    Q { code: [.CompareF(column.clone(), op, expr.clone())] }
+}
+
+pub fn Q.one_of(column: str, values: [str]) -> Q {
+    let list: Vec<str> = []
+    for value in values { list.push(value.clone()) }
+    Q { code: [.OneOf(column.clone(), move list)] }
+}
+
+pub fn Q.between(column: str, lower: str, upper: str) -> Q {
+    Q { code: [.Between(column.clone(), lower.clone(), upper.clone())] }
+}
+
+pub fn Q.join(left: Q, op: Connector, right: Q) -> Q {
+    let result = left.clone()
+    result.extend(op, right)
+    result
+}
+
+pub fn Q.extend(mut left: Q, op: Connector, right: Q) {
+    if right.is_empty() { return }
+    let joining = !left.is_empty()
+    left.code.append_cloned(right.code)
+    if joining { left.code.push(.Join(op)) }
+}
+
+pub fn Q.and_q(left: Q, right: Q) -> Q { left.join(.And, right) }
+pub fn Q.or_q(left: Q, right: Q) -> Q { left.join(.Or, right) }
+pub fn Q.xor_q(left: Q, right: Q) -> Q { left.join(.Xor, right) }
+
+pub fn Q.negate(q: Q) -> Q {
+    let result = q.clone()
+    if !q.is_empty() { result.code.push(.Negate) }
+    result
+}
+
+pub fn Q.deconstruct(q: Q) -> str { std.json.encode(q) }
+
+pub fn Q.reconstruct(encoded: str) -> Q fails { bsqlite.Error } {
+    std.json.decode<Q>(encoded) ?? fail bsqlite.Error.Usage
+}
+
+pub fn QuerySet.where_q(mut q: QuerySet, condition: Q) { q.condition.extend(.And, condition) }
+pub fn QuerySet.exclude(mut q: QuerySet, condition: Q) { q.where_q(condition.negate()) }
+
+/// Combines compatible branches without executing either or altering them.
+/// An unfiltered branch selects every row, unlike a placeholder Q.empty().
+pub fn QuerySet.combine(left: QuerySet, op: Connector, right: QuerySet) -> QuerySet fails { bsqlite.Error } {
+    if left.model != right.model || left.max_rows.is_some() || right.max_rows.is_some()
+        || left.skip_rows != 0 || right.skip_rows != 0 || left.distinct_rows != right.distinct_rows
+        || !left.subqueries.is_empty() || !right.subqueries.is_empty() { fail bsqlite.Error.Usage }
+    let result = left.clone()
+    if !right.ordering.is_empty() { result.ordering = right.ordering.clone() }
+    if op != .And && result.condition.is_empty() { result.condition = Q { code: [.All] } }
+    if op != .And && right.condition.is_empty() { result.condition.extend(op, Q { code: [.All] }) }
+    else { result.condition.extend(op, right.condition) }
+    result
+}
+
+priv fn db_in_sql(model: Model, name: str, values: [str], mut args: Vec<bsqlite.OwnedVal>) -> str fails { bsqlite.Error } {
+    let .Some(field) = model.field(name) else { fail bsqlite.Error.Usage }
+    let col = db_name(name)?
+    if values.len == 0 { return "(1 = 0)" }
+    let params: Vec<str> = []
+    for value in values {
+        args.push(db_bound(field.kind, value)?)
+        params.push("?")
+    }
+    let placeholders = std.text.join(params, ", ")
+    "$col IN ($placeholders)"
+}
+
+priv fn db_compile_q(model: Model, q: Q, dialect: DbDialect, mut args: Vec<bsqlite.OwnedVal>) -> str fails { bsqlite.Error } {
+    let stack: Vec<str> = []
+    for token in q.code {
+        match token {
+            .All => { stack.push("(1 = 1)") }
+            .Compare(p) => { stack.push(db_predicate(model, p, dialect, mut args)?) }
+            .OneOf(name, values) => { stack.push(db_in_sql(model, name, values, mut args)?) }
+            .Between(name, low, high) => {
+                let .Some(f) = model.field(name) else { fail bsqlite.Error.Usage }
+                let col = db_name(name)?
+                args.push(db_bound(f.kind, low)?)
+                args.push(db_bound(f.kind, high)?)
+                stack.push("($col BETWEEN ? AND ?)")
+            }
+            .CompareF(name, op, expr) => {
+                let .Some(f) = model.field(name) else { fail bsqlite.Error.Usage }
+                let col = db_name(name)?
+                let comparison = db_comparison(op)?
+                let (sql, kind) = db_expression(model, expr, mut args)?
+                if f.kind != kind { fail bsqlite.Error.Mismatch }
+                stack.push("$col $comparison $sql")
+            }
+            .Negate => {
+                let part = stack.pop() ?? fail bsqlite.Error.Usage
+                stack.push("(NOT COALESCE(($part), 1 = 0))")
+            }
+            .Join(op) => {
+                let rhs = stack.pop() ?? fail bsqlite.Error.Usage
+                let lhs = stack.pop() ?? fail bsqlite.Error.Usage
+                match op {
+                    .And => { stack.push("($lhs AND $rhs)") }
+                    .Or => { stack.push("($lhs OR $rhs)") }
+                    .Xor => { stack.push("(COALESCE(($lhs), 1 = 0) <> COALESCE(($rhs), 1 = 0))") }
+                }
+            }
+        }
+    }
+    if stack.len() != 1 { fail bsqlite.Error.Usage }
+    stack.pop() ?? fail bsqlite.Error.Usage
+}

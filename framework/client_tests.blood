@@ -1,0 +1,167 @@
+namespace briar
+
+priv layer ClientTestSite: Site {
+    fn patterns() -> Vec<Route> {
+        [
+            route("form", "/edit/", [.Get, .Post]),
+            route("result", "/done/", [.Get, .Head]),
+            route("move", "/move/", [.Post]),
+            route("private", "/private/", [.Get]),
+            route("clear", "/clear/", [.Get]),
+            route("loop", "/loop/", [.Get]),
+            route("external", "/external/", [.Get]),
+            route("asset", "/asset/", [.Get]),
+            route("absolute", "/absolute/", [.Get]),
+            route("otherport", "/port/", [.Get]),
+            route("preserve", "/preserve/", [.Post]),
+            route("seeother", "/see-other/", [.Post]),
+            route("json", "/json/", [.Put]),
+        ]
+    }
+
+    fn respond(req: WebRequest) -> http.Response {
+        match req.match_info.name {
+            "form" => {
+                if req.method == .Get {
+                    let ctx = Context.new()
+                    ctx.set("csrf_token", req.csrf_token)
+                    let markup = render_template("<form>{% csrf_token %}</form>", ctx) ?? ""
+                    return add_csrf_cookie(page(200, move markup), req.csrf_secret, req.secure)
+                        .with_added_header("Set-Cookie", "access=ok; Max-Age=5; Path=/private/; HttpOnly")
+                }
+                let value = req.post.get("value") ?? ""
+                if value != "café & +" { return http.Response.status(422) }
+                redirect_to("/done/?ok=1").with_added_header("Set-Cookie", "sessionid=example; Path=/")
+            },
+            "result" => {
+                let key = req.cookie("sessionid") ?? "anonymous"
+                let query = req.query.get("ok") ?? "-"
+                http.Response.ok("$key $query")
+            },
+            "move" => http.Response.empty(307).with_header("Location", "../edit/#ignored"),
+            "private" => http.Response.ok(req.cookie("access") ?? "none"),
+            "clear" => http.Response.empty(204).with_added_header("Set-Cookie", "sessionid=; Path=/; Max-Age=0"),
+            "loop" => http.Response.empty(301).with_header("Location", "/loop/"),
+            "external" => http.Response.empty(303).with_header("Location", "https://example.org/"),
+            "asset" => http.Response.ok(req.language.clone()),
+            "absolute" => http.Response.empty(302).with_header("Location", "https://foo.test/done/?ok=2#link"),
+            "otherport" => http.Response.empty(301).with_header("Location", "https://foo.test:1234/done/"),
+            "preserve" => http.Response.empty(308).with_header("Location", "/edit/"),
+            "seeother" => http.Response.empty(303).with_header("Location", "/done/"),
+            "json" => http.Response.bytes(200, req.body.clone()).with_content_type(req.content_type),
+            _ => http.Response.status(404),
+        }
+    }
+}
+
+test "client uses the application's routes, middleware, repeated cookies and hidden form fields" {
+    provide { std.sys.Host, PasswordEngine, ClientTestSite } {
+        let c = TestClient.new()?
+        let form = c.get("/edit/")?
+        assert form.status == 200
+        assert form.header("x-frame-options") == .Some("DENY")
+        assert form.headers_all("Set-Cookie").len() == 2
+        assert c.cookie("csrftoken").is_some()
+        assert TestClient.csrf(form).is_some()
+        assert c.post("/edit/", [("value", "café & +")])?.status == 403
+        let result = c.submit("/edit/", form, [("value","first"), ("value","café & +")], true)?
+        assert result.status == 200
+        assert result.body_text()? == "example 1"
+        assert c.redirects.len() == 1
+        assert c.redirects[0] == ("/done/?ok=1", 302)
+        assert c.path == "/done/?ok=1"
+        assert c.cookie("sessionid") == .Some("example")
+        assert c.get("/clear/")?.status == 204
+        assert c.cookie("sessionid").is_none()
+        assert c.get("/done/")?.body_text()? == "anonymous -"
+        assert c.redirects.is_empty()
+    }
+}
+
+test "client follows relative 307 without dropping the form and limits redirect chains" {
+    provide { std.sys.Host, PasswordEngine, ClientTestSite } {
+        let c = TestClient.new()?
+        let form = c.get("/edit/")?
+        let result = c.submit("/move/", form, [("value", "café & +")], true)?
+        assert result.body_text()? == "example 1"
+        assert c.redirects.len() == 2
+        assert c.redirects[0] == ("/edit/", 307)
+        assert c.redirects[1] == ("/done/?ok=1", 302)
+        assert c.get("/external/")?.status == 303
+        assert (try c.get("/external/", true)) is .Err(.CrossOrigin)
+        c.max_redirects = 2
+        assert (try c.get("/loop/", true)) is .Err(.RedirectLimit)
+        assert c.redirects.len() == 2
+        assert c.get("/edit", true)?.status == 200
+        assert c.redirects[0] == ("/edit/", 301)
+    }
+}
+
+test "client respects cookie paths, test clock expiry, isolated sessions and explicit reset" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, PasswordEngine, ClientTestSite } {
+        let one = TestClient.new()?
+        let two = TestClient.new()?
+        let _ = one.get("/edit/")?
+        assert one.cookie("access").is_none()
+        assert one.cookie("access", "/private/") == .Some("ok")
+        assert one.get("/private/?x=y")?.body_text()? == "ok"
+        assert two.get("/private/")?.body_text()? == "none"
+        std.sys.Clock.TestControl.advance(std.time.seconds(6))
+        assert one.get("/private/")?.body_text()? == "none"
+        assert one.cookie("csrftoken").is_some()
+        one.clear_cookies()
+        assert one.cookie("csrftoken").is_none()
+    }
+}
+
+test "client forwards headers, secure origins and raw request bodies" {
+    provide { std.sys.Host, PasswordEngine, ClientTestSite } {
+        let c = TestClient.new(Settings { scheme: "https" })?
+        assert c.get("/asset/", false, [("Accept-Language","fr")])?.body_text()? == "fr"
+        let form = c.get("/edit/")?
+        let t = TestClient.csrf(form) ?? ""
+        let result = c.request(.Put, "/json/", b"{\"ok\":true}", [
+            ("X-CSRFToken", t), ("Content-Type", "application/json")
+        ])?
+        assert result.status == 200
+        assert result.content_type() == .Some("application/json")
+        assert result.body_text()? == "{\"ok\":true}"
+        assert c.submit("/edit/", form, [("value", "café & +")], false,
+            [("Origin", "https://other.invalid")])?.status == 403
+        let missing = c.get("/missing/")?
+        assert missing.status == 404
+        assert (try c.submit("/edit/", missing, [])) is .Err(.MissingToken)
+        assert (try c.get("//other.invalid/")) is .Err(.InvalidTarget)
+        assert (try c.get("/edit/", false, [("Host", "other.invalid")])) is .Err(.ReservedHeader)
+    }
+}
+
+test "client uses the configured host, strips fragments, honors ports and forwards HEAD" {
+    provide { std.sys.Host, PasswordEngine, ClientTestSite } {
+        let c = TestClient.new(Settings { scheme: "https", allowed_hosts: ["foo.test"] }, "foo.test")?
+        let result = c.get("/absolute/", true)?
+        assert result.status == 200
+        assert result.body_text()? == "anonymous 2"
+        assert c.path == "/done/?ok=2"
+        assert (try c.get("/port/", true)) is .Err(.CrossOrigin)
+        let head = c.request(.Head, "/done/")?
+        assert head.status == 200 && head.body.is_empty()
+        let other = TestClient.new(Settings {}, "other.test")?
+        assert other.get("/edit/")?.status == 400
+        assert (try c.post("/edit/", [], false, [("Content-Type","text/plain")])) is .Err(.ReservedHeader)
+    }
+}
+
+test "client preserves POST on 308 and converts 303 to GET" {
+    provide { std.sys.Host, PasswordEngine, ClientTestSite } {
+        let c = TestClient.new()?
+        let form = c.get("/edit/")?
+        let result = c.submit("/preserve/", form, [("value", "café & +")], true)?
+        assert result.body_text()? == "example 1"
+        assert c.redirects[0] == ("/edit/", 308)
+        let redirected = c.submit("/see-other/", form, [], true)?
+        assert redirected.status == 200
+        assert redirected.body_text()? == "example -"
+        assert c.redirects[0] == ("/done/", 303)
+    }
+}

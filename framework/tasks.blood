@@ -1,0 +1,80 @@
+namespace briar
+
+/// Queue state is stored in the application's database. Task handlers run
+/// outside the lease transaction and must tolerate retry after process loss.
+pub fn task_model() -> Model {
+    Model { table: "briar_task", fields: [
+        Field { name: "task_name", kind: .Text, max_length: 128 },
+        Field { name: "payload", kind: .Text },
+        Field { name: "run_after", kind: .Integer },
+        Field { name: "state", kind: .Text, default_value: .Some("queued") },
+        Field { name: "attempt", kind: .Integer, default_value: .Some("0") },
+        Field { name: "result", kind: .Text, default_value: .Some("") }
+    ]}
+}
+
+pub struct Job {
+    pub id: i64,
+    pub name: str,
+    pub payload: str,
+    pub attempt: i64,
+}
+
+pub enum TaskOutcome {
+    Done(str),
+    Failed(str),
+    Retry(i64),
+}
+
+pub service TaskHandler {
+    fn run(job: Job) -> TaskOutcome
+}
+
+pub fn enqueue(mut db: bsqlite.Database, name: str, payload: str, delay: i64 = 0)
+    -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if name.is_empty() || delay < 0 { fail bsqlite.Error.Usage }
+    let due = now_seconds().checked_add(delay) ?? fail bsqlite.Error.Usage
+    task_model().insert(mut db, [("task_name", name.clone()), ("payload", payload.clone()), ("run_after", "$due")])?
+}
+
+pub fn claim_job(mut db: bsqlite.Database, lease: i64 = 60) -> Option<Job>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if lease < 1 { fail bsqlite.Error.Usage }
+    let now = now_seconds()
+    let expiry = now.checked_add(lease) ?? fail bsqlite.Error.Usage
+    db_atomic(mut db, |mut tx: bsqlite.Database| -> Option<Job> {
+        let rows = db_rows(mut tx, "SELECT id,task_name,payload,attempt FROM briar_task WHERE state IN ('queued','running') AND run_after<=CAST(? AS INTEGER) ORDER BY run_after,id LIMIT 1", ["$now"])?
+        if rows.is_empty() { return .None }
+        let row = rows[0].clone()
+        let id = db_integer(row[0])?
+        let attempt = db_integer(row[3])?.checked_add(1) ?? fail bsqlite.Error.Usage
+        let _ = task_model().update(mut tx, id, [("state","running"), ("attempt","$attempt"), ("run_after","$expiry")])?
+        .Some(Job { id, name: row[1].clone(), payload: row[2].clone(), attempt })
+    })?
+}
+
+pub fn finish_job(mut db: bsqlite.Database, job: Job, outcome: TaskOutcome) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = now_seconds()
+    let (state, result, when) = match outcome {
+        .Done(text) => ("done", text.clone(), now),
+        .Failed(text) => ("failed", text.clone(), now),
+        .Retry(seconds) => {
+            if seconds < 0 { fail bsqlite.Error.Usage }
+            let at = now.checked_add(seconds) ?? fail bsqlite.Error.Usage
+            ("queued", "", at)
+        }
+    }
+    let id = job.id
+    let attempt = job.attempt
+    let rows = db_exec(mut db, "UPDATE briar_task SET state=?,result=?,run_after=? WHERE id=? AND state='running' AND attempt=?", [state, result, "$when", "$id", "$attempt"])?
+    rows == 1
+}
+
+pub fn run_next_job(mut db: bsqlite.Database, lease: i64 = 60) -> bool
+    needs { std.sys.Fs, std.sys.Clock, TaskHandler } fails { bsqlite.Error } {
+    let .Some(job) = claim_job(mut db, lease)? else { return false }
+    let outcome = TaskHandler.run(job)
+    if !finish_job(mut db, job, outcome)? { fail bsqlite.Error.Usage }
+    true
+}

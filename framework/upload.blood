@@ -1,0 +1,173 @@
+namespace briar
+
+@derive(Copy, std.Eq, std.Show)
+pub enum UploadError {
+    Invalid,
+    Limit,
+    Storage,
+}
+
+/// The browser-supplied name and MIME type are display metadata only.
+pub struct UploadedFile {
+    pub field: str,
+    pub name: str,
+    pub content_type: str,
+    pub data: Vec<u8>,
+}
+
+pub struct Multipart {
+    pub pairs: Vec<(str, str)> = [],
+    pub files: Vec<UploadedFile> = [],
+}
+
+/// Parse parameter boundaries without splitting semicolons inside quoted
+/// filenames. Leave ordinary backslashes intact for Windows browser paths.
+priv fn upload_parameter(header: str, expected: str, key: str) -> Option<str> fails { UploadError } {
+    if header.contains("\0") || header.contains("\n") || header.contains("\r") { fail UploadError.Invalid }
+    let head = header.find(";") ?? header.len()
+    if !std.text.eq_ignore_ascii_case(header[0..head].trim(), expected) { fail UploadError.Invalid }
+    let result: Option<str> = .None
+    let at = head
+    while at < header.len() {
+        let start = at + 1
+        at = start
+        let quoted = false
+        while at < header.len() {
+            let b = header.byte(at)
+            if !quoted && b == ';' { break }
+            if quoted && b == '\\' && at + 1 < header.len() { at += 1 }
+            else if b == '"' { quoted = !quoted }
+            at += 1
+        }
+        if quoted { fail UploadError.Invalid }
+        let piece = header[start..at].trim()
+        if piece.is_empty() { continue }
+        let eq = piece.find("=") catch { _ => fail UploadError.Invalid }
+        if !std.text.eq_ignore_ascii_case(piece[0..eq].trim(), key) { continue }
+        if result.is_some() { fail UploadError.Invalid }
+        let value = piece[eq + 1..piece.len()].trim()
+        if value.starts_with("\"") {
+            if value.len() < 2 || !value.ends_with("\"") { fail UploadError.Invalid }
+            let inner = value[1..value.len() - 1].clone()
+            result = .Some(inner.replace("\\\"", "\"").replace("\\\\", "\\"))
+        } else {
+            if value.contains("\"") { fail UploadError.Invalid }
+            result = .Some(move value)
+        }
+    }
+    result
+}
+
+priv fn upload_boundary(content_type: str) -> str fails { UploadError } {
+    if content_type.len() > 4096 { fail UploadError.Limit }
+    let .Some(s) = upload_parameter(content_type, "multipart/form-data", "boundary")? else { fail UploadError.Invalid }
+    if s.is_empty() || s.len() > 70 || s.ends_with(" ") { fail UploadError.Invalid }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) { continue }
+        if c >= 128 || !"'()+_,-./:=? ".contains(s[i..i+1]) { fail UploadError.Invalid }
+    }
+    s
+}
+
+priv fn upload_basename(s: str) -> str fails { UploadError } {
+    let parts = s.replace("\\", "/").split("/")
+    if parts.is_empty() { fail UploadError.Invalid }
+    let name = parts[parts.len() - 1].trim()
+    if name.is_empty() || name == "." || name == ".." || name.contains(":") { fail UploadError.Invalid }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 { fail UploadError.Invalid }
+    }
+    if name.len() > 255 { fail UploadError.Limit }
+    name
+}
+
+priv fn upload_part(mut data: Multipart, headers: str, content: [u8]) fails { UploadError } {
+    let disposition = ""
+    let media = ""
+    for line in headers.split("\r\n") {
+        if line.contains("\0") || line.contains("\r") || line.contains("\n") { fail UploadError.Invalid }
+        let colon = line.find(":") catch { _ => fail UploadError.Invalid }
+        let key = std.text.ascii_lower_str(line[0..colon].trim())
+        let value = line[colon + 1..line.len()].trim()
+        if key.is_empty() || value.is_empty() { fail UploadError.Invalid }
+        if key == "content-disposition" {
+            if !disposition.is_empty() { fail UploadError.Invalid }
+            disposition = move value
+        } else if key == "content-type" {
+            if !media.is_empty() { fail UploadError.Invalid }
+            media = move value
+        } else if key == "content-transfer-encoding" && value != "binary" && value != "8bit" {
+            fail UploadError.Invalid
+        }
+    }
+    let .Some(field) = upload_parameter(disposition, "form-data", "name")? else { fail UploadError.Invalid }
+    if field.is_empty() { fail UploadError.Invalid }
+    let filename = upload_parameter(disposition, "form-data", "filename")?
+    if upload_parameter(disposition, "form-data", "filename*")? is .Some(encoded) {
+        if !std.text.ascii_lower_str(encoded).starts_with("utf-8''") { fail UploadError.Invalid }
+        let decoded = ""
+        std.enc.push_percent_decode_lossy(mut decoded, encoded[7..encoded.len()])
+        filename = .Some(move decoded)
+    }
+    if filename is .Some(raw) {
+        if raw.is_empty() { return }
+        let name = upload_basename(raw)?
+        if media.is_empty() { media = "application/octet-stream" }
+        data.files.push(UploadedFile {
+            field: move field, name: move name, content_type: move media, data: content.to_vec()
+        })
+    } else {
+        data.pairs.push((move field, std.text.from_utf8_lossy(content)))
+    }
+}
+
+/// A boundary prefix inside a file is data unless followed by a delimiter
+/// line ending or a complete closing delimiter.
+priv fn upload_next(body: [u8], from: u64, delimiter: str) -> u64 fails { UploadError } {
+    let scan = from
+    while scan < body.len {
+        let found = std.bytes.find(body, scan, body.len, delimiter)
+        if found == body.len { break }
+        let after = found + delimiter.len()
+        let tail = body[after..body.len]
+        if std.bytes.starts_with(tail, "\r\n") || std.bytes.eq(tail, "--") ||
+            std.bytes.starts_with(tail, "--\r\n") { return found }
+        scan = found + 1
+    }
+    fail UploadError.Invalid
+}
+
+/// Bounded, binary-safe multipart/form-data decoder for buffered HTTP bodies.
+/// Counts files, empty file controls and text fields against the same budget.
+pub fn parse_multipart(content_type: str, body: [u8], max_fields: u64 = 1000, max_bytes: u64 = 1048576)
+    -> Multipart fails { UploadError } {
+    if body.len > max_bytes { fail UploadError.Limit }
+    let boundary = upload_boundary(content_type)?
+    let lead = "--$boundary"
+    let delimiter = "\r\n$lead"
+    if !std.bytes.starts_with(body, lead) { fail UploadError.Invalid }
+    let data = Multipart {}
+    let at = lead.len()
+    let parts: u64 = 0
+    loop {
+        let rest = body[at..body.len]
+        if std.bytes.eq(rest, "--") || std.bytes.starts_with(rest, "--\r\n") { break }
+        if !std.bytes.starts_with(rest, "\r\n") { fail UploadError.Invalid }
+        if parts >= max_fields { fail UploadError.Limit }
+        parts += 1
+        let start = at + 2
+        let cap = std.num.min<u64>(body.len, start + 4096)
+        let end = std.bytes.find(body, start, cap, "\r\n\r\n")
+        if end == cap {
+            if cap < body.len { fail UploadError.Limit }
+            fail UploadError.Invalid
+        }
+        let headers = std.text.from_utf8_slice(body[start..end]) catch { _ => fail UploadError.Invalid }
+        let next = upload_next(body, end + 4, delimiter)?
+        upload_part(mut data, headers, body[end + 4..next])?
+        at = next + delimiter.len()
+    }
+    data
+}

@@ -1,0 +1,170 @@
+namespace briar
+
+priv fn session_key_candidate(value: str) -> Option<str> {
+    if value.len() < 8 || value.len() > 32 { return .None }
+    for i in 0..value.len() {
+        if !std.text.is_ascii_alnum(value.byte(i)) { return .None }
+    }
+    .Some(value.clone())
+}
+
+pub fn stored_session_exists(mut db: bsqlite.Database, key: Option<str>) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(id) = key else { return false }
+    if session_key_candidate(id).is_none() { return false }
+    !db_rows(mut db,"SELECT id FROM briar_session WHERE session_key=?",[id.clone()])?.is_empty()
+}
+
+pub fn delete_stored_session(mut db: bsqlite.Database, key: Option<str>) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(id) = key else { return false }
+    if session_key_candidate(id).is_none() { return false }
+    db_exec(mut db,"DELETE FROM briar_session WHERE session_key=?",[id.clone()])? == 1
+}
+
+pub fn clear_expired_sessions(mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = now_seconds()
+    db_exec(mut db,"DELETE FROM briar_session WHERE expires<=CAST(? AS INTEGER)",["$now"])?
+}
+
+/// A cookie is only a lookup hint. An expired or unknown key is never adopted.
+pub fn Session.open(mut db: bsqlite.Database, candidate: Option<str>, options: SessionOptions = SessionOptions {})
+    -> Session needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let s = Session.new(options)
+    let .Some(raw) = candidate else { return s }
+    s.received_cookie = true
+    let .Some(id) = session_key_candidate(raw) else { return s }
+    let now = now_seconds()
+    let rows = db_rows(mut db,"SELECT data FROM briar_session WHERE session_key=? AND expires>CAST(? AS INTEGER)",
+        [id.clone(),"$now"])?
+    if rows.is_empty() { return s }
+    if rows[0][0].len() > 1048576 { fail bsqlite.Error.Corrupt }
+    s.data = std.json.decode<SessionData>(rows[0][0]) ?? fail bsqlite.Error.Corrupt
+    s.id = .Some(id.clone())
+    s
+}
+
+pub fn Session.load(mut s: Session, mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock }
+    fails { bsqlite.Error } {
+    let fresh = Session.open(mut db,s.id,s.options)?
+    s.data = fresh.data.clone()
+    s.id = fresh.id.clone()
+    s.accessed = true
+    s.modified = false
+}
+
+priv fn session_persist(mut s: Session, mut db: bsqlite.Database, rotate: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let now = now_seconds()
+    let expires = s.expiry_date(now)
+    let data = s.encode()
+    if data.len() > 1048576 { fail bsqlite.Error.Usage }
+    if s.id is .Some(old) {
+        let next = if rotate { random_token() ?? fail bsqlite.Error.Io } else { old.clone() }
+        // A single conditional update prevents a stale request from reviving a
+        // deleted, expired, or rotated session. A collision never overwrites a row.
+        let changed = db_exec(mut db,
+            "UPDATE briar_session SET session_key=?,expires=?,data=? WHERE session_key=? AND expires>CAST(? AS INTEGER)",
+            [next.clone(),"$expires",move data,old.clone(),"$now"])?
+        if changed != 1 { fail bsqlite.Error.NotFound }
+        s.id = .Some(move next)
+    } else {
+        let next = random_token() ?? fail bsqlite.Error.Io
+        let _ = session_model().insert(mut db,[("session_key",next.clone()),("expires","$expires"),("data",move data)])?
+        s.id = .Some(move next)
+    }
+    s.modified = true
+}
+
+pub fn Session.save(mut s: Session, mut db: bsqlite.Database, must_create: bool = false)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if must_create && s.id.is_some() { fail bsqlite.Error.Usage }
+    session_persist(mut s,mut db,false)?
+}
+
+pub fn Session.cycle_key(mut s: Session, mut db: bsqlite.Database)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    session_persist(mut s,mut db,true)?
+    s.accessed = true
+}
+
+pub fn Session.flush(mut s: Session, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = delete_stored_session(mut db,s.id)?
+    s.clear()
+    s.id = .None
+}
+
+pub fn Session.from_request(req: WebRequest, mut db: bsqlite.Database, options: SessionOptions = SessionOptions {})
+    -> Session needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let settings = options.clone()
+    if req.secure { settings.secure = true }
+    Session.open(mut db,req.cookie(settings.name),settings)?
+}
+
+priv fn session_options_valid(opts: SessionOptions) -> bool {
+    if opts.age <= 0 || !opts.path.starts_with("/") || opts.name.is_empty() { return false }
+    if opts.same_site == .None && !opts.secure { return false }
+    if opts.name.starts_with("__Secure-") && !opts.secure { return false }
+    if opts.name.starts_with("__Host-") && (!opts.secure || !opts.domain.is_empty() || opts.path != "/") { return false }
+    for i in 0..opts.name.len() {
+        let ch = opts.name.byte(i)
+        if ch != '-' && ch != '_' && !std.text.is_ascii_alnum(ch) { return false }
+    }
+    for i in 0..opts.domain.len() {
+        let ch = opts.domain.byte(i)
+        if ch != '-' && ch != '.' && !std.text.is_ascii_alnum(ch) { return false }
+    }
+    for i in 0..opts.path.len() {
+        let ch = opts.path.byte(i)
+        if ch < 33 || ch >= 127 || ch == ';' || ch == ',' || ch == '\\' || ch == '"' { return false }
+    }
+    true
+}
+
+priv fn session_cookie(s: Session, remove: bool) -> str needs { std.sys.Clock } {
+    let name = s.options.name.clone()
+    let value = if remove { "\"\"" } else { s.id.clone() ?? "" }
+    let cookie = "$name=$value"
+    let path = s.options.path.clone()
+    let domain = s.options.domain.clone()
+    if !domain.is_empty() { cookie.push("; Domain=$domain") }
+    if remove { cookie.push("; expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0") }
+    else if !s.browser_close() {
+        let age = std.num.max<i64>(0,s.expiry_age(now_seconds()))
+        cookie.push("; Max-Age=$age")
+    }
+    if !remove && s.options.http_only { cookie.push("; HttpOnly") }
+    cookie.push("; Path=$path")
+    let site = match s.options.same_site { .Lax => "Lax", .Strict => "Strict", .None => "None" }
+    cookie.push("; SameSite=$site")
+    if s.options.secure { cookie.push("; Secure") }
+    cookie
+}
+
+priv fn session_vary(move reply: http.Response) -> http.Response {
+    let current = reply.header("Vary") ?? ""
+    for part in current.split(",") {
+        if part.trim() == "*" || std.text.eq_ignore_ascii_case(part.trim(),"cookie") { return move reply }
+    }
+    let vary = if current.is_empty() { "Cookie" } else { "$current, Cookie" }
+    reply.with_header("Vary",vary)
+}
+
+/// Apply once to the view response. A concurrent delete/rotation raises
+/// bsqlite.Error.NotFound. Server errors do not persist pending changes.
+pub fn Session.finish(mut s: Session, mut db: bsqlite.Database, move response: http.Response)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if !session_options_valid(s.options) { fail bsqlite.Error.Usage }
+    let remove = s.is_empty() && s.received_cookie
+    let update = !s.is_empty() && (s.modified || s.options.save_every_request) && response.status < 500
+    if update {
+        s.save(mut db)?
+        response = response.with_added_header("Set-Cookie",session_cookie(s,false))
+        s.modified = false
+    } else if remove {
+        response = response.with_added_header("Set-Cookie",session_cookie(s,true))
+    }
+    if s.accessed || update || remove { return session_vary(move response) }
+    move response
+}

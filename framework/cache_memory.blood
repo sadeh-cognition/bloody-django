@@ -1,0 +1,158 @@
+namespace briar
+
+/// .Null is stored explicitly and is distinct from a missing key.
+/// Encode application records as JSON or bytes before insertion.
+@derive(std.Eq)
+pub enum CacheValue { Null, Text(str), Integer(i64), Boolean(bool), Binary(Vec<u8>), Json(str) }
+
+@derive(Copy)
+pub enum CacheTimeout { Default, Forever, Seconds(u64), Fraction(f64) }
+
+@derive(Copy, std.Eq)
+pub enum CacheError { Missing, NotInteger, Overflow }
+
+priv struct CacheCell {
+    value: CacheValue,
+    expires: Option<u64>,
+}
+
+/// Application-owned store. Empty string is the end-of-list sentinel, since
+/// make_key() always contains a prefix separator and a version.
+pub struct LocMemCache {
+    priv cells: Map<str, CacheCell>,
+    priv older: Map<str, str>,
+    priv newer: Map<str, str>,
+    priv oldest: str,
+    priv newest: str,
+    priv capacity: u64,
+    priv frequency: u64,
+    pub default_timeout: Option<u64>,
+    pub default_version: i64,
+    pub prefix: str,
+}
+
+pub fn LocMemCache.new(capacity: u64 = 300, cull_frequency: u64 = 3, prefix: str = "", version: i64 = 1) -> LocMemCache {
+    LocMemCache {
+        cells: Map.new(), older: Map.new(), newer: Map.new(), oldest: "", newest: "",
+        capacity, frequency: cull_frequency, default_timeout: .Some(300), default_version: version,
+        prefix: prefix.clone(),
+    }
+}
+
+pub fn LocMemCache.make_key(c: LocMemCache, key: str, version: Option<i64> = .None) -> str {
+    let v = version ?? c.default_version
+    "${c.prefix}:$v:$key"
+}
+
+priv fn cache_deadline(timeout: CacheTimeout, default_seconds: Option<u64>, now: u64) -> Option<u64> {
+    let ns = 1000000000u64
+    let seconds = match timeout {
+        .Forever => return .None,
+        .Default => default_seconds ?? return .None,
+        .Seconds(n) => n,
+        .Fraction(n) => {
+            if !(n > 0.0) { return .Some(now) }
+            let duration = n * 1000000000.0
+            if duration >= 18446744073709551616.0 { return .Some(std.u64.MAX) }
+            return .Some(now.checked_add(duration.to_u64()) ?? std.u64.MAX)
+        }
+    }
+    if seconds > (std.u64.MAX - now) / ns { return .Some(std.u64.MAX) }
+    .Some(now + seconds * ns)
+}
+
+priv fn cache_unlink(mut c: LocMemCache, key: str) {
+    let before = c.older.remove(key) ?? return
+    let after = c.newer.remove(key) ?? return
+    if before.is_empty() { c.oldest = after.clone() }
+    else { c.newer.insert(before.clone(), after.clone()) }
+    if after.is_empty() { c.newest = before.clone() }
+    else { c.older.insert(after.clone(), before.clone()) }
+}
+
+priv fn cache_promote(mut c: LocMemCache, key: str) {
+    if c.newest == key { return }
+    cache_unlink(mut c, key)
+    if c.newest.is_empty() { c.oldest = key.clone() }
+    else { c.newer.insert(c.newest.clone(), key.clone()) }
+    c.older.insert(key.clone(), c.newest.clone())
+    c.newer.insert(key.clone(), "")
+    c.newest = key.clone()
+}
+
+priv fn cache_remove(mut c: LocMemCache, key: str) -> bool {
+    if c.cells.remove(key).is_none() { return false }
+    cache_unlink(mut c, key)
+    true
+}
+
+priv fn cache_live(mut c: LocMemCache, key: str, now: u64) -> bool {
+    let expired = false
+    if c.cells.get_view(key) is .Some(cell) {
+        if cell.expires is .Some(end) { expired = end <= now }
+    } else { return false }
+    if expired { let _ = cache_remove(mut c, key) }
+    !expired
+}
+
+pub fn LocMemCache.clear(mut c: LocMemCache) {
+    c.cells = Map.new()
+    c.older = Map.new()
+    c.newer = Map.new()
+    c.oldest = ""
+    c.newest = ""
+}
+
+pub fn LocMemCache.cull(mut c: LocMemCache) {
+    if c.frequency == 0 { c.clear(); return }
+    let count = std.num.max<u64>(1, c.cells.len() / c.frequency)
+    for _ in 0..count {
+        if c.oldest.is_empty() { return }
+        let key = c.oldest.clone()
+        let _ = cache_remove(mut c, key)
+    }
+}
+
+pub fn LocMemCache.get(mut c: LocMemCache, key: str, version: Option<i64> = .None)
+    -> Option<CacheValue> needs { std.sys.Clock } {
+    let name = c.make_key(key, version)
+    if !cache_live(mut c, name, std.sys.Clock.now()) { return .None }
+    cache_promote(mut c, name)
+    let .Some(cell) = c.cells.get_view(name) else { return .None }
+    .Some(cell.value.clone())
+}
+
+pub fn LocMemCache.set(mut c: LocMemCache, key: str, value: CacheValue, timeout: CacheTimeout = .Default,
+    version: Option<i64> = .None) needs { std.sys.Clock } {
+    let name = c.make_key(key, version)
+    let now = std.sys.Clock.now()
+    let expires = cache_deadline(timeout, c.default_timeout, now)
+    if expires == .Some(now) || c.capacity == 0 { let _ = cache_remove(mut c, name); return }
+    if c.cells.len() >= c.capacity { c.cull() }
+    c.cells.insert(name.clone(), CacheCell { value: value.clone(), expires })
+    cache_promote(mut c, name)
+}
+
+pub fn LocMemCache.add(mut c: LocMemCache, key: str, value: CacheValue, timeout: CacheTimeout = .Default,
+    version: Option<i64> = .None) -> bool needs { std.sys.Clock } {
+    if c.has_key(key, version) { return false }
+    c.set(key, value, timeout, version)
+    true
+}
+
+pub fn LocMemCache.has_key(mut c: LocMemCache, key: str, version: Option<i64> = .None) -> bool needs { std.sys.Clock } {
+    let name = c.make_key(key, version)
+    cache_live(mut c, name, std.sys.Clock.now())
+}
+
+pub fn LocMemCache.contains(mut c: LocMemCache, key: str, version: Option<i64> = .None) -> bool needs { std.sys.Clock } {
+    c.has_key(key, version)
+}
+
+pub fn LocMemCache.delete(mut c: LocMemCache, key: str, version: Option<i64> = .None) -> bool {
+    let name = c.make_key(key, version)
+    cache_remove(mut c, name)
+}
+
+/// The in-memory backend has no external handles to release.
+pub fn LocMemCache.close(c: LocMemCache) { let _ = c.capacity }

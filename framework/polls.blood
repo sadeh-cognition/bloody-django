@@ -1,0 +1,217 @@
+namespace briar
+
+// The published schema and the proposed second revision are both immutable.
+@derive(DBRecord)
+@DBRecord(table: "polls_question")
+priv struct Question {
+    @DBRecord(max_length: 200)
+    priv question_text: str,
+    priv pub_date: i64,
+}
+
+@derive(DBRecord)
+@DBRecord(table: "polls_choice")
+priv struct Choice {
+    @DBRecord(references: "polls_question")
+    priv question_id: i64,
+    @DBRecord(max_length: 200)
+    priv choice_text: str,
+    @DBRecord(default_value: "0")
+    priv votes: i64,
+}
+
+priv fn questions(with_description: bool) -> Model {
+    let model = Question.model()
+    if with_description {
+        model.fields.push(Field { name: "description", kind: .Text, default_value: .Some("") })
+    }
+    model
+}
+
+priv fn poll_snapshot(version: u64) -> Migration {
+    let models = auth_models()
+    models.push(task_model())
+    models.push(questions(version >= 2))
+    models.push(Choice.model())
+    Migration { version, models: move models }
+}
+
+priv fn poll_history() -> Vec<Migration> { [poll_snapshot(1), poll_snapshot(2)] }
+
+priv fn seed_polls(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    if questions(false).objects().count(mut db)? != 0 { fail bsqlite.Error.Usage }
+    for i in 1..=8 {
+        let title = if i == 7 { "Coffee & <Tea>?" } else { "Question $i" }
+        let published: u64 = if i == 8 { 4102444800 } else { 1609459200 + i * 86400 }
+        let id = insert_record(mut db, Question { question_text: title, pub_date: published.to_i64() })?
+        for name in ["Yes", "No"] {
+            let _ = insert_record(mut db, Choice { question_id: id, choice_text: name.clone(), votes: 0 })?
+        }
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn poll_patterns() -> Vec<Route> {
+    [
+        route("home", "/", [.Get]),
+        route("polls:sitemap", "/sitemap.xml", [.Get]),
+        route("polls:rss", "/polls/rss.xml", [.Get]),
+        route("polls:atom", "/polls/atom.xml", [.Get]),
+        route("css", "/static/site.css", [.Get]),
+        route("polls:index", "/polls/", [.Get]),
+        route("polls:detail", "/polls/<int:id>/", [.Get]),
+        route("polls:vote", "/polls/<int:id>/vote/", [.Post]),
+        route("polls:results", "/polls/<int:id>/results/", [.Get]),
+    ]
+}
+
+priv fn poll_url(action: str, id: str) -> str {
+    reverse(poll_patterns(), "polls:$action", [("id", id.clone())]) ?? "/polls/"
+}
+
+priv fn poll_page(template: str, ctx: Context) -> http.Response {
+    let templates = Templates.new()
+    templates.add("layout", r#"<!doctype html><html lang="{{ LANGUAGE_CODE }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }} · Briar</title><link rel="stylesheet" href="/static/site.css"></head><body><header><nav><a href="/polls/">Briar / Polls</a><a href="/admin/">Administration</a></nav></header><main><h1>{{ title }}</h1>{% block content %}{% endblock %}</main></body></html>"#)
+    templates.add("index", r#"{% extends 'layout' %}{% block content %}<ul>{% for question in questions %}<li><a href="{% url 'polls:detail' question.id %}">{{ question.title }}</a></li>{% empty %}<li>{% translate 'No polls are available.' %}</li>{% endfor %}</ul>{% endblock %}"#)
+    templates.add("detail", r#"{% extends 'layout' %}{% block content %}<form action="{{ vote }}" method="post">{% csrf_token %}{% if error %}<p role="alert">{{ error }}</p>{% endif %}{% for c in choices %}<label><input type="radio" name="choice" value="{{ c.id }}">{{ c.text }}</label>{% endfor %}<button type="submit">{% translate 'Vote' %}</button></form><a href="{{ results }}">{% translate 'View results' %}</a>{% endblock %}"#)
+    templates.add("results", r#"{% extends 'layout' %}{% block content %}<ul>{% for c in choices %}<li>{{ c.text }} — {{ c.count }} vote{{ c.count|pluralize }}</li>{% endfor %}</ul><a href="{{ detail }}">{% translate 'Vote again' %}</a>{% endblock %}"#)
+    let body = templates.render(template, ctx) ?? return http.Response.status(500)
+    page(200, move body).with_header("Vary", "Accept-Language").with_header("Content-Language", ctx.values.get("LANGUAGE_CODE"))
+}
+
+priv fn poll_publication(req: WebRequest, rows: [Vec<str>]) -> http.Response {
+    let source = req.origin.clone()
+    let map = Sitemap { origin: source.clone(), pages: [SitemapPage { path: "/polls/" }] }
+    let feed = Feed { origin: source.clone(), path: "/polls/", title: "Latest polls", author: "Briar",
+        description: "Published polls", updated: "1970-01-01T00:00:00Z" }
+    for row in rows {
+        let path = poll_url("detail", row[0])
+        let seconds = std.num.parse_i64(row[2]) ?? 0
+        let ns = seconds.checked_mul(1000000000) ?? return http.Response.status(500)
+        let updated = std.time.format_rfc3339(std.time.Timestamp { ns })
+        map.pages.push(SitemapPage { path: path.clone(), lastmod: updated.clone() })
+        feed.items.push(FeedItem { title: row[1].clone(), path, summary: row[1].clone(), updated })
+    }
+    if req.match_info.name == "polls:sitemap" { return map.response(req.if_none_match) ?? http.Response.status(500) }
+    let format = if req.match_info.name == "polls:atom" { FeedFormat.Atom } else { FeedFormat.Rss }
+    feed.response(format, req.path, req.if_none_match) ?? http.Response.status(500)
+}
+
+priv fn polls_view(req: WebRequest, mut db: bsqlite.Database)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let ctx = Context.new()
+    let catalog = Catalog.new()
+    let language = select_language(req.language, ["en","fr"], "en")
+    catalog.add("fr", "Latest polls", "Derniers sondages")
+    catalog.add("fr", "Vote", "Voter")
+    catalog.add("fr", "View results", "Voir les résultats")
+    catalog.add("fr", "Vote again", "Voter à nouveau")
+    catalog.add("fr", "No polls are available.", "Aucun sondage disponible.")
+    catalog.add("fr", "You didn't select a choice.", "Vous n’avez choisi aucune réponse.")
+    ctx.localize(catalog, language)
+    ctx.set_routes(poll_patterns())
+    let now = now_seconds()
+    let published = questions(false).objects()
+    published.filter("pub_date", .Lte, "$now")
+    if req.match_info.name == "polls:sitemap" || req.match_info.name == "polls:atom" || req.match_info.name == "polls:rss" {
+        published.order_by("pub_date", true)
+        published.limit(if req.match_info.name == "polls:sitemap" { 49999 } else { 20 })
+        return poll_publication(req, published.all(mut db)?)
+    }
+    if req.match_info.name == "polls:index" {
+        published.order_by("pub_date", true)
+        published.order_by("id", true)
+        published.limit(5)
+        ctx.set("title", catalog.gettext(language, "Latest polls"))
+        for question in published.all(mut db)? {
+            let row = Record.new()
+            row.set("id", question[0])
+            row.set("title", question[1])
+            ctx.append("questions", move row)
+        }
+        return poll_page("index", ctx)
+    }
+    let id = req.match_info.args.get("id") ?? ""
+    if (std.num.parse_i64(id) ?? 0) <= 0 { return http.Response.status(404) }
+    published.filter("id", .Eq, id)
+    let .Some(question) = published.first(mut db)? else { return http.Response.status(404) }
+    ctx.set("title", question[1])
+    let answers = Choice.model().objects()
+    answers.filter("question_id", .Eq, id)
+    if req.match_info.name == "polls:vote" {
+        let chosen = std.num.parse_i64((req.post.get("choice") ?? "").trim()) ?? 0
+        if chosen > 0 {
+            let selected = Choice.model().objects()
+            selected.filter("question_id", .Eq, id)
+            selected.filter("id", .Eq, "$chosen")
+            if selected.increment(mut db, "votes", 1)? == 1 { return redirect_to(poll_url("results", id)) }
+        }
+        ctx.set("error", catalog.gettext(language, "You didn't select a choice."))
+    }
+    answers.order_by("id", false)
+    for answer in answers.all(mut db)? {
+        let row = Record.new()
+        row.set("id", answer[0])
+        row.set("text", answer[2])
+        row.set("count", answer[3])
+        ctx.append("choices", move row)
+    }
+    ctx.set("detail", poll_url("detail", id))
+    if req.match_info.name == "polls:results" { return poll_page("results", ctx) }
+    ctx.set("results", poll_url("results", id))
+    ctx.set("vote", poll_url("vote", id))
+    ctx.set("csrf_token", req.csrf_token)
+    add_csrf_cookie(poll_page("detail", ctx), req.csrf_secret, req.secure)
+}
+
+priv fn site_assets() -> StaticFiles fails { StaticError } {
+    let css = r#":root{color-scheme:light;--green:#116345;--line:#d3dcd4}*{box-sizing:border-box}body{margin:0;color:#142e23;background:#f8faf6;font:17px/1.6 system-ui,sans-serif}nav,main{max-width:48rem;margin:auto;padding:1.6rem}nav{display:flex;justify-content:space-between;font-weight:650}header{background:#143d30}header a{color:white}a{color:var(--green);text-underline-offset:.2em}h1{font-size:clamp(2rem,6vw,3rem);letter-spacing:-.04em;line-height:1.16}li,label{display:block;padding:.85rem 0;border-bottom:1px solid var(--line)}ul{padding:0}form,ul{margin:1.8rem 0}button,input,textarea,select{font:inherit}input,textarea,select{max-width:100%;padding:.4rem;border:1px solid #7a8a82;border-radius:.3rem}input[type=radio]{margin-right:.7rem;accent-color:var(--green)}button{margin-top:1rem;padding:.55rem 1.4rem;background:var(--green);color:white;border:none;border-radius:.35rem;cursor:pointer}p[role=alert],.errorlist{color:#9e2525}table{width:100%;text-align:left;border-collapse:collapse}td,th{padding:.5rem;border-bottom:1px solid var(--line)}section{overflow:auto}"#
+    let files = StaticFiles.new()
+    files.add("site.css", "text/css; charset=utf-8", css)?
+    files
+}
+
+priv layer PollSite(move path: str, move assets: StaticFiles, threaded: bool, move password_list: str): Site needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, PasswordEngine } {
+    fn patterns() -> Vec<Route> {
+        let routes = poll_patterns()
+        admin_patterns(mut routes)
+        account_patterns(mut routes)
+        routes
+    }
+    fn respond(req: WebRequest) -> http.Response {
+        if req.match_info.name == "home" { return redirect_to("/polls/") }
+        if req.match_info.name == "css" { return assets.serve(req.path, req.if_none_match) }
+        if !threaded { return database_view(req, path, password_list) }
+        // The SQLite demonstration uses one writer at a time. Avoid holding this
+        // advisory lock when serving ordinary static files or parsing the body.
+        let lockfile = "$path.briar-lock"
+        std.sys.Fs.with_lock(lockfile, .Exclusive, || -> http.Response { database_view(req, path, password_list) }) ?? http.Response.status(503)
+    }
+}
+
+priv fn database_view(req: WebRequest, path: str, password_list: str) -> http.Response
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, PasswordEngine } {
+    let db = open_database(path) ?? return http.Response.status(500)
+    defer bsqlite.Database.close(move db)
+    if req.match_info.name.starts_with("accounts:") {
+        if req.match_info.name == "accounts:change" && req.method == .Post && !password_list.is_empty() {
+            let rules = account_password_rules(password_list) ?? return http.Response.status(500)
+            return account_view(req, mut db, rules) ?? http.Response.status(500)
+        }
+        return account_view(req, mut db) ?? http.Response.status(500)
+    }
+    if req.match_info.name.starts_with("admin:") {
+        let upgraded = db_rows(mut db, "SELECT version FROM briar_migrations WHERE version=2", []) ?? return http.Response.status(500)
+        let models = [questions(!upgraded.is_empty()), Choice.model()]
+        let response = admin_view(req, mut db, models) ?? return http.Response.status(500)
+        return response.with_header("Cache-Control", "private, no-store")
+    }
+    polls_view(req, mut db) catch {
+        err => {
+            std.sys.Stdio.eprintln(std.text.show(err))
+            http.Response.status(500)
+        }
+    }
+}

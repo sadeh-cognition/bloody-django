@@ -1,0 +1,50 @@
+namespace briar
+
+/// All application routes retain the *ordered* converter semantics of Site.
+/// Offload after framing and before parsing forms, consulting the database or
+/// rendering a template. A single event loop retains socket ownership.
+priv layer WorkerRoutes(max_body: u64): http.Exchange {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        let methods: Vec<http.Method> = [.Get,.Post,.Put,.Delete,.Patch,.Options,.Trace,.Query]
+        for i in 0..methods.len() {
+            builder.add_with_plan(methods[i], "/", (i*2).to_u32(), .Worker { max_bytes: .Some(max_body) })?
+            builder.add_with_plan(methods[i], "/*path", (i*2+1).to_u32(), .Worker { max_bytes: .Some(max_body) })?
+        }
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.unmatched_response(req) ?? http.Response.status(404))
+    }
+}
+
+priv layer ViewPool(move settings: Settings): http.WorkerHandler needs { Site, PasswordEngine, std.sys.Random } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        provide { Gateway(settings.clone()) } {
+            .Reply(http.App.handle(mut req))
+        }
+    }
+}
+
+pub fn run_concurrent(port: u16, settings: Settings, count: u64)
+    needs { Site, PasswordEngine, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    provide { ViewPool(settings.clone()), WorkerRoutes(settings.max_body), http.Ticker.None, http.SseHub.None, http.PipeLane.None } {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer { signals.close() ?? () }
+        let pool = http.WorkerPool.new(http.WorkerConfig {
+            workers: count,
+            offload: http.OffloadOptions { max_in_flight: 128 }
+        })?
+        defer pool.release()
+        scope {
+            let workers = fork { pool.run() }
+            defer std.tasks.Task.join_ok<()>(move workers)
+            defer pool.close()
+            provide { http.WorkerLane.FromPool(pool) } {
+                let config = http.ServerConfig { port, config: http.Config { max_body: settings.max_body } }
+                let (server, handle) = http.BoundServer.bind(config)?
+                defer handle.release()
+                server.run_on_signals(signals)?
+            }
+        }
+    }
+}

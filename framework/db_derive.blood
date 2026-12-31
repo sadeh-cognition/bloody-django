@@ -1,0 +1,149 @@
+namespace briar
+
+/// Derive model metadata and row conversion from a Blood struct representing
+/// the editable columns. The framework owns the integer primary key.
+@deriver(
+    briar.derive_record,
+    attrs: briar.RecordAttrs,
+    uses: [briar.Model, briar.record_field, briar.record_pair, briar.read_cell],
+)
+pub trait DBRecord {
+    fn model() -> Model from {}
+    fn pairs(x: Self) -> Vec<(str, str)> from {}
+    fn decode_record(row: [str]) -> Self from {} fails { bsqlite.Error }
+}
+
+pub struct RecordAttrs {
+    pub table: str = "",
+    pub unique: bool = false,
+    pub max_length: i64 = 0,
+    pub references: str = "",
+    pub default_value: str = "",
+}
+
+pub trait DbScalar {
+    fn encode_cell(x: Self) -> str from {}
+    fn decode_cell(text: str) -> Self from {} fails { bsqlite.Error }
+}
+
+impl DbScalar for str {
+    fn encode_cell(x: Self) -> str { x.clone() }
+    fn decode_cell(text: str) -> Self fails { bsqlite.Error } { text.clone() }
+}
+
+impl DbScalar for i64 {
+    fn encode_cell(x: Self) -> str { "$x" }
+    fn decode_cell(text: str) -> Self fails { bsqlite.Error } { db_integer(text)? }
+}
+
+impl DbScalar for bool {
+    fn encode_cell(x: Self) -> str { if x { "1" } else { "0" } }
+    fn decode_cell(text: str) -> Self fails { bsqlite.Error } {
+        if text == "1" { return true }
+        if text == "0" { return false }
+        fail bsqlite.Error.Mismatch
+    }
+}
+
+pub fn record_pair<T: DbScalar>(key: str, x: T) -> (str, str) from {} {
+    (key.clone(), x.encode_cell())
+}
+
+pub fn read_cell<T: DbScalar>(row: [str], i: u64) -> T from {} fails { bsqlite.Error } {
+    if i >= row.len { fail bsqlite.Error.Mismatch }
+    T.decode_cell(row[i])?
+}
+
+pub fn record_field(name: str, ty: str, parent: str, limit: u64, unique: bool, preset: (bool, str)) -> Field from {} {
+    let kind: FieldKind = if !parent.is_empty() { .Foreign(parent.clone()) }
+        else if ty == "str" { .Text } else if ty == "bool" { .Boolean } else { .Integer }
+    Field {
+        name: name.clone(), kind, unique, max_length: limit,
+        default_value: if preset.0 { .Some(preset.1.clone()) } else { .None },
+    }
+}
+
+priv fn db_meta_record(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let target = std.meta.def_info(s, s.target)
+    let .Struct { linear: false, fields } = target.shape else {
+        fail std.meta.Refused { field: "", reason: "DBRecord requires an ordinary struct" }
+    }
+    let attrs = std.meta.def_attrs(s, s.target)
+    for a in attrs {
+        if a.key != "table" { fail std.meta.Refused { field: "", reason: "only table is valid on DBRecord header" } }
+    }
+    let table = std.meta.attr_str(attrs, "table", std.text.camel_case(target.name, '_'))?
+    let ok = try db_name(table)
+    if ok.is_err() { fail std.meta.Refused { field: "", reason: "invalid table name" } }
+    let model_def = std.meta.declared_use(s, "briar.Model")?
+    let build = std.meta.declared_use(s, "briar.record_field")?
+    let convert = std.meta.declared_use(s, "briar.record_pair")?
+    let decode = std.meta.declared_use(s, "briar.read_cell")?
+    let b = std.meta.builder(s)
+    let arg = std.meta.param(mut b, 0)
+    let schema: Vec<std.meta.Expr> = []
+    let pairs: Vec<std.meta.Expr> = []
+    let row: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        let key = f.name.clone()
+        let valid = try db_name(key)
+        if std.text.ascii_lower_str(key) == "id" || valid.is_err() {
+            fail std.meta.Refused { field: key, reason: "invalid field name or reserved id" }
+        }
+        let ty = match s.types[f.ty.id] {
+            .Str => "str",
+            .Bool => "bool",
+            .Scalar { kind: .I64 } => "i64",
+            _ => fail std.meta.Refused { field: key, reason: "DBRecord supports str, i64 and bool" }
+        }
+        let parent = std.meta.attr_str(f.attrs, "references", "")?
+        let length = std.meta.attr_int(f.attrs, "max_length", 0)?
+        let unique = std.meta.attr_bool(f.attrs, "unique")?
+        let has_default = std.meta.has_attr(f.attrs, "default_value")?
+        let value = std.meta.attr_str(f.attrs, "default_value", "")?
+        if std.meta.has_attr(f.attrs, "table")? || length < 0 || (length > 0 && ty != "str") || (!parent.is_empty() && ty != "i64") {
+            fail std.meta.Refused { field: key, reason: "incompatible DBRecord field attributes" }
+        }
+        let limit = std.meta.u64_lit(mut b, length.to_u64())
+        let field = quote { $build($key, $ty, $parent, $limit, $unique, ($has_default, $value)) }
+        schema.push(field)
+        let encoded = quote { $convert::<$(f.ty)>($key, $arg.$(f.name)) }
+        pairs.push(encoded)
+        let index = std.meta.u64_lit(mut b, i + 1)
+        let cell = quote { $decode::<$(f.ty)>($arg, $index) }
+        row.push(std.meta.FieldInit { name: key, value: quote { $cell? } })
+    }
+    let model_expr = quote { $model_def { table: $table, fields: [..$schema] } }
+    let pairs_expr = quote { [..$pairs] }
+    let row_expr = std.meta.quote_record(mut b, s.target, row)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "model", overflow: .Default, body: model_expr },
+        std.meta.ImplFn { name: "pairs", overflow: .Default, body: pairs_expr },
+        std.meta.ImplFn { name: "decode_record", overflow: .Default, body: row_expr },
+    ])
+}
+
+@budget(max_steps: 500000)
+pub fn derive_record(s: std.meta.Schema) -> std.meta.DerivePlan {
+    db_meta_record(s) catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+pub fn insert_record<T: DBRecord>(mut db: bsqlite.Database, item: T) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    T.model().insert(mut db, item.pairs())?
+}
+
+pub fn update_record<T: DBRecord>(mut db: bsqlite.Database, id: i64, item: T) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    T.model().update(mut db, id, item.pairs())?
+}
+
+pub fn find_record<T: DBRecord>(mut db: bsqlite.Database, id: i64) -> Option<T>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(row) = T.model().get(mut db, id)? else { return .None }
+    .Some(T.decode_record(row)?)
+}
+

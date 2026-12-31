@@ -1,0 +1,109 @@
+namespace briar
+
+/// New passwords only. The optional local denylist is loaded at startup.
+pub fn account_password_rules(denylist_path: str = "") -> Vec<PasswordRule>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Ok(similarity) = PasswordRule.similarity() else { fail bsqlite.Error.Usage }
+    let rules: Vec<PasswordRule> = [PasswordRule.minimum(12), PasswordRule.numeric(), move similarity]
+    if !denylist_path.is_empty() {
+        let .Ok(common) = PasswordRule.common(denylist_path) else { fail bsqlite.Error.Usage }
+        rules.push(move common)
+    }
+    rules
+}
+
+pub fn account_patterns(mut patterns: Vec<Route>) {
+    patterns.push(route("accounts:index", "/accounts/", [.Get]))
+    patterns.push(route("accounts:login", "/accounts/login/", [.Get, .Post]))
+    patterns.push(route("accounts:logout", "/accounts/logout/", [.Post]))
+    patterns.push(route("accounts:change", "/accounts/password_change/", [.Get, .Post]))
+}
+
+priv fn account_page(req: WebRequest, title: str, markup: str) -> http.Response {
+    let source = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/site.css"></head><body><main><a href="/">Home</a><h1>{{ title }}</h1>{{ markup|safe }}</main></body></html>"#
+    let ctx = Context.new()
+    ctx.set("title", title)
+    ctx.set("markup", markup)
+    let html = render_template(source, ctx) ?? return http.Response.status(500)
+    add_csrf_cookie(page(200, move html), req.csrf_secret, req.secure)
+}
+
+priv fn change_password_view(req: WebRequest, mut db: bsqlite.Database, user: User, key: str, rules: [PasswordRule]) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine } fails { bsqlite.Error } {
+    let form = Form.new()
+    form.add(FormField { name: "old_password", label: "Current password", kind: .Password, strip: false })
+    form.add(FormField { name: "new_password1", label: "New password", kind: .Password, strip: false })
+    form.add(FormField { name: "new_password2", label: "Repeat new password", kind: .Password, strip: false })
+    if req.method == .Post {
+        form.bind(req.post.pairs)
+        if form.is_valid() {
+            let update = submit_password(mut form, mut db, user, key, rules)?
+            if update is .Some(tokens) {
+                let (next,csrf) = tokens
+                return add_csrf_cookie(session_redirect("/accounts/",next,req.secure),csrf,req.secure)
+            }
+        }
+    }
+    let fields = form.render()
+    let content = post_form(req, fields, "Save password")
+    account_page(req, "Change password", content)
+}
+
+priv fn submit_password(mut form: Form, mut db: bsqlite.Database, user: User, key: str, rules: [PasswordRule])
+    -> Option<(str,str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine } fails { bsqlite.Error } {
+    let candidate = form.cleaned("new_password1")
+    if candidate != form.cleaned("new_password2") {
+        form.add_error("new_password2", "The passwords do not match.")
+        return .None
+    }
+    if candidate.len() < 12 || candidate.len() > 4096 {
+        form.add_error("new_password1", "Use a password of 12 to 4096 bytes.")
+        return .None
+    }
+    let issues = validate_password(candidate, rules, [("username", user.username.clone())])
+    if !issues.is_empty() {
+        for issue in issues { form.add_error("new_password1", issue.message) }
+        return .None
+    }
+    let csrf = random_token() catch { _ => fail bsqlite.Error.Io }
+    let old = form.cleaned("old_password")
+    let replacement = db_atomic(mut db, |mut tx: bsqlite.Database| -> Option<str> {
+        let .Some(current) = session_user(mut tx, key)? else { return .None }
+        let .Some(verified) = authenticate(mut tx, current.username, old)? else { return .None }
+        if verified.id != user.id || verified.id != current.id { return .None }
+        let id = std.num.parse_i64(verified.id) ?? fail bsqlite.Error.Corrupt
+        let _ = reset_password(mut tx, id, candidate)?
+        .Some(start_session(mut tx, verified, "")?)
+    })?
+    if replacement is .Some(next) { return .Some((move next,move csrf)) }
+    form.add_error("old_password", "Check your current password.")
+    .None
+}
+
+priv fn account_action(req: WebRequest, mut db: bsqlite.Database, rules: [PasswordRule]) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine } fails { bsqlite.Error } {
+    let name = req.match_info.name.clone()
+    if name == "accounts:login" { return sign_in(req, mut db, false)? }
+    let key = req.cookie("sessionid") ?? ""
+    let .Some(user) = session_user(mut db, key)? else { return redirect_to("/accounts/login/") }
+    if name == "accounts:logout" && req.method == .Post {
+        end_session(mut db, key)?
+        return session_redirect("/accounts/login/", "", req.secure)
+    }
+    if name == "accounts:change" { return change_password_view(req, mut db, user, key, rules)? }
+    if name != "accounts:index" { return http.Response.status(404) }
+    let ctx = Context.new()
+    ctx.set("csrf_token", req.csrf_token)
+    ctx.set("username", user.username)
+    let source = r#"<p>Signed in as {{ username }}</p><a href="/accounts/password_change/">Change password</a><form method="post" action="/accounts/logout/">{% csrf_token %}<button type="submit">Sign out</button></form>"#
+    let content = render_template(source, ctx) ?? return http.Response.status(500)
+    account_page(req, "Your account", content)
+}
+
+pub fn account_view(req: WebRequest, mut db: bsqlite.Database, rules: [PasswordRule] = []) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine } fails { bsqlite.Error } {
+    let response = if rules.is_empty() {
+        account_action(req, mut db, account_password_rules()?)?
+    } else { account_action(req, mut db, rules)? }
+    response.with_header("Cache-Control", "private, no-store")
+}

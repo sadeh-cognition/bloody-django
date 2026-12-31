@@ -1,0 +1,154 @@
+namespace briar
+
+@derive(DBRecord, std.Eq, std.Show)
+@DBRecord(table: "magazine")
+priv struct Magazine {
+    priv title: str,
+}
+
+@derive(DBRecord, std.Eq, std.Show)
+@DBRecord(table: "article")
+priv struct FeatureArticle {
+    priv title: str,
+    priv published: bool,
+}
+
+priv fn article_magazines(mut db: bsqlite.Database) -> ManyToMany needs { std.sys.Fs } fails { bsqlite.Error } {
+    let a = FeatureArticle.model()
+    let m = Magazine.model()
+    let relation = ManyToMany.new(a, m, "article_magazines")?
+    db_migrate(mut db, [Migration { version: 1, models: [relation.through(), a.clone(), m.clone()] }], 1)?
+    relation.ensure_indexes(mut db)?
+    relation.reverse().ensure_indexes(mut db)?
+    let _ = a.bulk_insert(mut db, [
+        [("title", "A tree inventory"), ("published", "1")],
+        [("title", "Community garden"), ("published", "1")],
+        [("title", "A field guide"), ("published", "0")],
+    ])?
+    let _ = m.bulk_insert(mut db, [
+        [("title", "Gardening")], [("title", "City Life")], [("title", "Forest Review")],
+    ])?
+    relation
+}
+
+test "many-to-many links deduplicate, traverse both directions and cascade without deleting targets" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let magazines = article_magazines(mut db)?
+        let articles = magazines.reverse()
+        assert magazines.add(mut db, 1, [2, 1, 2])? == 2
+        assert magazines.add(mut db, 1, [1])? == 0
+        assert articles.add(mut db, 1, [1, 2, 3])? == 2
+        assert magazines.count(mut db, 1)? == 2
+        assert articles.contains(mut db, 1, 3)?
+        assert articles.ids(mut db, 1)? == [1, 2, 3]
+        assert magazines.ids(mut db, 1)? == [1, 2]
+        let duplicate = try magazines.through().insert(mut db, [("source_id", "1"), ("target_id", "2")])
+        assert duplicate is .Err(.Constraint)
+        assert magazines.remove(mut db, 1, [2, 2, 17])? == 1
+        assert !articles.contains(mut db, 2, 1)?
+        assert articles.remove(mut db, 1, [2])? == 1
+        assert magazines.ids(mut db, 2)?.is_empty()
+        assert FeatureArticle.model().delete(mut db, 1)? == 1
+        assert articles.ids(mut db, 1)? == [3]
+        assert Magazine.model().objects().count(mut db)? == 3
+        assert Magazine.model().delete(mut db, 1)? == 1
+        assert magazines.ids(mut db, 3)?.is_empty()
+        assert FeatureArticle.model().objects().count(mut db)? == 2
+    }
+}
+
+test "many-to-many set is atomic on missing references and supports nested rollback" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let rel = article_magazines(mut db)?
+        assert rel.set(mut db, 1, [1, 2, 2])? == RelationChange { added: 2, removed: 0 }
+        let failure = try rel.set(mut db, 1, [3, 999])
+        assert failure.is_err()
+        assert rel.ids(mut db, 1)? == [1, 2]
+        assert rel.set(mut db, 1, [3, 2, 3])? == RelationChange { added: 1, removed: 1 }
+        assert rel.ids(mut db, 1)? == [2, 3]
+        let result = try db_atomic(mut db, |mut tx: bsqlite.Database| -> u64 {
+            let _ = rel.remove(mut tx, 1, [2])?
+            rel.add(mut tx, 999, [1])?
+        })
+        assert result.is_err()
+        assert rel.ids(mut db, 1)? == [2, 3]
+        assert rel.clear(mut db, 1)? == 2
+        assert rel.clear(mut db, 1)? == 0
+        assert Magazine.model().objects().count(mut db)? == 3
+    }
+}
+
+test "many-to-many typed reads, restricted projections and batched prefetch" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let rel = article_magazines(mut db)?
+        let rev = rel.reverse()
+        let _ = rev.add(mut db, 1, [1, 3])?
+        let _ = rev.add(mut db, 2, [1, 2, 3])?
+        let articles = FeatureArticle.model().objects()
+        articles.filter("published", .Eq, "1")
+        articles.order_by("title", true)
+        articles.limit(1)
+        assert rev.values(mut db, 1, articles, ["title"])? == [["A tree inventory"]]
+        assert rev.values(mut db, 2, articles, ["title"])? == [["Community garden"]]
+        let typed = related_records<Magazine>(mut db, rel, 1)?
+        assert typed == [Magazine { title: "Gardening" }, Magazine { title: "City Life" }]
+        let grouped = rev.prefetch(mut db, [2, 1, 2, 3])?
+        assert grouped.len() == 3
+        assert grouped.get(1)? == rev.all(mut db, 1)?
+        assert grouped.get(2)? == rev.all(mut db, 2)?
+        assert grouped.get(3)?.is_empty()
+        assert rev.prefetch(mut db, [])?.is_empty()
+        assert (try rel.values(mut db, 1, articles, ["title"])) is .Err(.Usage)
+    }
+}
+
+test "many-to-many intermediary metadata applies only to new rows" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let a = FeatureArticle.model()
+        let m = Magazine.model()
+        let through = Model { table: "publication", fields: [
+            Field { name: "story", kind: .Foreign("article") },
+            Field { name: "outlet", kind: .Foreign("magazine") },
+            Field { name: "issue", kind: .Integer },
+        ] }
+        let rel = ManyToMany.via(a, m, through, "story", "outlet")?
+        assert (try ManyToMany.via(a, m, through, "outlet", "story")) is .Err(.Usage)
+        assert (try ManyToMany.new(a, m, "bad table")) is .Err(.Usage)
+        db_migrate(mut db, [Migration { version: 1, models: [a.clone(), m.clone(), through.clone()] }], 1)?
+        rel.ensure_indexes(mut db)?
+        let article = insert_record(mut db, FeatureArticle { title: "Outdoors", published: true })?
+        let _ = m.bulk_insert(mut db, [[("title", "Sunday")], [("title", "Friday")]])?
+        assert rel.add_with(mut db, article, [1], [("issue", "11")])? == 1
+        let stats = rel.set_with(mut db, article, [1, 2], [("issue", "13")])?
+        assert stats.added == 1 && stats.removed == 0
+        let rows = through.objects()
+        rows.order_by("outlet", false)
+        assert rows.values(mut db, ["id", "issue"])? == [["1", "11"], ["2", "13"]]
+        assert (try rel.add_with(mut db, article, [1], [("story", "10")])) is .Err(.Usage)
+    }
+}
+
+test "many-to-many self relations preserve direction" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let model = Magazine.model()
+        let rel = ManyToMany.new(model, model, "cites")?
+        db_migrate(mut db, [Migration { version: 1, models: [model.clone(), rel.through()] }], 1)?
+        rel.ensure_indexes(mut db)?
+        let _ = model.bulk_insert(mut db, [[("title", "A")], [("title", "B")]])?
+        let _ = rel.add(mut db, 1, [2])?
+        assert !rel.contains(mut db, 2, 1)?
+        assert rel.reverse().contains(mut db, 2, 1)?
+        assert rel.set(mut db, 1, [])?.removed == 1
+    }
+}
+

@@ -1,0 +1,167 @@
+namespace briar
+
+@derive(std.Eq, std.Show, Copy)
+pub enum TestClientError {
+    InvalidTarget, ReservedHeader, MissingToken, CrossOrigin, RedirectLimit,
+}
+
+/// An isolated in-process browser session. Requests go through the supplied
+/// Site via Gateway. Clock time controls cookie expiry, including in tests.
+pub struct TestClient {
+    priv settings: Settings,
+    priv host: str,
+    priv domain: str,
+    priv origin: str,
+    priv jar: http.CookieJar,
+    pub max_redirects: u64 = 10,
+    pub redirects: Vec<(str, u16)> = [],
+    pub path: str = "",
+}
+
+pub fn TestClient.new(settings: Settings = Settings {}, host: str = "localhost") -> TestClient
+    needs { std.sys.Random } fails { std.sys.IoError, TestClientError } {
+    let scheme = settings.scheme.clone()
+    if scheme != "http" && scheme != "https" { fail .InvalidTarget }
+    let origin = "$scheme://$host"
+    let url = std.url.parse(origin) ?? fail TestClientError.InvalidTarget
+    if host.is_empty() || host.contains("/") || host.contains("\\") || host.contains("@")
+        || url.query.is_some() || url.fragment.is_some() || url.host.is_empty() { fail .InvalidTarget }
+    TestClient { settings: settings.clone(), host: host.clone(), domain: url.host.clone(),
+        origin: move origin, jar: http.CookieJar.new()? }
+}
+
+pub fn TestClient.cookie(c: TestClient, name: str, path: str = "/") -> Option<str>
+    needs { std.sys.Clock } {
+    let .Some(line) = c.jar.cookie_header(c.domain, path, c.settings.scheme == "https", now_seconds()) else {
+        return .None
+    }
+    http.Cookie.get(line, name)
+}
+
+pub fn TestClient.clear_cookies(mut c: TestClient) {
+    c.jar.clear()
+}
+
+priv fn client_location(origin: str, path: str, location: str) -> str fails { TestClientError } {
+    let destination = std.url.resolve("$origin$path", location) ?? fail TestClientError.InvalidTarget
+    let base = std.url.parse(origin) ?? fail TestClientError.InvalidTarget
+    if !destination.userinfo.is_empty() || destination.scheme != base.scheme
+        || destination.host != base.host || destination.port != base.port { fail .CrossOrigin }
+    let target = destination.path.clone()
+    if destination.query is .Some(q) { target.push("?$q") }
+    target
+}
+
+priv fn client_redirect(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+priv fn client_fetch(mut c: TestClient, method: http.Method, path: str, body: [u8],
+        headers: [(str, str)], drop_body: bool) -> http.TestRes
+    needs { Site, PasswordEngine, std.sys.Clock, std.sys.Random } fails { TestClientError } {
+    if !path.starts_with("/") || path.starts_with("//") || path.contains("#") { fail .InvalidTarget }
+    let boundary = path.find("?") ?? path.len()
+    let scope = path[0..boundary].clone()
+    let secure = c.settings.scheme == "https"
+    let req = http.TestReq.new(method, path).host(c.host)
+    let has_origin = false
+    for (name, value) in headers {
+        let key = std.text.ascii_lower_str(name)
+        if key == "host" || key == "cookie" { fail .ReservedHeader }
+        if drop_body && (key == "content-type" || key == "content-length"
+            || key == "x-csrftoken" || key == "origin") { continue }
+        if key == "origin" { has_origin = true }
+        req = req.header(name, value)
+    }
+    if !has_origin && method != .Get && method != .Head && method != .Options && method != .Trace {
+        req = req.header("Origin", c.origin)
+    }
+    if c.jar.cookie_header(c.domain, scope, secure, now_seconds()) is .Some(value) {
+        req = req.header("Cookie", value)
+    }
+    if !drop_body && body.len > 0 { req = req.body_bytes(body) }
+    c.path = path.clone()
+    let settings = c.settings.clone()
+    let result = provide { Gateway(move settings) } {
+        http.call_req(req, http.Config { max_body: c.settings.max_body })
+    }
+    for line in result.headers_all("set-cookie") {
+        let _ = c.jar.store_set_cookie(c.domain, scope, secure, line, now_seconds())
+    }
+    result
+}
+
+/// Pass a raw body and optional request headers. Header validation errors are
+/// reported by http.TestRes.error. Host and Cookie are owned by the client.
+pub fn TestClient.request(mut c: TestClient, method: http.Method, path: str, body: [u8] = [],
+        headers: [(str, str)] = [], follow: bool = false) -> http.TestRes
+    needs { Site, PasswordEngine, std.sys.Clock, std.sys.Random } fails { TestClientError } {
+    c.redirects.clear()
+    let target = path.clone()
+    let verb = method
+    let drop_body = false
+    loop {
+        let answer = client_fetch(mut c, verb, target, body, headers, drop_body)?
+        if !follow || !client_redirect(answer.status) { return answer }
+        let .Some(location) = answer.header("Location") else { return answer }
+        if c.redirects.len() >= c.max_redirects { fail .RedirectLimit }
+        target = client_location(c.origin, target, location.to_owned())?
+        c.redirects.push((target.clone(), answer.status))
+        if (answer.status == 303 && verb != .Head) ||
+           ((answer.status == 301 || answer.status == 302) && verb == .Post) {
+            verb = .Get
+            drop_body = true
+        }
+    }
+}
+
+pub fn TestClient.get(mut c: TestClient, path: str, follow: bool = false,
+        headers: [(str, str)] = []) -> http.TestRes
+    needs { Site, PasswordEngine, std.sys.Clock, std.sys.Random } fails { TestClientError } {
+    c.request(.Get, path, b"", headers, follow)?
+}
+
+pub fn TestClient.post(mut c: TestClient, path: str, fields: [(str, str)],
+        follow: bool = false, headers: [(str, str)] = []) -> http.TestRes
+    needs { Site, PasswordEngine, std.sys.Clock, std.sys.Random } fails { TestClientError } {
+    let data = QueryDict { pairs: fields.to_vec() }
+    let lines = headers.to_vec()
+    for (name, _) in lines {
+        if std.text.eq_ignore_ascii_case(name, "content-type") { fail .ReservedHeader }
+    }
+    lines.push(("Content-Type", "application/x-www-form-urlencoded"))
+    c.request(.Post, path, data.urlencode(), lines, follow)?
+}
+
+/// Extract the hidden input rendered by Briar's csrf_token template tag.
+pub fn TestClient.csrf(form: http.TestRes) -> Option<str> {
+    let body = form.body_text() ?? return .None
+    let inputs = body.split("<input")
+    for i in 1..inputs.len() {
+        let fragment = inputs[i].clone()
+        if fragment.is_empty() || !std.text.is_ascii_space(fragment.byte(0)) { continue }
+        let end = fragment.find(">") ?? continue
+        let hidden = false
+        let token = false
+        let value = ""
+        for part in std.text.split_whitespace(fragment[0..end].clone()) {
+            if part == "type=\"hidden\"" || part == "type='hidden'" { hidden = true }
+            if part == "name=\"csrfmiddlewaretoken\"" || part == "name='csrfmiddlewaretoken'" { token = true }
+            if part.len() >= 8 && ((part.starts_with("value=\"") && part.ends_with("\""))
+                || (part.starts_with("value='") && part.ends_with("'"))) {
+                value = part[7..part.len()-1].clone()
+            }
+        }
+        if hidden && token && !value.is_empty() { return .Some(move value) }
+    }
+    .None
+}
+
+pub fn TestClient.submit(mut c: TestClient, path: str, form: http.TestRes, fields: [(str, str)],
+        follow: bool = false, headers: [(str, str)] = []) -> http.TestRes
+    needs { Site, PasswordEngine, std.sys.Clock, std.sys.Random } fails { TestClientError } {
+    let .Some(token) = TestClient.csrf(form) else { fail .MissingToken }
+    let pairs = fields.to_vec()
+    pairs.push(("csrfmiddlewaretoken", move token))
+    c.post(path, pairs, follow, headers)?
+}

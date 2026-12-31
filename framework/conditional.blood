@@ -1,0 +1,160 @@
+namespace briar
+
+/// Values are obtained from the request. The caller supplies the ETag and
+/// last-modified date of the current representation before applying changes.
+pub struct Conditions {
+    pub if_match: str = "",
+    pub if_none_match: str = "",
+    pub if_modified_since: str = "",
+    pub if_unmodified_since: str = "",
+}
+
+/// Collect HTTP list fields across repeated request header lines.
+pub fn WebRequest.header_list(req: WebRequest, key: str) -> str {
+    let source = std.text.from_utf8_lossy(req.raw_headers)
+    let values: Vec<str> = []
+    for line in source.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.eq_ignore_ascii_case(line[0..colon], key) {
+            values.push(line[colon+1..line.len()].trim())
+        }
+    }
+    std.text.join(values,", ")
+}
+
+pub fn WebRequest.conditions(req: WebRequest) -> Conditions {
+    Conditions {
+        if_match: req.header_list("If-Match"),
+        if_none_match: req.header_list("If-None-Match"),
+        if_modified_since: req.header("If-Modified-Since") ?? "",
+        if_unmodified_since: req.header("If-Unmodified-Since") ?? "",
+    }
+}
+
+priv fn tag_valid(value: str) -> bool {
+    let i: u64 = if value.starts_with("W/") { 2 } else { 0 }
+    if value.len() < i+2 || value.byte(i) != '"' || !value.ends_with("\"") { return false }
+    for j in i+1..value.len()-1 {
+        let c = value.byte(j)
+        if c < 33 || c == '"' || c == 127 { return false }
+    }
+    true
+}
+
+pub fn parse_etags(value: str) -> Vec<str> {
+    let result: Vec<str> = []
+    if value.trim() == "*" { return ["*"] }
+    let quoted = false
+    let at: u64 = 0
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c == '"' { quoted = !quoted }
+        if c == ',' && !quoted {
+            let item = value[at..i].trim()
+            if tag_valid(item) { result.push(move item) }
+            at = i+1
+        }
+    }
+    let last = value[at..value.len()].trim()
+    if tag_valid(last) { result.push(move last) }
+    result
+}
+
+pub fn quote_etag(value: str) -> str {
+    if tag_valid(value) { return value.clone() }
+    "\"$value\""
+}
+
+priv fn weak_value(s: str) -> str {
+    if s.starts_with("W/") { return s[2..s.len()].clone() }
+    s.clone()
+}
+
+pub fn Conditions.evaluate(c: Conditions, method: http.Method, etag: str = "", modified: str = "") -> u16 {
+    let reading = method == .Get || method == .Head
+    let strong = parse_etags(c.if_match)
+    let weak = parse_etags(c.if_none_match)
+    let date = http.parse_date(modified)
+    let tag = if etag.is_empty() { "" } else { quote_etag(etag) }
+    if !strong.is_empty() {
+        if tag.is_empty() { return 412 }
+        if !strong.contains("*") && (tag.starts_with("W/") || !strong.contains(tag)) { return 412 }
+    } else if http.parse_date(c.if_unmodified_since) is .Some(limit) {
+        let .Some(actual) = date else { return 412 }
+        if actual.ns > limit.ns { return 412 }
+    }
+    if !weak.is_empty() {
+        if !tag.is_empty() {
+            for other in weak {
+                if other == "*" || weak_value(tag) == weak_value(other) {
+                    return if reading { 304 } else { 412 }
+                }
+            }
+        }
+    } else if reading && date is .Some(actual) {
+        if http.parse_date(c.if_modified_since) is .Some(limit) && actual.ns <= limit.ns { return 304 }
+    }
+    200
+}
+
+/// Check before invoking the view. None means the request can continue.
+pub fn Conditions.precondition(c: Conditions, method: http.Method, etag: str = "", modified: str = "")
+    -> Option<http.Response> {
+    let code = c.evaluate(method, etag, modified)
+    if code == 200 { return .None }
+    .Some(condition_headers(http.Response.empty(code), method, etag, modified))
+}
+
+/// Attach cache validators only to safe reads. The result of evaluate() must
+/// be checked before invoking a handler with side effects.
+pub fn condition_headers(move response: http.Response, method: http.Method, etag: str, modified: str) -> http.Response {
+    if method != .Get && method != .Head { return response }
+    if !etag.is_empty() {
+        let tag = quote_etag(etag)
+        if !tag_valid(tag) { return http.Response.status(500) }
+        response = default_header(move response, "ETag", tag)
+    }
+    default_header(move response, "Last-Modified", modified)
+}
+
+priv fn copy_cache_headers(response: http.Response) -> http.Response {
+    let new_reply = http.Response.empty(304)
+    let allowed: Vec<str> = ["cache-control", "content-location", "date", "etag", "expires",
+        "last-modified", "vary", "set-cookie"]
+    for line in response.headers.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        let name = line[0..colon].clone()
+        if allowed.contains(std.text.ascii_lower_str(name)) {
+            new_reply = new_reply.with_added_header(name, line[colon+1..line.len()].trim())
+        }
+    }
+    new_reply
+}
+
+pub fn Conditions.filter(c: Conditions, method: http.Method, move response: http.Response) -> http.Response {
+    if method != .Get { return response }
+    let cache = combined_fields(response,"Cache-Control")
+    let no_store = false
+    for directive in cache.split(",") {
+        if std.text.eq_ignore_ascii_case(directive.trim(),"no-store") { no_store = true }
+    }
+    let modified = response.header("Last-Modified") ?? ""
+    let tag = response.header("ETag") ?? ""
+    if tag.is_empty() && !no_store && !response.body.as_bytes().is_empty() {
+        tag = quote_etag(std.enc.hex_str(std.hash.blake3(response.body.as_bytes())))
+        response = response.with_header("ETag", tag)
+    }
+    if response.status < 200 || response.status >= 300 { return response }
+    if tag.is_empty() && modified.is_empty() { return response }
+    let status = c.evaluate(method, tag, modified)
+    if status == 304 { return copy_cache_headers(response) }
+    if status == 412 { return http.Response.empty(412) }
+    response
+}
+
+pub layer ConditionalGet: Site needs { Site } {
+    fn patterns() -> Vec<Route> { Site.patterns() }
+    fn respond(req: WebRequest) -> http.Response {
+        req.conditions().filter(req.method, Site.respond(req))
+    }
+}

@@ -1,0 +1,49 @@
+# Local operations and release gates
+
+The executable targets Linux x86-64 on Ubuntu 24.04 with `libsodium.so.23`. HTTP servers bind to loopback. Keep them local and use synthetic credentials and data. Deployment to an external service is outside this release.
+
+## Build and verification
+
+1. Install the pinned [Blood 0.0.26 release](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang 18, its sanitizer runtime and Ubuntu's `libsodium23`. Use Python 3.12 and uv for the compatibility checks.
+2. Run `bash scripts/verify.sh` in Linux or WSL. This checks types and lint, tests release and native AddressSanitizer builds, compiles the Polls executable, builds a separate generated workspace and runs the compatibility suite. The [optional checks](../compatibility/README.md) require Chromium and local Docker images.
+3. For PostgreSQL, supply the local Docker images `postgres:16` and `postgres:17`. The test uses a new container with temporary storage, a random password and an ephemeral loopback port per run. It does not use a pre-existing application database.
+4. For browser tests, run `cd compatibility && uv run --locked --extra browser playwright install --only-shell chromium` first. The command `bash scripts/verify.sh --browser --postgres --edge --load` runs the combined verification from the project root.
+
+The project's lint configuration allows `unwired_export` because the framework includes public library APIs that the Polls executable never calls. Other lint checks are enabled. The [workflow](../.github/workflows/verify.yml) includes the release archive and SHA-256 digest used for a fresh Linux runner. This workflow has only been exercised via its local verification script.
+
+## Local HTTPS verification
+
+Install OpenSSL and Nginx or set `NGINX` to an existing Nginx executable. Run `python3 scripts/check_deployment.py` from the project root after building Polls. The script creates temporary credentials, an IP certificate and a fresh database. It renders [the Nginx configuration](../deploy/nginx.conf.in) on free loopback ports and starts private child processes. It verifies the certificate, HTTPS redirect, host checks, security headers, CSRF, account password policy, secure cookies, rate limits and preservation of two committed votes and a login after killing and restarting the backend. No global Nginx configuration or service is changed. It does not simulate failure during a commit.
+
+Polls uses plain HTTP on loopback by default. In the integration profile, `BRIAR_HTTPS_HOST` must equal the canonical lower-case host, including a nondefault port. Set it only behind an HTTPS-only proxy in an isolated environment. The backend treats every accepted connection in that mode as secure and ignores forwarded scheme headers. Any process able to reach the upstream port directly can bypass those proxy controls. Restrict access to the proxy alone before relying on them. The example uses explicit [proxy headers](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_set_header) and [request limits](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html).
+
+```sh
+cd framework
+./polls check --deploy
+BRIAR_HTTPS_HOST=127.0.0.1:9443 BRIAR_HSTS_SECONDS=3600 ./polls check --deploy
+```
+
+Exit status 1 reports policy findings. Status 2 indicates invalid configuration. Status 0 means these particular checks had no findings. The local HTTP profile reports W004, W008, W012 and W016. The sample HTTPS profile reports W005 and W021. Review subdomain control and HSTS preload implications before changing them. The command cannot establish that a proxy or certificate is correctly deployed. Consult [Django's deployment checklist](https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/) for the broader review.
+
+The [systemd unit](../deploy/briar.service) is an uninstalled example. It expects a binary under `/opt/briar/framework`, a protected `/etc/briar/upstream.env`, an already migrated database in the service state directory and a proxy pointing to loopback port 9180. Verify dynamic-user ownership and the support for sandboxing and network restrictions on the target system. `systemd-analyze verify` accepted the example with the executable path redirected to the local build. Supervision through systemd has not been exercised here.
+
+## Mixed workload
+
+`python3 scripts/check_load.py --seconds 120 --clients 6` creates a disposable database and uses four workers. It alternates page reads, static assets, form requests, valid votes and expected CSRF denials. It checks every response and compares the committed vote count and database integrity after shutdown, then restarts the server. [Recorded results](../compatibility/reports/load.json) include the executable digest. The verification script accepts `BRIAR_LOAD_DURATION` in seconds from 5 through 1800.
+
+## Data handling
+
+The demo launcher uses a private data directory and a restrictive umask. Credentials are set via a transient environment variable for management commands. Do not put them in command arguments, code, shell history or generated reports. Keep uploads, outbox files and databases in directories controlled by the local account. Do not publish the upload directory under a static URL.
+
+Stop all servers and workers before moving a database or changing a schema. Use the same binary and migration history when reopening it. Back up the entire closed database including any journals or use SQLite's backup API. Restore into a new location and compare the rows and integrity checks before switching. Reversal of an added column drops that column and its values. See [migration guidance](database.md).
+
+The worker pool is opt-in. The sample uses an exclusive advisory lock around SQLite work in pooled mode. Do not mix multiple running servers or independent writers on the same demo file. The SQLite implementation is [Blood's bsqlite](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/bsqlite/README.md). Every request opens a new connection. Profile lock contention and file system latency before increasing worker counts.
+
+## Before handling real traffic
+
+- [Blood's own warning](https://blood-lang.org/) identifies its cryptography and TLS as unaudited. No public TLS endpoint is configured. Password hashes use the system [libsodium password API](https://doc.libsodium.org/password_hashing/default_phf) via a narrow native interface. The surrounding code, hardening, cookie settings, proxy boundaries, CSRF, session lifecycle and other dependencies need independent review.
+- A [runtime trap](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/http/README.md#traps-and-recoverable-failures) can terminate the entire process. Extend failure and overload testing, isolate workers, implement and rehearse supervision, and test recovery of user writes after loss of a process or disk.
+- Test rate limiting, database contention, upload limits, storage quotas, observability and alerting. Review account recovery, audit logging, authorization, security updates, backups and restoration with the intended operator.
+- Establish service objectives and run sustained workload and recovery tests on the chosen production backend. The [smoke benchmark](../compatibility/benchmark.py) measures a local native server and a Python WSGI server including the client. A short loopback run cannot establish capacity or production fitness.
+
+The framework must be reassessed against these gates before making production claims.

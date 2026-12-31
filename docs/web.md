@@ -1,0 +1,89 @@
+# Requests and views
+
+A Blood application provides a `briar.Site`. Its `patterns()` declares an ordered list of routes. Its `respond(req)` chooses a view for the resolved route name and returns an `http.Response`. The [Notebook generator](../framework/starter/site.in) has a complete example in its own package.
+
+## URL configuration
+
+```blood
+let routes = [
+    briar.route("articles:special", "/articles/2003/", [.Get]),
+    briar.route("articles:year", "/articles/<int:year>/", [.Get]),
+]
+let url = briar.reverse(routes, "articles:year", [("year", "2015")]) ?? "/"
+let result = briar.resolve(routes, url)
+```
+
+The first match wins. Matching `/articles/2003/` selects the literal. Other matching years arrive as unsigned decimal strings. The supported converters are `int`, `str`, `slug`, `uuid` and a final `path`. Converters occupy a complete segment. The integer range is bounded by `u64`. Named reversal encodes the path once. The request dispatcher decodes the path before matching. Pass a decoded path to `resolve` directly.
+
+For a group of routes, call `briar.include(mut routes, "/blog/", children, "blog")`. The group name prefixes the child names, so `detail` becomes `blog:detail`. Supply defaults to the group or call `Route.with_defaults` on an individual route. Attach a `PathConverter` with `Route.with_converter`. Both its decode and encode callbacks return an optional string. Returning `.None` lets the next route compete. To reverse positionally, pass an empty list of keyword pairs and the positional values as the fourth argument to `reverse`.
+
+Use `briar.re_path` for regular expressions. Supply an explicit path template in the fourth argument when reverse lookup is required. Regex routes inside a group require a literal prefix. Use trusted patterns and review [names, captures and reverse examples](../framework/urlpatterns_tests.blood). The engine and value types differ from Python's.
+
+GET also allows HEAD. A path with an unsupported method gets 405. A missing slash can trigger a 301 redirect for GET or HEAD when the slash-terminated route exists. Use `briar.redirect_to("/local/path/")` for local 302 redirects.
+
+## Request data
+
+| Member | Description |
+| --- | --- |
+| `req.match_info.name`, `req.match_info.args.get("id")` | Resolved name and converted path values |
+| `req.query`, `req.post` | QueryDict with ordered `entries()`, `get`, `getlist` and `urlencode` |
+| `req.files` | Uploaded files from multipart forms |
+| `req.header("Accept")`, `req.cookie("sessionid")` | Optional header or cookie value |
+| `req.body`, `req.json<T>()?` | Owned request bytes and typed JSON decoding |
+| `req.csrf_token`, `req.csrf_secret` | Masked form token and cookie secret |
+| `req.origin`, `req.secure`, `req.language` | Configured canonical origin or validated request origin, scheme flag and Accept-Language header |
+
+For repeated keys, `get` returns the last value. `getlist` retains all values in submission order. A missing key returns `.None` and a blank key value returns `.Some("")`. The form decoder replaces malformed UTF-8 with the Unicode replacement character.
+
+The query and form dictionaries are read-only by default. Replace direct access to the old `pairs` field with `entries()`. Make a writable copy with `mutable_copy()` before calling `set`, `setlist`, `appendlist`, `update`, `pop`, `popitem` or `clear`. Mutations on the request value fail with `QueryError.Immutable`. Use `items()` for final values and `lists()` to preserve repeated keys. `urlencode(safe)` accepts optional safe characters.
+
+For an HTML form, place `req.csrf_token` in the context under `csrf_token`, render `{% csrf_token %}`, and wrap the response with `briar.add_csrf_cookie(response, req.csrf_secret, req.secure)`. Unsafe requests must supply a matching token as a form field or `X-CSRFToken` header. The gateway checks allowed hosts, body size, field count and request origin before calling the application. This is a subset of [Django's CSRF behavior](https://docs.djangoproject.com/en/5.2/ref/csrf/).
+
+Set `Settings.csrf_header` to replace the default header name. `Settings.trusted_origins` takes origins including scheme and any explicit port. A pattern like `https://*.example.com` trusts the base domain and its subdomains. Keep it empty unless those applications share the same trust boundary. The gateway accepts legacy masked cookies. [Token comparison](../framework/csrf.blood) uses [libsodium](https://doc.libsodium.org/helpers) through `briar.PasswordEngine`. Provide this service alongside `std.sys.Host` at the program or test root, including for the test client.
+
+## Middleware and concurrency
+
+Wrap a site with service layers. In Polls, `RequestIds` attaches a generated response ID and `ContentPolicy` adds a content security policy. The [middleware source](../framework/middleware.blood) shows how a layer delegates to the inner site's patterns and response. The gateway applies common security headers to rejected requests as well as successful results.
+
+`briar.run_server(port, settings)?` runs the application on a loopback HTTP reactor. `briar.run_concurrent(port, settings, count)?` dispatches buffered requests to a bounded worker pool and drains on termination. Provide `std.tasks.Tasks = std.tasks.PoolTasks` for worker execution. Site dependencies must support sharing. See [the executable entry point](../framework/main.blood).
+
+```sh
+BRIAR_WORKERS=4 bash scripts/demo.sh
+```
+
+The sample serializes SQLite operations with an advisory file lock when workers are enabled. That protects this app's writer and limits its parallelism. Long password and database operations can still hold up other requests. The server buffers responses and request bodies. Streaming uploads, streaming views and Django's ASGI/WSGI interfaces are outside this implementation.
+
+## HTTP validators and compression
+
+[SecurityPolicy](../framework/transport_security.blood) controls HSTS, HTTPS redirection and exemptions, frame options, content sniffing, referrer policy and opener policy. Configure it through `Settings.policy`. The gateway keeps headers explicitly supplied by a view. See [the HTTPS test profile](operations.md#local-https-verification) before enabling TLS proxy mode.
+
+For handlers that change data, call `req.conditions().precondition(req.method, etag, modified)` inside the transaction before writing, using the current entity tag and HTTP modification date. If this returns `.Some(reply)`, return that response immediately. Only `.None` allows the operation to continue. Attaching [condition headers](../framework/conditional.blood) after a write cannot undo a failed precondition.
+
+`briar.ConditionalGet` processes buffered GET responses, generates opaque BLAKE3 validators for eligible bodies and preserves existing tags. The digest differs from Django's, so cached tags are implementation-specific. [Vary helpers and gzip](../framework/response_filters.blood) combine case-insensitive header names, preserve wildcard variation, and weaken strong entity tags on compression. For public, nonpersonalized responses, layer `briar.GZip` outside `briar.ConditionalGet`. Body length is computed by the HTTP writer. The layer skips requests with cookies or authorization and responses setting cookies or declaring private, no-store or no-transform directives. Keep secrets and sensitive content off compressed routes. This is an opt-in API for buffered responses. Polls does not globally enable compression.
+
+## Pagination
+
+Order a QuerySet first, then call `query.get_page(mut db, 50, "2")?`. The response contains `rows`, `count` and a `range` with `has_next()`, `has_previous()` and one-based `start_index()` and `end_index()`. A fourth argument merges a small final page into its predecessor. Use `page_range(total, size, number)?` when invalid page numbers should raise a typed error.
+
+## Reusable query views
+
+The [Notebook application](../framework/starter/site.in) has a working example of a paginated archive and a detail view. Both take a QuerySet, a template collection and a context. Apply access rules to the QuerySet before calling the view. Only the selected columns are passed to the template. The following code belongs in a GET or HEAD handler with an open database, the Notebook model and a template named `archive`.
+
+```blood
+let query = Note.model().objects()
+query.order_by("id", true)
+let listing = briar.ListView {
+    template: "archive", columns: ["id", "text"], paginate_by: 10,
+}
+return listing.render(req, mut db, query, templates, briar.Context.new())?
+```
+
+The list view supports named URL and query parameters, `last`, orphans, an empty first page and strict 404 responses for invalid page numbers. The default list name is `object_list`. With pagination, templates can access `paginator.count`, `paginator.num_pages`, `is_paginated`, `page_obj.number`, previous and next flags and numbers, and start and end indexes.
+
+`DetailView` looks up the `id` URL argument in the primary key by default. Change `argument` and `lookup` to select another unique column. Missing or hidden objects return 404. More than one match is a configuration error. The default context includes keys such as `object.id`. Both views reject distinct projections. Detail views also reject sliced queries. These are native Blood value types. They use composition and do not implement Python's class hierarchy.
+
+## Concurrent reads and deadlines
+
+Blood handlers can run several operations concurrently using `all` and scoped tasks. Provide `std.tasks.Tasks = std.tasks.PoolTasks`, register your site, then wrap it with `briar.ReadDeadline(std.time.seconds(2))`. The [tested example](../framework/deadlines_tests.blood) joins two child operations and checks that a cancelled request leaves the next one usable. The layer applies to GET and HEAD and returns HTTP 504 when the budget expires. It skips other methods.
+
+Cancellation is cooperative. Blocking code may run past its deadline, and the scope waits for children to stop. Use the worker server to avoid holding up the reactor while waiting. This is native task concurrency with buffered replies, without Python coroutines or an ASGI adapter.

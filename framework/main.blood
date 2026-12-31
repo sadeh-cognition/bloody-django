@@ -1,0 +1,217 @@
+namespace briar
+
+@derive(std.Json)
+priv struct QueryResults {
+    pairs: Vec<Vec<str>> = [],
+    keys: Vec<str> = [],
+    lists: Vec<Vec<str>> = [],
+    values: Vec<str> = [],
+}
+
+priv fn inspect_query(raw: str) -> str {
+    let query = QueryDict.parse(raw)
+    let out = QueryResults {}
+    for (k,v) in query.pairs {
+        out.pairs.push([k.clone(), v.clone()])
+        if !out.keys.contains(k) {
+            out.keys.push(k.clone())
+            out.lists.push(query.getlist(k))
+            out.values.push(query.get(k) ?? "")
+        }
+    }
+    std.json.encode(out)
+}
+
+/// The demo worker writes only to a local outbox. Applications provide their
+/// own TaskHandler and can reuse the same queue and lease mechanism.
+priv layer DemoWorker: TaskHandler needs { MailBackend } {
+    fn run(job: Job) -> TaskOutcome {
+        if job.name != "email" { return .Failed("Unregistered task") }
+        let message = std.json.decode<Email>(job.payload) ?? return .Failed("Malformed message")
+        try {
+            message.send()?
+            .Done("File written")
+        } catch {
+            MailError.BadHeader => .Failed("Invalid email"),
+            MailError.Delivery => if job.attempt < 3 { .Retry(60) } else { .Failed("Could not write email") },
+        }
+    }
+}
+
+priv fn manage(command: str, path: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, PasswordEngine }
+    fails { bsqlite.Error } {
+    let db = open_database(path)?
+    defer bsqlite.Database.close(move db)
+    if is_account_command(command) { return manage_accounts(mut db, command)? }
+    match command {
+        "migrate" => {
+            // Create the initial schema. Never undo a subsequent upgrade implicitly.
+            let tables = db_rows(mut db, "SELECT name FROM sqlite_schema WHERE name='briar_migrations'", [])?
+            let target = if tables.is_empty() { 1u64 } else {
+                let versions = db_rows(mut db, "SELECT version FROM briar_migrations", [])?
+                std.num.max<u64>(versions.len(), 1)
+            }
+            db_migrate(mut db, poll_history(), target)?
+        }
+        "applymigrations" => {
+            let location = std.sys.Env.arg(2) ?? return 2
+            let history = load_migrations(location)?
+            if history.is_empty() { return 2 }
+            let target = if std.sys.Env.arg(3) is .Some(number) {
+                std.num.parse_u64(number) ?? return 2
+            } else { history.len() }
+            db_migrate(mut db, history, target)?
+        }
+        "upgrade" => db_migrate(mut db, poll_history(), 2)?,
+        "rollback" => db_migrate(mut db, poll_history(), 1)?,
+        "seed" => seed_polls(mut db)?,
+        "showmigrations" => {
+            let versions = db_rows(mut db, "SELECT version FROM briar_migrations ORDER BY version", [])?
+            for row in versions { std.sys.Stdio.eprintln(row[0]) }
+        }
+        "queue-demo" => {
+            let message = Email { sender: "app@example.com", recipients: ["staff@example.com"], subject: "Polls", body: "A local preview of a queued email." }
+            let id = enqueue(mut db, "email", std.json.encode(message))?
+            std.sys.Stdio.eprintln("Queued task $id")
+        }
+        "work" => {
+            let outbox = std.sys.Env.arg(2) ?? "outbox"
+            provide { FileMail(move outbox), DemoWorker } {
+                let count: u64 = 0
+                while count < 100 && run_next_job(mut db)? { count += 1 }
+                std.sys.Stdio.eprintln("Ran $count task(s)")
+            }
+        }
+        "clearsessions" => { let _ = clear_sessions(mut db)? }
+        _ => return 2,
+    }
+    0
+}
+
+priv fn server_settings(port: u16) -> Option<Settings> needs { std.sys.Env } {
+    if std.sys.Env.var("BRIAR_HTTPS_HOST") is .Some(host) {
+        let seconds = std.num.parse_u64(std.sys.Env.var("BRIAR_HSTS_SECONDS") ?? "0") ?? return .None
+        return proxy_settings(host, seconds)
+    }
+    if std.sys.Env.var("BRIAR_HSTS_SECONDS").is_some() { return .None }
+    .Some(Settings { canonical_origin: "http://127.0.0.1:$port" })
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    provide { std.sys.Host, PasswordEngine } {
+        let command = std.sys.Env.arg(0) ?? "help"
+        let first = std.sys.Env.arg(1) ?? ""
+        if command == "startproject" {
+            if first.is_empty() || std.sys.Fs.exists(first)? {
+                std.sys.Stdio.eprintln("Provide the path to a new project directory.")
+                return 2
+            }
+            start_project(first)?
+            std.sys.Stdio.eprintln("Workspace created. Run blood test and blood build site.main -o site there.")
+            return 0
+        }
+        if command == "collectstatic" {
+            if first.is_empty() { return 2 }
+            let assets = site_assets() ?? return 1
+            let count = assets.collectstatic(first) ?? return 1
+            std.sys.Stdio.eprintln("Collected $count file(s)")
+            return 0
+        }
+        if command == "check" {
+            if first != "--deploy" { return 2 }
+            let .Some(settings) = server_settings(8000) else {
+                std.sys.Stdio.eprintln("Invalid proxy authority or HSTS configuration")
+                return 2
+            }
+            let findings = Deployment.from_settings(settings).warnings()
+            for code in findings {
+                let reason = match code {
+                    "security.W004" => "HSTS disabled",
+                    "security.W005" => "HSTS does not cover subdomains. Review domain ownership first",
+                    "security.W008" => "No HTTPS redirect or TLS proxy configured",
+                    "security.W012" => "Session cookie lacks the Secure flag",
+                    "security.W016" => "CSRF cookie lacks the Secure flag",
+                    "security.W021" => "HSTS preload disabled. Review preload requirements first",
+                    _ => "Review security policy",
+                }
+                std.sys.Stdio.eprintln("$code  $reason")
+            }
+            std.sys.Stdio.eprintln("Configuration only. This check cannot establish production readiness.")
+            return if findings.is_empty() { 0 } else { 1 }
+        }
+        if command == "serve" {
+            let port = std.num.parse_u16(first) ?? 0
+            let path = std.sys.Env.arg(2) ?? ""
+            if port == 0 || !std.sys.Fs.exists(path)? {
+                std.sys.Stdio.eprintln("Use serve PORT DATABASE with an existing migrated database.")
+                return 2
+            }
+            let settings = server_settings(port) ?? return 2
+            let password_list = std.sys.Env.var("BRIAR_PASSWORD_LIST") ?? ""
+            let .Ok(_) = try account_password_rules(password_list) else {
+                std.sys.Stdio.eprintln("Invalid password denylist. Check BRIAR_PASSWORD_LIST.")
+                return 2
+            }
+            let assets = site_assets() ?? return 1
+            let workers = std.num.parse_u64(std.sys.Env.var("BRIAR_WORKERS") ?? "0") ?? return 2
+            if workers > 32 { return 2 }
+            provide {
+                PollSite(move path, move assets, workers > 0, move password_list),
+                RequestIds,
+                ContentPolicy("default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'")
+            } {
+                if settings.scheme == "https" {
+                    std.sys.Stdio.eprintln("Briar loopback upstream for ${settings.canonical_origin} on port $port")
+                } else {
+                    std.sys.Stdio.eprintln("Briar development server listening at http://127.0.0.1:$port/polls/")
+                }
+                if workers == 0 { run_server(port, settings)? }
+                else {
+                    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                        run_concurrent(port, settings, workers)?
+                    }
+                }
+            }
+            return 0
+        }
+        if command == "querydict" {
+            std.sys.Stdio.write_out(inspect_query(first))?
+            return 0
+        }
+        if command == "makemigrations" {
+            let flag = std.sys.Env.arg(2) ?? ""
+            if first.is_empty() || (flag != "" && flag != "--dry-run") { return 2 }
+            let draft = make_migration(first, poll_snapshot(2).models, flag == "--dry-run") catch {
+                err => {
+                    std.sys.Stdio.eprintln(std.text.show(err))
+                    return 1
+                }
+            }
+            if !draft.changed { std.sys.Stdio.eprintln("No changes detected.") }
+            else {
+                for sql in draft.statements { std.sys.Stdio.write_out("$sql;\n")? }
+                if flag.is_empty() { std.sys.Stdio.eprintln(draft.path) }
+            }
+            return 0
+        }
+        if command == "sqlmigrate" {
+            let statements = db_plan(poll_snapshot(1).models, poll_snapshot(2).models, false) ?? return 1
+            for sql in statements { std.sys.Stdio.write_out("$sql;\n")? }
+            return 0
+        }
+        let commands: Vec<str> = ["migrate", "applymigrations", "upgrade", "rollback", "showmigrations", "seed", "clearsessions", "queue-demo", "work"]
+        for cmd in account_commands() { commands.push(cmd.clone()) }
+        if first.is_empty() || !commands.contains(command) {
+            std.sys.Stdio.eprintln("polls serve PORT DATABASE | check --deploy | COMMAND DATABASE [USERNAME [PERMISSION]] | makemigrations DIRECTORY [--dry-run] | applymigrations DATABASE DIRECTORY [VERSION] | sqlmigrate | querydict QUERY | startproject DIRECTORY | collectstatic DIRECTORY")
+            std.sys.Stdio.eprintln(std.text.join(commands, ", "))
+            return if command == "help" { 0 } else { 2 }
+        }
+        manage(command, first) catch {
+            err => {
+                std.sys.Stdio.eprintln(std.text.show(err))
+                1
+            }
+        }
+    }
+}

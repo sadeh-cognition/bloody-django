@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Run from any path in a Linux checkout or under WSL.
+set -euo pipefail
+ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$ROOT/framework"
+blood --version | grep -F 'blood 0.0.26 '
+blood pkg fetch
+blood check --frozen
+blood lint --frozen
+cd "$ROOT/compatibility"
+export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
+uv run --locked python upstream.py --ports
+uv run --locked python port_status.py
+python3 ../scripts/port_report.py --csv reports/port-areas.csv
+cd "$ROOT/framework"
+blood build --frozen -o polls
+cd "$ROOT"
+python3 scripts/check_accounts.py
+python3 scripts/check_apps.py
+if [[ " $* " == *"--edge"* ]]; then
+  python3 scripts/check_deployment.py
+fi
+cd compatibility
+uv run --locked python check.py --upstream --report reports/comparison.json
+BRIAR_WORKERS=4 uv run --locked python compare.py --concurrency 16 --report reports/workercomparison.json
+if [[ " $* " == *"--browser"* ]]; then
+  export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/browser"
+  uv run --locked --extra browser python browser_smoke.py
+fi
+if [[ " $* " == *"--postgres"* ]]; then
+  python3 ../postgres/test_pg.py --version 16
+  python3 ../postgres/test_pg.py --version 17
+fi
+if [[ " $* " == *"--load"* ]]; then
+  python3 ../scripts/check_load.py --seconds "${BRIAR_LOAD_DURATION:-120}" --report reports/load.json
+fi

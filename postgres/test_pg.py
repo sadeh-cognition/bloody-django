@@ -1,0 +1,65 @@
+"""Run the optional PostgreSQL adapter against a disposable loopback database."""
+import argparse
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+
+
+def output(*args: str, **kwargs) -> str:
+    return subprocess.check_output(args, text=True, **kwargs).strip()
+
+
+def test_db(work: Path, image: str) -> None:
+    password = secrets.token_hex(24)
+    cid = output(
+        "docker", "run", "--pull=never", "--rm", "--detach",
+        "--publish", "127.0.0.1::5432", "--env", "POSTGRES_PASSWORD",
+        "--tmpfs", "/var/lib/postgresql/data:rw,size=256m",
+        image, env={**os.environ, "POSTGRES_PASSWORD": password},
+    )
+    try:
+        for _ in range(90):
+            probe = subprocess.run(
+                ["docker", "exec", cid, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"],
+                capture_output=True,
+            )
+            if probe.returncode == 0:
+                break
+            time.sleep(0.5)
+        else:
+            raise TimeoutError("Disposable PostgreSQL server did not start")
+        address = output("docker", "port", cid, "5432/tcp")
+        if not address.startswith("127.0.0.1:"):
+            raise RuntimeError("Unexpected bind address")
+        url = f"postgres://postgres:{password}@{address}/postgres?sslmode=disable"
+        subprocess.run(["blood", "test", "--frozen", "postgres_tests.blood"], cwd=work,
+                       env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1", "BRIAR_PG_TEST_URL": url}, check=True)
+    finally:
+        subprocess.run(["docker", "stop", "--timeout", "3", cid], check=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", choices=("16", "17"), default="16")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="briar-postgres-") as tmp:
+        work = Path(tmp)
+        for file in ("package.blood", "package.lock", "postgres.blood", "postgres_tests.blood"):
+            shutil.copyfile(HERE / file, work / file)
+        for path in (HERE.parent / "framework").glob("db*.blood"):
+            if not path.name.endswith("_tests.blood"):
+                shutil.copyfile(path, work / path.name)
+        for command in (["pkg", "fetch"], ["check", "--frozen"], ["lint", "--frozen"]):
+            subprocess.run(["blood", *command], cwd=work, check=True)
+        test_db(work, f"postgres:{args.version}")
+
+
+if __name__ == "__main__":
+    main()
+

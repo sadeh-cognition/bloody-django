@@ -1,0 +1,135 @@
+namespace briar
+
+/// Database-side integer arithmetic. Each node keeps both operand order
+/// and grouping. Literals are bound parameters and column names are checked.
+@derive(Copy, std.Eq, std.Json)
+pub enum Arithmetic { Add, Subtract, Multiply, Divide, Modulo, BitAnd, BitOr, LeftShift, RightShift }
+
+@derive(std.Eq, std.Json)
+priv enum FToken { Column(str), Number(i64), Calculate(Arithmetic), Lower, Upper, Length, Slice(i64, Option<i64>) }
+
+@derive(std.Eq, std.Json)
+pub struct F { priv code: Vec<FToken> }
+
+pub fn F.field(column: str) -> F { F { code: [.Column(column.clone())] } }
+pub fn F.number(value: i64) -> F { F { code: [.Number(value)] } }
+
+pub fn F.calc(x: F, op: Arithmetic, right: F) -> F {
+    let out = x.clone()
+    out.code.append_cloned(right.code)
+    out.code.push(.Calculate(op))
+    out
+}
+
+pub fn F.lower(x: F) -> F {
+    let out = x.clone()
+    out.code.push(.Lower)
+    out
+}
+
+pub fn F.upper(x: F) -> F {
+    let out = x.clone()
+    out.code.push(.Upper)
+    out
+}
+
+pub fn F.length(x: F) -> F {
+    let out = x.clone()
+    out.code.push(.Length)
+    out
+}
+
+/// Text slicing uses zero-based offsets and an exclusive stop.
+pub fn F.slice(x: F, start: i64, stop: Option<i64>) -> F fails { bsqlite.Error } {
+    if start < 0 || start >= 2147483647 { fail bsqlite.Error.Usage }
+    if stop is .Some(end) {
+        if end < start || end > 2147483647 { fail bsqlite.Error.Usage }
+    }
+    let out = x.clone()
+    out.code.push(.Slice(start, stop))
+    out
+}
+
+pub fn F.at(x: F, index: i64) -> F fails { bsqlite.Error } {
+    if index < 0 || index >= 2147483647 { fail bsqlite.Error.Usage }
+    x.slice(index, .Some(index + 1))?
+}
+
+priv fn db_expression(m: Model, expr: F, mut args: Vec<bsqlite.OwnedVal>) -> (str, FieldKind) fails { bsqlite.Error } {
+    let stack: Vec<(str, FieldKind)> = []
+    for token in expr.code {
+        match token {
+            .Column(name) => {
+                let .Some(f) = m.field(name) else { fail bsqlite.Error.Usage }
+                stack.push((db_name(name)?, f.kind))
+            }
+            .Number(n) => {
+                args.push(.Int(n))
+                stack.push(("?", .Integer))
+            }
+            .Calculate(op) => {
+                let (rhs, b) = stack.pop() ?? fail bsqlite.Error.Usage
+                let (lhs, a) = stack.pop() ?? fail bsqlite.Error.Usage
+                if a != .Integer || b != .Integer { fail bsqlite.Error.Mismatch }
+                let operator = match op {
+                    .Add => "+", .Subtract => "-", .Multiply => "*", .Divide => "/", .Modulo => "%",
+                    .BitAnd => "&", .BitOr => "|", .LeftShift => "<<", .RightShift => ">>",
+                }
+                if op == .LeftShift || op == .RightShift {
+                    stack.push(("($lhs $operator CAST($rhs AS INTEGER))", .Integer))
+                }
+                else { stack.push(("($lhs $operator $rhs)", .Integer)) }
+            }
+            .Slice(start, stop) => {
+                let (sql, kind) = stack.pop() ?? fail bsqlite.Error.Usage
+                if kind != .Text { fail bsqlite.Error.Mismatch }
+                if start < 0 || start >= 2147483647 { fail bsqlite.Error.Usage }
+                args.push(.Int(start + 1))
+                if stop is .Some(end) {
+                    if end < start || end > 2147483647 { fail bsqlite.Error.Usage }
+                    args.push(.Int(end - start))
+                    stack.push(("SUBSTR($sql, CAST(? AS INTEGER), CAST(? AS INTEGER))", .Text))
+                }
+                else { stack.push(("SUBSTR($sql, CAST(? AS INTEGER))", .Text)) }
+            }
+            .Lower | .Upper | .Length => {
+                let (sql, kind) = stack.pop() ?? fail bsqlite.Error.Usage
+                if kind != .Text { fail bsqlite.Error.Mismatch }
+                if token is .Lower { stack.push(("LOWER($sql)", .Text)) }
+                else if token is .Upper { stack.push(("UPPER($sql)", .Text)) }
+                else { stack.push(("LENGTH($sql)", .Integer)) }
+            }
+        }
+    }
+    if stack.len() != 1 { fail bsqlite.Error.Usage }
+    stack.pop() ?? fail bsqlite.Error.Usage
+}
+
+priv fn db_expression_update(q: QuerySet, values: [(str, F)], dialect: DbDialect)
+    -> (str, Vec<bsqlite.OwnedVal>) fails { bsqlite.Error } {
+    let table = db_writable(q)?
+    if values.len == 0 { fail bsqlite.Error.Usage }
+    let names: Vec<str> = []
+    let assignments: Vec<str> = []
+    let args: Vec<bsqlite.OwnedVal> = []
+    for (name, value) in values {
+        if name == "id" || names.contains(name) { fail bsqlite.Error.Usage }
+        names.push(name.clone())
+        let .Some(field) = q.model.field(name) else { fail bsqlite.Error.Usage }
+        let col = db_name(name)?
+        let (expr, kind) = db_expression(q.model, value, mut args)?
+        if kind != field.kind { fail bsqlite.Error.Mismatch }
+        assignments.push("$col = $expr")
+    }
+    let sets = std.text.join(assignments, ", ")
+    let suffix = db_conditions(q, dialect, mut args)?
+    ("UPDATE $table SET $sets$suffix", move args)
+}
+
+/// All expressions read the row as it was before this one UPDATE statement.
+pub fn QuerySet.update_f(q: QuerySet, mut db: bsqlite.Database, values: [(str, F)]) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (stmt, args) = db_expression_update(q, values, .SQLite)?
+    db.exec_params(stmt, args)?
+}
+

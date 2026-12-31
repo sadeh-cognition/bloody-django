@@ -1,0 +1,41 @@
+# Anonymous server-side sessions
+
+The [session API](../framework/session.blood) keeps per-visitor state in SQLite. A visitor receives a random identifier in a cookie. Values stay on the server. These sessions have no user or permission attached. Applications can use them alongside the [authenticated sessions](permissions.md) that power member accounts and the admin.
+
+## Installation
+
+Add `briar.session_model()` to the next complete migration snapshot and apply it. The model creates a separate `briar_session` table. The default cookie name is also `briar_session`. Reserve `sessionid` for authentication when using both systems.
+
+Open the session at the start of the view and pass its response through `finish` once. The example assumes a POST route protected by the application's CSRF checks. The incoming request determines whether the cookie needs the Secure flag.
+
+```blood
+pub fn remember_language(req: briar.WebRequest, mut db: bsqlite.Database) -> http.Response
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    let session = briar.Session.from_request(req, mut db)?
+    let language = req.post.get("language") ?? ""
+    if language != "en" && language != "fr" { return http.Response.status(400) }
+    session.set("language", .Text(language.clone()))
+    session.set_expiry(.Seconds(3600))
+    session.finish(mut db, briar.redirect_to("/"))?
+}
+```
+
+In another view, use `session.get("language")` and match `.Some(.Text(value))`. Finish read-only responses too, so that caches receive `Vary: Cookie`. The [TestClient example](../framework/session_middleware_tests.blood) exercises two visitors, reloads across requests, a failed response, rotation and deletion.
+
+## Data and persistence
+
+- `set`, `update`, `get`, `has_key`, `setdefault`, `pop`, `keys`, `values` and `items` operate on a request-local copy. Entries preserve insertion order. `accessed` and `modified` track reads and writes. Missing keys return `.None` from `get` and raise `std.NotFound` from `pop` without a fallback.
+- Values include `.Text`, `.Integer`, `.Boolean`, `.Null` and `.Json`. For a type with `@derive(std.Json)`, use `set_json("cart", cart)` and `get_json<Cart>("cart")`. A missing key, incompatible type or invalid JSON returns `.None`. The encoded session is limited to 1 MiB.
+- `Session.open(mut db, key, options)?` reads a live row if one exists. Unrecognized and expired identifiers never create records on read. New rows always use a server-generated key. `Session.new()` starts empty, and `session.save(mut db)?` persists changes explicitly when no HTTP response is involved.
+- `clear()` removes cached data and custom expiry but keeps the key. `flush(mut db)?` deletes the row and forgets the key. `cycle_key(mut db)?` rotates the key while preserving values. Both operations take effect immediately. Finish the HTTP response to update or delete the browser cookie.
+- Pending changes are skipped on 5xx responses. A concurrent delete, rotation or expiry causes an update to fail with `bsqlite.Error.NotFound`. Discard that request's state. Ordinary concurrent updates to a still-live row use the last successful write.
+
+## Expiry and cookies
+
+`SessionOptions` defaults to a two-week lifetime, path `/`, HttpOnly and SameSite=Lax. Pass options as the last argument to `from_request` or `open` to change `age`, `browser_close`, `name`, `path`, `domain`, `http_only`, `secure`, `same_site` or `save_every_request`. SameSite=None requires Secure.
+
+`set_expiry(.Seconds(n))` sets an idle lifetime in seconds. Zero requests a browser-session cookie while keeping the server's default timeout. `.At(timestamp)` fixes an absolute Unix deadline. `.Default` restores the configured lifetime. Call `clear_expired_sessions(mut db)?` periodically to remove expired rows. It returns the number deleted.
+
+This implementation loads eagerly and uses the SQLite backend. The persistence envelope is private to the server and has no signature. Never decode client-provided strings as session data. Django's file, cache, signed-cookie and asynchronous backends are outside this module.
+
+Run `blood test --frozen --engine native session*_tests.blood` from `framework/`.

@@ -1,0 +1,296 @@
+namespace briar
+
+/// Optional PostgreSQL execution for the existing Model, DBRecord,
+/// QuerySet and Migration descriptors. Supply sql.pg.Pooled at the boundary.
+priv fn pg_args(params: [bsqlite.OwnedVal]) -> Vec<sql.Val> fails { sql.Error } {
+    let args: Vec<sql.Val> = []
+    for value in params {
+        let v: sql.Val = match value {
+            .Int(n) => .Int(n),
+            .Real(x) => .Real(x),
+            .Null => .Null,
+            .Text(bytes) => .Text(std.text.from_utf8_slice(bytes) ?? fail sql.Error.Decode),
+            .Blob(bytes) => .Bytes(bytes.clone())
+        }
+        args.push(move v)
+    }
+    args
+}
+
+priv fn pg_read(kind: sql.BatchKind, statement: str, args: [sql.Val]) -> sql.Rows
+    needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto, kind, statement, args, 0)? else { fail sql.Error.Internal }
+    rows
+}
+
+priv fn pg_strings(rows: sql.Rows) -> Vec<Vec<str>> fails { sql.Error } {
+    let output: Vec<Vec<str>> = []
+    for row in rows.items {
+        let result: Vec<str> = []
+        for v in row.vals {
+            let item = match v {
+                .Int(n) => "$n",
+                .Bool(b) => if b { "1" } else { "0" },
+                .Text(s) => s.clone(),
+                .Null => "",
+                .Real(x) => "$x",
+                .Bytes(bytes) => std.enc.hex_str(bytes),
+                .Ext { .. } => fail sql.Error.Decode,
+            }
+            result.push(move item)
+        }
+        output.push(move result)
+    }
+    output
+}
+
+pub fn Model.pg_insert(m: Model, values: [(str, str)]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let (stmt, args) = db_write_sql(m, .None, values) ?? fail sql.Error.Usage
+    let rows = pg_read(.Returning, "$stmt RETURNING id", pg_args(args)?)?
+    if rows.items.len() != 1 || rows.items[0].vals.len() != 1 { fail sql.Error.Decode }
+    let .Int(id) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+    id
+}
+
+pub fn Model.pg_update(m: Model, id: i64, values: [(str, str)]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let (stmt, args) = db_write_sql(m, .Some(id), values) ?? fail sql.Error.Usage
+    sql.exec(stmt, pg_args(args)?)?
+}
+
+pub fn Model.pg_delete(m: Model, id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let table = db_name(m.table) ?? fail sql.Error.Usage
+    sql.exec("DELETE FROM $table WHERE id = ?", [sql.int(id)])?
+}
+
+pub fn QuerySet.pg_select(q: QuerySet, columns: [str]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    let (stmt, args) = db_select_sql(q, columns, .PostgreSQL) ?? fail sql.Error.Usage
+    pg_read(.Query, stmt, pg_args(args)?)?
+}
+
+pub fn QuerySet.pg_values(q: QuerySet, columns: [str]) -> Vec<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    pg_strings(q.pg_select(columns)?)?
+}
+
+pub fn QuerySet.pg_all(q: QuerySet) -> Vec<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let columns: Vec<str> = ["id"]
+    for field in q.model.fields { columns.push(field.name.clone()) }
+    q.pg_values(columns)?
+}
+
+pub fn QuerySet.pg_increment(q: QuerySet, column: str, delta: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let (stmt, args) = db_increment_sql(q, column, delta, .PostgreSQL) ?? fail sql.Error.Usage
+    sql.exec(stmt, pg_args(args)?)?
+}
+
+pub fn QuerySet.pg_update_f(q: QuerySet, values: [(str, F)]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let (stmt, args) = db_expression_update(q, values, .PostgreSQL) ?? fail sql.Error.Usage
+    sql.exec(stmt, pg_args(args)?)?
+}
+
+pub fn QuerySet.pg_values_f(q: QuerySet, projections: [(str, F)]) -> Vec<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let (stmt, args) = db_annotation_sql(q, projections, .PostgreSQL) ?? fail sql.Error.Usage
+    pg_strings(pg_read(.Query, stmt, pg_args(args)?)?)?
+}
+
+pub fn Model.pg_get(m: Model, id: i64) -> Option<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let q = m.objects()
+    q.filter("id", .Eq, "$id")
+    q.pg_all()?.get_cloned(0)
+}
+
+pub fn pg_find<T: DBRecord>(id: i64) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = T.model().pg_get(id)? else { return .None }
+    .Some(T.decode_record(row) ?? fail sql.Error.Decode)
+}
+
+pub fn pg_insert_record<T: DBRecord>(row: T) -> i64 needs { sql.Db } fails { sql.Error } {
+    T.model().pg_insert(row.pairs())?
+}
+
+pub fn pg_update_record<T: DBRecord>(id: i64, row: T) -> i64 needs { sql.Db } fails { sql.Error } {
+    T.model().pg_update(id, row.pairs())?
+}
+
+/// Count the same filtered, sliced rows as pg_all. The primary key is
+/// unique, so DISTINCT on whole records cannot reduce this count.
+pub fn QuerySet.pg_count(q: QuerySet) -> i64 needs { sql.Db } fails { sql.Error } {
+    let rows = q.clone()
+    rows.distinct_rows = false
+    let (inner, args) = db_select_sql(rows, ["id"], .PostgreSQL) ?? fail sql.Error.Usage
+    let out = pg_read(.Query, "SELECT COUNT(*) FROM ($inner) AS subset", pg_args(args)?)?
+    if out.items.len() != 1 || out.items[0].vals.len() != 1 { fail sql.Error.Decode }
+    let .Int(n) = out.items[0].vals[0] else { fail sql.Error.Decode }
+    n
+}
+
+pub fn QuerySet.pg_exists(q: QuerySet) -> bool needs { sql.Db } fails { sql.Error } {
+    if q.max_rows == .Some(0) { return false }
+    let check = q.clone()
+    check.distinct_rows = false
+    check.limit(1)
+    !check.pg_select(["id"])?.items.is_empty()
+}
+
+pub fn QuerySet.pg_first(q: QuerySet) -> Option<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    if q.max_rows == .Some(0) { return .None }
+    let first = q.clone()
+    if first.ordering.is_empty() { first.order_by("id", false) }
+    first.limit(1)
+    first.pg_all()?.get_cloned(0)
+}
+
+pub fn QuerySet.pg_one(q: QuerySet) -> Vec<str> needs { sql.Db } fails { sql.Error, MatchError } {
+    let check = q.clone()
+    if (check.max_rows ?? 2) >= 2 { check.limit(2) }
+    let rows = check.pg_all()?
+    if rows.is_empty() { fail MatchError.NotFound }
+    if rows.len() > 1 { fail MatchError.Multiple }
+    rows[0].clone()
+}
+
+/// Keep PostgreSQL NUMERIC results exact by asking the server for text.
+/// A NULL aggregate and an empty string have distinct return values.
+pub fn QuerySet.pg_aggregate(q: QuerySet, op: Aggregate, column: str) -> Option<str>
+    needs { sql.Db } fails { sql.Error } {
+    let .Some(field) = q.model.field(column) else { fail sql.Error.Usage }
+    if field.kind == .Text && (op == .Sum || op == .Average) { fail sql.Error.Usage }
+    let expr = match op {
+        .Sum => "SUM(measure)", .Average => "trim_scale(AVG(measure))",
+        .Minimum => "MIN(measure)", .Maximum => "MAX(measure)", .Count => "COUNT(measure)",
+    }
+    let (inner, args) = db_select_sql(q, [column.clone()], .PostgreSQL) ?? fail sql.Error.Usage
+    let statement = "SELECT CAST($expr AS TEXT) FROM ($inner) AS subset(measure)"
+    let out = pg_read(.Query, statement, pg_args(args)?)?
+    if out.items.len() != 1 || out.items[0].vals.len() != 1 { fail sql.Error.Decode }
+    match out.items[0].vals[0] {
+        .Null => .None,
+        .Text(s) => .Some(s.clone()),
+        _ => fail sql.Error.Decode,
+    }
+}
+
+/// Return child fields followed by the referenced record. Apply the
+/// original slice once, then preserve its order across the LEFT JOIN.
+pub fn QuerySet.pg_select_related(q: QuerySet, column: str, parent: Model) -> Vec<Vec<str>>
+    needs { sql.Db } fails { sql.Error } {
+    let .Some(field) = q.model.field(column) else { fail sql.Error.Usage }
+    if field.kind != .Foreign(parent.table.clone()) { fail sql.Error.Usage }
+    let table = db_name(q.model.table) ?? fail sql.Error.Usage
+    let target = db_name(parent.table) ?? fail sql.Error.Usage
+    let key = db_name(column) ?? fail sql.Error.Usage
+    let child_fields = db_projection(q.model, "a") ?? fail sql.Error.Usage
+    let parent_fields = db_projection(parent, "b") ?? fail sql.Error.Usage
+    let args: Vec<bsqlite.OwnedVal> = []
+    let suffix = db_suffix(q, .PostgreSQL, mut args) ?? fail sql.Error.Usage
+    let inner = "SELECT * FROM $table$suffix"
+    let stmt = "SELECT $child_fields, $parent_fields FROM ($inner) AS a LEFT JOIN $target AS b ON a.$key=b.id"
+    let order: Vec<str> = []
+    for (name, descending) in q.ordering {
+        let col = q.model.column(name) ?? fail sql.Error.Usage
+        let dir = if descending { "DESC" } else { "ASC" }
+        order.push("a.$col $dir")
+    }
+    if !order.is_empty() { stmt.push(" ORDER BY "); stmt.push(std.text.join(order, ", ")) }
+    pg_strings(pg_read(.Query, stmt, pg_args(args)?)?)?
+}
+
+pub fn QuerySet.pg_update(q: QuerySet, values: [(str, Option<str>)]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let table = db_writable(q) ?? fail sql.Error.Usage
+    if values.len == 0 { fail sql.Error.Usage }
+    let parts: Vec<str> = []
+    let args: Vec<bsqlite.OwnedVal> = []
+    for (name, value) in values {
+        let .Some(f) = q.model.field(name) else { fail sql.Error.Usage }
+        let col = db_name(name) ?? fail sql.Error.Usage
+        let assign = "$col = ?"
+        if name == "id" || parts.contains(assign) { fail sql.Error.Usage }
+        parts.push(move assign)
+        if value is .Some(v) { args.push(db_bound(f.kind, v) ?? fail sql.Error.Usage) }
+        else if f.nullable { args.push(.Null) }
+        else { fail sql.Error.Usage }
+    }
+    let sets = std.text.join(parts, ", ")
+    let suffix = db_conditions(q, .PostgreSQL, mut args) ?? fail sql.Error.Usage
+    sql.exec("UPDATE $table SET $sets$suffix", pg_args(args)?)?
+}
+
+pub fn QuerySet.pg_delete(q: QuerySet) -> i64 needs { sql.Db } fails { sql.Error } {
+    let table = db_writable(q) ?? fail sql.Error.Usage
+    let args: Vec<bsqlite.OwnedVal> = []
+    let suffix = db_conditions(q, .PostgreSQL, mut args) ?? fail sql.Error.Usage
+    sql.exec("DELETE FROM $table$suffix", pg_args(args)?)?
+}
+
+pub fn pg_records<T: DBRecord>(q: QuerySet) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    if q.model != T.model() { fail sql.Error.Usage }
+    let results: Vec<T> = []
+    for row in q.pg_all()? { results.push(T.decode_record(row) ?? fail sql.Error.Decode) }
+    results
+}
+
+priv fn pg_insert_rows(m: Model, rows: [Vec<(str, str)>]) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<i64> = []
+    for row in rows { ids.push(m.pg_insert(row)?) }
+    ids
+}
+
+/// The transaction is pinned to one connection. A batch called within
+/// sql.InTx runs under a savepoint. Returned IDs follow input order.
+pub fn Model.pg_bulk_insert(m: Model, rows: [Vec<(str, str)>]) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    if rows.len == 0 { return [] }
+    sql.tx(|mut tx: sql.Tx| -> Vec<i64> {
+        provide { sql.InTx(tx.id()) } { pg_insert_rows(m, rows)? }
+    })?
+}
+
+pub fn pg_bulk_insert_records<T: DBRecord>(records: [T]) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<Vec<(str, str)>> = []
+    for record in records { rows.push(record.pairs()) }
+    T.model().pg_bulk_insert(rows)?
+}
+
+priv fn pg_step(history: [Migration], i: u64, reverse: bool) needs { sql.Db } fails { sql.Error } {
+    let ops = db_step(history, i, reverse, .PostgreSQL) ?? fail sql.Error.Usage
+    for statement in ops { let _ = sql.exec(statement, [])? }
+}
+
+priv fn pg_snapshot(step: Migration) -> str fails { sql.Error } {
+    db_snapshot(step, .PostgreSQL) ?? fail sql.Error.Usage
+}
+
+priv fn pg_apply(history: [Migration], target: u64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("CREATE TABLE IF NOT EXISTS briar_migrations(version BIGINT PRIMARY KEY, snapshot TEXT NOT NULL)", [])?
+    let _ = sql.exec("LOCK TABLE briar_migrations IN EXCLUSIVE MODE", [])?
+    let ledger = pg_read(.Query, "SELECT version, snapshot FROM briar_migrations ORDER BY version", [])?
+    if ledger.items.len() > history.len { fail sql.Error.Usage }
+    for i in 0..ledger.items.len() {
+        let version = (i + 1).to_i64()
+        let row = ledger.items[i].clone()
+        if row.vals.len() != 2 || row.vals[0] != .Int(version) || row.vals[1] != .Text(pg_snapshot(history[i])?) {
+            fail sql.Error.MigrationMismatch { version }
+        }
+    }
+    let current = ledger.items.len()
+    while current > target {
+        pg_step(history, current - 1, true)?
+        let _ = sql.exec("DELETE FROM briar_migrations WHERE version = ?", [.Int(current.to_i64())])?
+        current -= 1
+    }
+    while current < target {
+        pg_step(history, current, false)?
+        let snapshot = pg_snapshot(history[current])?
+        current += 1
+        let _ = sql.exec("INSERT INTO briar_migrations (version,snapshot) VALUES (?,?)", [.Int(current.to_i64()), .Text(snapshot)])?
+    }
+}
+
+pub fn pg_migrate(history: [Migration], target: u64) needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() != .Postgres || target > history.len { fail sql.Error.Usage }
+    for i in 0..history.len {
+        if history[i].version != i + 1 { fail sql.Error.Usage }
+    }
+    sql.tx(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } { pg_apply(history, target)? }
+    })?
+}
+

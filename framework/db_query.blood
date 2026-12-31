@@ -1,0 +1,191 @@
+namespace briar
+
+@derive(Copy, std.Eq, std.Json)
+pub enum Lookup { Eq, Ne, Lt, Lte, Gt, Gte, Contains, StartsWith, EndsWith, IsNull, IExact, IContains, IStartsWith, IEndsWith }
+
+@derive(std.Eq, std.Json)
+priv struct Predicate {
+    column: str,
+    op: Lookup,
+    value: str,
+}
+
+pub struct QuerySet {
+    model: Model,
+    condition: Q,
+    subqueries: Vec<SubqueryPart>,
+    ordering: Vec<(str, bool)>,
+    max_rows: Option<u64>,
+    skip_rows: u64,
+    distinct_rows: bool,
+}
+
+pub fn Model.objects(m: Model) -> QuerySet {
+    QuerySet {
+        model: m.clone(), condition: Q.empty(), subqueries: [], ordering: [], max_rows: .None,
+        skip_rows: 0, distinct_rows: false,
+    }
+}
+
+/// Conditions combine with AND. IsNull accepts "1" or "0".
+pub fn QuerySet.filter(mut q: QuerySet, column: str, op: Lookup, value: str) {
+    q.where_q(Q.compare(column, op, value))
+}
+
+pub fn QuerySet.order_by(mut q: QuerySet, column: str, descending: bool) {
+    q.ordering.push((column.clone(), descending))
+}
+
+pub fn QuerySet.limit(mut q: QuerySet, count: u64) { q.max_rows = .Some(count) }
+pub fn QuerySet.offset(mut q: QuerySet, start: u64) { q.skip_rows = start }
+pub fn QuerySet.distinct(mut q: QuerySet) { q.distinct_rows = true }
+
+priv fn db_predicate(m: Model, p: Predicate, dialect: DbDialect, mut args: Vec<bsqlite.OwnedVal>) -> str fails { bsqlite.Error } {
+    let .Some(f) = m.field(p.column) else { fail bsqlite.Error.Usage }
+    let col = db_name(f.name)?
+    if p.op == .IsNull {
+        if p.value == "1" { return "$col IS NULL" }
+        if p.value == "0" { return "$col IS NOT NULL" }
+        fail bsqlite.Error.Usage
+    }
+    if p.op == .IExact && f.kind != .Text {
+        args.push(.Text(std.bytes.of_str(p.value)))
+        return "CAST($col AS TEXT) = ?"
+    }
+    let fold = p.op == .IContains || p.op == .IStartsWith || p.op == .IEndsWith || p.op == .IExact
+    if fold || p.op == .Contains || p.op == .StartsWith || p.op == .EndsWith {
+        if f.kind != .Text { fail bsqlite.Error.Usage }
+        let escaped = p.value.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        let begin = if p.op == .StartsWith || p.op == .IStartsWith || p.op == .IExact { "" } else { "%" }
+        let end = if p.op == .EndsWith || p.op == .IEndsWith || p.op == .IExact { "" } else { "%" }
+        args.push(.Text(std.bytes.of_str("$begin$escaped$end")))
+        let operator = if fold && dialect == .PostgreSQL { "ILIKE" } else { "LIKE" }
+        return "$col $operator ? ESCAPE '!'"
+    }
+    let op = db_comparison(p.op)?
+    args.push(db_bound(f.kind, p.value)?)
+    "$col $op ?"
+}
+
+priv fn db_comparison(op: Lookup) -> str fails { bsqlite.Error } {
+    match op {
+        .Eq => "=",
+        .Ne => "<>",
+        .Lt => "<",
+        .Lte => "<=",
+        .Gt => ">",
+        .Gte => ">=",
+        _ => fail bsqlite.Error.Usage,
+    }
+}
+
+priv fn db_conditions(q: QuerySet, dialect: DbDialect, mut args: Vec<bsqlite.OwnedVal>) -> str fails { bsqlite.Error } {
+    let parts: Vec<str> = []
+    if !q.condition.is_empty() { parts.push(db_compile_q(q.model, q.condition, dialect, mut args)?) }
+    for sub in q.subqueries {
+        if dialect == .SQLite { parts.push(sub.sqlite.clone()) }
+        else { parts.push(sub.postgres.clone()) }
+        args.append_cloned(sub.args)
+    }
+    if parts.is_empty() { return "" }
+    let sql = std.text.join(parts, " AND ")
+    " WHERE $sql"
+}
+
+priv fn db_suffix(q: QuerySet, dialect: DbDialect, mut args: Vec<bsqlite.OwnedVal>) -> str fails { bsqlite.Error } {
+    let out = db_conditions(q, dialect, mut args)?
+    if !q.ordering.is_empty() {
+        let terms: Vec<str> = []
+        for (name, desc) in q.ordering {
+            let col = q.model.column(name)?
+            let dir = if desc { "DESC" } else { "ASC" }
+            terms.push("$col $dir")
+        }
+        let ordered = std.text.join(terms, ", ")
+        out.push(" ORDER BY $ordered")
+    }
+    if q.max_rows is .Some(n) { out.push(" LIMIT $n") }
+    else if dialect == .SQLite && q.skip_rows > 0 { out.push(" LIMIT -1") }
+    if q.skip_rows > 0 { out.push(" OFFSET ${q.skip_rows}") }
+    out
+}
+
+/// Preserve type tags and SQL nulls when the text convenience view is unsuitable.
+pub fn QuerySet.select(q: QuerySet, mut db: bsqlite.Database, columns: [str]) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (statement, params) = db_select_sql(q, columns, .SQLite)?
+    db.query_params(statement, params)?
+}
+
+priv fn db_select_sql(q: QuerySet, columns: [str], dialect: DbDialect) -> (str, Vec<bsqlite.OwnedVal>)
+    fails { bsqlite.Error } {
+    let table = db_name(q.model.table)?
+    let names: Vec<str> = []
+    for name in columns { names.push(q.model.column(name)?) }
+    if names.is_empty() { fail bsqlite.Error.Usage }
+    let projection = std.text.join(names, ", ")
+    let params: Vec<bsqlite.OwnedVal> = []
+    let suffix = db_suffix(q, dialect, mut params)?
+    let distinct = if q.distinct_rows { "DISTINCT " } else { "" }
+    ("SELECT $distinct$projection FROM $table$suffix", move params)
+}
+
+pub fn QuerySet.values(q: QuerySet, mut db: bsqlite.Database, columns: [str]) -> Vec<Vec<str>>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_strings(q.select(mut db, columns)?)?
+}
+
+pub fn QuerySet.all(q: QuerySet, mut db: bsqlite.Database) -> Vec<Vec<str>>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let names: Vec<str> = ["id"]
+    for field in q.model.fields { names.push(field.name.clone()) }
+    q.values(mut db, names)?
+}
+
+pub fn QuerySet.first(q: QuerySet, mut db: bsqlite.Database) -> Option<Vec<str>>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let x = q.clone()
+    if x.max_rows != .Some(0) { x.limit(1) }
+    if x.ordering.is_empty() { x.order_by("id", false) }
+    x.all(mut db)?.get_cloned(0)
+}
+
+pub fn QuerySet.count(q: QuerySet, mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db_name(q.model.table)?
+    let args: Vec<bsqlite.OwnedVal> = []
+    let suffix = db_suffix(q, .SQLite, mut args)?
+    let rows = db.query_params("SELECT COUNT(*) FROM (SELECT id FROM $table$suffix)", args)?
+    let .Some(cell) = rows.cell(0, 0) else { fail bsqlite.Error.Corrupt }
+    let .Int(n) = cell else { fail bsqlite.Error.Mismatch }
+    n
+}
+
+/// Run one write statement against the filtered set. Slices and distinct
+/// have no update equivalent and are rejected rather than ignored.
+pub fn QuerySet.increment(q: QuerySet, mut db: bsqlite.Database, column: str, delta: i64) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (statement, params) = db_increment_sql(q, column, delta, .SQLite)?
+    db.exec_params(statement, params)?
+}
+
+priv fn db_increment_sql(q: QuerySet, column: str, delta: i64, dialect: DbDialect) -> (str, Vec<bsqlite.OwnedVal>) fails { bsqlite.Error } {
+    if q.max_rows.is_some() || q.skip_rows > 0 || q.distinct_rows || column == "id" {
+        fail bsqlite.Error.Usage
+    }
+    let .Some(f) = q.model.field(column) else { fail bsqlite.Error.Usage }
+    if f.kind != .Integer { fail bsqlite.Error.Mismatch }
+    let table = db_name(q.model.table)?
+    let col = db_name(column)?
+    let params: Vec<bsqlite.OwnedVal> = [.Int(delta)]
+    let suffix = db_conditions(q, dialect, mut params)?
+    ("UPDATE $table SET $col = $col + ?$suffix", move params)
+}
+
+pub fn Model.get(m: Model, mut db: bsqlite.Database, id: i64) -> Option<Vec<str>>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let q = m.objects()
+    q.filter("id", .Eq, "$id")
+    q.first(mut db)?
+}
+

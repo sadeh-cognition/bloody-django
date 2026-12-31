@@ -1,0 +1,226 @@
+"""Cross-check named Blood ports with the source inventory and two native verdicts."""
+
+import argparse
+from collections import Counter
+import csv
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+HOME = Path(__file__).resolve().parent
+FRAMEWORK = HOME.parent / "framework"
+FILES = HOME / "reports"
+LABEL = re.compile(r'^test "(django|related) ([^"]+)"\s*\{', re.MULTILINE)
+
+
+def port_index():
+    entries = {}
+    for path in sorted(FRAMEWORK.glob("*_tests.blood")):
+        source = path.read_text()
+        for match in LABEL.finditer(source):
+            kind, name = match.groups()
+            if name in entries:
+                raise ValueError(f"Duplicate upstream label {name}")
+            line = source.count("\n", 0, match.start()) + 1
+            entries[name] = (kind, path.name, line)
+    return entries
+
+
+def evidence_hash():
+    digest = hashlib.sha256()
+    for path in sorted([*FRAMEWORK.glob("*.blood"), FRAMEWORK / "package.lock", FRAMEWORK / "native/libsodium.so"]):
+        digest.update(path.name.encode() + b"\0" + path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return digest.hexdigest()
+
+
+def inventory_hashes():
+    hashes = {}
+    for filename, rows in [("django-tests.csv",16660), ("template-audit.csv",1441)]:
+        path = FILES / filename
+        with path.open(encoding="utf-8", newline="") as stream:
+            ids = [row["source_name"] for row in csv.DictReader(stream)]
+        if len(set(ids)) != rows or len(ids) != rows:
+            raise ValueError(f"Unexpected definition count or duplicate in {filename}")
+        hashes[filename] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashes
+
+
+def validate_report(path, index, mode):
+    result = json.loads(path.read_text())
+    if not result["ok"] or result["failed"] or result["skipped"] or result["refused"] or result["omitted"]:
+        raise ValueError(f"Incomplete or failing Blood run in {path}")
+    engine = "release" if mode == "release" else "native"
+    if result["requested_engine"] != engine or result["scope"].lower() != "workspace":
+        raise ValueError("A full native workspace run is required")
+    if mode == "release" and (not result["release"] or result["sanitizer"] != "none"):
+        raise ValueError("Use a release build for the first report")
+    if mode == "asan" and result["sanitizer"] != "asan":
+        raise ValueError("Use AddressSanitizer for the second report")
+    executed = set()
+    for choice in result["choices"]:
+        name = choice["name"]
+        obs = choice["observation"]
+        if name in executed or choice["engine"] != engine or obs["stop"] != "Complete" or obs["ran"] < 1:
+            raise ValueError(f"Unexpected test result for {name}: {obs['stop']}")
+        executed.add(name)
+    if len(executed) != result["passed"] or result["passed"] != result["picked"]:
+        raise ValueError("Blood verdict and individual test counts disagree")
+    expected = {f"briar.{kind} {name}" for name, (kind, _, _) in index.items()}
+    observed = {n for n in executed if n.startswith(("briar.django ", "briar.related "))}
+    if expected != observed:
+        raise ValueError(f"Native test coverage changed: {sorted(expected ^ observed)[:3]}")
+    return executed
+
+
+def native(destination):
+    for mode, flags in [("release", ["--release", "--trials", "100"]), ("asan", ["--asan"])]:
+        path = destination / (mode + ".json")
+        print(f"Native Blood {mode}", flush=True)
+        with path.open("wb") as stream:
+            p = subprocess.run(["blood", "test", "--frozen", "--engine", "native", *flags, "--json"],
+                               stdout=stream, cwd=FRAMEWORK)
+        if p.returncode:
+            try:
+                result = json.loads(path.read_text())
+                for choice in result["choices"]:
+                    obs = choice.get("observation") or {}
+                    if obs.get("stop") != "Complete":
+                        print(choice["name"], choice.get("refusal"), obs.get("detail"), file=sys.stderr)
+                if result["refusals"]:
+                    print(str(result["refusals"])[:3000], file=sys.stderr)
+            except (ValueError, KeyError):
+                print(path.read_text()[-2500:], file=sys.stderr)
+            raise SystemExit(p.returncode)
+        print(f"{mode}: {json.loads(path.read_text())['passed']} passed", flush=True)
+
+
+# Source identifiers name the defining mixin. Django's runner needs a concrete
+# unittest class. Execute one supported concrete backend and preserve both names.
+MIXINS = {
+    "messages_tests.base.BaseTests": "messages_tests.test_session.SessionTests",
+    "cache.tests.BaseCacheTests": "LocMemCacheTests",
+    "auth_tests.test_auth_backends.BaseModelBackendTest": "ModelBackendTest",
+    "transactions.tests.DurableTestsBase": "DurableTransactionTests",
+    "sessions_tests.tests.SessionTestsMixin": "DatabaseSessionTests",
+    "csrf_tests.tests.CsrfViewMiddlewareTestMixin": "CsrfViewMiddlewareTests",
+}
+
+
+def runnable(name):
+    owner, method = name.rsplit(".", 1)
+    if owner in MIXINS:
+        cls = MIXINS[owner]
+        if "." not in cls:
+            cls = owner.rsplit(".", 1)[0] + "." + cls
+        return f"{cls}.{method}"
+    return name
+
+
+def check_source(root, version):
+    """Regenerate fixtures and rerun precisely the upstream labels in the verified sdist."""
+    from inventory import write_inventory
+    digest = evidence_hash()
+    with tempfile.TemporaryDirectory(prefix="briar-port-audit-") as tmp:
+        directory = Path(tmp)
+        FILES.mkdir(exist_ok=True)
+        write_inventory(root, version, FILES / "django-tests.csv")
+        generated = directory / "template.blood"
+        subprocess.run([sys.executable, HOME / "port_templates.py", "--source", root / "tests/template_tests",
+                        "--output", generated, "--audit", FILES / "template-audit.csv"], check=True)
+        if generated.read_text().strip() != (FRAMEWORK / "template_django_tests.blood").read_text().strip():
+            raise ValueError("Regenerated template tests differ from checked-in assertions")
+        forms = subprocess.check_output([sys.executable, HOME / "port_forms.py", root], text=True)
+        if forms.strip() != (FRAMEWORK / "forms_django_tests.blood").read_text().strip():
+            raise ValueError("Regenerated field tests differ from checked-in assertions")
+        conditions = subprocess.check_output([sys.executable, HOME / "port_conditions.py", root], text=True)
+        if conditions.strip() != (FRAMEWORK / "conditional_django_tests.blood").read_text().strip():
+            raise ValueError("Regenerated conditional tests differ from checked-in assertions")
+        labels = sorted(n for n, (k, _, _) in port_index().items() if k == "django")
+        if len(set(map(runnable, labels))) != len(labels):
+            raise ValueError("Multiple source labels resolved to the same runnable method")
+        if not labels:
+            raise ValueError("No matching native ports")
+        # Stay under the platform command-line length with room for environment variables.
+        for start in range(0, len(labels), 800):
+            batch = [runnable(n) for n in labels[start:start + 800]]
+            p = subprocess.run([sys.executable, "tests/runtests.py", "--parallel", "1", *batch],
+                               cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            print(p.stdout[-1800:])
+            if p.returncode or not re.search(rf"Ran {len(batch)} tests? in ", p.stdout) or not re.search(r"^OK$", p.stdout, re.M):
+                raise ValueError("Django did not pass every requested label, including skip checks")
+        if digest != evidence_hash():
+            raise ValueError("Source changed during upstream verification")
+        manifest = {"django": version, "labels": labels,
+                    "inherited": {n: runnable(n) for n in labels if runnable(n) != n},
+                    "source_sha256": digest, "inventory_sha256": inventory_hashes()}
+        (FILES / "django-ports.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        print(f"All {len(labels)} original Django cases passed in Python")
+
+
+def record(directory):
+    index = port_index()
+    source = json.loads((FILES / "django-ports.json").read_text())
+    if source.get("inventory_sha256") != inventory_hashes():
+        raise ValueError("Stale Django inventory. Rerun upstream.py --ports")
+    if source["source_sha256"] != evidence_hash() or source["labels"] != sorted(
+            n for n, (kind, _, _) in index.items() if kind == "django"):
+        raise ValueError("Stale Django evidence. Rerun upstream.py --ports")
+    release = validate_report(directory / "release.json", index, "release")
+    asan = validate_report(directory / "asan.json", index, "asan")
+    if release != asan:
+        raise ValueError("Native configurations selected different tests")
+    with (FILES / "django-tests.csv").open() as stream:
+        inventory = list(csv.DictReader(stream))
+    with (FILES / "template-audit.csv").open() as stream:
+        notes = {row["source_name"]: row["status"] for row in csv.DictReader(stream)}
+    if set(index).difference(row["source_name"] for row in inventory):
+        raise ValueError("A Blood port has no matching upstream test definition")
+    rows = []
+    for row in inventory:
+        name = row["source_name"]
+        note = notes.get(name, "")
+        kind, filename, line = index.get(name, ("", "", ""))
+        if kind == "django":
+            status = "ported"
+        elif kind == "related":
+            status = "partial"
+        elif note in ("known failing native behavior", "unresolved native behavior"):
+            status = "known gap"
+        else:
+            status = "unreviewed"
+        if note == "ported" and status != note:
+            raise ValueError(f"Unmatched generator claim for {name}")
+        rows.append((name, status, filename, line, "pass" if kind else "", "pass" if kind else "",
+                     "pass" if kind == "django" else "", note, row["upstream"]))
+    counts = dict(Counter(row[1] for row in rows))
+    with (FILES / "port-status.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(("source_name", "status", "native_file", "line", "release", "asan", "python", "note", "upstream"))
+        writer.writerows(rows)
+    summary = {"django": source["django"], "definitions": len(rows), "statuses": counts,
+               "release_passed": len(release), "asan_passed": len(asan), "source_sha256": source["source_sha256"]}
+    print(json.dumps(summary, indent=2))
+    (FILES / "native.json").write_text(json.dumps(summary, indent=2) + "\n")
+    return counts.get("ported", 0) == len(rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--require-complete", action="store_true", help="Reject any unresolved source definition")
+    args = parser.parse_args()
+    digest = evidence_hash()
+    with tempfile.TemporaryDirectory(prefix="briar-ports-") as tmp:
+        native(Path(tmp))
+        if digest != evidence_hash():
+            raise SystemExit("Source changed during native tests")
+        complete = record(Path(tmp))
+        if args.require_complete and not complete:
+            raise SystemExit("Incomplete Django ports. See reports/port-status.csv")
+
+
+if __name__ == "__main__":
+    main()

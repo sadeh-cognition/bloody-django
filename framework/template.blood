@@ -1,0 +1,244 @@
+namespace briar
+
+/// Escape HTML text and quoted attributes, matching Django's apostrophe entity.
+/// URL schemes, scripts and CSS need their own context-specific validation.
+pub fn html_escape(value: str) -> str {
+    html.escape_text(value).replace("&#39;", "&#x27;")
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TemplateError {
+    Syntax,
+    UnknownFilter,
+    Missing,
+    Limit,
+}
+
+/// Rows only expose values explicitly supplied by the view.
+pub struct Record {
+    priv fields: Map<str, str>,
+    priv library: Option<TemplateLibrary> = .None,
+    priv position: u64 = 0,
+    priv parent_block: bool = false,
+}
+
+pub fn Record.new() -> Record {
+    Record { fields: Map.new() }
+}
+
+pub fn Record.set(mut obj: Record, key: str, value: str) {
+    let _ = obj.fields.insert(key.clone(), value.clone())
+}
+
+pub fn Record.get(obj: Record, key: str) -> str {
+    obj.fields.lookup(key) ?? ""
+}
+
+pub struct Context {
+    priv values: Record,
+    priv typed: Map<str, TemplateValue>,
+    pub invalid: str = "",
+    pub random_seed: u64 = 0,
+    priv catalog: Catalog,
+    priv routes: Vec<Route> = [],
+    priv lists: Map<str, Vec<Record>>,
+}
+
+pub fn Context.new() -> Context {
+    Context { typed: Map.new(), values: Record.new(), lists: Map.new(), catalog: Catalog.new() }
+}
+
+pub fn Context.set(mut obj: Context, key: str, value: str) {
+    let _ = obj.typed.remove(key)
+    let _ = obj.lists.remove(key)
+    obj.values.set(key, value)
+}
+
+pub fn Context.append(mut obj: Context, list: str, move row: Record) {
+    let _ = obj.typed.remove(list)
+    let _ = obj.values.fields.remove(list)
+    let rows = obj.lists.remove(list) ?? []
+    rows.push(move row)
+    let _ = obj.lists.insert(list.clone(), move rows)
+}
+
+pub struct Templates {
+    priv libraries: Map<str, TemplateLibrary> = Map.new(),
+    priv sources: Map<str, str>,
+    priv compiled: Map<str, TemplateDoc>,
+    pub debug: bool = false,
+}
+
+pub fn Templates.new() -> Templates {
+    Templates { sources: Map.new(), compiled: Map.new() }
+}
+
+pub fn Templates.add(mut obj: Templates, key: str, source: str) {
+    let _ = obj.compiled.remove(key)
+    let _ = obj.sources.insert(key.clone(), source.clone())
+}
+
+priv struct TemplateToken {
+    priv kind: str,
+    priv body: str,
+    priv next: u64 = 0,
+    priv end: u64 = 0,
+}
+
+priv struct TemplateDoc {
+    priv library: TemplateLibrary = TemplateLibrary.new(),
+    priv name: str,
+    priv tokens: Vec<TemplateToken>,
+    priv parent: str = "",
+    priv blocks: Map<str, u64>,
+}
+
+/// Split on unquoted separators. Treat a quoted argument as one word, including
+/// embedded pipes, colons, comparisons and spaces.
+priv fn template_split(s: str, separator: u8) -> Vec<str> fails { TemplateError } {
+    let words: Vec<str> = []
+    let quote: u8 = 0
+    let at: u64 = 0
+    let start: u64 = 0
+    while at < s.len() {
+        let c = s.byte(at)
+        if quote != 0 {
+            if c == '\\' && at + 1 < s.len() { at += 1 }
+            else if c == quote { quote = 0 }
+        } else if c == '\'' || c == '"' {
+            quote = c
+        } else if c == separator || (separator == ' ' && (c == '\t' || c == '\r' || c == '\n')) {
+            let item = s[start..at].trim()
+            if !item.is_empty() || separator != ' ' { words.push(move item) }
+            start = at + 1
+        }
+        at += 1
+    }
+    if quote != 0 { fail TemplateError.Syntax }
+    let rest = s[start..s.len()].trim()
+    if !rest.is_empty() || separator != ' ' { words.push(move rest) }
+    words
+}
+
+priv fn template_scan(source: str) -> Vec<TemplateToken> fails { TemplateError } {
+    let tokens: Vec<TemplateToken> = []
+    let at: u64 = 0
+    let start: u64 = 0
+    while at < source.len() {
+        let pos = source.find_from("{", at) ?? source.len()
+        if pos + 1 >= source.len() { break }
+        let c = source.byte(pos + 1)
+        if c != '{' && c != '%' && c != '#' { at = pos + 1; continue }
+        let stop = if c == '{' { "}}" } else if c == '%' { "%}" } else { "#}" }
+        let end = source.find_from(stop, pos + 2) ?? source.len()
+        if end == source.len() || source[pos + 2..end].contains("\n") { at = pos + 2; continue }
+        if pos > start {
+            tokens.push(TemplateToken { kind: "text", body: source[start..pos].clone() })
+        }
+        let value = source[pos + 2..end].trim()
+        start = end + 2
+        at = start
+        if c == '#' { continue }
+        if value.is_empty() { fail TemplateError.Syntax }
+        if c == '{' {
+            tokens.push(TemplateToken { kind: "expr", body: move value })
+            continue
+        }
+        let head = template_split(value, ' ')?
+        if head.is_empty() { fail TemplateError.Syntax }
+        let name = head[0].clone()
+        let body = value[name.len()..value.len()].trim()
+        if name == "verbatim" || name == "comment" {
+            let terminator = if name == "verbatim" && !body.is_empty() { "{% end$name $body %}" } else { "{% end$name %}" }
+            let until = source.find_from(terminator, start) catch { _ => fail TemplateError.Syntax }
+            if name == "verbatim" {
+                tokens.push(TemplateToken { kind: "text", body: source[start..until].clone() })
+            }
+            start = until + terminator.len()
+            at = start
+            continue
+        }
+        if name == "expr" || name == "text" { fail TemplateError.Syntax }
+        tokens.push(TemplateToken { kind: move name, body: move body })
+    }
+    if start < source.len() {
+        tokens.push(TemplateToken { kind: "text", body: source[start..source.len()].clone() })
+    }
+    tokens
+}
+
+priv fn template_compile(source: str, name: str, libraries: Map<str, TemplateLibrary>) -> TemplateDoc fails { TemplateError } {
+    let doc = TemplateDoc { name: name.clone(), tokens: template_scan(source)?, blocks: Map.new() }
+    let stack: Vec<u64> = []
+    let first = true
+    for i in 0..doc.tokens.len() {
+        let kind = doc.tokens[i].kind.clone()
+        let body = doc.tokens[i].body.clone()
+        if kind == "if" || kind == "elif" { tpl_validate_if(body)? }
+        if kind == "expr" { tpl_validate_variable(body)? }
+        if kind == "include" || kind == "firstof" || kind == "filter" || kind == "widthratio" ||
+            kind == "templatetag" || kind == "regroup" { tpl_validate_tag(kind, body)? }
+        match kind {
+            "text" => if body.trim().is_empty() { continue },
+            "extends" => {
+                if !first || body.is_empty() { fail TemplateError.Syntax }
+                doc.parent = move body
+            },
+            "for" | "if" | "cache" | "ifchanged" | "block" | "autoescape" | "with" | "blocktranslate" | "blocktrans" | "spaceless" | "filter" => {
+                if body.is_empty() && kind != "spaceless" && kind != "ifchanged" && kind != "blocktranslate" && kind != "blocktrans" { fail TemplateError.Syntax }
+                if stack.len() >= 48 { fail TemplateError.Limit }
+                if kind == "cache" && template_split(body, ' ')?.len() < 2 { fail TemplateError.Syntax }
+                if kind == "autoescape" && body != "on" && body != "off" { fail TemplateError.Syntax }
+                if kind == "block" {
+                    if doc.blocks.contains(body) { fail TemplateError.Syntax }
+                    let _ = doc.blocks.insert(move body, i)
+                }
+                stack.push(i)
+            },
+            "plural" => {
+                if stack.is_empty() || !body.is_empty() { fail TemplateError.Syntax }
+                let parent = stack[stack.len() - 1]
+                if doc.tokens[parent].kind != "blocktranslate" && doc.tokens[parent].kind != "blocktrans" {
+                    fail TemplateError.Syntax
+                }
+                if doc.tokens[parent].next != 0 { fail TemplateError.Syntax }
+                doc.tokens[parent].next = i
+            },
+            "empty" | "else" | "elif" => {
+                if stack.is_empty() { fail TemplateError.Syntax }
+                let parent = stack[stack.len() - 1]
+                let required = if kind == "empty" { "for" } else { "if" }
+                if doc.tokens[parent].kind != required && !(kind == "else" && doc.tokens[parent].kind == "ifchanged") { fail TemplateError.Syntax }
+                let current = parent
+                while doc.tokens[current].next != 0 { current = doc.tokens[current].next }
+                if doc.tokens[current].kind == "empty" || doc.tokens[current].kind == "else" {
+                    fail TemplateError.Syntax
+                }
+                doc.tokens[current].next = i
+            },
+            "endif" | "endcache" | "endifchanged" | "endfor" | "endblock" | "endautoescape" | "endwith" | "endblocktranslate" | "endblocktrans" | "endspaceless" | "endfilter" => {
+                let start = stack.pop() catch { _ => fail TemplateError.Syntax }
+                let opener = doc.tokens[start].kind.clone()
+                if "end$opener" != kind { fail TemplateError.Syntax }
+                if !body.is_empty() && (kind != "endblock" || body != doc.tokens[start].body) {
+                    fail TemplateError.Syntax
+                }
+                doc.tokens[start].end = i
+            },
+            "load" => tpl_load(mut doc.library, body, libraries)?,
+            "expr" | "lorem" | "regroup" | "include" | "csrf_token" | "firstof" | "cycle" | "widthratio" | "templatetag" | "static" | "translate" | "trans" | "url" => {},
+            _ => if !doc.library.tags.contains(kind) { fail TemplateError.Syntax },
+        }
+        first = false
+    }
+    if !stack.is_empty() { fail TemplateError.Syntax }
+    doc
+}
+
+/// Preparse trusted template sources once, retaining a cache until add() replaces them.
+pub fn Templates.prepare(mut engine: Templates) fails { TemplateError } {
+    for name in engine.sources.keys_view() {
+        let .Some(source) = engine.sources.get_view(name) else { fail TemplateError.Missing }
+        let _ = engine.compiled.insert(name.clone(), template_compile(source, name, engine.libraries)?)
+    }
+}

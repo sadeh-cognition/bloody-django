@@ -1,0 +1,90 @@
+namespace briar
+
+/// Require a real outer transaction. A successful return includes the commit.
+pub fn db_durable<T>(mut db: bsqlite.Database, body: |mut bsqlite.Database| -> T from { body } fails E) -> T
+    needs { std.sys.Fs } fails { bsqlite.Error, E } {
+    if db.is_in_transaction() { fail bsqlite.Error.Usage }
+    db.transaction_immediate(body)?
+}
+
+/// One frame of deferred work. Use an application event type for T and
+/// dispatch the owned values after COMMIT. Each savepoint owns its events.
+pub struct CommitQueue<T> {
+    priv pending: Vec<T>,
+    priv rollback: bool,
+}
+
+pub fn CommitQueue.on_commit<T>(mut queue: CommitQueue<T>, move event: T) {
+    queue.pending.push(move event)
+}
+
+pub fn CommitQueue.needs_rollback<T>(queue: CommitQueue<T>) -> bool { queue.rollback }
+
+/// Mark the innermost savepoint, or the whole transaction, for rollback.
+pub fn CommitQueue.set_rollback<T>(mut queue: CommitQueue<T>) { queue.rollback = true }
+
+/// No savepoint. Even if the caller catches an error, the entire enclosing
+/// frame will be rolled back, including events queued before this block.
+pub fn CommitQueue.merged<T, R>(mut queue: CommitQueue<T>, mut db: bsqlite.Database,
+    body: |mut bsqlite.Database, mut CommitQueue<T>| -> R from { body } fails E) -> R
+    fails { bsqlite.Error, E } {
+    if !db.is_in_transaction() || queue.rollback { fail bsqlite.Error.Usage }
+    errdefer { queue.rollback = true }
+    body(mut db, mut queue)?
+}
+
+/// Move child events to their parent only after a successful RELEASE.
+pub fn CommitQueue.savepoint<T, R>(mut queue: CommitQueue<T>, mut db: bsqlite.Database,
+    body: |mut bsqlite.Database, mut CommitQueue<T>| -> R from { body } fails E) -> R
+    needs { std.sys.Fs } fails { bsqlite.Error, E } {
+    if !db.is_in_transaction() || queue.rollback { fail bsqlite.Error.Usage }
+    let child: CommitQueue<T> = CommitQueue { pending: [], rollback: false }
+    let _ = db.exec("SAVEPOINT briar_commit")?
+    errdefer {
+        if db.is_in_transaction() {
+            let undo = try db.exec("ROLLBACK TO briar_commit; RELEASE briar_commit")
+            if undo.is_err() { queue.rollback = true }
+        }
+        else { queue.rollback = true }
+    }
+    let result = body(mut db, mut child)?
+    if child.rollback {
+        let _ = db.exec("ROLLBACK TO briar_commit; RELEASE briar_commit")?
+    }
+    else {
+        let _ = db.exec("RELEASE briar_commit")?
+        queue.pending.append_move(move child.pending)
+    }
+    result
+}
+
+/// Owns the outer transaction. Handler errors are propagated after commit
+/// and stop delivery. No events from this call survive for future calls.
+pub fn db_with_hooks<T, R>(mut db: bsqlite.Database,
+    body: |mut bsqlite.Database, mut CommitQueue<T>| -> R from { body } fails E,
+    dispatch: |mut bsqlite.Database, T| from { dispatch } fails E) -> R
+    needs { std.sys.Fs } fails { bsqlite.Error, E } {
+    if db.is_in_transaction() { fail bsqlite.Error.Usage }
+    let hooks: CommitQueue<T> = CommitQueue { pending: [], rollback: false }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    errdefer {
+        if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
+    }
+    let result = body(mut db, mut hooks)?
+    if hooks.rollback {
+        let _ = db.exec("ROLLBACK")?
+        return result
+    }
+    let _ = db.exec("COMMIT")?
+    for event in hooks.pending { dispatch(mut db, event)? }
+    result
+}
+
+/// In autocommit mode an event can be handled directly. Inside a transaction
+/// register it on that transaction's CommitQueue to preserve ordering.
+pub fn db_on_commit<T>(mut db: bsqlite.Database, event: T,
+    dispatch: |mut bsqlite.Database, T| from { dispatch } fails E)
+    fails { bsqlite.Error, E } {
+    if db.is_in_transaction() { fail bsqlite.Error.Usage }
+    dispatch(mut db, event)?
+}
