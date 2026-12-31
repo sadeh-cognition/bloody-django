@@ -12,6 +12,9 @@ export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
 uv run --locked python upstream.py --ports
 uv run --locked python port_status.py
 python3 ../scripts/port_report.py --csv reports/port-areas.csv
+python3 ../scripts/test_runtime_report.py
+python3 ../scripts/runtime_report.py --csv reports/runtime-areas.csv
+python3 ../scripts/runtime_report.py --check
 cd "$ROOT/framework"
 blood build --frozen -o polls
 cd "$ROOT"

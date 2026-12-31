@@ -52,7 +52,7 @@ Blood already has [HTTP](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/htt
 
 ## Feasibility checks performed
 
-I counted 16,660 Python `test_*` definitions in 812 files in the [5.2.20 source distribution](https://pypi.org/project/Django/5.2.20/#files), excluding a deliberately invalid syntax fixture. This measures source size. The runner discovers and skips cases dynamically.
+I counted 16,660 Python `test_*` definitions in 812 files in the [5.2.20 source distribution](https://pypi.org/project/Django/5.2.20/#files), excluding a deliberately invalid syntax fixture. The [updated inventory](docs/porting.md#what-ran-in-django) adds 77 differently named methods and 65 generated serializer cases. The runner discovers and skips cases dynamically.
 
 With Python 3.12.10, Django 5.2.20 and its SQLite test settings, **476 passed, 7 skipped and 0 failed** in this sample. The skips depended on database capabilities. The following command runs from the matching Django source root with Django installed.
 

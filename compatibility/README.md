@@ -51,6 +51,22 @@ python3 ../scripts/port_report.py --csv reports/port-areas.csv
 
 The [area report](reports/port-areas.csv) summarizes the [method report](reports/port-status.csv). To check existing reports without another build, run `python3 ../scripts/port_report.py --require-complete`. It fails while any definition is unresolved. Use `--area pagination` to inspect one area. Run `uv run --locked python port_status.py --require-complete` to rebuild both native configurations and enforce the same strict rule globally.
 
+## Map the full SQLite run to source methods
+
+From `compatibility`, run the pinned Python suite with Django's SQLite settings and four processes. The [result collector](runtime_sqlite.py) records the concrete test class and the first class in its inheritance chain that defines the method. It saves results only after a successful run. The ordinary `--full` command still uses the stock result class.
+
+```sh
+uv run --locked python upstream.py --runtime-inventory reports/django-runtime.csv
+python3 ../scripts/runtime_report.py --csv reports/runtime-areas.csv
+python3 ../scripts/runtime_report.py --check
+python3 ../scripts/runtime_report.py --area queries --missing
+python3 ../scripts/test_runtime_report.py
+```
+
+The [execution records](reports/django-runtime.csv) count concrete Python test cases. The [summary](reports/runtime-areas.csv) counts each matched definition once, even if several subclasses exercised it. A pass in any class takes precedence over an expected failure or a skip in another class. An expected failure takes precedence over a skip. Class setup skips, generated names and methods outside the static inventory can remain unmatched. A missing observation may also reflect backend or platform selection.
+
+Use `--missing` to print the source method, current status, an example passing Python test label and a link to the original test. This view helps find reproducible cases to port. Every static source definition still participates in the strict audit.
+
 ## Optional browser check
 
 [The browser test](browser_smoke.py) runs Chromium headlessly using the optional Playwright dependency. It creates a temporary database and editor account with a random password, then opens a disposable browser profile. It follows page links, submits the voting form, creates and edits a question through the generated admin, signs out and verifies that the protected list requires login again. It checks the public page for the edited text.
@@ -96,7 +112,7 @@ Each round measures a published list, an individual question with a form, and a 
 uv run --locked python upstream.py --inventory reports/django-tests.csv
 ```
 
-The [source inventory](reports/django-tests.csv) lists 16,660 Python test definitions in 812 files across 208 top-level areas in the pinned Django 5.2.20 archive. Each record links to the definition. The script skips the deliberately invalid syntax fixture at `tests/test_runner_apps/tagged/tests_syntax_error.py` and reports any additional parse failures. Source names can help select upstream test labels. Inheritance, abstract bases, decorators, generated cases and runtime skips affect discovery. The CSV measures source definitions only.
+The [source inventory](reports/django-tests.csv) lists 16,802 Python test methods and generated cases in 818 files across 208 top-level areas in the pinned Django 5.2.20 archive. Each record links to the definition or serializer registration. The index retains the broad `test_*` scan, includes other `test`-prefixed methods on module-level classes and expands 13 serializer registration calls for five built-in formats. The script skips the deliberately invalid syntax fixture at `tests/test_runner_apps/tagged/tests_syntax_error.py` and reports any additional parse failures. Source names can help select upstream test labels. Inheritance, abstract bases, decorators, generated cases and runtime skips affect discovery. The CSV records the candidate inventory. The execution report records Python outcomes.
 
 Use the following table to find relevant upstream examples and the local tests for the same topic. The examples identify related behavior. A link does not mean that every assertion in that Python method was ported.
 

@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -25,6 +26,7 @@ PATTERNS = (
     "compatibility/polls/templates/polls/*.html", "compatibility/reports/comparison.json",
     "deploy/nginx.conf.in", "deploy/briar.service",
     "compatibility/reports/django-tests.csv", "compatibility/reports/django-ports.json",
+    "compatibility/reports/django-runtime.csv", "compatibility/reports/runtime-areas.csv",
     "compatibility/reports/port-areas.csv", "compatibility/reports/port-status.csv", "compatibility/reports/template-audit.csv",
     "compatibility/reports/native.json", "compatibility/reports/load.json", "compatibility/reports/recovery.json",
     "compatibility/reports/comparison.querydict.json", "compatibility/reports/comparison.admin.json",
@@ -118,7 +120,7 @@ def check_reports(binary_sha256):
     source_sha256 = json.loads((directory / "native.json").read_bytes())["source_sha256"]
     check_comparisons(directory, binary_sha256, source_sha256)
     with (ROOT / "compatibility/reports/django-tests.csv").open(encoding="utf-8") as file:
-        if sum(1 for _ in csv.DictReader(file)) != 16660:
+        if sum(1 for _ in csv.DictReader(file)) != 16802:
             raise SystemExit("Unexpected source inventory for Django 5.2.20")
 
 
@@ -128,6 +130,7 @@ def main():
     prefix = f"briar-{version}"
     files = inputs()
     check_reports(check_binary())
+    subprocess.run([sys.executable, ROOT / "scripts/runtime_report.py", "--check"], check=True)
     OUT.mkdir(exist_ok=True)
     name = f"{prefix}-linux-x86_64.tar.gz"
     with tempfile.TemporaryDirectory(dir=OUT) as work:

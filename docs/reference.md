@@ -11,7 +11,7 @@ cd compatibility
 uv run --locked python upstream.py --full
 ```
 
-The [source inventory](../compatibility/reports/django-tests.csv) links to 16,660 test definitions in 812 Python files. The [comparison guide](../compatibility/README.md#find-more-django-cases) explains why that count differs from runtime discovery.
+The [source inventory](../compatibility/reports/django-tests.csv) links to 16,802 source methods and generated cases in 818 Python files. The [comparison guide](../compatibility/README.md#find-more-django-cases) explains why that count differs from runtime discovery.
 
 The following excerpt retains the runner's discovery and execution totals. Discovery reported 18,207 tests. The final execution summary reported 18,205, including 1,931 skips and five expected failures. The command exited successfully.
 
@@ -23,13 +23,15 @@ Ran 18205 tests in 978.095s
 OK (skipped=1931, expected failures=5)
 ```
 
+The [instrumented SQLite run](../compatibility/README.md#map-the-full-sqlite-run-to-source-methods) repeated the suite with four processes in 187.862 seconds. It had the same totals. The [collector](../compatibility/runtime_sqlite.py) recorded 16,274 passing concrete methods, 1,926 skipped methods and five expected failures. A fixture-level skip was recorded separately. Django counts skip events, which may include multiple subtests in one method. Each concrete pass maps to an inventory entry, with 14,674 distinct entries passing after accounting for inheritance. All 2,083 named ports also have an exact passing runtime label in this run.
+
 This run establishes a baseline for Django itself. The [Django test runner](https://docs.djangoproject.com/en/5.2/internals/contributing/writing-code/unit-tests/) uses Django's Python classes and database infrastructure. Its results cannot be counted as Blood test passes. The JavaScript suite, alternative database servers and optional integrations were outside this run.
 
 ## Native tests on main
 
 [Briar's native report](../compatibility/reports/native.json) records 2,312 passing Blood tests in release mode and the same 2,312 with AddressSanitizer. These include 2,083 named Django ports, 50 partial adaptations and 179 additional tests. Each of the 2,083 named source methods also passed in the pinned Python implementation. No skips occurred in the named Python run. A separate default upstream sample ran 483 Python tests with seven skips.
 
-The [method review](porting.md) and [mapping](../compatibility/reports/port-status.csv) account for all 16,660 static definitions. The strict completeness check still fails on 14,577 unresolved definitions. Applicability has not been determined for all of them.
+The [method review](porting.md) and [mapping](../compatibility/reports/port-status.csv) account for all 16,802 inventory entries. The strict completeness check still fails on 14,719 unresolved entries. Applicability has not been determined for all of them.
 
 ## Blood comparisons
 

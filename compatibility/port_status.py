@@ -39,7 +39,7 @@ def evidence_hash(framework=FRAMEWORK):
 
 def inventory_hashes():
     hashes = {}
-    for filename, rows in [("django-tests.csv",16660), ("template-audit.csv",1441)]:
+    for filename, rows in [("django-tests.csv",16802), ("template-audit.csv",1441)]:
         path = FILES / filename
         with path.open(encoding="utf-8", newline="") as stream:
             ids = [row["source_name"] for row in csv.DictReader(stream)]

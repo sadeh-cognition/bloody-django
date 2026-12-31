@@ -59,7 +59,7 @@ Visit [Notebook](http://127.0.0.1:8000/). The generator requires a new directory
 | Caching, email and persistent tasks | [Services](docs/services.md) · [Local memory cache](docs/cache.md) |
 | Sitemaps, RSS and Atom | [Publishing](docs/publishing.md) |
 | In-process requests and redirects | [Native test client](docs/testing.md) |
-| Native Django test ports | [Test mapping and remaining work](docs/porting.md) · [Source-by-source results](compatibility/reports/port-status.csv) |
+| Native Django test ports | [Test mapping and remaining work](docs/porting.md) · [Source-by-source results](compatibility/reports/port-status.csv) · [SQLite executions by area](compatibility/reports/runtime-areas.csv) |
 | Python reference app and HTTP comparisons | [Test harness](compatibility/README.md) · [Recorded results](docs/reference.md) |
 
 ## Run the checks

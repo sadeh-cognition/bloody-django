@@ -27,6 +27,7 @@ SAMPLE = (
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--postgres-queries", action="store_true", help="Run the PostgreSQL query references inside postgres/test_pg.py")
+    parser.add_argument("--runtime-inventory", type=Path, help="Record every original case in a full SQLite test run")
     parser.add_argument("--ports", action="store_true", help="Audit and run the original tests linked to native ports")
     parser.add_argument("--inventory", type=Path, help="Index Python test definitions in a CSV and exit")
     parser.add_argument("--archive", type=Path, help="Local copy of the exact pinned PyPI sdist")
@@ -35,6 +36,8 @@ def main():
     )
     parser.add_argument("labels", nargs="*", help="Django test labels instead of the default sample")
     options = parser.parse_args()
+    if options.runtime_inventory and (options.ports or options.labels or options.full or options.inventory or options.postgres_queries):
+        parser.error("--runtime-inventory runs the full SQLite suite")
     if options.postgres_queries and (options.ports or options.labels or options.full or options.inventory):
         parser.error("--postgres-queries is a separate upstream test mode")
     if options.ports and (options.labels or options.full or options.inventory):
@@ -63,6 +66,17 @@ def main():
         root = Path(work) / f"django-{package['version']}"
         if (root / "LICENSE").read_text() != (ROOT / "LICENSE.Django").read_text():
             raise SystemExit("Review the upstream license before continuing")
+        if options.runtime_inventory:
+            import os
+            destination = options.runtime_inventory.resolve()
+            temporary = Path(work) / "runtime.csv"
+            subprocess.run(
+                [sys.executable, "tests/runtests.py", "--parallel", "4", "--settings", "runtime_sqlite"],
+                cwd=root, env={**os.environ, "PYTHONPATH": str(ROOT), "BRIAR_RUNTIME_CSV": str(temporary)},
+                check=True,
+            )
+            destination.write_bytes(temporary.read_bytes())
+            return 0
         if options.postgres_queries:
             import os
             import re
