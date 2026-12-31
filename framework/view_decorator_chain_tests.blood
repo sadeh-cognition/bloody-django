@@ -1,0 +1,126 @@
+namespace briar
+
+priv fn decorator_bad_modification(_request: WebRequest) -> Option<str> { .Some("invalid\r\netag") }
+
+test "preconditions run before a scheduled handler and unwind only entered decorators" {
+    provide { std.sys.Host, PasswordEngine, DecoratorTasks, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let runtime = ViewRuntime {}
+        let check = ViewCondition { etag: .Some(decorator_hash), last_modified: .Some(decorator_modified) }
+        let view = DecoratedView.task("decorator_public",[.VaryOnCookie,.Condition(check),.XFrameOptionsDeny])
+        let source = RequestFactory.new([("If-None-Match","W/\"b4246ffc4f62314ca13147c9d4f76974\"")])
+        let cached = view.dispatch(source.get("/")?.web,mut runtime)
+        assert !cached.invoked && !cached.task_started && cached.response.status == 304
+        assert cached.response.header("ETag") == .Some("\"b4246ffc4f62314ca13147c9d4f76974\"")
+        assert cached.response.header("Vary") == .Some("Cookie")
+        assert cached.response.header("X-Frame-Options").is_none()
+        let edit = view.dispatch(source.request(.Put,"/")?.web,mut runtime)
+        assert !edit.invoked && edit.response.status == 412 && edit.response.header("ETag").is_none()
+        let bad = DecoratedView.task("decorator_empty",[.Condition(ViewCondition { etag: .Some(decorator_bad_modification) })])
+        let unavailable = bad.dispatch(source.get("/")?.web,mut runtime)
+        assert unavailable.response.status == 500 && !unavailable.invoked
+    }
+}
+
+test "page caching retains the Vary key and honours private responses and request credentials" {
+    provide { std.sys.Host, PasswordEngine } {
+        let runtime = ViewRuntime {}
+        let view = DecoratedView.new(decorator_test_body,[
+            ViewDecorator.cache_page(123,"a"),.VaryOnHeaders(["Accept-Language"]),
+        ])
+        let source = RequestFactory.new([("Accept-Language","en")])
+        let first = source.get("/page/")?.web
+        assert view.dispatch_sync(first,mut runtime)?.invoked
+        assert view.dispatch_sync(first,mut runtime)?.cache_hit
+        assert runtime.cache.len() == 1
+        let french = RequestFactory.new([("Accept-Language","fr")]).get("/page/")?.web
+        assert view.dispatch_sync(french,mut runtime)?.invoked
+        assert view.dispatch_sync(french,mut runtime)?.cache_hit
+        let authenticated = RequestFactory.new([("Authorization","Bearer private")]).get("/page/")?.web
+        assert view.dispatch_sync(authenticated,mut runtime)?.invoked
+        assert view.dispatch_sync(authenticated,mut runtime)?.invoked
+        let private_view = view.wrap([.NeverCache])
+        let closed = private_view.dispatch_sync(first,mut runtime)?
+        assert closed.invoked && !closed.cache_hit
+        assert closed.response.header("Cache-Control") == .Some("max-age=0, no-cache, no-store, must-revalidate, private")
+        let with_token = view.wrap([.EnsureCsrfCookie])
+        assert with_token.dispatch_sync(first,mut runtime)?.invoked
+        assert with_token.dispatch_sync(first,mut runtime)?.invoked
+    }
+}
+
+test "CSRF token requests cannot suppress a later explicit protection check" {
+    provide { std.sys.Host, PasswordEngine } {
+        let runtime = ViewRuntime {}
+        let view = DecoratedView.new(decorator_empty,[.RequiresCsrfToken,.CsrfProtect])
+        let failed = view.dispatch_sync(decorator_post(false)?,mut runtime)?
+        assert failed.response.status == 403 && !failed.invoked
+        assert failed.warnings.len() == 1
+        let accepted = view.dispatch_sync(decorator_post(true)?,mut runtime)?
+        assert accepted.invoked && accepted.warnings.is_empty()
+        runtime.enforce_csrf = true
+        let exempt = DecoratedView.new(decorator_empty,[.CsrfExempt])
+        assert exempt.dispatch_sync(decorator_post(false)?,mut runtime)?.invoked
+        let plain = DecoratedView.new(decorator_empty)
+        assert plain.dispatch_sync(decorator_post(false)?,mut runtime)?.response.status == 403
+    }
+}
+
+test "scheduled callbacks run on PoolTasks and cannot be called by a sync-only adapter" {
+    provide { std.sys.Host, PasswordEngine, DecoratorTasks, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let runtime = ViewRuntime {}
+        let view = DecoratedView.task("decorator_test_body",[.VaryOnCookie])
+        let req = RequestFactory.new().get("/")?.web
+        assert (try view.dispatch_sync(req,mut runtime)) is .Err(.SchedulerRequired)
+        let result = view.dispatch(req,mut runtime)
+        assert result.task_started && result.response.status == 200
+        assert result.response.header("Vary") == .Some("Cookie")
+    }
+}
+
+priv layer DecoratorSiteExample: Site {
+    fn patterns() -> Vec<Route> { [route("report","/report/",[.Get,.Post]),route("other","/other/",[.Get])] }
+    fn respond(_req: WebRequest) -> http.Response { http.Response.ok("served") }
+}
+
+priv layer DecoratorRuleExample: DecoratorRules {
+    fn for_route(name: str) -> DecoratorChain {
+        if name != "report" { return DecoratorChain {} }
+        DecoratorChain { entries: [.NoAppendSlash,.NeverCache,.XFrameOptionsSameOrigin,.CsrfExempt,ViewDecorator.require_get()] }
+    }
+}
+
+test "an HTTP site applies only matching rules without removing gateway protections" {
+    provide { std.sys.Host, PasswordEngine, DecoratorSiteExample, DecoratorRuleExample, DecoratedSite(Settings {}) } {
+        let client = TestClient.new()?
+        let report = client.get("/report/")?
+        assert report.status == 200
+        assert report.header("X-Frame-Options") == .Some("SAMEORIGIN")
+        assert report.header("Cache-Control") == .Some("max-age=0, no-cache, no-store, must-revalidate, private")
+        assert client.get("/other/")?.header("Cache-Control").is_none()
+        assert client.send(.Post,"/report/")?.raw.status == 403
+        let middleware = CommonMiddleware { routes: Site.patterns() }
+        DecoratorRules.for_route("report").register(mut middleware,"report")
+        assert !middleware.should_redirect_with_slash(RequestFactory.new().get("/report")?.web)
+        assert middleware.should_redirect_with_slash(RequestFactory.new().get("/other")?.web)
+    }
+}
+
+test "outer private and token policies protect a representation before an inner compressor or cache can run" {
+    provide { std.sys.Host, PasswordEngine } {
+        let runtime = ViewRuntime {}
+        let req = RequestFactory.new([("Accept-Encoding","gzip")]).get("/record")?.web
+        let public_view = DecoratedView.new(decorator_compressible,[ViewDecorator.cache_page(60),.GzipPage])
+        assert public_view.dispatch_sync(req,mut runtime)?.response.header("Content-Encoding") == .Some("gzip")
+        assert public_view.dispatch_sync(req,mut runtime)?.cache_hit
+        let rules: Vec<ViewDecorator> = [.NeverCache,.RequiresCsrfToken,.EnsureCsrfCookie,
+            .CacheControl([("private","")]),.CacheControl([("no_store","")])]
+        for rule in rules {
+            let protected_view = public_view.wrap([rule.clone()])
+            let result = protected_view.dispatch_sync(req,mut runtime)?
+            assert result.invoked && !result.cache_hit
+            assert result.response.header("Content-Encoding").is_none()
+        }
+        let no_transform = DecoratedView.new(decorator_compressible,[.CacheControl([("no_transform","")]),.GzipPage])
+        assert no_transform.dispatch_sync(req,mut runtime)?.response.header("Content-Encoding").is_none()
+    }
+}

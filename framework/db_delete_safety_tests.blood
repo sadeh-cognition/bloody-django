@@ -1,0 +1,164 @@
+namespace briar
+
+test "collector rejects unregistered inbound tables and disabled foreign keys" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let parent = Model { table: "customer", fields: [] }
+        let child = Model { table: "invoice", fields: [Field { name: "customer", kind: .Foreign("customer") }] }
+        parent.create(mut db)?
+        let stale = parent.objects().deletion(DeletionCatalog.new([parent.clone()])?)?
+        child.create(mut db)?
+        let _ = parent.insert(mut db, [])?
+        let _ = child.insert(mut db, [("customer", "1")])?
+        let reason = ""
+        let _ = stale.execute(mut db) catch {
+            DeletionError.Invalid(msg) => { reason = msg.clone(); DeleteReport {} }
+            err => fail err
+        }
+        assert reason == "Unregistered inbound relation 'invoice.customer' to 'customer'."
+        let complete = parent.objects().deletion(DeletionCatalog.new([parent.clone(), child.clone()])?)?
+        let _ = db.exec("PRAGMA foreign_keys = OFF")?
+        let invalid1: Option<DeleteReport> = try complete.execute(mut db)
+        assert invalid1.is_none()
+        let _ = db.exec("PRAGMA foreign_keys = ON")?
+        assert child.objects().count(mut db)? == 1
+        assert parent.objects().count(mut db)? == 1
+        let _ = db.exec("ALTER TABLE invoice ADD COLUMN additional TEXT")?
+        let invalid2: Option<DeleteReport> = try complete.execute(mut db)
+        assert invalid2.is_none()
+        assert child.objects().count(mut db)? == 1
+    }
+}
+
+test "collector rolls back fast cascades and reassignments when replacement key is doomed or missing" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let target = Model { table: "entry", fields: [] }
+        let leaf = Model { table: "comment", fields: [Field { name: "entry", kind: .Foreign("entry") }] }
+        let ref = Model { table: "reference", fields: [
+            Field { name: "optional", kind: .Foreign("entry"), nullable: true },
+            Field { name: "required", kind: .Foreign("entry") },
+        ] }
+        let models = [target.clone(), leaf.clone(), ref.clone()]
+        for model in models { model.create(mut db)? }
+        let _ = target.insert(mut db, [])?
+        let _ = leaf.insert(mut db, [("entry", "1")])?
+        let _ = ref.insert(mut db, [("optional", "1"), ("required", "1")])?
+        db_atomic(mut db, |mut tx: bsqlite.Database| {
+            let _ = target.insert(mut tx, [])?
+            for key in [1i64, 999i64] {
+                let catalog = DeletionCatalog.new(models, [
+                    DeleteRule { table: "reference", column: "optional", action: .SetNull },
+                    DeleteRule { table: "reference", column: "required", action: .Set(key) },
+                ])?
+                let plan = target.deletion(catalog, .Some(1))?
+                let invalid3: Option<DeleteReport> = try plan.execute(mut tx)
+                assert invalid3.is_none()
+                assert leaf.objects().count(mut tx)? == 1
+                assert ref.objects().all(mut tx)? == [["1", "1", "1"]]
+                assert target.objects().count(mut tx)? == 2
+            }
+        })?
+        assert target.objects().count(mut db)? == 2
+        let valid = DeletionCatalog.new(models, [
+            DeleteRule { table: "reference", column: "optional", action: .SetNull },
+            DeleteRule { table: "reference", column: "required", action: .Set(2) },
+        ])?
+        let plan = target.deletion(valid, .Some(1))?
+        let preview = plan.preview(mut db)?
+        assert preview.objects.len() == 2 && preview.updates.len() == 2
+        assert leaf.objects().count(mut db)? == 1
+        assert ref.objects().all(mut db)? == [["1", "1", "1"]]
+        let changes = plan.execute(mut db)?
+        assert changes.deleted == 2 && changes.updated_fields == 2
+        assert ref.objects().all(mut db)? == [["1", "", "2"]]
+    }
+}
+
+test "collector detects cycles and counts shared primary keys once" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let node = Model { table: "node", fields: [Field { name: "next", kind: .Foreign("node"), nullable: true }] }
+        node.create(mut db)?
+        let _ = node.insert(mut db, [])?
+        let _ = node.insert(mut db, [("next", "1")])?
+        let _ = node.insert(mut db, [("next", "2")])?
+        let _ = node.insert(mut db, [])?
+        let _ = node.update(mut db, 1, [("next", "3")])?
+        let catalog = DeletionCatalog.new([node.clone()])?
+        let plan = node.deletion(catalog, .Some(1))?
+        assert plan.preview(mut db)?.objects.len() == 3
+        assert plan.execute(mut db)?.count("node") == 3
+        assert node.objects().values(mut db, ["id"])? == [["4"]]
+    }
+}
+
+test "collector aborts child deletion if a transactional observer fails" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let model = Model { table: "task", fields: [] }
+        model.create(mut db)?
+        let _ = model.insert(mut db, [])?
+        let _ = db.exec("CREATE TABLE task_log(event TEXT)")?
+        let plan = model.objects().deletion(DeletionCatalog.new([model.clone()])?)?
+        let attempt: Option<DeleteReport> = try plan.execute_with(mut db, deletion_no_default, |mut tx: bsqlite.Database, event: DeletionEvent| {
+            if event.phase == .After { fail bsqlite.Error.Usage }
+            let _ = tx.exec("INSERT INTO task_log VALUES ('before')")?
+        })
+        assert attempt.is_none()
+        assert model.objects().count(mut db)? == 1
+        assert db_rows(mut db, "SELECT event FROM task_log", [])?.is_empty()
+    }
+}
+
+test "proxy default scopes constrain inserts, instance deletes and queryset deletes" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let model = Model { table: "post", fields: [Field { name: "team", kind: .Integer }, Field { name: "active", kind: .Boolean }] }
+        model.create(mut db)?
+        let catalog = DeletionCatalog.new([model.clone()])?
+        let view = model.proxy("Team", Q.compare("team", .Eq, "2"))?.proxy("Active", Q.compare("active", .Eq, "1"))?
+        let invalid4: Option<DbInstance> = try view.create(mut db, [("team", "3"), ("active", "1")])
+        assert invalid4.is_none()
+        assert !model.objects().exists(mut db)?
+        let row = view.create(mut db, [("team", "2"), ("active", "1")])?
+        let id = row.pk() ?? fail bsqlite.Error.Usage
+        let _ = model.update(mut db, id, [("active", "0")])?
+        let invalid5: Option<DeleteReport> = try row.delete_collected(mut db, catalog)
+        assert invalid5.is_none()
+        assert row.pk() == .Some(id)
+        let _ = view.create(mut db, [("team", "2"), ("active", "1")])?
+        let _ = model.insert(mut db, [("team", "4"), ("active", "1")])?
+        let report = view.objects().deletion(catalog)?.execute(mut db)?
+        assert report.deleted == 1 && model.objects().count(mut db)? == 2
+    }
+}
+
+test "generic cascade filters on both the object ID and bound type discriminator" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let target = Model { table: "target", fields: [] }
+        let note = Model { table: "note", fields: [
+            Field { name: "content_type", kind: .Text }, Field { name: "object_id", kind: .Integer },
+        ] }
+        target.create(mut db)?
+        note.create(mut db)?
+        let link = GenericDeleteLink { owner: "note", target: "target", tag: "artist's note" }
+        let catalog = DeletionCatalog.new([target.clone(), note.clone()])?.generic(link)?
+        let invalid6: Option<DeletionCatalog> = try catalog.generic(link)
+        assert invalid6.is_none()
+        let _ = target.insert(mut db, [])?
+        let _ = note.insert(mut db, [("content_type", "artist's note"), ("object_id", "1")])?
+        let _ = note.insert(mut db, [("content_type", "other"), ("object_id", "1")])?
+        let result = target.objects().deletion(catalog)?.execute(mut db)?
+        assert result.deleted == 2
+        assert note.objects().values(mut db, ["content_type"])? == [["other"]]
+        for statement in result.statements { assert !statement.sql.contains("artist's note") }
+    }
+}

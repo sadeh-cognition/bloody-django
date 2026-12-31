@@ -1,0 +1,197 @@
+namespace briar
+
+pub fn StreamingHttpResponse.get(stream: StreamingHttpResponse, name: str) -> Option<str> {
+    stream.head.get(name)
+}
+
+/// A stream has no implicit body tag. Use explicit validators when supplied,
+/// leaving the iterator untouched if the caller needs to transmit it.
+pub fn Conditions.filter_stream(check: Conditions, method: http.Method, stream: StreamingHttpResponse)
+        -> Option<HttpResponse> fails { ResponseError } {
+    if method != .Get || stream.head.status_code() < 200 || stream.head.status_code() >= 300 { return .None }
+    let tag = stream.get("ETag") ?? ""
+    let modified = stream.get("Last-Modified") ?? ""
+    if tag.is_empty() && modified.is_empty() { return .None }
+    let code = check.evaluate(method,tag,modified)
+    if code == 412 { return .Some(HttpResponse.new("",412)?) }
+    if code != 304 { return .None }
+    let reply = HttpResponse.not_modified()
+    for name in ["Cache-Control","Content-Location","Date","ETag","Expires","Last-Modified","Vary","Set-Cookie"] {
+        if stream.get(name) is .Some(value) { reply.set_header(name,value)? }
+    }
+    .Some(move reply)
+}
+
+/// A lazy sequence of gzip members, one per source chunk (RFC 1952). Only
+/// the first member carries random padding. A completely empty source still
+/// produces a valid empty gzip member. No Content-Length is advertised.
+pub struct GzipStream {
+    priv source: StreamingHttpResponse,
+    priv compressed: bool,
+    priv padding: u8,
+    priv started: bool = false,
+    priv done: bool = false,
+}
+
+priv fn gzip_stream_prepare(req: WebRequest, move stream: StreamingHttpResponse, padding: Option<u8>)
+        -> GzipStream fails { ResponseError, StreamError } {
+    if stream.head.closed() { fail StreamError.Closed }
+    if stream.cursor > 0 || stream.ended { fail StreamError.Exhausted }
+    let control = std.text.ascii_lower_str(stream.get("Cache-Control") ?? "")
+    let enabled = false
+    if !control.contains("private") && !control.contains("no-store") && !control.contains("no-transform") &&
+            stream.get("Set-Cookie").is_none() && req.cookies.is_empty() && req.header("Authorization").is_none() &&
+            stream.head.status_code() != 206 && stream.get("Content-Range").is_none() &&
+            stream.get("Content-Encoding").is_none() {
+        let vary = stream.get("Vary") ?? ""
+        let original = http.Response.empty(200).with_header("Vary",vary)
+        let updated = patch_vary_headers(move original,["Accept-Encoding"])
+        stream.set_header("Vary",updated.header("Vary") ?? "Accept-Encoding")?
+        if padding.is_some() && accepts_gzip(req.header_list("Accept-Encoding")) {
+            enabled = true
+            stream.set_header("Content-Encoding","gzip")?
+            if stream.get("ETag") is .Some(tag) && tag.starts_with("\"") {
+                stream.set_header("ETag","W/$tag")?
+            }
+        }
+    }
+    GzipStream { source: move stream, compressed: enabled, padding: padding ?? 0 }
+}
+
+pub fn GzipStream.new(req: WebRequest, move stream: StreamingHttpResponse, max_random_bytes: u8 = 100)
+        -> GzipStream needs { std.sys.Random } fails { ResponseError, StreamError } {
+    let count: Option<u8> = .Some(0)
+    if max_random_bytes != 0 {
+        if (try std.sys.Random.bytes(1)) is .Ok(bytes) { count = .Some(bytes[0] % max_random_bytes) }
+        else { count = .None }
+    }
+    gzip_stream_prepare(req,move stream,count)?
+}
+
+pub fn GzipStream.file(req: WebRequest, move response: FileResponse, max_random_bytes: u8 = 100)
+        -> GzipStream needs { std.sys.Random } fails { ResponseError, StreamError, FileError } {
+    if response.file.size()-response.file.tell() != response.size { fail FileError.Position }
+    let stream = StreamingHttpResponse { head: move response.head }
+    stream.set_file(move response.file)?
+    GzipStream.new(req,move stream,max_random_bytes)?
+}
+
+pub fn GzipStream.get(stream: GzipStream, name: str) -> Option<str> { stream.source.get(name) }
+
+pub fn GzipStream.close(mut stream: GzipStream) {
+    stream.source.close()
+    stream.done = true
+}
+
+priv fn gzip_stream_frame(mut stream: GzipStream, move part: Option<Vec<u8>>) -> Option<(Vec<u8>,u8)> {
+    let padding = if stream.started { 0u8 } else { stream.padding }
+    if part.is_none() {
+        let empty = !stream.started && stream.compressed
+        stream.close()
+        if empty { return .Some(([],padding)) }
+        return .None
+    }
+    stream.started = true
+    let bytes = part ?? return .None
+    .Some((move bytes,padding))
+}
+
+pub fn GzipStream.next(mut stream: GzipStream) -> Option<Vec<u8>> {
+    if stream.done { return .None }
+    let part = stream.source.next()
+    let (bytes,pad) = gzip_stream_frame(mut stream,move part) ?? return .None
+    if !stream.compressed { return .Some(move bytes) }
+    .Some(gzip_payload(bytes,pad))
+}
+
+/// Generate streaming input from a worker-safe service. An ordinary
+/// function pointer may only be invoked on the request thread.
+pub shareable service StreamChunks {
+    fn read(name: str, index: u64) -> Option<Vec<u8>>
+}
+
+pub struct TaskGzipStream {
+    priv source_name: str,
+    priv inner: GzipStream,
+}
+
+pub fn TaskGzipStream.new(req: WebRequest, source_name: str, content_type: str = "application/octet-stream",
+        status: u16 = 200, max_random_bytes: u8 = 100) -> TaskGzipStream
+        needs { std.sys.Random } fails { ResponseError, StreamError } {
+    let source = StreamingHttpResponse.new([],content_type,status)?
+    let inner = GzipStream.new(req,move source,max_random_bytes)?
+    TaskGzipStream { source_name: source_name.clone(), inner: move inner }
+}
+
+pub fn TaskGzipStream.get(stream: TaskGzipStream, name: str) -> Option<str> { stream.inner.get(name) }
+pub fn TaskGzipStream.close(mut stream: TaskGzipStream) { stream.inner.close() }
+
+/// Run a named generator and compression on scheduled tasks. At most
+/// one chunk is in flight, so a slow consumer naturally applies backpressure.
+pub fn TaskGzipStream.next(mut stream: TaskGzipStream) -> Option<Vec<u8>> needs { std.tasks.Tasks, StreamChunks } {
+    if stream.inner.done { return .None }
+    let index = stream.inner.source.cursor
+    let name = stream.source_name.clone()
+    let part = scope {
+        let job = fork { StreamChunks.read(name,index) }
+        job.join_ok()
+    }
+    if part.is_some() { stream.inner.source.cursor += 1 }
+    let (bytes,pad) = gzip_stream_frame(mut stream.inner,move part) ?? return .None
+    if !stream.inner.compressed { return .Some(move bytes) }
+    let payload = scope {
+        let job = fork { gzip_payload(bytes,pad) }
+        job.join_ok()
+    }
+    .Some(move payload)
+}
+
+pub fn GzipStream.getvalue(mut stream: GzipStream, limit: u64 = 8388608, max_chunks: u64 = 65536)
+        -> Vec<u8> fails { StreamError } {
+    let bytes: Vec<u8> = []
+    let count = 0u64
+    while stream.next() is .Some(chunk) {
+        if count == max_chunks || chunk.len() > limit-bytes.len() {
+            stream.close()
+            fail StreamError.Limit
+        }
+        count += 1
+        for b in chunk { bytes.push(b) }
+    }
+    bytes
+}
+
+pub fn GzipStream.status_code(stream: GzipStream) -> u16 { stream.source.head.status_code() }
+pub fn GzipStream.items(stream: GzipStream) -> Vec<(str,str)> { stream.source.head.items() }
+
+pub fn TaskGzipStream.status_code(stream: TaskGzipStream) -> u16 { stream.inner.status_code() }
+pub fn TaskGzipStream.items(stream: TaskGzipStream) -> Vec<(str,str)> { stream.inner.items() }
+
+/// The built-in Site transport uses a single bounded body. Streaming
+/// transports should forward status_code(), items() and successive next()
+/// results directly, assigning their own HTTP framing.
+pub fn GzipStream.to_http(move stream: GzipStream, limit: u64 = 8388608, max_chunks: u64 = 65536)
+        -> http.Response fails { StreamError } {
+    if stream.done { fail StreamError.Closed }
+    if stream.started { stream.close(); fail StreamError.Exhausted }
+    let head = stream.source.head.clone()
+    head.data = stream.getvalue(limit,max_chunks)?
+    head.to_http()
+}
+
+pub fn TaskGzipStream.to_http(move stream: TaskGzipStream, limit: u64 = 8388608, max_chunks: u64 = 65536)
+        -> http.Response needs { std.tasks.Tasks, StreamChunks } fails { StreamError } {
+    if stream.inner.done { fail StreamError.Closed }
+    if stream.inner.started { stream.close(); fail StreamError.Exhausted }
+    let head = stream.inner.source.head.clone()
+    let count = 0u64
+    while stream.next() is .Some(chunk) {
+        if count == max_chunks || chunk.len() > limit-head.data.len() {
+            stream.close()
+            fail StreamError.Limit
+        }
+        count += 1
+        for b in chunk { head.data.push(b) }
+    }
+    head.to_http()
+}

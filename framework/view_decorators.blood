@@ -1,0 +1,426 @@
+namespace briar
+
+/// Precondition callbacks run before dispatch, once per request. A missing
+/// result represents an absent validator. A naive modification time is UTC.
+@derive(Copy)
+pub struct ViewCondition {
+    pub etag: Option<fn(WebRequest) -> Option<str>> = .None,
+    pub last_modified: Option<fn(WebRequest) -> Option<FormMoment>> = .None,
+}
+
+pub enum ViewDecorator {
+    RequireMethods(Vec<http.Method>),
+    Condition(ViewCondition),
+    ConditionalPage,
+    CacheControl(Vec<(str,str)>),
+    NeverCache,
+    CachePage(PagePolicy),
+    VaryOnHeaders(Vec<str>),
+    VaryOnCookie,
+    GzipPage,
+    XFrameOptionsDeny,
+    XFrameOptionsSameOrigin,
+    XFrameOptionsExempt,
+    NoAppendSlash,
+    CsrfProtect,
+    RequiresCsrfToken,
+    EnsureCsrfCookie,
+    CsrfExempt,
+}
+
+pub fn ViewDecorator.require_safe() -> ViewDecorator { .RequireMethods([.Get,.Head]) }
+pub fn ViewDecorator.require_get() -> ViewDecorator { .RequireMethods([.Get]) }
+pub fn ViewDecorator.require_post() -> ViewDecorator { .RequireMethods([.Post]) }
+pub fn ViewDecorator.cache_page(seconds: u64, key_prefix: str = "") -> ViewDecorator {
+    .CachePage(PagePolicy { page_timeout: .Some(seconds), key_prefix: key_prefix.clone() })
+}
+
+/// A view's first element is outermost. A short circuit skips every inner
+/// decorator. Only decorators already entered receive the response.
+pub struct DecoratorChain {
+    pub entries: Vec<ViewDecorator> = [],
+}
+
+pub fn DecoratorChain.wrap(chain: DecoratorChain, decorators: [ViewDecorator]) -> DecoratorChain {
+    let entries = decorators.to_vec()
+    for entry in chain.entries { entries.push(entry.clone()) }
+    DecoratorChain { entries: move entries }
+}
+
+pub fn DecoratorChain.csrf_exempt(chain: DecoratorChain) -> bool {
+    for entry in chain.entries { if entry is .CsrfExempt { return true } }
+    false
+}
+
+pub fn DecoratorChain.should_append_slash(chain: DecoratorChain) -> bool {
+    for entry in chain.entries { if entry is .NoAppendSlash { return false } }
+    true
+}
+
+/// Register the decorator metadata with the existing CommonMiddleware.
+pub fn DecoratorChain.register(chain: DecoratorChain, mut common: CommonMiddleware, route_name: str) {
+    if !chain.should_append_slash() && !common.no_append_slash.contains(route_name) {
+        common.no_append_slash.push(route_name.clone())
+    }
+}
+
+/// A per-site or per-worker runtime. Retain the runtime to share its page
+/// cache across calls. No request identity or warnings are kept here.
+pub struct ViewRuntime {
+    pub settings: Settings = Settings {},
+    pub csrf_cookie: CsrfCookieOptions = CsrfCookieOptions {},
+    pub enforce_csrf: bool = false,
+    pub cache: PageCache = PageCache.new(128,16777216),
+    pub wall_time: Option<std.time.Timestamp> = .None,
+    pub frames: Option<FrameOptionsMiddleware> = .None,
+}
+
+pub struct FrameOptionsMiddleware {
+    pub policy: str = "DENY",
+    pub choose: Option<fn(WebRequest,http.Response) -> str> = .None,
+}
+
+/// Metadata stays out of the wire headers. In particular clients cannot set
+/// an exemption by supplying an HTTP header.
+pub struct ViewResult {
+    pub response: http.Response,
+    pub xframe_options_exempt: bool = false,
+    pub csrf_processing_done: bool = false,
+    pub warnings: Vec<CsrfWarning> = [],
+    pub invoked: bool = false,
+    pub cache_hit: bool = false,
+    pub task_started: bool = false,
+}
+
+pub fn FrameOptionsMiddleware.apply(middleware: FrameOptionsMiddleware, req: WebRequest,
+        move result: ViewResult) -> ViewResult {
+    if result.xframe_options_exempt || result.response.header("X-Frame-Options").is_some() { return result }
+    let choice = if middleware.choose is .Some(choose) { choose(req,result.response).clone() }
+        else { middleware.policy.clone() }
+    let response = std.mem.replace(mut result.response,http.Response.empty(500))
+    result.response = frame_options(move response,choice)
+    move result
+}
+
+priv struct ViewValidator {
+    priv tag: str,
+    priv modified: str,
+}
+
+priv fn decorator_validator(check: ViewCondition, req: WebRequest) -> Option<ViewValidator> {
+    let modified = ""
+    if check.last_modified is .Some(fetch) {
+        if fetch(req) is .Some(moment) {
+            let offset = moment.offset_minutes ?? 0
+            if offset <= -1440 || offset >= 1440 { return .None }
+            let civil = std.time.DateTime { date: moment.date, time: moment.time }
+            modified = http_date((zone_seconds(civil)-offset*60).to_f64()) ?? return .None
+        }
+    }
+    let tag = ""
+    if check.etag is .Some(fetch) {
+        let supplied = fetch(req).clone()
+        if supplied is .Some(raw) {
+            tag = quote_etag(raw)
+            if !tag_valid(tag) || !http.is_valid_header("ETag",tag) { return .None }
+        }
+    }
+    .Some(ViewValidator { tag: move tag, modified: move modified })
+}
+
+priv fn decorator_method_list(methods: [http.Method]) -> str {
+    let names: Vec<str> = []
+    for method in methods {
+        let name = match method {
+            .Get => "GET", .Head => "HEAD", .Post => "POST", .Put => "PUT", .Patch => "PATCH",
+            .Delete => "DELETE", .Options => "OPTIONS", .Trace => "TRACE", _ => continue,
+        }
+        if !names.contains(name) { names.push(name.clone()) }
+    }
+    std.text.join(names,", ")
+}
+
+priv enum ViewExit {
+    Action(ViewDecorator),
+    Conditions(ViewValidator),
+    Cookie,
+}
+
+pub struct DecoratorCall {
+    pub request: WebRequest,
+    priv early: Option<http.Response> = .None,
+    priv stack: Vec<ViewExit> = [],
+    priv guard: Option<CsrfGuard> = .None,
+    priv checked: bool = false,
+    priv enforced: bool = false,
+    priv warnings: Vec<CsrfWarning> = [],
+    priv cache_hit: bool = false,
+    priv task_started: bool = false,
+}
+
+pub fn DecoratorCall.needs_view(call: DecoratorCall) -> bool { call.early.is_none() }
+
+priv fn decorator_csrf(mut call: DecoratorCall, runtime: ViewRuntime, protect: bool)
+        needs { std.sys.Random, PasswordEngine } {
+    let req = call.request.clone()
+    let stored = req.cookie(runtime.csrf_cookie.name)
+    if protect && !call.enforced {
+        let settings = runtime.settings.clone()
+        // The adapter and the trusted request must agree on transport.
+        if req.secure { settings.scheme = "https" }
+        let host = req.header("Host") ?? ""
+        let input = CsrfSubmission { method: req.method, host, origin: req.header("Origin"),
+            referer: req.header("Referer"), post_token: req.post.get("csrfmiddlewaretoken") ?? "",
+            header_token: req.header(settings.csrf_header) }
+        call.early = input.check(settings,stored,mut call.warnings,req.path,false,runtime.csrf_cookie.domain)
+        if call.early.is_some() { return }
+        call.enforced = true
+    }
+    call.checked = true
+    if !protect && call.guard.is_none() {
+        let .Ok(guard) = try CsrfGuard.from_cookie(stored) else {
+            call.early = .Some(http.Response.status(500))
+            return
+        }
+        // Keep the valid secret already supplied by an enclosing gateway so
+        // rendering and the resulting cookie use the same secret.
+        if !req.csrf_secret.is_empty() && (try csrf_secret(req.csrf_secret)).is_ok() &&
+                stored.is_none() && csrf_matches(req.csrf_secret,req.csrf_token) {
+            guard.state.secret = req.csrf_secret.clone()
+        }
+        let .Ok(masked) = try guard.token() else {
+            call.early = .Some(http.Response.status(500))
+            return
+        }
+        call.request.csrf_token = move masked
+        call.request.csrf_secret = guard.state.secret.clone()
+        call.guard = .Some(move guard)
+        call.stack.push(.Cookie)
+    }
+}
+
+/// Start the request half independently for views that need their own
+/// services, including database handles. Call finish() on every path.
+pub fn DecoratorChain.begin(chain: DecoratorChain, request: WebRequest, mut runtime: ViewRuntime)
+        -> DecoratorCall needs { std.sys.Random, std.sys.Clock, PasswordEngine } {
+    let call = DecoratorCall { request: request.clone() }
+    if runtime.enforce_csrf && !chain.csrf_exempt() { decorator_csrf(mut call,runtime,true) }
+    // A handler that requests a token must never replay another client's token,
+    // even if the page-cache decorator appears inside the cookie decorator.
+    let allow_page_cache = true
+    let allow_compression = true
+    for entry in chain.entries {
+        if entry is .RequiresCsrfToken || entry is .EnsureCsrfCookie || entry is .NeverCache {
+            allow_page_cache = false
+            allow_compression = false
+        }
+        if entry is .CacheControl(updates) {
+            for (name,_) in updates {
+                let key = std.text.ascii_lower_str(name.replace("_","-"))
+                if key == "private" || key == "no-store" || key == "no-cache" { allow_page_cache = false }
+                if key == "private" || key == "no-store" || key == "no-transform" { allow_compression = false }
+            }
+        }
+    }
+    for i in 0..chain.entries.len() {
+        if call.early.is_some() { break }
+        let entry = chain.entries[i]
+        match entry {
+            .RequireMethods(methods) => {
+                if !methods.contains(request.method) {
+                    call.early = .Some(http.Response.wrong_method(decorator_method_list(methods)))
+                }
+            },
+            .Condition(check) => {
+                let .Some(fields) = decorator_validator(check,request) else {
+                    call.early = .Some(http.Response.status(500))
+                    break
+                }
+                call.early = request.conditions().precondition(request.method,fields.tag,fields.modified)
+                call.stack.push(.Conditions(move fields))
+            },
+            .CsrfProtect => {
+                let skip = for j in i+1..chain.entries.len() {
+                    if chain.entries[j] is .CsrfExempt { break true }
+                } else { false }
+                if !skip { decorator_csrf(mut call,runtime,true) }
+            },
+            .EnsureCsrfCookie | .RequiresCsrfToken => decorator_csrf(mut call,runtime,false),
+            .CsrfExempt | .NoAppendSlash => {},
+            .GzipPage if !allow_compression => {},
+            .CachePage(policy) => {
+                if allow_page_cache {
+                    if runtime.cache.fetch(request,policy) is .Some(reply) {
+                        call.early = .Some(reply.clone())
+                        call.cache_hit = true
+                    } else { call.stack.push(.Action(entry.clone())) }
+                }
+            },
+            _ => call.stack.push(.Action(entry.clone())),
+        }
+    }
+    call
+}
+
+/// Update a whole batch of flags simultaneously. A pre-existing public
+/// directive is removed by a private update and vice versa. If the caller
+/// deliberately supplies both in one batch Django emits both flags.
+priv fn decorator_control(move reply: http.Response, updates: [(str,str)]) -> http.Response {
+    let public_flag = false
+    let private_flag = false
+    for (name,value) in updates {
+        if name == "public" && value.is_empty() { public_flag = true }
+        if name == "private" && value.is_empty() { private_flag = true }
+    }
+    let output = patch_cache_control(move reply,updates) ?? return http.Response.status(500)
+    if public_flag && private_flag {
+        let current = combined_fields(output,"Cache-Control")
+        let missing = if page_directive(current,"public").is_none() { "public" } else { "private" }
+        output = output.with_header("Cache-Control","$current, $missing")
+    }
+    output
+}
+
+priv fn decorator_response(entry: ViewDecorator, req: WebRequest, mut runtime: ViewRuntime,
+        move reply: http.Response, mut exempt: bool) -> http.Response needs { std.sys.Clock, std.sys.Random } {
+    match entry {
+        .VaryOnHeaders(names) => patch_vary_headers(move reply,names),
+        .VaryOnCookie => patch_vary_headers(move reply,["Cookie"]),
+        .CacheControl(updates) => decorator_control(move reply,updates),
+        .NeverCache => {
+            let now = runtime.wall_time ?? std.time.Timestamp { ns: std.sys.Clock.wall().ns }
+            let response = default_header(move reply,"Expires",http.format_date(now))
+            decorator_control(move response,[("max_age","0"),("no_cache",""),("no_store",""),
+                ("must_revalidate",""),("private","")])
+        },
+        .GzipPage => {
+            let control = std.text.ascii_lower_str(combined_fields(reply,"Cache-Control"))
+            if control.contains("private") || control.contains("no-store") || control.contains("no-transform") ||
+                    reply.header("Set-Cookie").is_some() || !req.cookies.is_empty() ||
+                    req.header("Authorization").is_some() { return reply }
+            gzip_response(move reply,req.header_list("Accept-Encoding"))
+        },
+        .CachePage(policy) => {
+            let now = runtime.wall_time ?? std.time.Timestamp { ns: std.sys.Clock.wall().ns }
+            runtime.cache.store_at(req,move reply,policy,now)
+        },
+        .ConditionalPage => req.conditions().filter(req.method,move reply),
+        .XFrameOptionsDeny => reply.with_header("X-Frame-Options","DENY"),
+        .XFrameOptionsSameOrigin => reply.with_header("X-Frame-Options","SAMEORIGIN"),
+        .XFrameOptionsExempt => { exempt = true; move reply },
+        _ => move reply,
+    }
+}
+
+/// A missing response on a non-short-circuited path is a handler fault.
+pub fn DecoratorCall.finish(move call: DecoratorCall, mut runtime: ViewRuntime, move response: Option<http.Response> = .None)
+        -> ViewResult needs { std.sys.Random, std.sys.Clock } {
+    let invoked = call.early.is_none() && response.is_some()
+    let reply = std.mem.replace(mut call.early,.None) ?? response ?? http.Response.status(500)
+    let exempt = false
+    for i in 0..call.stack.len() {
+        let entry = call.stack[call.stack.len()-i-1]
+        match entry {
+            .Action(item) => reply = decorator_response(item,call.request,mut runtime,move reply,mut exempt),
+            .Conditions(fields) => reply = condition_headers(move reply,call.request.method,fields.tag,fields.modified),
+            .Cookie => {
+                if call.guard is .Some(guard) {
+                    let source = guard.clone()
+                    let options = runtime.csrf_cookie.clone()
+                    if call.request.secure { options.secure = true }
+                    reply = source.finish_cookie(move reply,options) ?? http.Response.status(500)
+                }
+            },
+        }
+    }
+    let result = ViewResult { response: move reply, xframe_options_exempt: exempt,
+        csrf_processing_done: call.checked, warnings: call.warnings.clone(), invoked,
+        cache_hit: call.cache_hit, task_started: call.task_started }
+    if runtime.frames is .Some(middleware) { return middleware.apply(call.request,move result) }
+    move result
+}
+
+/// Workers resolve task names through a shareable service. An ordinary
+/// callback pointer cannot cross a Blood task boundary.
+pub shareable service TaskViews {
+    fn invoke(name: str, req: WebRequest) -> http.Response
+}
+
+priv enum ViewHandler {
+    Inline(fn(WebRequest) -> http.Response),
+    Scheduled(str),
+}
+
+pub struct DecoratedView {
+    priv handler: ViewHandler,
+    pub chain: DecoratorChain = DecoratorChain {},
+}
+
+pub fn DecoratedView.new(handler: fn(WebRequest) -> http.Response, entries: [ViewDecorator] = []) -> DecoratedView {
+    DecoratedView { handler: .Inline(handler), chain: DecoratorChain { entries: entries.to_vec() } }
+}
+
+pub fn DecoratedView.task(name: str, entries: [ViewDecorator] = []) -> DecoratedView {
+    DecoratedView { handler: .Scheduled(name.clone()), chain: DecoratorChain { entries: entries.to_vec() } }
+}
+
+pub fn DecoratedView.wrap(view: DecoratedView, decorators: [ViewDecorator]) -> DecoratedView {
+    DecoratedView { handler: view.handler.clone(), chain: view.chain.wrap(decorators) }
+}
+
+pub fn DecoratedView.is_async(view: DecoratedView) -> bool { view.handler is .Scheduled(_) }
+
+priv fn decorator_run_task(name: str, request: WebRequest) -> http.Response needs { std.tasks.Tasks, TaskViews } {
+    scope {
+        let job = fork { TaskViews.invoke(name,request) }
+        job.join_ok()
+    }
+}
+
+/// Task views run inside a child of the caller's structured concurrency
+/// scope. All child work joins before the response middleware is applied.
+pub fn DecoratedView.dispatch(view: DecoratedView, request: WebRequest, mut runtime: ViewRuntime)
+        -> ViewResult needs { std.sys.Random, std.sys.Clock, PasswordEngine, std.tasks.Tasks, TaskViews } {
+    if view.handler is .Scheduled(name) {
+        let call = view.chain.begin(request,mut runtime)
+        if !call.needs_view() { return call.finish(mut runtime) }
+        call.task_started = true
+        let result = decorator_run_task(name,call.request)
+        return call.finish(mut runtime,.Some(move result))
+    }
+    view.dispatch_sync(request,mut runtime) ?? ViewResult { response: http.Response.status(500) }
+}
+
+/// For applications without a task scheduler, explicitly require a direct
+/// view. A scheduled handler is never silently downgraded to inline work.
+pub fn DecoratedView.dispatch_sync(view: DecoratedView, request: WebRequest, mut runtime: ViewRuntime)
+        -> ViewResult needs { std.sys.Random, std.sys.Clock, PasswordEngine } fails { ViewDispatchError } {
+    let .Inline(handler) = view.handler else { fail ViewDispatchError.SchedulerRequired }
+    let call = view.chain.begin(request,mut runtime)
+    if !call.needs_view() { return call.finish(mut runtime) }
+    let response = handler(call.request).clone()
+    call.finish(mut runtime,.Some(move response))
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ViewDispatchError { SchedulerRequired }
+
+/// Route-specific middleware for an existing Site. Use begin/finish with
+/// a retained ViewRuntime when using the page cache across requests.
+pub shareable service DecoratorRules {
+    fn for_route(name: str) -> DecoratorChain
+}
+
+pub layer DecoratedSite(move settings: Settings): Site
+        needs { Site, DecoratorRules, std.sys.Random, std.sys.Clock, PasswordEngine } {
+    fn patterns() -> Vec<Route> { Site.patterns() }
+    fn respond(req: WebRequest) -> http.Response {
+        let chain = DecoratorRules.for_route(req.match_info.name)
+        if chain.entries.is_empty() { return Site.respond(req) }
+        let runtime = ViewRuntime { settings: settings.clone() }
+        let call = chain.begin(req,mut runtime)
+        let response: Option<http.Response> = if call.needs_view() { .Some(Site.respond(call.request)) } else { .None }
+        let result = call.finish(mut runtime,move response)
+        move result.response
+    }
+}

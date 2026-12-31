@@ -1,0 +1,170 @@
+namespace briar
+
+// From Django 5.2.20 tests/middleware/tests.py. Copyright Django Software
+// Foundation and contributors. See compatibility/LICENSE.Django.
+priv fn streaming_gzip_input(extended: bool = false) -> Vec<str> {
+    [std.text.repeat("a",500),std.text.repeat(if extended { "é" } else { "b" },200),std.text.repeat("a",300)]
+}
+
+priv fn streaming_gzip_request() -> WebRequest fails { ClientIssue } {
+    let factory = RequestFactory.new([
+        ("Accept-Encoding","gzip, deflate"),
+        ("User-Agent","Mozilla/5.0 (Windows NT 5.1; rv:9.0.1) Gecko/20100101 Firefox/9.0.1"),
+    ])
+    factory.get("/")?.web
+}
+
+test "django middleware.tests.GZipMiddlewareTest.test_compress_streaming_response" {
+    provide { std.sys.Host } {
+        let chunks = streaming_gzip_input()
+        let input = StreamingHttpResponse.new(chunks,"text/html; charset=UTF-8")?
+        let stream = GzipStream.new(streaming_gzip_request()?,move input)?
+        let bytes = stream.getvalue()?
+        assert std.compress.gzip.decompress(bytes,1001)? == std.bytes.of_str(std.text.join(chunks,""))
+        assert stream.get("Content-Encoding") == .Some("gzip")
+        assert stream.get("Content-Length").is_none()
+    }
+}
+
+test "django middleware.tests.GZipMiddlewareTest.test_compress_streaming_response_unicode" {
+    provide { std.sys.Host } {
+        let chunks = streaming_gzip_input(true)
+        let input = StreamingHttpResponse.new(chunks,"text/html; charset=UTF-8")?
+        let stream = GzipStream.new(streaming_gzip_request()?,move input)?
+        let bytes = stream.getvalue()?
+        assert std.compress.gzip.decompress(bytes,1201)? == std.bytes.of_str(std.text.join(chunks,""))
+        assert stream.get("Content-Encoding") == .Some("gzip")
+        assert stream.get("Content-Length").is_none()
+    }
+}
+
+test "django middleware.tests.GZipMiddlewareTest.test_random_bytes_streaming_response" {
+    let chunks = streaming_gzip_input()
+    let input = StreamingHttpResponse.new(chunks,"text/html; charset=UTF-8")?
+    let stream = gzip_stream_prepare(streaming_gzip_request()?,move input,.Some(3))?
+    let bytes = stream.getvalue()?
+    assert bytes[3] == 8
+    assert bytes[10] == 97 && bytes[11] == 97 && bytes[12] == 97 && bytes[13] == 0
+    assert std.compress.gzip.decompress(bytes,1001)? == std.bytes.of_str(std.text.join(chunks,""))
+}
+
+priv layer DecoratorChunkSource: StreamChunks {
+    fn read(name: str, index: u64) -> Option<Vec<u8>> {
+        if name != "example" || index >= 3 { return .None }
+        .Some(std.bytes.of_str(streaming_gzip_input()[index]))
+    }
+}
+
+test "django middleware.tests.GZipMiddlewareTest.test_compress_async_streaming_response" {
+    provide { std.sys.Host, DecoratorChunkSource, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let stream = TaskGzipStream.new(streaming_gzip_request()?,"example","text/html; charset=UTF-8")?
+        let bytes: Vec<u8> = []
+        while stream.next() is .Some(chunk) { for b in chunk { bytes.push(b) } }
+        assert std.compress.gzip.decompress(bytes,1001)? == std.bytes.of_str(std.text.join(streaming_gzip_input(),""))
+        assert stream.get("Content-Encoding") == .Some("gzip")
+        assert stream.get("Content-Length").is_none()
+    }
+}
+
+test "django middleware.tests.GZipMiddlewareTest.test_compress_file_response" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let storage = FileStorage.new("/app")?
+        let source = ContentFile.text(std.text.repeat("print('a source file, compressed in blocks')\n",300))?
+        let name = storage.save(.Some("source.py"),source)?
+        let first = storage.open(name)?
+        let response = FileResponse.new(move first,FileReplyOptions { content_type: "text/html; charset=UTF-8" })?
+        let stream = GzipStream.file(streaming_gzip_request()?,move response)?
+        let second = storage.open(name)?
+        let bytes = stream.getvalue()?
+        assert std.compress.gzip.decompress(bytes,20000)? == second.read_bytes()?
+        assert stream.get("Content-Encoding") == .Some("gzip") && stream.get("Content-Length").is_none()
+        assert stream.source.open_file_count() == 0
+        second.close()
+    }
+}
+
+test "django middleware.tests.ConditionalGetMiddlewareTest.test_no_etag_streaming_response" {
+    let request = RequestFactory.new().get("/")?.web
+    let stream = StreamingHttpResponse.new(["content"])?
+    assert request.conditions().filter_stream(request.method,stream)?.is_none()
+    assert stream.get("ETag").is_none()
+    assert stream.next() == .Some(std.bytes.of_str("content"))
+}
+
+priv fn decorator_frames(req: WebRequest, reply: http.Response) -> str {
+    if req.match_info.name == "sameorigin" || reply.header("X-View-Policy") == .Some("sameorigin") {
+        return "SAMEORIGIN"
+    }
+    "DENY"
+}
+
+test "django middleware.tests.XFrameOptionsMiddlewareTest.test_is_extendable" {
+    let req = RequestFactory.new().get("/")?.web
+    let middleware = FrameOptionsMiddleware { choose: .Some(decorator_frames) }
+    let content = http.Response.ok("hello").with_header("X-View-Policy","sameorigin")
+    let a = middleware.apply(req,ViewResult { response: move content })
+    assert a.response.header("X-Frame-Options") == .Some("SAMEORIGIN")
+    req.match_info.name = "sameorigin"
+    let b = middleware.apply(req,ViewResult { response: http.Response.empty(200) })
+    assert b.response.header("X-Frame-Options") == .Some("SAMEORIGIN")
+    req.match_info.name = ""
+    middleware.policy = "SAMEORIGIN"
+    let c = middleware.apply(req,ViewResult { response: http.Response.empty(200) })
+    assert c.response.header("X-Frame-Options") == .Some("DENY")
+}
+
+test "stream conditional reads do not consume chunks and gzip honors explicit identity" {
+    provide { std.sys.Host } {
+        let req = RequestFactory.new([("Accept-Encoding","gzip;q=0"),("If-None-Match","\"one\"")]).get("/")?.web
+        let stream = StreamingHttpResponse.new(["one","two"])?
+        stream.set_header("ETag","\"one\"")?
+        let response = req.conditions().filter_stream(req.method,stream)? ?? fail StreamError.Exhausted
+        assert response.status_code() == 304 && response.get("ETag") == .Some("\"one\"")
+        let plain = GzipStream.new(req,move stream)?
+        assert plain.get("Content-Encoding").is_none()
+        assert plain.get("Vary") == .Some("Accept-Encoding")
+        assert plain.getvalue()? == std.bytes.of_str("onetwo")
+    }
+}
+
+test "empty gzip streams remain decodable and read limits close their source" {
+    provide { std.sys.Host } {
+        let req = streaming_gzip_request()?
+        let empty = GzipStream.new(req,StreamingHttpResponse.new([])?)?
+        assert std.compress.gzip.decompress(empty.getvalue()?,1)?.is_empty()
+        let input = StreamingHttpResponse.new(["one","two"])?
+        input.set_header("ETag","\"s\"")?
+        let stream = GzipStream.new(req,move input)?
+        assert stream.get("ETag") == .Some("W/\"s\"")
+        assert (try stream.getvalue(1)) is .Err(.Limit)
+        assert stream.next().is_none()
+    }
+}
+
+test "gzip stream transport keeps the status and headers and refuses a partial body" {
+    provide { std.sys.Host } {
+        let request = streaming_gzip_request()?
+        let data = StreamingHttpResponse.new(["Not ","found"],"text/plain",404)?
+        let full = GzipStream.new(request,move data)?
+        assert full.status_code() == 404 && full.items().len() >= 3
+        let result = full.to_http()?
+        assert result.status == 404 && result.header("Content-Encoding") == .Some("gzip")
+        assert std.compress.gzip.decompress(result.body.as_bytes(),100)? == std.bytes.of_str("Not found")
+        let part = GzipStream.new(request,StreamingHttpResponse.new(["a","b"])?)?
+        assert part.next().is_some()
+        assert (try part.to_http()) is .Err(.Exhausted)
+    }
+}
+
+test "scheduled streaming transport bounds chunk count before returning a buffered HTTP response" {
+    provide { std.sys.Host, DecoratorChunkSource, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let request = streaming_gzip_request()?
+        let stream = TaskGzipStream.new(request,"example")?
+        assert stream.status_code() == 200 && stream.items().len() >= 3
+        let result = stream.to_http()?
+        assert result.status == 200 && result.header("Content-Encoding") == .Some("gzip")
+        assert std.compress.gzip.decompress(result.body.as_bytes(),1001)? == std.bytes.of_str(std.text.join(streaming_gzip_input(),""))
+        let capped = TaskGzipStream.new(request,"example")?
+        assert (try capped.to_http(8192,2)) is .Err(.Limit)
+    }
+}

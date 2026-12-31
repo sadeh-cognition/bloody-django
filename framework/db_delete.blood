@@ -1,0 +1,193 @@
+namespace briar
+
+/// Policies override the fallback SQLite CASCADE for collector calls only.
+/// A parent link is a required unique FK from a specialized table to its
+/// owning table. Deleting a specialization normally removes its parent.
+@derive(std.Eq, std.Show)
+pub enum DeleteAction {
+    Cascade, Protect, Restrict, SetNull, Set(i64), SetDefault, Resolve(str), Parent,
+}
+
+pub struct DeleteRule {
+    pub table: str,
+    pub column: str,
+    pub action: DeleteAction,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DeleteObject {
+    pub table: str,
+    pub id: i64,
+}
+
+@derive(std.Eq, std.Show)
+pub enum DeletionError {
+    Invalid(str),
+    Protected(str, Vec<DeleteObject>),
+    Restricted(str, Vec<DeleteObject>),
+}
+
+priv struct DeleteEdge {
+    parent: u64,
+    child: u64,
+    field: Field,
+    action: DeleteAction,
+    discriminator: Option<(str, str)> = .None,
+}
+
+pub struct DeletionCatalog {
+    priv models: Vec<Model>,
+    priv edges: Vec<DeleteEdge>,
+}
+
+priv fn deletion_policy(field: Field, rule: DeleteRule) fails { DeletionError } {
+    let path = "${rule.table}.${rule.column}"
+    match rule.action {
+        .SetNull => {
+            if !field.nullable { fail DeletionError.Invalid("SET_NULL requires a nullable field '$path'.") }
+        }
+        .SetDefault => {
+            if field.default_value.is_none() && !field.nullable {
+                fail DeletionError.Invalid("SET_DEFAULT requires a default for '$path'.")
+            }
+        }
+        .Resolve(key) => {
+            if key.is_empty() { fail DeletionError.Invalid("A default resolver for '$path' needs a name.") }
+        }
+        .Parent => {
+            if !field.unique || field.nullable {
+                fail DeletionError.Invalid("Parent link '$path' must be unique and not nullable.")
+            }
+        }
+        _ => (),
+    }
+}
+
+/// Provide every participating model, including intermediate M2M tables.
+/// Recheck this catalog against the actual SQLite schema on each operation.
+pub fn DeletionCatalog.new(models: [Model], rules: [DeleteRule] = []) -> DeletionCatalog
+    fails { bsqlite.Error, DeletionError } {
+    let edges: Vec<DeleteEdge> = []
+    let names: Vec<str> = []
+    let used: Vec<str> = []
+    for i in 0..models.len {
+        let model = models[i]
+        let _ = model.create_sql()?
+        let lower = std.text.ascii_lower_str(model.table)
+        if names.contains(lower) || lower.starts_with("sqlite_") || lower == "briar_migrations" {
+            fail DeletionError.Invalid("Duplicate or reserved table '${model.table}'.")
+        }
+        names.push(move lower)
+        for field in model.fields {
+            let .Foreign(table) = field.kind else { continue }
+            let parent = db_table_index(models, table) ?? fail DeletionError.Invalid("Missing parent table '$table'.")
+            let action = DeleteAction.Cascade
+            for rule in rules {
+                if rule.table != model.table || rule.column != field.name { continue }
+                let path = "${rule.table}.${rule.column}"
+                if used.contains(path) { fail DeletionError.Invalid("Duplicate deletion rule for '$path'.") }
+                deletion_policy(field, rule)?
+                if rule.action == .Parent && parent == i {
+                    fail DeletionError.Invalid("Parent link '$path' cannot refer to its own table.")
+                }
+                used.push(move path)
+                action = rule.action.clone()
+            }
+            edges.push(DeleteEdge { parent, child: i, field: field.clone(), action: move action })
+        }
+    }
+    for rule in rules {
+        let path = "${rule.table}.${rule.column}"
+        if !used.contains(path) { fail DeletionError.Invalid("Unknown foreign key '$path'.") }
+    }
+    // Parent links express ownership rather than ordinary FK traversal.
+    // They must form a directed acyclic graph even though normal FKs may cycle.
+    let resolved: Vec<u64> = []
+    while resolved.len() < models.len {
+        let start = resolved.len()
+        for i in 0..models.len {
+            if resolved.contains(i) { continue }
+            let ready = for edge in edges {
+                if edge.action == .Parent && edge.child == i && !resolved.contains(edge.parent) { break false }
+            } else { true }
+            if ready { resolved.push(i) }
+        }
+        if resolved.len() == start { fail DeletionError.Invalid("Parent links cannot form a cycle.") }
+    }
+    DeletionCatalog { models: models.to_vec(), edges: move edges }
+}
+
+pub struct DeletePlan {
+    priv catalog: DeletionCatalog,
+    priv root: u64,
+    priv query: QuerySet,
+    priv retain_parents: bool = false,
+    priv singleton: Option<i64> = .None,
+}
+
+pub fn QuerySet.deletion(q: QuerySet, catalog: DeletionCatalog) -> DeletePlan fails { DeletionError } {
+    if q.skip_rows != 0 || q.max_rows.is_some() {
+        fail DeletionError.Invalid("Cannot use 'limit' or 'offset' with delete().")
+    }
+    let table = q.model.table.clone()
+    let index = db_table_index(catalog.models, table) ?? fail DeletionError.Invalid("Unknown deletion root '$table'.")
+    if catalog.models[index] != q.model { fail DeletionError.Invalid("Inconsistent model for '$table'.") }
+    let query = q.clone()
+    query.ordering = []
+    DeletePlan { catalog: catalog.clone(), root: index, query: move query }
+}
+
+pub fn Model.deletion(model: Model, catalog: DeletionCatalog, key: Option<i64>) -> DeletePlan fails { DeletionError } {
+    let id = key ?? fail DeletionError.Invalid("${model.table} object can't be deleted because its id attribute is set to None.")
+    let q = model.objects()
+    q.filter("id", .Eq, "$id")
+    let plan = q.deletion(catalog)?
+    plan.singleton = .Some(id)
+    plan
+}
+
+pub fn DeletePlan.keep_parents(plan: DeletePlan) -> DeletePlan {
+    let out = plan.clone()
+    out.retain_parents = true
+    out
+}
+
+/// The fast path is available only if a delete cannot affect another row.
+pub fn DeletePlan.can_fast_delete(plan: DeletePlan) -> bool {
+    for link in plan.catalog.edges {
+        if link.parent == plan.root { return false }
+        if link.child == plan.root && link.action == .Parent && !plan.retain_parents { return false }
+    }
+    true
+}
+
+pub struct DeleteStatement {
+    pub sql: str,
+    pub parameter_count: u64,
+}
+
+pub struct DeleteReport {
+    pub deleted: i64 = 0,
+    pub updated_fields: i64 = 0,
+    pub counts: Map<str, i64> = Map.new(),
+    pub statements: Vec<DeleteStatement> = [],
+}
+
+pub fn DeleteReport.count(result: DeleteReport, table: str) -> i64 {
+    result.counts.get_cloned(table) ?? 0
+}
+
+pub struct DeletePreview {
+    pub objects: Vec<DeleteObject> = [],
+    pub updates: Vec<(DeleteObject, str, DeleteAction)> = [],
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DeletionPhase { Before, After }
+
+@derive(std.Eq, std.Show)
+pub struct DeletionEvent {
+    pub phase: DeletionPhase,
+    pub object: DeleteObject,
+}
+

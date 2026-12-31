@@ -1,0 +1,185 @@
+namespace briar
+
+/// Scope a manager to one database. Metadata lookups share an explicit cache.
+/// Grant checks, grant writes and migrations always read a fresh database view.
+pub struct PermissionCatalog {
+    priv models: Vec<CatalogModel>,
+    priv cache: Vec<ContentType> = [],
+    priv lookups: u64 = 0,
+}
+
+pub fn PermissionCatalog.new(models: [CatalogModel]) -> PermissionCatalog fails { AuthCatalogError } {
+    let labels: Vec<str> = []
+    let codes: Vec<str> = []
+    for model in models {
+        catalog_check_model(model)?
+        let label = model.key()
+        if labels.contains(label) { fail AuthCatalogError.Configuration("Duplicate model '$label'.") }
+        labels.push(move label)
+        // The existing grant tables key permissions by app and codename,
+        // so two installed models may not introduce an ambiguous grant.
+        for (code,_) in model.declared() {
+            let full = "${model.app_label}.$code"
+            if codes.contains(full) { fail AuthCatalogError.Ambiguous(full.clone()) }
+            codes.push(move full)
+        }
+    }
+    let catalog = PermissionCatalog { models: models.to_vec() }
+    for model in models { let _ = catalog.concrete_model(model)? }
+    catalog
+}
+
+pub fn PermissionCatalog.definition(catalog: PermissionCatalog, key: str) -> Option<CatalogModel> {
+    for model in catalog.models {
+        if model.key() == key { return .Some(model.clone()) }
+    }
+    .None
+}
+
+pub fn PermissionCatalog.concrete_model(catalog: PermissionCatalog, model: CatalogModel) -> CatalogModel fails { AuthCatalogError } {
+    let current = model.clone()
+    let visited: Vec<str> = []
+    while !current.concrete.is_empty() {
+        let target = current.concrete.clone()
+        if visited.contains(target) { fail AuthCatalogError.Configuration("Circular proxy model reference.") }
+        visited.push(target.clone())
+        current = catalog.definition(target) ?? fail AuthCatalogError.Missing(target.clone())
+    }
+    current
+}
+
+pub fn PermissionCatalog.clear_cache(mut catalog: PermissionCatalog) { catalog.cache = [] }
+
+/// Number of SQL lookups and inserts executed by the content-type manager.
+pub fn PermissionCatalog.lookup_queries(catalog: PermissionCatalog) -> u64 { catalog.lookups }
+
+priv fn catalog_content_type(catalog: PermissionCatalog, row: [str]) -> ContentType fails { bsqlite.Error } {
+    let key = "${row[1]}.${row[2]}"
+    ContentType { id: std.num.parse_i64(row[0]) ?? fail bsqlite.Error.Corrupt,
+        app_label: row[1].clone(), model: row[2].clone(), definition: catalog.definition(key) }
+}
+
+priv fn catalog_cached(entries: [ContentType], key: str) -> Option<ContentType> {
+    for item in entries { if item.key() == key { return .Some(item.clone()) } }
+    .None
+}
+
+priv fn catalog_by_key(catalog: PermissionCatalog, mut db: bsqlite.Database, app: str, name: str)
+    -> Option<ContentType> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db_rows(mut db,"SELECT id,app_label,model FROM briar_content_type WHERE app_label=? AND model=?",
+        [app.clone(),name.clone()])?
+    if rows.is_empty() { return .None }
+    if rows.len() != 1 { fail bsqlite.Error.Corrupt }
+    .Some(catalog_content_type(catalog,rows[0])?)
+}
+
+pub fn PermissionCatalog.by_natural_key(mut catalog: PermissionCatalog, mut db: bsqlite.Database,
+    app: str, model: str) -> Option<ContentType> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = "$app.$model"
+    if !db.is_in_transaction() && catalog_cached(catalog.cache,key) is .Some(entry) { return .Some(entry.clone()) }
+    catalog.lookups += 1
+    let item = catalog_by_key(catalog,mut db,app,model)?
+    if !db.is_in_transaction() && item is .Some(entry) { catalog.cache.push(entry.clone()) }
+    item
+}
+
+pub fn PermissionCatalog.get_for_id(mut catalog: PermissionCatalog, mut db: bsqlite.Database, id: i64)
+    -> Option<ContentType> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !db.is_in_transaction() {
+        for item in catalog.cache { if item.id == id { return .Some(item.clone()) } }
+    }
+    catalog.lookups += 1
+    let rows = db_rows(mut db,"SELECT id,app_label,model FROM briar_content_type WHERE id=?",["$id"])?
+    if rows.is_empty() { return .None }
+    let found = catalog_content_type(catalog,rows[0])?
+    if !db.is_in_transaction() { catalog.cache.push(found.clone()) }
+    .Some(move found)
+}
+
+priv fn catalog_add_types(catalog: PermissionCatalog, mut db: bsqlite.Database, models: [CatalogModel])
+    -> (Vec<ContentType>,u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_atomic(mut db, |mut tx: bsqlite.Database| -> (Vec<ContentType>,u64) {
+        let result: Vec<ContentType> = []
+        let statements: u64 = 0
+        for model in models {
+            let name = std.text.lower(model.name)
+            let sql = "INSERT OR IGNORE INTO briar_content_type(app_label,model) VALUES (?,?)"
+            statements += 1
+            if db_exec(mut tx,sql,[model.app_label.clone(),name.clone()])? == 1 {
+                result.push(ContentType { id: tx.last_insert_rowid(), app_label: model.app_label.clone(),
+                    model: move name, definition: catalog.definition(model.key()) })
+            } else {
+                // A concurrent creator may have won. Read its committed key.
+                statements += 1
+                let existing = catalog_by_key(catalog,mut tx,model.app_label,name)? ?? fail bsqlite.Error.Corrupt
+                result.push(move existing)
+            }
+        }
+        (move result,statements)
+    })?
+}
+
+/// The result follows caller order. Several proxies may have one concrete ID.
+/// A single bounded lookup handles every uncached key before creation.
+pub fn PermissionCatalog.get_for_models(mut catalog: PermissionCatalog, mut db: bsqlite.Database,
+    models: [CatalogModel], concrete: bool = true) -> Vec<ContentType>
+    needs { std.sys.Fs } fails { bsqlite.Error, AuthCatalogError } {
+    if models.len() > 200 { fail AuthCatalogError.Configuration("Look up at most 200 models per batch.") }
+    let transactional = db.is_in_transaction()
+    let requested: Vec<str> = []
+    let unseen: Vec<CatalogModel> = []
+    let pending: Vec<str> = []
+    let found: Vec<ContentType> = []
+    let args: Vec<str> = []
+    let clauses: Vec<str> = []
+    for supplied in models {
+        let model = if concrete { catalog.concrete_model(supplied)? } else { supplied.clone() }
+        if !catalog_identifier(model.app_label) || !catalog_identifier(model.name) {
+            fail AuthCatalogError.Configuration("Invalid model name.")
+        }
+        let key = model.key()
+        requested.push(key.clone())
+        if pending.contains(key) { continue }
+        pending.push(key.clone())
+        if !transactional && catalog_cached(catalog.cache,key) is .Some(item) {
+            found.push(item.clone())
+            continue
+        }
+        clauses.push("(app_label=? AND model=?)")
+        args.push(model.app_label.clone())
+        args.push(std.text.lower(model.name))
+        unseen.push(move model)
+    }
+    if !clauses.is_empty() {
+        let predicate = std.text.join(clauses," OR ")
+        catalog.lookups += 1
+        let rows = db_rows(mut db,"SELECT id,app_label,model FROM briar_content_type WHERE $predicate",args)?
+        for row in rows {
+            let item = catalog_content_type(catalog,row)?
+            if catalog_cached(found,item.key()).is_some() { fail bsqlite.Error.Corrupt }
+            found.push(move item)
+        }
+        let missing: Vec<CatalogModel> = []
+        for model in unseen { if catalog_cached(found,model.key()).is_none() { missing.push(model.clone()) } }
+        if !missing.is_empty() {
+            let (items,count) = catalog_add_types(catalog,mut db,missing)?
+            catalog.lookups += count
+            found.append_cloned(items)
+        }
+        if !transactional {
+            for item in found {
+                if catalog_cached(catalog.cache,item.key()).is_none() { catalog.cache.push(item.clone()) }
+            }
+        }
+    }
+    let ordered: Vec<ContentType> = []
+    for key in requested { ordered.push(catalog_cached(found,key) ?? fail bsqlite.Error.Corrupt) }
+    ordered
+}
+
+pub fn PermissionCatalog.get_for_model(mut catalog: PermissionCatalog, mut db: bsqlite.Database,
+    model: CatalogModel, concrete: bool = true) -> ContentType
+    needs { std.sys.Fs } fails { bsqlite.Error, AuthCatalogError } {
+    let rows = catalog.get_for_models(mut db,[model.clone()],concrete)?
+    rows[0].clone()
+}

@@ -1,0 +1,178 @@
+namespace briar
+
+// Related ports. SQL counts here cover application data statements.
+// Briar also verifies the live catalog before it writes, which requires
+// extra schema reads outside Django's assertNumQueries expectations.
+priv fn deletion_fast_models(mut db: bsqlite.Database) -> (Model, Model, DeletionCatalog)
+    needs { std.sys.Fs } fails { bsqlite.Error, DeletionError } {
+    let avatar = Model { table: "Avatar", fields: [Field { name: "desc", kind: .Text, nullable: true }] }
+    let user = Model { table: "User", fields: [Field { name: "avatar", kind: .Foreign("Avatar"), nullable: true }] }
+    let models = [avatar.clone(), user.clone()]
+    for model in models { model.create(mut db)? }
+    (move avatar, move user, DeletionCatalog.new(models)?)
+}
+
+priv fn deletion_mass_insert(mut db: bsqlite.Database, model: Model, column: str, parent: Option<i64>)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db_name(model.table)?
+    let name = model.column(column)?
+    let slots: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    for _ in 0..500 {
+        slots.push("(?)")
+        if parent is .Some(key) { params.push(.Int(key)) } else { params.push(.Null) }
+    }
+    let values = std.text.join(slots, ", ")
+    for _ in 0..4 {
+        assert db.exec_params("INSERT INTO $table ($name) VALUES $values", params)? == 500
+    }
+}
+
+test "related delete.tests.FastDeleteTests.test_fast_delete_all" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let (_, user, catalog) = deletion_fast_models(mut db)?
+        let report = user.objects().deletion(catalog)?.execute(mut db)?
+        assert report.statements.len() == 1
+        assert !report.statements[0].sql.contains("SELECT")
+    }
+}
+
+test "related delete.tests.FastDeleteTests.test_fast_delete_fk" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let (avatar, user, catalog) = deletion_fast_models(mut db)?
+        let key = avatar.insert(mut db, [])?
+        let _ = user.insert(mut db, [("avatar", "$key")])?
+        let report = avatar.deletion(catalog, .Some(key))?.execute(mut db)?
+        assert report.statements.len() == 2
+        assert !user.objects().exists(mut db)?
+        assert !avatar.objects().exists(mut db)?
+    }
+}
+
+test "related delete.tests.FastDeleteTests.test_fast_delete_qs" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let (_, user, catalog) = deletion_fast_models(mut db)?
+        let first = user.insert(mut db, [])?
+        let second = user.insert(mut db, [])?
+        let report = deletion_find(user, first).deletion(catalog)?.execute(mut db)?
+        assert report.statements.len() == 1
+        assert user.objects().count(mut db)? == 1
+        assert deletion_find(user, second).exists(mut db)?
+    }
+}
+
+test "related delete.tests.FastDeleteTests.test_fast_delete_joined_qs" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let (avatar, user, catalog) = deletion_fast_models(mut db)?
+        let key = avatar.insert(mut db, [("desc", "a")])?
+        let _ = user.insert(mut db, [("avatar", "$key")])?
+        let second = user.insert(mut db, [])?
+        let q = avatar.objects()
+        q.filter("desc", .Eq, "a")
+        let users = user.objects()
+        users.filter_query("avatar", .In, q, "id")?
+        let report = users.deletion(catalog)?.execute(mut db)?
+        assert report.statements.len() == 1 && report.statements[0].sql.contains("SELECT")
+        assert user.objects().count(mut db)? == 1
+        assert deletion_find(user, second).exists(mut db)?
+    }
+}
+
+test "related delete.tests.FastDeleteTests.test_fast_delete_large_batch" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let (avatar, user, catalog) = deletion_fast_models(mut db)?
+        deletion_mass_insert(mut db, user, "avatar", .None)?
+        let direct = user.objects().deletion(catalog)?.execute(mut db)?
+        assert direct.statements.len() == 1 && direct.deleted == 2000
+        let id = avatar.insert(mut db, [("desc", "a")])?
+        deletion_mass_insert(mut db, user, "avatar", .Some(id))?
+        let cascade = avatar.deletion(catalog, .Some(id))?.execute(mut db)?
+        assert cascade.statements.len() == 2
+        assert cascade.deleted == 2001 && cascade.count("User") == 2000
+        assert user.objects().count(mut db)? == 0
+    }
+}
+
+test "related delete.tests.DeletionTests.test_large_delete" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let (avatar, _, catalog) = deletion_fast_models(mut db)?
+        deletion_mass_insert(mut db, avatar, "desc", .None)?
+        let report = avatar.objects().deletion(catalog)?.execute(mut db)?
+        // Select root ids, four dependent DELETEs and twenty root batches.
+        assert report.statements.len() == 1 + 4 + 20
+        assert report.deleted == 2000
+        assert !avatar.objects().exists(mut db)?
+    }
+}
+
+test "related delete.tests.FastDeleteTests.test_fast_delete_m2m" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let source = Model { table: "M2MFrom", fields: [] }
+        let target = Model { table: "M2MTo", fields: [] }
+        let relation = ManyToMany.new(source, target, "links")?
+        let models = [source.clone(), target.clone(), relation.through()]
+        for model in models { model.create(mut db)? }
+        let catalog = DeletionCatalog.new(models)?
+        let _ = source.insert(mut db, [])?
+        let _ = target.insert(mut db, [])?
+        let _ = relation.add(mut db, 1, [1])?
+        let report = source.deletion(catalog, .Some(1))?.execute(mut db)?
+        assert report.statements.len() == 2
+        assert report.deleted == 2 && report.count("links") == 1
+    }
+}
+
+test "related delete.tests.FastDeleteTests.test_fast_delete_revm2m" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let source = Model { table: "M2MFrom", fields: [] }
+        let target = Model { table: "M2MTo", fields: [] }
+        let relation = ManyToMany.new(source, target, "links")?
+        let models = [source.clone(), target.clone(), relation.through()]
+        for model in models { model.create(mut db)? }
+        let catalog = DeletionCatalog.new(models)?
+        let _ = source.insert(mut db, [])?
+        let _ = target.insert(mut db, [])?
+        let _ = relation.add(mut db, 1, [1])?
+        let report = target.deletion(catalog, .Some(1))?.execute(mut db)?
+        assert report.statements.len() == 2
+        assert report.deleted == 2 && report.count("links") == 1
+    }
+}
+
+test "fast collector combines both directions of a self relation without double counting" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let node = Model { table: "node", fields: [] }
+        let links = ManyToMany.new(node, node, "links")?
+        let models = [node.clone(), links.through()]
+        for model in models { model.create(mut db)? }
+        let catalog = DeletionCatalog.new(models)?
+        let _ = node.insert(mut db, [])?
+        let _ = node.insert(mut db, [])?
+        let _ = links.add(mut db, 1, [1, 2])?
+        let _ = links.add(mut db, 2, [1, 2])?
+        let plan = node.deletion(catalog, .Some(1))?
+        assert plan.preview(mut db)?.objects.len() == 4
+        let report = plan.execute(mut db)?
+        assert report.statements.len() == 2 && report.statements[0].sql.contains(" OR ")
+        assert report.deleted == 4 && report.count("links") == 3
+        assert links.ids(mut db, 2)? == [2]
+    }
+}

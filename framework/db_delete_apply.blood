@@ -1,0 +1,205 @@
+namespace briar
+
+priv fn deletion_empty(plan: DeletePlan) -> bool {
+    let code = plan.query.condition.code
+    if code.len() != 1 { return false }
+    if code[0] is .OneOf(name, values) { return values.is_empty() && plan.query.model.field(name).is_some() }
+    false
+}
+
+priv fn deletion_record(mut result: DeleteReport, name: str, amount: i64) {
+    if amount == 0 { return }
+    let old = result.count(name)
+    result.counts.insert(name.clone(), old + amount)
+    result.deleted += amount
+}
+
+priv fn deletion_fast(mut db: bsqlite.Database, plan: DeletePlan, mut report: DeleteReport)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db_name(plan.query.model.table)?
+    let args: Vec<bsqlite.OwnedVal> = []
+    let filter = db_conditions(plan.query, .SQLite, mut args)?
+    let sql = "DELETE FROM $table$filter"
+    deletion_trace(mut report, sql, args)
+    let affected = db.exec_params(sql, args)?
+    deletion_record(mut report, plan.query.model.table, affected)
+}
+
+pub fn DeletePlan.preview(plan: DeletePlan, mut db: bsqlite.Database) -> DeletePreview
+    needs { std.sys.Fs } fails { bsqlite.Error, DeletionError } {
+    if deletion_empty(plan) { return DeletePreview {} }
+    db_atomic(mut db, |mut tx: bsqlite.Database| -> DeletePreview {
+        deletion_validate(mut tx, plan.catalog)?
+        let report = DeleteReport {}
+        let graph = deletion_collect(mut tx, plan, mut report)?
+        let out = DeletePreview {}
+        for index in graph.order {
+            let table = plan.catalog.models[index].table.clone()
+            for id in graph.buckets[index].keys {
+                out.objects.push(DeleteObject { table: table.clone(), id })
+            }
+        }
+        for i in 0..graph.changes.len() {
+            let edge = plan.catalog.edges[i]
+            let name = plan.catalog.models[edge.child].table.clone()
+            for id in graph.changes[i] {
+                out.updates.push((DeleteObject { table: name.clone(), id }, edge.field.name.clone(), edge.action.clone()))
+            }
+        }
+        out
+    })?
+}
+
+/// Update only surviving dependents. Deleting a new target in this very
+/// operation would silently cascade to a survivor under SQLite's native FK.
+priv fn deletion_reassign(mut db: bsqlite.Database, plan: DeletePlan, graph: DeleteGraph, mut report: DeleteReport,
+    resolve: |mut bsqlite.Database, str| -> Option<i64> from { resolve } fails E)
+    needs { std.sys.Fs } fails { bsqlite.Error, DeletionError, E } {
+    for i in 0..graph.changes.len() {
+        let ids = graph.changes[i]
+        if ids.is_empty() { continue }
+        let edge = plan.catalog.edges[i]
+        let value: Option<i64> = match edge.action {
+            .SetNull => .None,
+            .Set(id) => .Some(id),
+            .SetDefault => if edge.field.default_value is .Some(raw) { .Some(db_integer(raw)?) } else { .None },
+            .Resolve(key) => resolve(mut db, key)?,
+            _ => fail bsqlite.Error.Usage,
+        }
+        let model = plan.catalog.models[edge.child]
+        let path = "${model.table}.${edge.field.name}"
+        if value is .Some(key) {
+            if graph.buckets[edge.parent].origins.contains(key) {
+                fail DeletionError.Invalid("The replacement for '$path' is also being deleted.")
+            }
+        } else if !edge.field.nullable { fail DeletionError.Invalid("The replacement for '$path' cannot be NULL.") }
+        let table = db_name(model.table)?
+        let column = db_name(edge.field.name)?
+        let start = 0u64
+        while start < ids.len() {
+            let end = deletion_batch(start, ids.len(), 500)
+            let args: Vec<bsqlite.OwnedVal> = []
+            if value is .Some(id) { args.push(.Int(id)) } else { args.push(.Null) }
+            let slots = deletion_keys(ids[start..end], mut args)
+            let sql = "UPDATE $table SET $column = ? WHERE id IN ($slots)"
+            deletion_trace(mut report, sql, args)
+            let changed = db.exec_params(sql, args)?
+            if changed != (end - start).to_i64() { fail DeletionError.Invalid("A dependent row changed during deletion.") }
+            report.updated_fields += changed
+            start = end
+        }
+    }
+}
+
+priv fn deletion_batches(mut db: bsqlite.Database, table: str, keys: [i64], mut report: DeleteReport)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let name = db_name(table)?
+    let end = keys.len
+    while end > 0 {
+        let start = if end > 100 { end - 100 } else { 0u64 }
+        let args: Vec<bsqlite.OwnedVal> = []
+        let slots = deletion_keys(keys[start..end], mut args)
+        let sql = "DELETE FROM $name WHERE id IN ($slots)"
+        deletion_trace(mut report, sql, args)
+        let _ = db.exec_params(sql, args)?
+        end = start
+    }
+    // Count the preflight closure once per PK, even for cyclic references
+    // removed by SQLite while deleting another member of the same cycle.
+    deletion_record(mut report, table, keys.len.to_i64())
+}
+
+priv fn deletion_run(mut db: bsqlite.Database, plan: DeletePlan, observed: bool,
+    resolve: |mut bsqlite.Database, str| -> Option<i64> from { resolve } fails E,
+    notify: |mut bsqlite.Database, DeletionEvent| from { notify } fails E)
+    -> DeleteReport needs { std.sys.Fs } fails { bsqlite.Error, DeletionError, E } {
+    if deletion_empty(plan) { return DeleteReport {} }
+    deletion_validate(mut db, plan.catalog)?
+    let report = DeleteReport {}
+    if !observed && plan.can_fast_delete() {
+        deletion_fast(mut db, plan, mut report)?
+        return report
+    }
+    if !observed && deletion_single(plan) {
+        let id = plan.singleton ?? fail bsqlite.Error.Usage
+        // Guard direct children against a stale object key. A nonexistent
+        // parent must never cause deletion of orphaned dependents.
+        deletion_leaves(mut db, plan.catalog, plan.root, [id], true, mut report)?
+        deletion_fast(mut db, plan, mut report)?
+        return report
+    }
+    let graph = deletion_collect(mut db, plan, mut report, !observed)?
+    if !observed {
+        for index in graph.order {
+            deletion_leaves(mut db, plan.catalog, index, graph.buckets[index].keys, false, mut report)?
+        }
+    }
+    if observed {
+        for index in graph.order {
+            let name = plan.catalog.models[index].table.clone()
+            for id in graph.buckets[index].keys {
+                let object = DeleteObject { table: name.clone(), id }
+                notify(mut db, DeletionEvent { phase: .Before, object: move object })?
+            }
+        }
+    }
+    deletion_reassign(mut db, plan, graph, mut report, resolve)?
+    for index in graph.order {
+        let name = plan.catalog.models[index].table.clone()
+        let keys = graph.buckets[index].keys
+        deletion_batches(mut db, name, keys, mut report)?
+        if observed {
+            for i in 0..keys.len() {
+                let object = DeleteObject { table: name.clone(), id: keys[keys.len() - 1 - i] }
+                notify(mut db, DeletionEvent { phase: .After, object: move object })?
+            }
+        }
+    }
+    report
+}
+
+priv fn deletion_no_default(mut _db: bsqlite.Database, key: str) -> Option<i64> fails { DeletionError } {
+    fail DeletionError.Invalid("No resolver was provided for '$key'.")
+}
+
+priv fn deletion_no_event(mut _db: bsqlite.Database, _event: DeletionEvent) {}
+
+pub fn DeletePlan.execute(plan: DeletePlan, mut db: bsqlite.Database) -> DeleteReport
+    needs { std.sys.Fs } fails { bsqlite.Error, DeletionError } {
+    if deletion_empty(plan) { return DeleteReport {} }
+    db_atomic(mut db, |mut tx: bsqlite.Database| -> DeleteReport {
+        deletion_run(mut tx, plan, false, deletion_no_default, deletion_no_event)?
+    })?
+}
+
+/// Both callbacks run in the current transaction. They must not change
+/// schema, transaction state, or the rows being collected. Failures abort
+/// the entire operation, including writes made by earlier callbacks.
+pub fn DeletePlan.execute_with(plan: DeletePlan, mut db: bsqlite.Database,
+    resolve: |mut bsqlite.Database, str| -> Option<i64> from { resolve } fails E,
+    notify: |mut bsqlite.Database, DeletionEvent| from { notify } fails E)
+    -> DeleteReport needs { std.sys.Fs } fails { bsqlite.Error, DeletionError, E } {
+    db_atomic(mut db, |mut tx: bsqlite.Database| -> DeleteReport {
+        deletion_run(mut tx, plan, true, resolve, notify)?
+    })?
+}
+
+pub fn DbInstance.delete_collected(mut row: DbInstance, mut db: bsqlite.Database, catalog: DeletionCatalog,
+    keep_parents: bool = false) -> DeleteReport
+    needs { std.sys.Fs } fails { bsqlite.Error, DeletionError, InstanceError } {
+    let q = row.state.scope.clone()
+    let id = row.state.id ?? fail DeletionError.Invalid("${q.model.table} object can't be deleted because its id attribute is set to None.")
+    if !row.state.persisted { fail InstanceError.Invalid("Cannot delete an unsaved instance.") }
+    q.filter("id", .Eq, "$id")
+    let plan = q.deletion(catalog)?
+    plan.retain_parents = keep_parents
+    let report = plan.execute(mut db)?
+    if report.count(q.model.table) == 0 { fail InstanceError.NotFound }
+    row.writes += 1
+    row.state.persisted = false
+    row.state.id = .None
+    row.related_rows = []
+    instance_put(mut row.state, "id", .None)
+    report
+}
+

@@ -1,0 +1,80 @@
+namespace briar
+
+pub struct PermissionMigration {
+    pub moved: u64 = 0,
+    pub users: i64 = 0,
+    pub groups: i64 = 0,
+    pub warning: str = "",
+}
+
+priv fn catalog_move_conflict(code: str) -> PermissionMigration {
+    PermissionMigration {
+        warning: "A problem arose migrating proxy model permissions. Review the existing permission or assignment for '$code'. No permissions were moved."
+    }
+}
+
+/// Move only permissions declared by the registered proxy. Keep row IDs
+/// stable and translate both direct and group grants across app labels.
+/// Existing destination permissions or assignments block the entire move.
+pub fn PermissionCatalog.move_proxy(mut catalog: PermissionCatalog, mut db: bsqlite.Database,
+    proxy_key: str, reverse: bool = false) -> PermissionMigration
+    needs { std.sys.Fs } fails { bsqlite.Error, AuthCatalogError } {
+    let model = catalog.definition(proxy_key) ?? fail AuthCatalogError.Missing(proxy_key.clone())
+    if model.concrete.is_empty() { fail AuthCatalogError.Configuration("Expected a proxy model.") }
+    let base = catalog.concrete_model(model)?
+    catalog.clear_cache()
+    let fresh = catalog.clone()
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> PermissionMigration {
+        let local = fresh.clone()
+        let concrete = local.get_for_model(mut tx,base,false)?
+        let proxy = local.get_for_model(mut tx,model,false)?
+        let from = if reverse { proxy.clone() } else { concrete.clone() }
+        let target = if reverse { concrete.clone() } else { proxy.clone() }
+        let moves: Vec<(str,str,str)> = []
+        for (code,_) in model.declared() {
+            let previous = "${from.app_label}.$code"
+            let next = "${target.app_label}.$code"
+            if PermissionCode.parse(previous).is_err() || PermissionCode.parse(next).is_err() {
+                fail AuthCatalogError.Configuration("Invalid source or destination permission.")
+            }
+            let source = db_rows(mut tx,"SELECT id FROM briar_permission WHERE content_type_id=? AND codename=?",
+                ["${from.id}",code.clone()])?
+            if source.is_empty() { continue }
+            // A cross-app legacy grant may already be a legitimate
+            // declaration in the concrete app. Never reassign it silently.
+            if base.app_label != model.app_label {
+                for registered in fresh.models {
+                    if registered.app_label != base.app_label { continue }
+                    for (owned,_) in registered.declared() {
+                        if owned == code { return catalog_move_conflict(previous) }
+                    }
+                }
+            }
+            let same_name = db_rows(mut tx,"SELECT p.id FROM briar_permission p JOIN briar_content_type c ON c.id=p.content_type_id WHERE p.codename=? AND (c.app_label=? OR c.app_label=?)",
+                [code.clone(),from.app_label.clone(),target.app_label.clone()])?
+            if same_name.len() != 1 { return catalog_move_conflict(next) }
+            if previous != next {
+                for table in ["auth_permission","auth_group_permission"] {
+                    if !db_rows(mut tx,"SELECT id FROM $table WHERE permission=? LIMIT 1",[next.clone()])?.is_empty() {
+                        return catalog_move_conflict(next)
+                    }
+                }
+            }
+            moves.push((source[0][0].clone(),move previous,move next))
+        }
+        let report = PermissionMigration {}
+        for (id,old_code,new_code) in moves {
+            let updated = db_exec(mut tx,"UPDATE briar_permission SET content_type_id=? WHERE id=? AND content_type_id=?",
+                ["${target.id}",id.clone(),"${from.id}"])?
+            if updated != 1 { fail AuthCatalogError.Stale }
+            if old_code != new_code {
+                report.users += db_exec(mut tx,"UPDATE auth_permission SET permission=? WHERE permission=?",
+                    [new_code.clone(),old_code.clone()])?
+                report.groups += db_exec(mut tx,"UPDATE auth_group_permission SET permission=? WHERE permission=?",
+                    [new_code.clone(),old_code.clone()])?
+            }
+            report.moved += 1
+        }
+        report
+    })?
+}

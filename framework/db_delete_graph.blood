@@ -1,0 +1,216 @@
+namespace briar
+
+/// SQLite applies CASCADE even if an ORM model was left out of the
+/// catalog. Refuse such a deletion instead of silently losing those rows.
+/// Always run this check in the same transaction as the write.
+priv fn deletion_validate(mut db: bsqlite.Database, catalog: DeletionCatalog)
+    needs { std.sys.Fs } fails { bsqlite.Error, DeletionError } {
+    let foreign = db_rows(mut db, "PRAGMA foreign_keys", [])?
+    if foreign != [["1"]] { fail DeletionError.Invalid("Deletion requires SQLite foreign key enforcement.") }
+    let schema = Migration { version: 1, models: catalog.models.clone() }
+    if !schema.matches_schema(mut db)? {
+        fail DeletionError.Invalid("The deletion catalog does not match the live SQLite schema.")
+    }
+    let managed: Vec<str> = []
+    for model in catalog.models { managed.push(std.text.ascii_lower_str(model.table)) }
+    for row in db_rows(mut db, "SELECT tbl_name FROM sqlite_schema WHERE type = 'trigger'", [])? {
+        if managed.contains(std.text.ascii_lower_str(row[0])) {
+            fail DeletionError.Invalid("Cannot account for triggers on '${row[0]}'.")
+        }
+    }
+    for name in table_names(mut db)? {
+        if managed.contains(std.text.ascii_lower_str(name)) { continue }
+        let safe = name.replace("\"", "\"\"")
+        for fk in db_rows(mut db, "PRAGMA foreign_key_list(\"$safe\")", [])? {
+            if fk.len() < 5 { fail bsqlite.Error.Corrupt }
+            if managed.contains(std.text.ascii_lower_str(fk[2])) {
+                fail DeletionError.Invalid("Unregistered inbound relation '$name.${fk[3]}' to '${fk[2]}'.")
+            }
+        }
+    }
+}
+
+priv struct DeleteBucket {
+    keys: Vec<i64> = [],
+    origins: Map<i64, str>,
+    seen: u64 = 0,
+}
+
+priv struct DeleteReference {
+    edge: u64,
+    id: i64,
+    path: str,
+}
+
+priv struct DeleteGraph {
+    buckets: Vec<DeleteBucket> = [],
+    references: Vec<DeleteReference> = [],
+    changes: Vec<Vec<i64>> = [],
+    order: Vec<u64> = [],
+}
+
+priv fn deletion_add(mut graph: DeleteGraph, model: u64, id: i64, path: str) {
+    if graph.buckets[model].origins.contains(id) { return }
+    graph.buckets[model].origins.insert(id, path.clone())
+    graph.buckets[model].keys.push(id)
+}
+
+priv fn deletion_trace(mut report: DeleteReport, sql: str, params: [bsqlite.OwnedVal]) {
+    report.statements.push(DeleteStatement { sql: sql.clone(), parameter_count: params.len })
+}
+
+priv fn deletion_keys(ids: [i64], mut params: Vec<bsqlite.OwnedVal>) -> str {
+    let slots: Vec<str> = []
+    for id in ids {
+        slots.push("?")
+        params.push(.Int(id))
+    }
+    std.text.join(slots, ", ")
+}
+
+priv fn deletion_batch(start: u64, count: u64, size: u64) -> u64 {
+    if count - start < size { count } else { start + size }
+}
+
+/// Read just the row ID and referring key, in bounded batches. Queue
+/// references requiring a policy decision until the full closure is known.
+priv fn deletion_follow(mut db: bsqlite.Database, plan: DeletePlan, mut graph: DeleteGraph,
+    mut report: DeleteReport, edge_index: u64, ids: [i64], upwards: bool)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let edge = plan.catalog.edges[edge_index]
+    let name = plan.catalog.models[edge.child].table.clone()
+    let table = db_name(name)?
+    let field = db_name(edge.field.name)?
+    let path = "$name.${edge.field.name}"
+    let source = if upwards { "id" } else { field.clone() }
+    let params: Vec<bsqlite.OwnedVal> = []
+    let slots = deletion_keys(ids, mut params)
+    let constraint = ""
+    if edge.discriminator is .Some(pair) {
+        let (key, value) = pair
+        let definition = plan.catalog.models[edge.child].field(key) ?? fail bsqlite.Error.Usage
+        params.push(db_bound(definition.kind, value)?)
+        constraint = " AND ${db_name(key)?} = ?"
+    }
+    let sql = "SELECT id, $field FROM $table WHERE $source IN ($slots)$constraint ORDER BY id"
+    deletion_trace(mut report, sql, params)
+    let rows = db.query_params(sql, params)?
+    for i in 0..rows.rows.len() {
+        let .Some(.Int(child)) = rows.cell(i, 0) else { fail bsqlite.Error.Corrupt }
+        let .Some(.Int(parent)) = rows.cell(i, 1) else { fail bsqlite.Error.Corrupt }
+        if upwards {
+            deletion_add(mut graph, edge.parent, parent, path)
+            continue
+        }
+        let origin = graph.buckets[edge.parent].origins.get_cloned(parent) ?? fail bsqlite.Error.Corrupt
+        let via = if origin.is_empty() { path.clone() } else { origin.clone() }
+        match edge.action {
+            .Cascade | .Parent => deletion_add(mut graph, edge.child, child, via),
+            .Protect => graph.references.push(DeleteReference { edge: edge_index, id: child, path: move via }),
+            .Restrict => graph.references.push(DeleteReference { edge: edge_index, id: child, path: path.clone() }),
+            _ => graph.changes[edge_index].push(child),
+        }
+    }
+}
+
+priv fn deletion_references(plan: DeletePlan, graph: DeleteGraph, action: DeleteAction) fails { DeletionError } {
+    let paths: Vec<str> = []
+    let objects: Vec<DeleteObject> = []
+    let seen: Map<str, bool> = Map.new()
+    for item in graph.references {
+        let link = plan.catalog.edges[item.edge]
+        if link.action != action { continue }
+        if action == .Restrict && graph.buckets[link.child].origins.contains(item.id) { continue }
+        let label = "'${item.path}'"
+        if !paths.contains(label) { paths.push(move label) }
+        let key = "${link.child}:${item.id}"
+        if !seen.contains(key) {
+            seen.insert(move key, true)
+            objects.push(DeleteObject { table: plan.catalog.models[link.child].table.clone(), id: item.id })
+        }
+    }
+    if objects.is_empty() { return }
+    paths.sort()
+    let labels = std.text.join(paths, ", ")
+    let table = plan.query.model.table.clone()
+    let prefix = "Cannot delete some instances of model '$table' because they are referenced through"
+    if action == .Protect { fail DeletionError.Protected("$prefix protected foreign keys: $labels.", move objects) }
+    fail DeletionError.Restricted("$prefix restricted foreign keys: $labels.", move objects)
+}
+
+/// Visit children before parents. For a cycle SQLite can legitimately
+/// remove another planned row in the same physical DELETE statement.
+priv fn deletion_order(catalog: DeletionCatalog, mut graph: DeleteGraph) {
+    let pending: Vec<u64> = []
+    for i in 0..graph.buckets.len() {
+        graph.buckets[i].keys.sort()
+        if !graph.buckets[i].keys.is_empty() { pending.push(i) }
+    }
+    while !pending.is_empty() {
+        let deferred: Vec<u64> = []
+        for i in pending {
+            let ready = for edge in catalog.edges {
+                if edge.parent == i && edge.child != i && pending.contains(edge.child) && !graph.order.contains(edge.child) {
+                    break false
+                }
+            } else { true }
+            if ready { graph.order.push(i) } else { deferred.push(i) }
+        }
+        if deferred.len() == pending.len() {
+            graph.order.append_cloned(deferred)
+            return
+        }
+        pending = move deferred
+    }
+}
+
+priv fn deletion_collect(mut db: bsqlite.Database, plan: DeletePlan, mut report: DeleteReport, fast: bool = false) -> DeleteGraph
+    needs { std.sys.Fs } fails { bsqlite.Error, DeletionError } {
+    let graph = DeleteGraph {}
+    for _ in plan.catalog.models { graph.buckets.push(DeleteBucket { origins: Map.new() }) }
+    for _ in plan.catalog.edges { graph.changes.push([]) }
+    let q = plan.query.clone()
+    q.order_by("id", false)
+    let (sql, args) = db_select_sql(q, ["id"], .SQLite)?
+    deletion_trace(mut report, sql, args)
+    let rows = db.query_params(sql, args)?
+    for i in 0..rows.rows.len() {
+        let .Some(.Int(id)) = rows.cell(i, 0) else { fail bsqlite.Error.Corrupt }
+        deletion_add(mut graph, plan.root, id, "")
+    }
+    let more = true
+    while more {
+        more = false
+        for i in 0..graph.buckets.len() {
+            let start = graph.buckets[i].seen
+            let count = graph.buckets[i].keys.len()
+            if start == count { continue }
+            let end = deletion_batch(start, count, 500)
+            let ids = graph.buckets[i].keys[start..end].to_vec()
+            graph.buckets[i].seen = end
+            more = true
+            for j in 0..plan.catalog.edges.len() {
+                let edge = plan.catalog.edges[j]
+                if edge.parent == i && !(fast && deletion_leaf(plan.catalog, edge.child)) {
+                    deletion_follow(mut db, plan, mut graph, mut report, j, ids, false)?
+                }
+                if edge.child == i && edge.action == .Parent && !(i == plan.root && plan.retain_parents) {
+                    deletion_follow(mut db, plan, mut graph, mut report, j, ids, true)?
+                }
+            }
+        }
+    }
+    deletion_references(plan, graph, .Protect)?
+    deletion_references(plan, graph, .Restrict)?
+    for i in 0..graph.changes.len() {
+        let keep: Vec<i64> = []
+        let child = plan.catalog.edges[i].child
+        for id in graph.changes[i] {
+            if !graph.buckets[child].origins.contains(id) { keep.push(id) }
+        }
+        graph.changes[i] = move keep
+    }
+    deletion_order(plan.catalog, mut graph)
+    graph
+}
+

@@ -1,0 +1,135 @@
+namespace briar
+
+/// Schema metadata for credential lookups by a unique text login field.
+/// This is intentionally separate from the built-in auth_user primary key.
+pub struct AuthUserSchema {
+    pub schema: ConstraintSchema,
+    pub label: str = "auth.User",
+    pub username_field: str = "username",
+    pub password_field: str = "password",
+    pub email_field: str = "email",
+    pub active_field: str = "is_active",
+    pub required_fields: Vec<str> = [],
+}
+
+pub fn AuthUserSchema.standard() -> AuthUserSchema { AuthUserSchema { schema: user_model().constraints() } }
+
+pub fn AuthUserSchema.get_email_field_name(spec: AuthUserSchema) -> str { spec.email_field.clone() }
+
+pub fn AuthUserSchema.load_required_fields(mut spec: AuthUserSchema, document: str) fails { CatalogIssue } {
+    let list = std.json.decode<Vec<str>>(document) ?? fail CatalogIssue { id: "auth.E001", object: spec.label.clone(),
+        message: "'REQUIRED_FIELDS' must be a list or tuple." }
+    spec.required_fields = move list
+}
+
+pub fn AuthUserSchema.check(spec: AuthUserSchema, custom_backend: bool = false) -> Vec<CatalogIssue> {
+    let issues: Vec<CatalogIssue> = []
+    let field = spec.username_field.clone()
+    let parts = spec.label.split(".")
+    let name = if parts.len() == 2 { parts[1].clone() } else { spec.label.clone() }
+    if spec.required_fields.contains(field) {
+        issues.push(CatalogIssue { id: "auth.E002", object: spec.label.clone(),
+            message: "The field named as the 'USERNAME_FIELD' for a custom user model must not be included in 'REQUIRED_FIELDS'.",
+            hint: "The 'USERNAME_FIELD' is currently set to '$field', you should remove '$field' from the 'REQUIRED_FIELDS'." })
+    }
+    let login = spec.schema.model.field(field)
+    if login.is_none() {
+        issues.push(CatalogIssue { id: "briar.auth.E001", object: spec.label.clone(), message: "Unknown login field '$field'." })
+        return issues
+    }
+    let unique = login is .Some(entry) && entry.unique
+    for rule in spec.schema.rules {
+        if rule.kind == .Unique && rule.condition.is_none() && rule.expressions.is_empty() &&
+            rule.fields.len() == 1 && rule.fields[0] == field { unique = true }
+    }
+    if !unique {
+        if custom_backend {
+            issues.push(CatalogIssue { id: "auth.W004", object: spec.label.clone(), warning: true,
+                message: "'$name.$field' is named as the 'USERNAME_FIELD', but it is not unique.",
+                hint: "Ensure that your authentication backend(s) can handle non-unique usernames." })
+        } else {
+            issues.push(CatalogIssue { id: "auth.E003", object: spec.label.clone(),
+                message: "'$name.$field' must be unique because it is named as the 'USERNAME_FIELD'." })
+        }
+    }
+    issues
+}
+
+pub struct AuthUserRegistry {
+    pub installed: Vec<AuthUserSchema>,
+    pub selected: str = "auth.User",
+}
+
+pub fn AuthUserRegistry.get_user_model(registry: AuthUserRegistry) -> AuthUserSchema fails { AuthCatalogError } {
+    let parts = registry.selected.split(".")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        fail AuthCatalogError.Configuration("AUTH_USER_MODEL must be of the form 'app_label.model_name'")
+    }
+    let found: Option<AuthUserSchema> = .None
+    for model in registry.installed {
+        if !std.text.eq_ignore_ascii_case(model.label,registry.selected) { continue }
+        if found.is_some() { fail AuthCatalogError.Ambiguous(registry.selected.clone()) }
+        found = .Some(model.clone())
+    }
+    found ?? fail AuthCatalogError.Configuration("AUTH_USER_MODEL refers to model '${registry.selected}' that has not been installed")
+}
+
+pub fn AuthUserRegistry.manager(registry: AuthUserRegistry, label: str) -> AuthUserSchema fails { AuthCatalogError } {
+    let spec = registry.get_user_model()?
+    if !std.text.eq_ignore_ascii_case(spec.label,label) { fail AuthCatalogError.Missing(label.clone()) }
+    spec
+}
+
+/// Disjoint identity type. A custom table's primary key must never be treated
+/// as an auth_user primary key by a session or authorization service.
+@derive(std.Eq, std.Show)
+pub struct CatalogIdentity {
+    pub model: str,
+    pub id: str,
+    pub username: str,
+    pub active: bool = true,
+}
+
+pub struct IdentityLookup {
+    pub model: AuthUserSchema,
+    pub queries: u64 = 0,
+    pub password_checks: u64 = 0,
+}
+
+/// Authenticate one account by a unique login field. Omit active_field
+/// explicitly ("") only on schemas that don't have an activation flag.
+pub fn IdentityLookup.authenticate(mut lookup: IdentityLookup, mut db: bsqlite.Database, credentials: [(str,str)])
+    -> Option<CatalogIdentity> needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error, AuthCatalogError } {
+    let spec = lookup.model.clone()
+    if !spec.check().is_empty() || spec.username_field == spec.password_field || spec.username_field == "password" {
+        fail AuthCatalogError.Configuration("Invalid credential schema.")
+    }
+    let login: Option<str> = .None
+    let secret: Option<str> = .None
+    for (name,value) in credentials {
+        if name == spec.username_field || name == "username" {
+            if login.is_some() { return .None }
+            login = .Some(value.clone())
+        } else if name == "password" {
+            if secret.is_some() { return .None }
+            secret = .Some(value.clone())
+        }
+    }
+    let .Some(username) = login else { return .None }
+    let .Some(password) = secret else { return .None }
+    if username.contains("\0") || username.is_empty() || password.is_empty() || password.len() > 4096 { return .None }
+    let table = db_name(spec.schema.model.table)?
+    let field = spec.schema.model.column(spec.username_field)?
+    let hash = spec.schema.model.column(spec.password_field)?
+    let active = if spec.active_field.is_empty() { "1" } else { spec.schema.model.column(spec.active_field)? }
+    lookup.queries += 1
+    let rows = db_rows(mut db,"SELECT id,$field,$hash,$active FROM $table WHERE $field=? LIMIT 2",[username.clone()])?
+    if rows.len() != 1 || !rows[0][2].starts_with(r"$argon2id$") || rows[0][2].len() >= 128 || rows[0][2].contains("\0") {
+        lookup.password_checks += 1
+        let _ = hash_password(password)
+        return .None
+    }
+    lookup.password_checks += 1
+    if !check_password(password,rows[0][2]) || rows[0][3] != "1" { return .None }
+    .Some(CatalogIdentity { model: spec.label.clone(), id: rows[0][0].clone(), username: rows[0][1].clone() })
+}

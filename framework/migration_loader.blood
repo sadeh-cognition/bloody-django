@@ -1,0 +1,151 @@
+namespace briar
+
+/// Graph metadata is independent of the SQL executor. Replacing a migration
+/// selects a path, without changing its original ledger rows or signatures.
+pub struct MigrationSource {
+    pub key: MigrationKey,
+    pub dependencies: Vec<MigrationKey> = [],
+    pub run_before: Vec<MigrationKey> = [],
+    pub replaces: Vec<MigrationKey> = [],
+}
+
+pub struct MigrationLoader {
+    pub sources: Vec<MigrationSource> = [],
+    pub unmigrated: Vec<str> = [],
+    pub replace_migrations: bool = true,
+}
+
+pub struct LoadedMigrations {
+    pub graph: MigrationGraph,
+    pub applied: Vec<MigrationKey>,
+}
+
+pub fn MigrationLoader.from_history(history: [NamedMigration]) -> MigrationLoader {
+    let loader = MigrationLoader {}
+    for step in history {
+        loader.sources.push(MigrationSource { key: step.key.clone(),dependencies: step.dependencies.clone(),
+            run_before: step.run_before.clone() })
+    }
+    loader
+}
+
+priv fn migration_symbolic(key: MigrationKey) -> bool { key.name == "__first__" || key.name == "__latest__" }
+
+priv fn migration_resolve_edge(loader: MigrationLoader, graph: MigrationGraph, key: MigrationKey, app: str)
+    -> Option<MigrationKey> fails { GraphError } {
+    if !migration_symbolic(key) { return .Some(key.clone()) }
+    if key.app == app || loader.unmigrated.contains(key.app) { return .None }
+    let candidates = if key.name == "__first__" { graph.root_nodes(key.app) } else { graph.leaf_nodes(key.app) }
+    if candidates.is_empty() { fail GraphError.Missing("Dependency on app with no migrations: ${key.app}") }
+    .Some(candidates[0].clone())
+}
+
+priv fn migration_replacements(loader: MigrationLoader, mut graph: MigrationGraph, mut active: Vec<MigrationKey>)
+    fails { GraphError } {
+    // Process the innermost replacement first, irrespective of file order.
+    let pending: Vec<MigrationKey> = []
+    for source in loader.sources {
+        if !source.replaces.is_empty() { pending.push(source.key.clone()) }
+    }
+    while !pending.is_empty() {
+        let next: Vec<MigrationKey> = []
+        let progress = false
+        for source in loader.sources {
+            if !pending.contains(source.key) { continue }
+            let wait = false
+            let count = 0u64
+            for key in source.replaces {
+                if key.app != source.key.app { fail GraphError.Invalid(key.label()) }
+                if pending.contains(key) { wait = true }
+                if active.contains(key) { count += 1 }
+            }
+            if wait { next.push(source.key.clone()); continue }
+            progress = true
+            let keep: Vec<MigrationKey> = []
+            for key in active { if key != source.key { keep.push(key.clone()) } }
+            if count == source.replaces.len() { keep.push(source.key.clone()) }
+            active = move keep
+            if count == 0 || count == source.replaces.len() {
+                graph.remove_replaced_nodes(source.key,source.replaces)?
+            } else {
+                graph.remove_replacement_node(source.key,source.replaces)?
+                for key in source.replaces {
+                    let declared = for entry in loader.sources { if entry.key == key { break true } } else { false }
+                    if !declared && graph.contains(key) {
+                        for child in graph.children(key)? {
+                            let detail = "Migration ${child.label()} depends on nonexistent node ${key.text()}."
+                            detail.push(" Django tried to replace migration ${key.label()} with any of [${source.key.label()}] but wasn't able to because some of the replaced migrations are already applied.")
+                            fail GraphError.Missing(move detail)
+                        }
+                    }
+                }
+            }
+        }
+        if !progress { fail GraphError.Cycle("Cyclic migration replacements") }
+        pending = move next
+    }
+}
+
+pub fn MigrationLoader.build(loader: MigrationLoader, applied: [MigrationKey] = [])
+    -> LoadedMigrations fails { GraphError } {
+    let graph = MigrationGraph.new()
+    for source in loader.sources {
+        if migration_symbolic(source.key) || loader.unmigrated.contains(source.key.app) {
+            fail GraphError.Invalid(source.key.label())
+        }
+        graph.add_node(source.key)?
+    }
+    // Establish the concrete roots and leaves before resolving cross-app
+    // references to __first__ and __latest__.
+    for symbolic in [false,true] {
+        for source in loader.sources {
+            for dep in source.dependencies {
+                if migration_symbolic(dep) != symbolic { continue }
+                if migration_resolve_edge(loader,graph,dep,source.key.app)? is .Some(parent) {
+                    graph.add_dependency(source.key,parent,true)?
+                }
+            }
+            for target in source.run_before {
+                if migration_symbolic(target) != symbolic { continue }
+                if migration_resolve_edge(loader,graph,target,source.key.app)? is .Some(child) {
+                    graph.add_dependency(child,source.key,true,source.key.label())?
+                }
+            }
+        }
+    }
+    let active = applied.to_vec()
+    if loader.replace_migrations { migration_replacements(loader,mut graph,mut active)? }
+    graph.validate_consistency()?
+    graph.ensure_not_cyclic()?
+    let visible: Vec<MigrationKey> = []
+    for key in active { if graph.contains(key) { visible.push(key.clone()) } }
+    LoadedMigrations { graph: move graph,applied: move visible }
+}
+
+pub fn MigrationLoader.load(loader: MigrationLoader, mut db: bsqlite.Database) -> LoadedMigrations
+    needs { std.sys.Fs } fails { GraphError,bsqlite.Error } {
+    loader.build(MigrationRecorder.applied_migrations(mut db)?)?
+}
+
+pub fn LoadedMigrations.check_consistent_history(loaded: LoadedMigrations) fails { GraphError } {
+    loaded.graph.check_history(loaded.applied)?
+}
+
+@derive(Copy)
+pub struct MigrationPlanOptions {
+    pub at_end: bool = true,
+    pub outstanding: bool = false,
+}
+
+pub fn LoadedMigrations.generate_plan(loaded: LoadedMigrations, targets: [MigrationKey],
+    options: MigrationPlanOptions = MigrationPlanOptions {}) -> Vec<MigrationKey> fails { GraphError } {
+    let plan: Vec<MigrationKey> = []
+    for target in targets {
+        for node in loaded.graph.forwards_plan(target)? {
+            if !options.at_end && node == target { continue }
+            if options.outstanding && loaded.applied.contains(node) { continue }
+            if !plan.contains(node) { plan.push(node.clone()) }
+        }
+    }
+    plan
+}

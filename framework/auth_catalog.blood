@@ -1,0 +1,163 @@
+namespace briar
+
+priv fn catalog_permission_row(catalog: PermissionCatalog, row: [str]) -> CatalogPermission fails { bsqlite.Error } {
+    CatalogPermission { id: std.num.parse_i64(row[3]) ?? fail bsqlite.Error.Corrupt,
+        content_type: catalog_content_type(catalog,row)?, codename: row[4].clone(), name: row[5].clone() }
+}
+
+priv fn catalog_select() -> str {
+    "SELECT c.id,c.app_label,c.model,p.id,p.codename,p.name FROM briar_content_type c JOIN briar_permission p ON p.content_type_id=c.id"
+}
+
+pub fn PermissionCatalog.all(catalog: PermissionCatalog, mut db: bsqlite.Database)
+    -> Vec<CatalogPermission> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db_rows(mut db,"${catalog_select()} ORDER BY c.app_label,c.model,p.codename",[])?
+    let result: Vec<CatalogPermission> = []
+    for row in rows { result.push(catalog_permission_row(catalog,row)?) }
+    result
+}
+
+pub fn PermissionCatalog.permission(catalog: PermissionCatalog, mut db: bsqlite.Database, name: str)
+    -> Option<CatalogPermission> needs { std.sys.Fs } fails { bsqlite.Error, AuthCatalogError } {
+    let .Ok(code) = PermissionCode.parse(name) else { fail AuthCatalogError.Configuration("Invalid permission code.") }
+    let sql = "${catalog_select()} WHERE c.app_label=? AND p.codename=? LIMIT 2"
+    let rows = db_rows(mut db,sql,[code.application.clone(),code.codename.clone()])?
+    if rows.len() > 1 { fail AuthCatalogError.Ambiguous(name.clone()) }
+    if rows.is_empty() { return .None }
+    .Some(catalog_permission_row(catalog,rows[0])?)
+}
+
+pub fn PermissionCatalog.by_permission_id(catalog: PermissionCatalog, mut db: bsqlite.Database, id: i64)
+    -> Option<CatalogPermission> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db_rows(mut db,"${catalog_select()} WHERE p.id=?",["$id"])?
+    if rows.is_empty() { return .None }
+    .Some(catalog_permission_row(catalog,rows[0])?)
+}
+
+priv fn catalog_has_model(models: [Model], name: str) -> bool {
+    for model in models { if model.table == name { return true } }
+    false
+}
+
+/// Run after installing the content-type and permission models. An optional
+/// historical schema suppresses work while either dependency is unavailable.
+/// Existing rows and manual labels are retained.
+pub fn PermissionCatalog.create_permissions(mut catalog: PermissionCatalog, mut db: bsqlite.Database,
+    installed: Option<Vec<Model>> = .None) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, AuthCatalogError } {
+    if installed is .Some(state) &&
+        (!catalog_has_model(state,"briar_content_type") || !catalog_has_model(state,"briar_permission")) { return 0 }
+    catalog.clear_cache()
+    let fresh = catalog.clone()
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> u64 {
+        let local = fresh.clone()
+        let created: u64 = 0
+        for model in fresh.models {
+            let item = local.get_for_model(mut tx,model,false)?
+            for (code,name) in model.declared() {
+                let key = "${model.app_label}.$code"
+                if local.permission(mut tx,key)? is .Some(existing) {
+                    if existing.content_type.id != item.id { fail AuthCatalogError.Ambiguous(key.clone()) }
+                    continue
+                }
+                let sql = "INSERT INTO briar_permission(content_type_id,codename,name) VALUES (?,?,?)"
+                let _ = db_exec(mut tx,sql,["${item.id}",code.clone(),name.clone()])?
+                created += 1
+            }
+        }
+        created
+    })?
+}
+
+priv fn catalog_current(catalog: PermissionCatalog, mut db: bsqlite.Database, permission: CatalogPermission)
+    needs { std.sys.Fs } fails { AuthCatalogError, bsqlite.Error } {
+    let found = catalog.permission(mut db,permission.code())? ?? fail AuthCatalogError.Stale
+    if found.id != permission.id || found.content_type.id != permission.content_type.id ||
+        found.content_type.model != permission.content_type.model { fail AuthCatalogError.Stale }
+}
+
+@derive(Copy, std.Eq)
+pub enum PermissionOwner { User(i64), Group(i64) }
+
+/// Trusted operator API. Check the operator's authority before calling.
+pub fn PermissionCatalog.assign(catalog: PermissionCatalog, mut db: bsqlite.Database, owner: PermissionOwner,
+    permission: CatalogPermission, enabled: bool = true) -> bool
+    needs { std.sys.Fs } fails { AuthCatalogError, bsqlite.Error } {
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> bool {
+        catalog_current(catalog,mut tx,permission)?
+        let code = permission.code()
+        match owner {
+            .User(id) => if enabled { grant_user(mut tx,id,code)? } else { revoke_user(mut tx,id,code)? },
+            .Group(id) => if enabled { grant_group(mut tx,id,code)? } else { revoke_group(mut tx,id,code)? },
+        }
+    })?
+}
+
+/// Restrict enumeration to the catalog. An active superuser sees even
+/// permissions with no current assignment. Stale principal flags are ignored.
+pub fn PermissionCatalog.permissions(catalog: PermissionCatalog, mut db: bsqlite.Database, user: User,
+    scope: PermissionScope = .All, object_id: Option<str> = .None) -> Vec<str>
+    needs { std.sys.Fs } fails { bsqlite.Error, AuthCatalogError } {
+    if user.is_anonymous() || object_id.is_some() { return [] }
+    let rows = db_rows(mut db,"SELECT id,username,'',is_staff,is_superuser,is_active FROM auth_user WHERE id=? AND is_active=1",
+        [user.id.clone()])?
+    if rows.len() != 1 { return [] }
+    let current = user_from_row(rows[0])
+    let actual: Vec<str> = if current.superuser { [] } else { current.permissions(mut db,scope)? }
+    let result: Vec<str> = []
+    for item in catalog.all(mut db)? {
+        let code = item.code()
+        if current.superuser || actual.contains(code) {
+            if result.contains(code) { fail AuthCatalogError.Ambiguous(code.clone()) }
+            result.push(move code)
+        }
+    }
+    result.sort()
+    result
+}
+
+pub fn PermissionCatalog.allows(catalog: PermissionCatalog, mut db: bsqlite.Database, user: User,
+    name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error, AuthCatalogError } {
+    catalog.permission(mut db,name)?.is_some() && user.can(mut db,name)?
+}
+
+/// Optional custom reverse-lookup policy. The candidate is a freshly read
+/// user. A backend without a reverse-lookup callback returns no candidates.
+pub struct PermissionSelector {
+    pub backend: str,
+    pub matches: fn(User,PermissionCode,PermissionQuery) -> bool,
+}
+
+pub fn AuthBackends.with_perm(chain: AuthBackends, mut db: bsqlite.Database, name: str,
+    query: PermissionQuery = PermissionQuery {}, backend: Option<str> = .None, selectors: [PermissionSelector] = [])
+    -> Vec<User> needs { std.sys.Fs } fails { bsqlite.Error, BackendError } {
+    let .Ok(code) = PermissionCode.parse(name) else {
+        fail BackendError.Configuration("Permission name should be in the form app_label.permission_codename.")
+    }
+    let selected = chain.select_backend(backend) catch {
+        BackendError.Ambiguous(_) => fail BackendError.Ambiguous("You have multiple authentication backends configured and therefore must provide the `backend` argument."),
+        _ => ?
+    }
+    for entry in chain.entries {
+        if entry.name != selected { continue }
+        if entry.model { return users_with_permission(mut db,name,query)? }
+        for policy in selectors {
+            if policy.backend != selected { continue }
+            let users: Vec<User> = []
+            let rows = db_rows(mut db,"SELECT id,username,'',is_staff,is_superuser,is_active FROM auth_user ORDER BY id",[])?
+            for row in rows {
+                let user = user_from_row(row)
+                if query.is_active is .Some(active) && user.active != active { continue }
+                if !query.include_superusers && user.superuser { continue }
+                if (policy.matches)(user,code,query) { users.push(move user) }
+            }
+            return users
+        }
+    }
+    []
+}
+
+pub fn CatalogPermission.users(permission: CatalogPermission, mut db: bsqlite.Database, chain: AuthBackends,
+    query: PermissionQuery = PermissionQuery {}, backend: Option<str> = .None, selectors: [PermissionSelector] = [])
+    -> Vec<User> needs { std.sys.Fs } fails { bsqlite.Error, BackendError } {
+    chain.with_perm(mut db,permission.code(),query,backend,selectors)?
+}
