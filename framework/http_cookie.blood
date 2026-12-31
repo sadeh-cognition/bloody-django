@@ -1,0 +1,283 @@
+namespace briar
+
+// Request cookie parsing follows Django's forgiving split-and-unquote
+// behavior. It is intentionally separate from authentication and sessions.
+priv fn http_unquote_cookie(value: str) -> str {
+    if value.len() < 2 || !value.starts_with("\"") || !value.ends_with("\"") { return value.clone() }
+    let out = ""
+    let i: u64 = 1
+    let start = i
+    let end = value.len()-1
+    while i < end {
+        if value.byte(i) != '\\' || i+1 == end { i += 1; continue }
+        out.push(value[start..i])
+        i += 1
+        let first = value.byte(i)
+        if i+2 < end && first >= '0' && first <= '3' {
+            let b = value.byte(i+1)
+            let c = value.byte(i+2)
+            if b >= '0' && b <= '7' && c >= '0' && c <= '7' {
+                let code = (first-'0')*64+(b-'0')*8+(c-'0')
+                out.push(std.text.from_scalar(code.to_u32()))
+                i += 3
+                start = i
+                continue
+            }
+        }
+        start = i
+        i += 1
+    }
+    out.push(value[start..end])
+    out
+}
+
+/// Parse a Cookie request header. Last value wins, even for an unnamed
+/// chunk. Only apply this to input within your server's header-size limit.
+pub fn parse_cookie(raw: str) -> Map<str,str> {
+    let result: Map<str,str> = Map.new()
+    for chunk in raw.split(";") {
+        let eq: Option<u64> = try chunk.find("=")
+        let key = if eq is .Some(i) { chunk[0..i].trim() } else { "" }
+        let value = if eq is .Some(i) { chunk[i+1..chunk.len()].trim() } else { chunk.trim() }
+        if !key.is_empty() || !value.is_empty() { let _ = result.insert(key.clone(),http_unquote_cookie(value)) }
+    }
+    result
+}
+
+priv fn http_cookie_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 256 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 127 || !(std.text.is_ascii_alnum(c) || "!#$%&'*+-.^_`|~".contains(name[i..i+1])) { return false }
+    }
+    true
+}
+
+priv fn http_quote_cookie(value: str, force: bool) -> str {
+    if !force && http_cookie_name(value) { return value.clone() }
+    let out = "\""
+    for ch in value.chars() {
+        let code: u32 = ch
+        if code == 34 || code == 92 {
+            out.push("\\")
+            out.push_char(ch)
+        } else if code < 32 || code == 44 || code == 59 || (code >= 127 && code <= 255) {
+            let a = code/64
+            let b = (code/8)%8
+            let c = code%8
+            out.push("\\$a$b$c")
+        } else { out.push_char(ch) }
+    }
+    out.push("\"")
+    out
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ResponseCookieError { InvalidName, InvalidValue, InvalidAttribute, InvalidSameSite, ConflictingExpiry, InvalidExpiry, Limit, Missing }
+
+pub fn ResponseCookieError.message(error: ResponseCookieError) -> str {
+    match error {
+        .InvalidSameSite => "samesite must be \"lax\", \"none\", or \"strict\".",
+        .ConflictingExpiry => "'expires' and 'max_age' can't be used together.",
+        .InvalidExpiry => "Invalid cookie expiration.",
+        .InvalidName => "Invalid cookie name.",
+        .InvalidValue => "Invalid cookie value.",
+        .InvalidAttribute => "Invalid cookie attribute.",
+        .Limit => "Cookie size or count limit exceeded.",
+        .Missing => "Cookie does not exist."
+    }
+}
+
+pub struct ResponseCookie {
+    pub name: str,
+    pub value: str = "",
+    pub path: str = "/",
+    pub domain: str = "",
+    pub secure: bool = false,
+    pub http_only: bool = false,
+    pub same_site: str = "",
+    pub max_age: Option<i64> = .None,
+    pub until: Option<ZonedDateTime> = .None,
+    pub expires: str = "",
+    pub version: str = "",
+    priv quoted: bool = false,
+}
+
+pub fn ResponseCookie.set_duration(mut cookie: ResponseCookie, age: std.time.Duration) {
+    cookie.max_age = .Some(age.ns/1000000000)
+}
+
+pub fn ResponseCookie.set_seconds(mut cookie: ResponseCookie, seconds: f64) fails { ResponseCookieError } {
+    if !std.f64.is_finite(seconds) || std.f64.abs(seconds) >= 9223372036854775808.0 { fail ResponseCookieError.InvalidExpiry }
+    cookie.max_age = .Some(seconds.to_i64())
+}
+
+priv fn http_cookie_date(seconds: i64) -> str fails { ResponseCookieError } {
+    let ns = seconds.checked_mul(1000000000) ?? fail ResponseCookieError.InvalidExpiry
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns })
+    if stamp.len() < 19 { fail ResponseCookieError.InvalidExpiry }
+    let date = std.time.parse_date(stamp[0..10]) ?? fail ResponseCookieError.InvalidExpiry
+    let weekday = std.time.weekday_short(std.time.weekday(date))
+    let month = std.time.month_short(date.month)
+    "$weekday, ${stamp[8..10]} $month ${stamp[0..4]} ${stamp[11..19]} GMT"
+}
+
+priv fn http_cookie_expiry(mut item: ResponseCookie, now: std.time.Timestamp) fails { ResponseCookieError } {
+    if item.until is .Some(date) {
+        if item.max_age.is_some() || !item.expires.is_empty() { fail ResponseCookieError.ConflictingExpiry }
+        let seconds = if date.is_naive() { zone_seconds(date.civil) }
+            else { date.unix_seconds() ?? fail ResponseCookieError.InvalidExpiry }
+        let base = seconds.checked_mul(1000000000) ?? fail ResponseCookieError.InvalidExpiry
+        let ns = base.checked_add(date.civil.time.nano.to_i64()) ?? fail ResponseCookieError.InvalidExpiry
+        let delta = ns.checked_sub(now.ns) ?? fail ResponseCookieError.InvalidExpiry
+        item.max_age = .Some(if delta < 0 { 0 } else { delta/1000000000+1 })
+        item.until = .None
+    }
+    if item.max_age is .Some(age) && item.expires.is_empty() {
+        let deadline = (now.ns/1000000000).checked_add(age) ?? fail ResponseCookieError.InvalidExpiry
+        item.expires = http_cookie_date(deadline)?
+    }
+}
+
+priv fn http_cookie_validate(mut item: ResponseCookie) fails { ResponseCookieError } {
+    if !http_cookie_name(item.name) { fail ResponseCookieError.InvalidName }
+    if item.value.len() > 4096 { fail ResponseCookieError.Limit }
+    if item.value.contains("\r") || item.value.contains("\n") || item.value.contains("\0") { fail ResponseCookieError.InvalidValue }
+    let site = std.text.ascii_lower_str(item.same_site)
+    if !site.is_empty() && site != "none" && site != "strict" && site != "lax" { fail ResponseCookieError.InvalidSameSite }
+    if site == "none" || item.name.starts_with("__Host-") || item.name.starts_with("__Secure-") { item.secure = true }
+    if item.name.starts_with("__Host-") && (item.path != "/" || !item.domain.is_empty()) { fail ResponseCookieError.InvalidAttribute }
+    if !item.path.is_empty() && (!item.path.starts_with("/") || !cookie_octets(item.path)) { fail ResponseCookieError.InvalidAttribute }
+    if !item.domain.is_empty() {
+        let domain = if item.domain.starts_with(".") { item.domain[1..item.domain.len()].clone() } else { item.domain.clone() }
+        if domain.contains(":") || !valid_authority(domain) { fail ResponseCookieError.InvalidAttribute }
+    }
+    if !item.expires.is_empty() {
+        let stamp = http.parse_date(item.expires) ?? fail ResponseCookieError.InvalidExpiry
+        if item.expires != http_cookie_date(stamp.ns/1000000000)? { fail ResponseCookieError.InvalidExpiry }
+    }
+    if !item.version.is_empty() && item.version != "0" && item.version != "1" { fail ResponseCookieError.InvalidAttribute }
+}
+
+priv fn http_cookie_line(item: ResponseCookie) -> str fails { ResponseCookieError } {
+    let out = "${item.name}=${http_quote_cookie(item.value,item.quoted)}"
+    if !item.domain.is_empty() { out.push("; Domain=${item.domain}") }
+    if !item.expires.is_empty() { out.push("; expires=${item.expires}") }
+    if item.http_only { out.push("; HttpOnly") }
+    if item.max_age is .Some(age) { out.push("; Max-Age=$age") }
+    if !item.path.is_empty() { out.push("; Path=${item.path}") }
+    if !item.same_site.is_empty() { out.push("; SameSite=${item.same_site}") }
+    if item.secure { out.push("; Secure") }
+    if !item.version.is_empty() { out.push("; Version=${item.version}") }
+    if out.len() > 4096 { fail ResponseCookieError.Limit }
+    if !http.is_valid_header("Set-Cookie",out) { fail ResponseCookieError.InvalidValue }
+    out
+}
+
+pub struct ResponseCookies { priv items: Vec<ResponseCookie> = [] }
+
+pub fn ResponseCookies.get(jar: ResponseCookies, name: str) -> Option<ResponseCookie> {
+    for item in jar.items { if item.name == name { return .Some(item.clone()) } }
+    .None
+}
+
+priv fn http_cookie_store(mut jar: ResponseCookies, move item: ResponseCookie) fails { ResponseCookieError } {
+    http_cookie_validate(mut item)?
+    let _ = http_cookie_line(item)?
+    for i in 0..jar.items.len() {
+        if jar.items[i].name == item.name { jar.items[i] = move item; return }
+    }
+    if jar.items.len() >= 64 { fail ResponseCookieError.Limit }
+    jar.items.push(move item)
+}
+
+pub fn ResponseCookies.set_cookie_at(mut jar: ResponseCookies, move item: ResponseCookie, now: std.time.Timestamp)
+    fails { ResponseCookieError } {
+    http_cookie_expiry(mut item,now)?
+    http_cookie_store(mut jar,move item)?
+}
+
+pub fn ResponseCookies.set_cookie(mut jar: ResponseCookies, move item: ResponseCookie)
+    needs { std.sys.Clock } fails { ResponseCookieError } {
+    jar.set_cookie_at(move item,std.time.Timestamp { ns: std.sys.Clock.wall().ns })?
+}
+
+pub struct CookieScope {
+    pub path: str = "/",
+    pub domain: str = "",
+    pub same_site: str = "",
+}
+
+pub fn ResponseCookies.delete_cookie(mut jar: ResponseCookies, name: str, scope: CookieScope = CookieScope {})
+    fails { ResponseCookieError } {
+    http_cookie_store(mut jar,ResponseCookie { name: name.clone(), path: scope.path.clone(), domain: scope.domain.clone(),
+        same_site: scope.same_site.clone(), expires: "Thu, 01 Jan 1970 00:00:00 GMT", max_age: .Some(0) })?
+}
+
+pub fn ResponseCookies.set_http_only(mut jar: ResponseCookies, name: str, enabled: bool = true)
+    fails { ResponseCookieError } {
+    let item = jar.get(name) ?? fail ResponseCookieError.Missing
+    item.http_only = enabled
+    http_cookie_store(mut jar,move item)?
+}
+
+pub fn ResponseCookies.apply(jar: ResponseCookies, move response: http.Response)
+    -> http.Response fails { ResponseCookieError } {
+    for item in jar.items { response = response.with_added_header("Set-Cookie",http_cookie_line(item)?) }
+    response
+}
+
+pub fn ResponseCookies.output(jar: ResponseCookies) -> str fails { ResponseCookieError } {
+    let lines: Vec<str> = []
+    for item in jar.items { lines.push("Set-Cookie: ${http_cookie_line(item)?}") }
+    std.text.join(lines,"\r\n")
+}
+
+/// Load one Set-Cookie field value, without its field name. Unknown, malformed
+/// or repeated attributes fail atomically. Use parse_cookie for request data.
+pub fn ResponseCookies.load(mut jar: ResponseCookies, line: str) fails { ResponseCookieError } {
+    if line.len() > 4096 { fail ResponseCookieError.Limit }
+    let parts = header_parts(line,';',32) ?? fail ResponseCookieError.InvalidAttribute
+    if parts.is_empty() { fail ResponseCookieError.InvalidName }
+    let pair = parts[0].clone()
+    let cut = pair.find("=") ?? fail ResponseCookieError.InvalidName
+    let raw = pair[cut+1..pair.len()].trim()
+    let quoted = raw.starts_with("\"")
+    if quoted && (raw.len() < 2 || !raw.ends_with("\"")) { fail ResponseCookieError.InvalidValue }
+    if !quoted && raw.contains("\"") { fail ResponseCookieError.InvalidValue }
+    let item = ResponseCookie { name: pair[0..cut].trim(), value: http_unquote_cookie(raw), path: "", quoted }
+    let seen: Vec<str> = []
+    for i in 1..parts.len() {
+        let attr = parts[i].clone()
+        if attr.is_empty() { continue }
+        let eq = attr.find("=") ?? attr.len()
+        let key = std.text.ascii_lower_str(attr[0..eq].trim())
+        if seen.contains(key) { fail ResponseCookieError.InvalidAttribute }
+        seen.push(key.clone())
+        let value = if eq == attr.len() { "" } else { attr[eq+1..attr.len()].trim() }
+        if key == "httponly" || key == "secure" {
+            if eq != attr.len() { fail ResponseCookieError.InvalidAttribute }
+            if key == "httponly" { item.http_only = true } else { item.secure = true }
+            continue
+        }
+        if value.is_empty() { fail ResponseCookieError.InvalidAttribute }
+        match key {
+            "domain" => { item.domain = value.clone() },
+            "expires" => { item.expires = value.clone() },
+            "path" => { item.path = value.clone() },
+            "max-age" => { item.max_age = .Some(std.num.parse_i64(value) ?? fail ResponseCookieError.InvalidExpiry) },
+            "samesite" => { item.same_site = value.clone() },
+            "version" => { item.version = value.clone() },
+            _ => fail ResponseCookieError.InvalidAttribute
+        }
+    }
+    http_cookie_store(mut jar,move item)?
+}
+
+pub fn ResponseCookies.load_pairs(mut jar: ResponseCookies, pairs: [(str,str)]) fails { ResponseCookieError } {
+    let staged = jar.clone()
+    for (name,value) in pairs {
+        http_cookie_store(mut staged,ResponseCookie { name: name.clone(), value: value.clone(), path: "" })?
+    }
+    jar = move staged
+}

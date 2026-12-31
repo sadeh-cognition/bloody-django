@@ -1,0 +1,132 @@
+namespace briar
+
+pub enum AccessRule {
+    Login,
+    Permission(str),
+    Permissions(Vec<str>),
+    Test(fn(User) -> bool),
+    Backend(AuthBackends,str,Option<str>),
+}
+
+@derive(std.Eq, std.Show)
+pub enum AccessError { Denied(str), InvalidConfiguration, UnsafeTarget }
+
+/// Ordered, conjunctive checks for a view. Users come from a trusted session
+/// or authentication backend. Never construct one from client parameters.
+pub struct AccessPolicy {
+    pub rules: Vec<AccessRule> = [.Login],
+    pub login_url: str = "/accounts/login/",
+    pub redirect_parameter: str = "next",
+    /// A remote HTTPS login needs an explicitly configured origin for return
+    /// links. It is never inferred from untrusted Host or Origin headers.
+    pub return_origin: str = "",
+    pub raise_exception: bool = false,
+    pub redirect_authenticated: bool = false,
+    pub denial_message: str = "",
+    pub get_denial_message: Option<fn(User) -> str> = .None,
+}
+
+/// Django's function decorators redirect even authenticated callers by
+/// default. An ordinary AccessPolicy follows class-based view semantics.
+pub fn AccessPolicy.decorator(move rule: AccessRule, raise_exception: bool = false) -> AccessPolicy {
+    AccessPolicy { rules: [move rule], redirect_authenticated: true, raise_exception }
+}
+
+priv fn access_origin(origin: str) -> bool {
+    if origin.starts_with("https://") { return valid_authority(origin[8..origin.len()]) }
+    if origin.starts_with("http://") { return valid_authority(origin[7..origin.len()]) }
+    false
+}
+
+priv fn access_login_redirect(policy: AccessPolicy, req: WebRequest) -> http.Response fails { AccessError } {
+    let url = policy.login_url.clone()
+    if url.len() > 2048 || url.contains("#") || url.contains(" ") || !http.is_valid_header("Location",url) {
+        fail AccessError.InvalidConfiguration
+    }
+    let cut = url.find("?") ?? url.len()
+    let path = url[0..cut].clone()
+    let remote = path.starts_with("https://")
+    if remote {
+        let host = path[8..path.len()].clone().split("/")
+        if host.is_empty() || !url_has_allowed_host_and_scheme(path,[host[0].clone()],true) {
+            fail AccessError.InvalidConfiguration
+        }
+    } else if !local_location(path) { fail AccessError.InvalidConfiguration }
+    if policy.redirect_parameter.is_empty() { return http.Response.empty(302).with_header("Location",url) }
+    if !local_location(req.path) || req.path.contains("#") || req.path.contains("?") { fail AccessError.UnsafeTarget }
+    let target = req.path.clone()
+    let original = req.raw_query ?? req.query.urlencode()
+    if !original.is_empty() { target.push("?$original") }
+    if !url_has_allowed_host_and_scheme(target) { fail AccessError.UnsafeTarget }
+    if remote {
+        if !access_origin(policy.return_origin) { fail AccessError.InvalidConfiguration }
+        target = "${policy.return_origin}$target"
+    }
+    let query = if cut == url.len() { "" } else { url[cut+1..url.len()].clone() }
+    let parameters = QueryDict.parse(query,true)
+    parameters.set(policy.redirect_parameter,target) catch { _ => fail AccessError.InvalidConfiguration }
+    let encoded = parameters.urlencode("/")
+    let location = "$path?$encoded"
+    if location.len() > 8192 || !http.is_valid_header("Location",location) { fail AccessError.UnsafeTarget }
+    http.Response.empty(302).with_header("Location",location)
+}
+
+priv fn access_denied(policy: AccessPolicy, user: User, req: WebRequest) -> http.Response fails { AccessError } {
+    if policy.raise_exception || (user.is_authenticated() && !policy.redirect_authenticated) {
+        if policy.get_denial_message is .Some(message) {
+            let reason = message(user.clone())
+            fail AccessError.Denied(reason.clone())
+        }
+        fail AccessError.Denied(policy.denial_message.clone())
+    }
+    access_login_redirect(policy,req)?
+}
+
+priv fn access_allows(rule: AccessRule, mut db: bsqlite.Database, user: User)
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error, AccessError } {
+    match rule {
+        .Login => user.is_authenticated() && user.active,
+        .Permission(name) => user.can(mut db,name)?,
+        .Permissions(names) => {
+            if names.is_empty() { fail AccessError.InvalidConfiguration }
+            user.can_all(mut db,names)?
+        }
+        .Backend(chain,name,object_id) => chain.has_perm(mut db,user,name,object_id)?,
+        .Test(check) => check(user.clone())
+    }
+}
+
+pub enum AccessDecision { Granted(User), Redirect(http.Response) }
+
+/// For application views requiring additional services, match the decision
+/// before accessing the protected resource. Always use the reloaded user.
+pub fn AccessPolicy.authorize(policy: AccessPolicy, mut db: bsqlite.Database, req: WebRequest,
+    principal: User) -> AccessDecision needs { std.sys.Fs } fails { bsqlite.Error, AccessError } {
+    if policy.rules.is_empty() { fail AccessError.InvalidConfiguration }
+    let user = anonymous_user()
+    if principal.is_authenticated() {
+        let current = find_user(mut db,principal.username)? ?? return .Redirect(access_denied(policy,principal,req)?)
+        if current.id != principal.id || !current.active || !principal.active {
+            return .Redirect(access_denied(policy,principal,req)?)
+        }
+        user = current.clone()
+    }
+    for rule in policy.rules {
+        if !access_allows(rule,mut db,user)? { return .Redirect(access_denied(policy,user,req)?) }
+    }
+    .Granted(move user)
+}
+
+/// A denial is either a redirect response or AccessError.Denied. In
+/// particular, the view is never called on a failed check or database error.
+pub fn AccessPolicy.dispatch(policy: AccessPolicy, mut db: bsqlite.Database, req: WebRequest,
+    principal: User, view: fn(WebRequest,User) -> http.Response) -> http.Response
+    needs { std.sys.Fs } fails { bsqlite.Error, AccessError } {
+    match policy.authorize(mut db,req,principal)? {
+        .Granted(user) => {
+            let reply = view(req.clone(),user.clone())
+            reply.clone()
+        },
+        .Redirect(response) => response.clone()
+    }
+}
