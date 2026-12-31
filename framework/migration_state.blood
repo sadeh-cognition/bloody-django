@@ -1,0 +1,403 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum StateError { Duplicate(str), Missing(str), Invalid(str), Unsupported(str) }
+
+/// A historical model belongs to an app, separately from its table name.
+/// Names in the state index have a case-sensitive app and lower-case model.
+@derive(std.Eq)
+pub struct HistoricalModel {
+    pub app: str,
+    pub definition: SchemaChange,
+    pub abstract_base: bool = false,
+    pub proxy: bool = false,
+}
+
+pub fn HistoricalModel.key(item: HistoricalModel) -> str {
+    "${item.app}.${std.text.lower(item.definition.model)}"
+}
+
+priv fn state_target(item: HistoricalModel, reference: str) -> str {
+    if reference == "self" { return item.key() }
+    let parts = reference.split(".")
+    if parts.len() > 1 {
+        let label = std.text.join(parts[0..parts.len()-1].to_vec(),".")
+        return "$label.${std.text.lower(parts[parts.len()-1])}"
+    }
+    "${item.app}.${std.text.lower(reference)}"
+}
+
+@derive(std.Eq)
+pub struct StateRelation {
+    pub target: str,
+    pub source: str,
+    pub field: MigrationField,
+    pub through: bool = false,
+}
+
+pub struct ProjectState {
+    priv models: Vec<HistoricalModel> = [],
+    priv links: Option<Vec<StateRelation>> = .None,
+}
+
+pub fn ProjectState.get(state: ProjectState, key: str) -> Option<HistoricalModel> {
+    for item in state.models { if item.key() == key { return .Some(item.clone()) } }
+    .None
+}
+
+pub fn ProjectState.snapshot(state: ProjectState, app: str) -> Vec<SchemaChange> {
+    let output: Vec<SchemaChange> = []
+    for item in state.models {
+        if item.app == app { output.push(item.definition.clone()) }
+    }
+    output
+}
+
+pub fn ProjectState.relations_cached(state: ProjectState) -> bool { state.links.is_some() }
+
+priv fn state_links(state: ProjectState) -> Vec<StateRelation> {
+    let edges: Vec<StateRelation> = []
+    for item in state.models {
+        let source = item.key()
+        for field in item.definition.fields {
+            if field.column.kind is .Foreign(name) {
+                edges.push(StateRelation { source: source.clone(),target: state_target(item,name),field: field.clone() })
+            }
+            if !field.through.is_empty() {
+                edges.push(StateRelation { source: source.clone(),target: state_target(item,field.through),
+                    field: field.clone(), through: true })
+            }
+        }
+    }
+    edges
+}
+
+pub fn ProjectState.relations(mut state: ProjectState) -> Vec<StateRelation> {
+    if state.links.is_none() { state.links = .Some(state_links(state)) }
+    state.links.clone() ?? []
+}
+
+pub fn ProjectState.sources(mut state: ProjectState, target: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for edge in state.relations() {
+        if edge.target == target && !names.contains(edge.source) { names.push(edge.source.clone()) }
+    }
+    names
+}
+
+pub fn ProjectState.related_fields(mut state: ProjectState, target: str, source: str) -> Vec<MigrationField> {
+    let fields: Vec<MigrationField> = []
+    for edge in state.relations() {
+        if edge.source == source && edge.target == target { fields.push(edge.field.clone()) }
+    }
+    fields
+}
+
+priv fn state_identifier(key: str) -> bool {
+    !key.is_empty() && key.trim() == key && !key.contains(".") && !key.contains("\0")
+}
+
+priv fn state_validate(item: HistoricalModel) fails { StateError } {
+    let op = item.definition
+    for part in item.app.split(".") {
+        if !state_identifier(part) { fail StateError.Invalid(item.app.clone()) }
+    }
+    if item.app.is_empty() || !state_identifier(op.model) || op.kind != .CreateModel ||
+        (item.abstract_base && item.proxy) { fail StateError.Invalid(item.key()) }
+    let names: Vec<str> = []
+    for field in op.fields {
+        let key = field.column.name.clone()
+        if !state_identifier(key) { fail StateError.Invalid(key.clone()) }
+        if names.contains(key) { fail StateError.Duplicate("Found duplicate value $key in CreateModel fields argument.") }
+        names.push(move key)
+    }
+    let bases: Vec<str> = []
+    for base in op.options.bases {
+        let key = state_target(item,base)
+        if bases.contains(key) { fail StateError.Duplicate("Found duplicate value $key in CreateModel bases argument.") }
+        bases.push(move key)
+    }
+    let managers: Vec<str> = []
+    for (name,_) in op.options.managers {
+        if managers.contains(name) { fail StateError.Duplicate("Found duplicate value $name in CreateModel managers argument.") }
+        managers.push(name.clone())
+    }
+    let indexes: Vec<str> = []
+    for index in op.options.indexes {
+        if indexes.contains(index.name) { fail StateError.Duplicate(index.name.clone()) }
+        indexes.push(index.name.clone())
+        if index.name.is_empty() {
+            let names = std.text.join(index.fields,"', '")
+            fail StateError.Invalid("Indexes passed to ModelState require a name attribute. <Index: fields=['$names']> doesn't have one.")
+        }
+    }
+}
+
+pub fn ProjectState.add(mut state: ProjectState, model: HistoricalModel) fails { StateError } {
+    state_validate(model)?
+    if state.get(model.key()).is_some() { fail StateError.Duplicate(model.key()) }
+    state.models.push(model.clone())
+    state_refresh(mut state)
+}
+
+priv fn state_replace(mut names: Vec<str>, old: str, replacement: str) {
+    for i in 0..names.len() {
+        if names[i] == old { names[i] = replacement.clone() }
+        else if names[i] == "-$old" { names[i] = "-$replacement" }
+    }
+}
+
+priv fn state_rename_reference(item: HistoricalModel, reference: str, old: str, replacement: str) -> str {
+    if reference.is_empty() || reference == "self" || state_target(item,reference) != old { return reference.clone() }
+    if reference.contains(".") {
+        let parts = old.split(".")
+        let app = std.text.join(parts[0..parts.len()-1].to_vec(),".")
+        return "$app.$replacement"
+    }
+    replacement.clone()
+}
+
+priv fn state_rewrite(mut item: HistoricalModel, old: str, op: SchemaChange) {
+    let source = item.key()
+    let renamed = op.kind == .RenameModel
+    let def = item.definition.clone()
+    if renamed {
+        for i in 0..def.options.bases.len() {
+            let name = def.options.bases[i].clone()
+            def.options.bases[i] = state_rename_reference(item,name,old,op.target)
+        }
+    }
+    for i in 0..def.fields.len() {
+        let field = def.fields[i].clone()
+        if field.column.kind is .Foreign(name) {
+            if renamed {
+                let target = state_rename_reference(item,name,old,op.target)
+                field.column.kind = .Foreign(move target)
+            } else if state_target(item,name) == old {
+                state_replace(mut field.to_fields,op.name,op.target)
+            }
+        }
+        if renamed { field.through = state_rename_reference(item,field.through,old,op.target) }
+        else {
+            if !field.through.is_empty() && state_target(item,field.through) == old {
+                state_replace(mut field.through_fields,op.name,op.target)
+            }
+            if source == old { state_replace(mut field.from_fields,op.name,op.target) }
+        }
+        def.fields[i] = move field
+    }
+    if source == old && !renamed {
+        for i in 0..def.options.indexes.len() {
+            state_replace(mut def.options.indexes[i].fields,op.name,op.target)
+        }
+        for i in 0..def.options.constraints.len() {
+            state_replace(mut def.options.constraints[i].fields,op.name,op.target)
+        }
+    }
+    item.definition = move def
+}
+
+/// The input is a single model operation. A failed operation leaves both
+/// the historical definitions and the lazily computed relations unchanged.
+pub fn ProjectState.apply(mut state: ProjectState, app: str, operation: SchemaChange) fails { StateError } {
+    let op = operation.clone()
+    if op.kind == .CreateModel {
+        return state.add(HistoricalModel { app: app.clone(),definition: move op })?
+    }
+    let key = "$app.${std.text.lower(op.model)}"
+    let updated = state.get(key) ?? fail StateError.Missing(key.clone())
+    if op.kind == .RenameModel {
+        let dest = "$app.${std.text.lower(op.target)}"
+        if key != dest && state.get(dest).is_some() { fail StateError.Duplicate(move dest) }
+    }
+    if op.kind == .AddField || op.kind == .AlterField {
+        if op.fields.len() != 1 || op.fields[0].column.name != op.name { fail StateError.Invalid(op.name.clone()) }
+        if !op.preserve_default { op.fields[0].column.default_value = .None }
+    }
+    if op.kind != .DeleteModel {
+        if !project_update(mut updated.definition,op) { fail StateError.Unsupported(op.model.clone()) }
+        state_validate(updated)?
+    }
+    let models: Vec<HistoricalModel> = []
+    for item in state.models {
+        if item.key() == key {
+            if op.kind != .DeleteModel && op.kind != .RenameModel { models.push(updated.clone()) }
+        } else { models.push(item.clone()) }
+    }
+    if op.kind == .RenameModel { models.push(move updated) }
+    if op.kind == .RenameModel || op.kind == .RenameField {
+        for i in 0..models.len() { state_rewrite(mut models[i],key,op) }
+    }
+    state.models = move models
+    state_refresh(mut state)
+}
+
+pub fn ProjectState.validate(state: ProjectState) fails { StateError } {
+    let _ = state.ordered_models()?
+}
+
+/// Apply a sequence on an independent state. Forward references can be
+/// completed by later operations, but cannot escape an explicitly checked plan.
+pub fn ProjectState.project(state: ProjectState, app: str, operations: [SchemaChange],
+    validate: bool = true) -> ProjectState fails { StateError } {
+    let next = state.clone()
+    for op in operations { next.apply(app,op)? }
+    if validate { next.validate()? }
+    next
+}
+
+/// A populated index retains insertion order for existing relationships.
+/// Do not force an index on callers that never inspect the reverse edges.
+priv fn state_refresh(mut state: ProjectState) {
+    let old = state.links.clone() ?? return
+    let edges = state_links(state)
+    let keys: Map<str,u64> = Map.new()
+    let fresh: Vec<StateRelation> = []
+    for i in 0..edges.len() {
+        let edge = edges[i]
+        let key = "${edge.target}\0${edge.source}\0${edge.field.column.name}\0${edge.through}"
+        keys.insert(key,i)
+    }
+    let used: Set<u64> = Set.new()
+    for edge in old {
+        let key = "${edge.target}\0${edge.source}\0${edge.field.column.name}\0${edge.through}"
+        if keys.get_cloned(key) is .Some(i) {
+            fresh.push(edges[i].clone())
+            let _ = used.insert(i)
+        }
+    }
+    for i in 0..edges.len() {
+        if !used.contains(i) { fresh.push(edges[i].clone()) }
+    }
+    state.links = .Some(move fresh)
+}
+
+priv fn project_update(mut definition: SchemaChange, op: SchemaChange) -> bool {
+    if op.kind == .RenameIndex {
+        if op.target.is_empty() || op.name.is_empty() == op.old_fields.is_empty() { return false }
+        if !op.old_fields.is_empty() && definition.options.index_together.contains(op.old_fields) {
+            let remaining: Vec<Vec<str>> = []
+            for fields in definition.options.index_together {
+                if fields != op.old_fields { remaining.push(fields.clone()) }
+            }
+            definition.options.index_together = move remaining
+            definition.options.indexes.push(MigrationKeySpec { name: op.target.clone(),fields: op.old_fields.clone() })
+            return true
+        }
+        let found: Option<u64> = .None
+        for i in 0..definition.options.indexes.len() {
+            let index = definition.options.indexes[i]
+            if index.name == op.target { return false }
+            if (!op.name.is_empty() && index.name == op.name) ||
+                (!op.old_fields.is_empty() && index.fields == op.old_fields) {
+                if found.is_some() { return false }
+                found = .Some(i)
+            }
+        }
+        let pos = found ?? return false
+        definition.options.indexes[pos].name = op.target.clone()
+        return true
+    }
+    if op.kind == .AlterConstraint {
+        if op.options.constraints.len() != 1 || op.options.constraints[0].name != op.name { return false }
+        for i in 0..definition.options.constraints.len() {
+            if definition.options.constraints[i].name == op.name {
+                definition.options.constraints[i] = op.options.constraints[0].clone()
+                return true
+            }
+        }
+        return false
+    }
+    update_model_state(mut definition,op)
+}
+
+pub fn ProjectState.from_migration(step: Migration, app: str) -> ProjectState fails { GraphError, StateError } {
+    let state = ProjectState {}
+    state.project(app,migration_definitions(step)?)?
+}
+
+pub fn HistoricalModel.repr(item: HistoricalModel) -> str {
+    "<ModelState: '${item.app}.${item.definition.model}'>"
+}
+
+/// Compare field definitions by name, leaving their display order intact.
+pub fn HistoricalModel.equivalent(a: HistoricalModel, b: HistoricalModel) -> bool {
+    if a.definition.fields.len() != b.definition.fields.len() { return false }
+    let aligned = b.clone()
+    aligned.definition.fields = []
+    for field in a.definition.fields {
+        let other = for candidate in b.definition.fields {
+            if candidate.column.name == field.column.name { break candidate.clone() }
+        } else { return false }
+        aligned.definition.fields.push(move other)
+    }
+    a == aligned
+}
+
+pub fn ProjectState.equivalent(state: ProjectState, other: ProjectState) -> bool {
+    if state.models.len() != other.models.len() { return false }
+    for model in state.models {
+        let match_model = other.get(model.key()) ?? return false
+        if !model.equivalent(match_model) { return false }
+    }
+    true
+}
+
+pub fn HistoricalModel.get_field(model: HistoricalModel, name: str) -> Option<MigrationField> {
+    let alias = model.definition.options.order_field
+    let field_name = if name == "_order" && !alias.is_empty() { alias.clone() } else { name.clone() }
+    for field in model.definition.fields {
+        if field.column.name == field_name { return .Some(field.clone()) }
+    }
+    .None
+}
+
+priv fn state_missing_relation(field: str, target: str) -> str {
+    let parts = target.split(".")
+    let name = parts[parts.len()-1].clone()
+    let app = std.text.join(parts[0..parts.len()-1].to_vec(),".")
+    "The field $field was declared with a lazy reference to '$target', but app '$app' doesn't provide model '$name'."
+}
+
+/// Bases have to exist before the subclasses. Relational fields can refer
+/// forward and may form cycles, so check the references in a separate pass.
+pub fn ProjectState.ordered_models(state: ProjectState) -> Vec<HistoricalModel> fails { StateError } {
+    let output: Vec<HistoricalModel> = []
+    let rendered: Set<str> = Set.new()
+    while output.len() != state.models.len() {
+        let count = output.len()
+        let unresolved: Vec<str> = []
+        for model in state.models {
+            let name = model.key()
+            if rendered.contains(name) { continue }
+            let ready = for base in model.definition.options.bases {
+                if !rendered.contains(state_target(model,base)) { break false }
+            } else { true }
+            if !ready { unresolved.push(model.repr()); continue }
+            let _ = rendered.insert(name.clone())
+            output.push(model.clone())
+        }
+        if count == output.len() {
+            let names = std.text.join(unresolved,", ")
+            fail StateError.Invalid("Cannot resolve bases for [$names]")
+        }
+    }
+    let errors: Vec<str> = []
+    for edge in state_links(state) {
+        if rendered.contains(edge.target) { continue }
+        let item = state.get(edge.source) ?? fail StateError.Missing(edge.source.clone())
+        let source = "${item.app}.${item.definition.model}"
+        let field = edge.field.column.name.clone()
+        errors.push(state_missing_relation("$source.$field",edge.target))
+        if edge.field.field_type == "ManyToManyField" && edge.field.through.is_empty() {
+            let parts = edge.target.split(".")
+            let column = parts[parts.len()-1].clone()
+            errors.push(state_missing_relation("${source}_$field.$column",edge.target))
+        }
+    }
+    if !errors.is_empty() {
+        errors.sort()
+        fail StateError.Invalid(std.text.join(errors,"\n"))
+    }
+    output
+}

@@ -1,0 +1,154 @@
+namespace briar
+
+/// A typed JSON document. Object members keep insertion order. Decimal
+/// values retain their original precision and are represented as strings.
+pub enum JsonDatum {
+    Null,
+    Boolean(bool),
+    Integer(i64),
+    Float(f64),
+    Text(str),
+    Decimal(str),
+    Date(std.time.Date),
+    Time(std.time.TimeOfDay),
+    DateTime(FormMoment),
+    Duration(FormDuration),
+    Uuid(std.Uuid),
+    Lazy(LazyMessage),
+    List(Vec<JsonDatum>),
+    Object(Vec<(str,JsonDatum)>),
+}
+
+pub struct DjangoJSONEncoder {
+    pub ensure_ascii: bool = true,
+    pub translator: Option<Translator> = .None,
+}
+
+priv fn json_view_escape(mut out: str, unit: u64) {
+    let digits = "0123456789abcdef"
+    out.push("\\u")
+    for scale in [4096u64,256u64,16u64,1u64] {
+        let digit = (unit/scale)%16
+        out.push(digits[digit..digit+1])
+    }
+}
+
+priv fn json_view_string(raw: str, ascii: bool) -> str {
+    let encoded = std.json.encode(raw)
+    if !ascii { return encoded }
+    let out = ""
+    for ch in encoded.chars() {
+        let point: u32 = ch
+        let code = point.to_u64()
+        if code < 127 { std.text.push_char(mut out,ch) }
+        else if code <= 65535 { json_view_escape(mut out,code) }
+        else {
+            let pair = code-65536
+            json_view_escape(mut out,55296+pair/1024)
+            json_view_escape(mut out,56320+pair%1024)
+        }
+    }
+    out
+}
+
+priv fn json_view_time(value: std.time.TimeOfDay) -> str {
+    let hour = duration_pad(value.hour.to_u64(),2)
+    let minute = duration_pad(value.minute.to_u64(),2)
+    let second = duration_pad(value.second.to_u64(),2)
+    let clock = "$hour:$minute:$second"
+    if value.nano >= 1000 {
+        clock.push(".")
+        clock.push(duration_pad(value.nano.to_u64()/1000000,3))
+    }
+    clock
+}
+
+priv fn json_view_datetime(value: FormMoment) -> str fails { ResponseError } {
+    let date = std.time.format_date(value.date)
+    let time = json_view_time(value.time)
+    let result = "${date}T$time"
+    if value.offset_minutes is .Some(offset) {
+        if offset < -1439 || offset > 1439 { fail ResponseError.UnsafeJson }
+        if offset == 0 { result.push("Z") }
+        else {
+            result.push(if offset < 0 { "-" } else { "+" })
+            let absolute = if offset < 0 { (-offset).to_u64() } else { offset.to_u64() }
+            result.push(duration_pad(absolute/60,2))
+            result.push(":")
+            result.push(duration_pad(absolute%60,2))
+        }
+    }
+    result
+}
+
+priv fn json_view_emit(mut out: str, encoder: DjangoJSONEncoder, item: JsonDatum, depth: u64) fails { ResponseError } {
+    if depth > 64 { fail ResponseError.UnsafeJson }
+    let ascii = encoder.ensure_ascii
+    match item {
+        .Null => out.push("null"),
+        .Boolean(yes) => out.push(if yes { "true" } else { "false" }),
+        .Integer(number) => out.push("$number"),
+        .Float(number) => {
+            if !number.is_finite() { fail ResponseError.UnsafeJson }
+            out.push(std.json.encode(number))
+        },
+        .Text(text) => out.push(json_view_string(text,ascii)),
+        .Decimal(decimal) => {
+            if form_parse_decimal(decimal).is_none() { fail ResponseError.UnsafeJson }
+            out.push(json_view_string(decimal,ascii))
+        },
+        .Date(date) => out.push(json_view_string(std.time.format_date(date),ascii)),
+        .Time(clock) => out.push(json_view_string(json_view_time(clock),ascii)),
+        .DateTime(moment) => out.push(json_view_string(json_view_datetime(moment)?,ascii)),
+        .Duration(duration) => {
+            if duration.days < -999999999 || duration.days > 999999999 || duration.micros >= 86400000000 {
+                fail ResponseError.UnsafeJson
+            }
+            out.push(json_view_string(duration.format(true),ascii))
+        },
+        .Uuid(id) => out.push(json_view_string(std.text.show(id),ascii)),
+        .Lazy(message) => {
+            if message.plural.is_some() { fail ResponseError.UnsafeJson }
+            let text = if encoder.translator is .Some(tr) { tr.gettext(message.id,message.context) }
+                else { message.id.clone() }
+            out.push(json_view_string(text,ascii))
+        },
+        .List(values) => {
+            out.push("[")
+            for i in 0..values.len() {
+                if i != 0 { out.push(", ") }
+                json_view_emit(mut out,encoder,values[i],depth+1)?
+            }
+            out.push("]")
+        },
+        .Object(fields) => {
+            let seen: Map<str,bool> = Map.new()
+            out.push("{")
+            for i in 0..fields.len() {
+                if seen.contains(fields[i].0) { fail ResponseError.UnsafeJson }
+                let _ = seen.insert(fields[i].0.clone(),true)
+                if i != 0 { out.push(", ") }
+                out.push(json_view_string(fields[i].0,ascii))
+                out.push(": ")
+                json_view_emit(mut out,encoder,fields[i].1,depth+1)?
+            }
+            out.push("}")
+        },
+    }
+    if out.len() > 8388608 { fail ResponseError.UnsafeJson }
+}
+
+pub fn DjangoJSONEncoder.encode(encoder: DjangoJSONEncoder, item: JsonDatum) -> str fails { ResponseError } {
+    let out = ""
+    json_view_emit(mut out,encoder,item,0)?
+    out
+}
+
+pub fn DjangoJSONEncoder.response(encoder: DjangoJSONEncoder, item: JsonDatum, safe: bool = true, status: u16 = 200)
+        -> HttpResponse fails { ResponseError } {
+    if safe && !(item is .Object(_)) { fail ResponseError.UnsafeJson }
+    let body = encoder.encode(item)?
+    let result = HttpResponse.new(body,status,"application/json")?
+    result.kind = "JsonResponse"
+    result
+}

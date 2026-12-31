@@ -1,0 +1,145 @@
+namespace briar
+
+/// Choices are mappings or ordered pairs. A group can contain ordinary
+/// pairs, but groups cannot be nested inside other groups.
+priv fn model_choice_width(choices: std.json.Value, grouped: bool) -> Option<u64> {
+    let width: u64 = 0
+    match choices {
+        .Object { keys, values } => {
+            for i in 0..choices.len() {
+                let item = values.get(i)
+                let n = if item is .Object { .. } || item is .List { .. } {
+                    if grouped { return .None }
+                    model_choice_width(item, true) ?? return .None
+                } else { std.text.char_count(keys.get(i)) }
+                if n > width { width = n }
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                let .List { items: pair } = items.get(i) else { return .None }
+                if pair.len() != 2 { return .None }
+                let key = pair.get(0)
+                let label = pair.get(1)
+                if key is .List { .. } || key is .Object { .. } { return .None }
+                let n: u64 = 0
+                if label is .List { .. } || label is .Object { .. } {
+                    if grouped { return .None }
+                    n = model_choice_width(label, true) ?? return .None
+                } else if key is .Str { value } { n = std.text.char_count(value) }
+                if n > width { width = n }
+            }
+        }
+        _ => return .None,
+    }
+    .Some(width)
+}
+
+priv fn model_choices_check(field: FieldSpec, choices: std.json.Value, obj: str, mut issues: Vec<ModelCheck>) {
+    if choices is .Null { return }
+    if !(choices is .List { .. } || choices is .Object { .. }) {
+        issues.push(model_problem(obj, "fields.E004", "'choices' must be a mapping (e.g. a dictionary) or an iterable (e.g. a list or tuple)."))
+        return
+    }
+    let .Some(width) = model_choice_width(choices, false) else {
+        issues.push(model_problem(obj, "fields.E005", "'choices' must be a mapping of actual values to human readable names or an iterable containing (actual value, human readable name) tuples."))
+        return
+    }
+    if field.max_length is .Integer(limit) && limit > 0 && width > limit.to_u64() {
+        issues.push(model_problem(obj, "fields.E009", "'max_length' is too small to fit the longest value in 'choices' ($width characters)."))
+    }
+}
+
+priv fn model_expression_name(expr: DbExpr) -> str {
+    let stack: Vec<str> = []
+    for step in expr.steps {
+        match step {
+            .Column(name) => { stack.push("F($name)") }
+            .Value(v) => {
+                let literal = match v {
+                    .Int(n) => "$n", .Real(x) => "$x", .Null => "None",
+                    .Text(bytes) => {
+                        let text = std.text.from_utf8_slice(bytes) ?? "?"
+                        "'$text'"
+                    }
+                    .Blob(_) => "bytes",
+                }
+                stack.push("Value($literal)")
+            }
+            .Apply(op, count) => {
+                if count > stack.len() { return "Expression" }
+                let args: Vec<str> = []
+                for i in stack.len()-count..stack.len() { args.push(stack[i].clone()) }
+                for _ in 0..count { let _ = stack.pop() ?? return "Expression" }
+                let symbol = match op { .Add => "+", .Subtract => "-", .Multiply => "*", .Divide => "/", _ => "" }
+                if count == 2 && !symbol.is_empty() {
+                    stack.push("${args[0]} $symbol ${args[1]}")
+                } else {
+                    let fn_name = if op == .Coalesce { "Coalesce" } else { db_function_symbol(op) ?? "Expression" }
+                    let terms = std.text.join(args, ", ")
+                    stack.push("$fn_name($terms)")
+                }
+            }
+        }
+    }
+    stack.pop() ?? "Expression"
+}
+
+priv fn model_db_default(expr: DbExpr, obj: str, db: ModelBackend, mut issues: Vec<ModelCheck>) {
+    if expr.steps.len() == 1 && expr.steps[0] is .Value(_) { return }
+    if db.unsupported.contains(.ExpressionDefaults) {
+        if !db.required.contains(.ExpressionDefaults) {
+            issues.push(model_problem(obj, "fields.E011", "${db.display} does not support default database values with expressions (db_default)."))
+        }
+        return
+    }
+    for step in expr.steps {
+        if step is .Column(_) {
+            let display = model_expression_name(expr)
+            issues.push(model_problem(obj, "fields.E012", "$display cannot be used in db_default."))
+            return
+        }
+        if step is .Apply(op, n) && (try db_function_arity(op, n)) is .Err(.Invalid(msg)) {
+            issues.push(model_problem(obj, "briar.E101", msg))
+            return
+        }
+    }
+}
+
+/// A declaration for preflight of a generated column. This checker does
+/// not add a generated-column type to the native migration renderer.
+pub struct GeneratedSpec {
+    pub name: str,
+    pub expression: DbExpr,
+    pub output: FieldSpec,
+    pub stored: bool,
+}
+
+pub fn GeneratedSpec.check(spec: GeneratedSpec, owner: str, db: ModelBackend = ModelBackend {}) -> Vec<ModelCheck> {
+    let obj = "$owner.${spec.name}"
+    let issues: Vec<ModelCheck> = []
+    if model_lacks(db, .VirtualGenerated) && model_lacks(db, .StoredGenerated) {
+        issues.push(model_problem(obj, "fields.E220", "${db.display} does not support GeneratedFields."))
+    }
+    if spec.stored && model_lacks(db, .StoredGenerated) {
+        issues.push(model_problem(obj, "fields.E222", "${db.display} does not support persisted GeneratedFields.", .Some("Set db_persist=False on the field.")))
+    } else if !spec.stored && model_lacks(db, .VirtualGenerated) {
+        issues.push(model_problem(obj, "fields.E221", "${db.display} does not support non-persisted GeneratedFields.", .Some("Set db_persist=True on the field.")))
+    }
+    let errors: Vec<str> = []
+    let warnings: Vec<str> = []
+    for issue in spec.output.check(owner, db) {
+        let detail = "\n    ${issue.msg} (${issue.id})"
+        if issue.level == .Warning { warnings.push(move detail) } else { errors.push(move detail) }
+    }
+    if !errors.is_empty() {
+        let text = std.text.join(errors, "")
+        issues.push(model_problem(obj, "fields.E223", "GeneratedField.output_field has errors:$text"))
+    }
+    if !warnings.is_empty() {
+        let text = std.text.join(warnings, "")
+        issues.push(model_warning(obj, "fields.W224", "GeneratedField.output_field has warnings:$text"))
+    }
+    issues
+}
+

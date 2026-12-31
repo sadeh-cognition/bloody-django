@@ -1,0 +1,153 @@
+namespace briar
+
+priv fn model_label(spec: ModelSpec) -> str {
+    if spec.app_label.is_empty() { return spec.name.clone() }
+    "${spec.app_label}.${spec.name}"
+}
+
+priv fn model_symmetric(spec: ModelSpec, field: FieldSpec) -> bool {
+    field.kind == .ManyToMany && (field.symmetrical ?? (field.target == "self" || field.target == spec.name))
+}
+
+priv fn model_accessor(spec: ModelSpec, field: FieldSpec) -> str {
+    if model_symmetric(spec, field) { return "+" }
+    if field.related_name is .Some(name) { return name.clone() }
+    let base = std.text.ascii_lower_str(spec.name)
+    if field.kind == .OneToOne { return base }
+    "${base}_set"
+}
+
+priv fn model_query_name(spec: ModelSpec, field: FieldSpec) -> str {
+    if field.query_name is .Some(name) { return name.clone() }
+    if model_symmetric(spec, field) { return "+" }
+    field.related_name.clone() ?? std.text.ascii_lower_str(spec.name)
+}
+
+priv fn model_unique_target(spec: ModelSpec, field: FieldSpec) -> bool {
+    if field.unique || field.primary_key == .Some(true) || field.kind == .OneToOne { return true }
+    for group in spec.unique_together {
+        if group.len() == 1 && group[0] == field.name { return true }
+    }
+    for index in spec.indexes {
+        if index.unique && index.condition.is_none() && index.expressions.is_empty() &&
+            index.fields.len() == 1 && model_unordered(index.fields[0]) == field.name { return true }
+    }
+    false
+}
+
+priv fn model_relation_options(spec: ModelSpec, field: FieldSpec, obj: str, mut issues: Vec<ModelCheck>) {
+    if field.kind == .ManyToMany {
+        if field.unique { issues.push(model_problem(obj, "fields.E330", "ManyToManyFields cannot be unique.")) }
+        if field.nullable { issues.push(model_warning(obj, "fields.W340", "null has no effect on ManyToManyField.")) }
+        if !field.validators.is_empty() { issues.push(model_warning(obj, "fields.W341", "ManyToManyField does not support validators.")) }
+        if field.related_name.is_some() && model_symmetric(spec, field) {
+            issues.push(model_warning(obj, "fields.W345", "related_name has no effect on ManyToManyField with a symmetrical relationship, e.g. to \"self\"."))
+        }
+        if !field.db_comment.is_empty() { issues.push(model_warning(obj, "fields.W346", "db_comment has no effect on ManyToManyField.")) }
+    } else {
+        if field.on_delete == .SetNull && !field.nullable {
+            issues.push(model_problem(obj, "fields.E320", "Field specifies on_delete=SET_NULL, but cannot be null.",
+                .Some("Set null=True argument on the field, or change the on_delete rule.")))
+        }
+        if field.on_delete == .SetDefault && field.default_value is .Omitted {
+            issues.push(model_problem(obj, "fields.E321", "Field specifies on_delete=SET_DEFAULT, but has no default value.",
+                .Some("Set a default value, or change the on_delete rule.")))
+        }
+        if field.kind == .ForeignKey && field.unique {
+            issues.push(model_warning(obj, "fields.W342", "Setting unique=True on a ForeignKey has the same effect as using a OneToOneField.",
+                .Some("ForeignKey(unique=True) is usually better served by a OneToOneField.")))
+        }
+    }
+}
+
+priv fn model_clash(spec: ModelSpec, field: FieldSpec, target: ModelSpec, other: ModelSpec, mut issues: Vec<ModelCheck>) {
+    let source = "${model_label(spec)}.${field.name}"
+    let obj = "${spec.name}.${field.name}"
+    let accessor = model_accessor(spec, field)
+    let query = model_query_name(spec, field)
+    for candidate in other.fields {
+        if !model_related(candidate) || (source == "${model_label(other)}.${candidate.name}") { continue }
+        let destination = model_target_name(other, candidate)
+        if destination != target.name && destination != model_label(target) { continue }
+        let name = model_accessor(other, candidate)
+        if name.ends_with("+") { continue }
+        let related = "${model_label(other)}.${candidate.name}"
+        let hint = "Add or change a related_name argument to the definition for '$source' or '$related'."
+        if !accessor.ends_with("+") && name == accessor {
+            issues.push(model_problem(obj, "fields.E304", "Reverse accessor '${target.name}.$accessor' for '$source' clashes with reverse accessor for '$related'.", .Some(hint.clone())))
+        }
+        if name == query {
+            issues.push(model_problem(obj, "fields.E305", "Reverse query name for '$source' clashes with reverse query name for '$related'.", .Some(hint.clone())))
+        }
+    }
+}
+
+priv fn model_composite_key(spec: ModelSpec) -> bool {
+    for column in spec.fields {
+        if column.kind == .CompositeKey { return true }
+    }
+    false
+}
+
+priv fn model_check_relation(spec: ModelSpec, field: FieldSpec, catalog: [ModelSpec], mut issues: Vec<ModelCheck>) {
+    let obj = "${spec.name}.${field.name}"
+    let source = "${model_label(spec)}.${field.name}"
+    let name = model_target_name(spec, field)
+    let found = model_lookup(spec, catalog, name)
+    let .Some(target) = found else {
+        issues.push(model_problem(obj, "fields.E300", "Field defines a relation with model '$name', which is either not installed, or is abstract."))
+        return
+    }
+    if target.abstract_model {
+        issues.push(model_problem(obj, "fields.E300", "Field defines a relation with model '${target.name}', which is either not installed, or is abstract."))
+        return
+    }
+    model_relation_options(spec, field, obj, mut issues)
+    let composite = ""
+    if field.kind == .ManyToMany && model_composite_key(spec) {
+        composite = spec.name.clone()
+    } else if (field.to_field.is_empty() || field.to_field == "pk") && model_composite_key(target) {
+        composite = target.name.clone()
+    }
+    if !composite.is_empty() {
+        issues.push(model_problem(obj, "fields.E347", "Field defines a relation involving model '$composite' which has a CompositePrimaryKey and such relations are not supported."))
+        return
+    }
+    if !field.to_field.is_empty() {
+        let key = field.to_field.clone()
+        if model_declared(target, key) is .Some(column) {
+            if !model_unique_target(target, column) {
+                issues.push(model_problem(obj, "fields.E311", "'${target.name}.$key' must be unique because it is referenced by a foreign key.",
+                    .Some("Add unique=True to this field or add a UniqueConstraint (without condition) in the model Meta.constraints.")))
+            }
+        } else {
+            issues.push(model_problem(obj, "fields.E312", "The to_field '$key' doesn't exist on the related model '${model_label(target)}'."))
+        }
+    }
+    let accessor = model_accessor(spec, field)
+    let query = model_query_name(spec, field)
+    if !accessor.ends_with("+") {
+        let suggestion = "Add or change a related_name or related_query_name argument for this field."
+        if query.ends_with("_") {
+            issues.push(model_problem(obj, "fields.E308", "Reverse query name '$query' must not end with an underscore.", .Some(suggestion.clone())))
+        } else if query.contains("__") {
+            issues.push(model_problem(obj, "fields.E309", "Reverse query name '$query' must not contain '__'.", .Some(suggestion.clone())))
+        }
+    }
+    for item in target.fields {
+        let other = "${model_label(target)}.${item.name}"
+        let hint = "Rename field '$other', or add/change a related_name argument to the definition for field '$source'."
+        if !accessor.ends_with("+") && item.name == accessor {
+            issues.push(model_problem(obj, "fields.E302", "Reverse accessor '${target.name}.$accessor' for '$source' clashes with field name '$other'.", .Some(hint.clone())))
+        }
+        if item.name == query {
+            issues.push(model_problem(obj, "fields.E303", "Reverse query name for '$source' clashes with field name '$other'.", .Some(hint.clone())))
+        }
+    }
+    if accessor.ends_with("+") && field.query_name.is_none() { return }
+    model_clash(spec, field, target, spec, mut issues)
+    for other in catalog {
+        if model_label(spec) != model_label(other) && !other.abstract_model { model_clash(spec, field, target, other, mut issues) }
+    }
+}
+

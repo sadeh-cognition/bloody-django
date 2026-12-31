@@ -1,0 +1,174 @@
+namespace briar
+
+/// A development-only document root. The root must be private to the
+/// application, as for FileStorage. Serving and directory indexes are both
+/// disabled by default.
+pub struct StaticDocuments {
+    pub storage: FileStorage,
+    pub prefix: str = "/site_media/",
+    pub debug: bool = false,
+    pub show_indexes: bool = false,
+    pub index_template: str = "static/directory_index.html",
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StaticRouteError { EmptyPrefix }
+
+pub fn StaticRouteError.message(_error: StaticRouteError) -> str { "Empty static prefix not permitted" }
+
+/// Generate a development route by quoting the literal prefix. A CDN URL
+/// belongs to the remote host and doesn't add a local route.
+pub fn static_routes(prefix: str, debug: bool = false) -> Vec<Route> fails { StaticRouteError } {
+    if prefix.is_empty() { fail StaticRouteError.EmptyPrefix }
+    if !debug || prefix.starts_with("//") || prefix.contains("://") { return [] }
+    let raw = if prefix.starts_with("/") { prefix[1..prefix.len()].clone() } else { prefix.clone() }
+    let escaped = ""
+    for ch in raw.chars() {
+        let c: u32 = ch
+        if c == 40 || c == 41 || c == 91 || c == 93 || c == 123 || c == 125 || c == 46 ||
+            c == 42 || c == 43 || c == 63 || c == 94 || c == 36 || c == 124 || c == 92 {
+            escaped.push("\\")
+        }
+        std.text.push_char(mut escaped,ch)
+    }
+    [re_path("static","^$escaped(?P<path>.*)$$",[.Get])]
+}
+
+pub fn was_modified_since(header: str, mtime: f64) -> bool needs { std.sys.Clock } {
+    if header.is_empty() || !mtime.is_finite() { return true }
+    let cutoff = parse_http_date_safe(header) ?? return true
+    std.f64.floor(mtime) > cutoff.to_f64()
+}
+
+pub struct StaticDocument {
+    pub file_list: Vec<str> = [],
+    pub directory: str = "",
+    priv page: HttpResponse,
+    priv file: Option<FileResponse> = .None,
+    priv sent: bool = false,
+}
+
+pub fn StaticDocument.status_code(doc: StaticDocument) -> u16 { doc.page.status_code() }
+
+pub fn StaticDocument.get(doc: StaticDocument, key: str) -> Option<str> {
+    if doc.file is .Some(file) { return file.get(key) }
+    doc.page.get(key)
+}
+
+pub fn StaticDocument.is_not_modified(doc: StaticDocument) -> bool {
+    doc.page.kind == "HttpResponseNotModified"
+}
+
+/// Yield bounded blocks from a FileStorage snapshot. The final transport
+/// adapter to_http() requires an unconsumed document.
+pub fn StaticDocument.next(mut doc: StaticDocument) -> Option<Vec<u8>> fails { FileError } {
+    if doc.file.is_some() {
+        let file = std.mem.replace(mut doc.file,.None) ?? fail FileError.Closed
+        let result = file.next()?
+        doc.file = .Some(move file)
+        return result
+    }
+    if doc.sent || doc.page.data.is_empty() { return .None }
+    doc.sent = true
+    .Some(doc.page.content())
+}
+
+pub fn StaticDocument.close(mut doc: StaticDocument) {
+    if std.mem.replace(mut doc.file,.None) is .Some(file) { file.close() }
+    doc.sent = true
+    doc.page.close()
+}
+
+pub fn StaticDocument.to_http(move doc: StaticDocument) -> http.Response fails { FileError } {
+    if doc.sent { fail FileError.Position }
+    if doc.file is .Some(file) { return file.to_http()? }
+    doc.page.to_http()
+}
+
+priv fn static_document_missing() -> StaticDocument fails { ResponseError } {
+    StaticDocument { page: HttpResponse.new("Not Found",404)? }
+}
+
+priv fn document_key(raw: str) -> Option<str> {
+    if raw.len() > 12288 || raw.contains("?") || raw.contains("#") { return .None }
+    let parts: Vec<str> = []
+    for component in raw.split("/") {
+        if component.is_empty() { continue }
+        let decoded = ""
+        if (try std.url.decode_segment(component,mut decoded)).is_err() || decoded.is_empty() ||
+            decoded.starts_with(".") || decoded.contains("/") || decoded.contains("\\") ||
+            decoded.ends_with("~") || decoded == "CVS" { return .None }
+        parts.push(move decoded)
+    }
+    let joined = std.text.join(parts,"/")
+    .Some(storage_key(joined,true) ?? return .None)
+}
+
+priv fn document_index(view: StaticDocuments, key: str, engine: Templates) -> StaticDocument
+        needs { std.sys.Fs } fails { TemplateError, ResponseError } {
+    if !view.show_indexes { return static_document_missing()? }
+    let (dirs,files) = view.storage.listdir(key) ?? return static_document_missing()?
+    let path = if key.is_empty() { "./" } else { "$key/" }
+    let names: Vec<str> = []
+    for name in dirs { if document_key(filepath_to_uri(name)).is_some() { names.push("$name/") } }
+    for name in files { if document_key(filepath_to_uri(name)).is_some() { names.push(name.clone()) } }
+    names.sort()
+    let ctx = Context.new()
+    ctx.set("directory",path)
+    let values: Vec<TemplateItem> = []
+    let page = "<!doctype html><html lang=\"en\"><head><title>Index of ${html_escape(path)}</title></head><body>"
+    page.push("<h1>Index of ${html_escape(path)}</h1><ul>")
+    if !key.is_empty() { page.push("<li><a href=\"../\">../</a></li>") }
+    for filename in names {
+        values.push(TemplateItem { text: filename.clone() })
+        let link = html_escape(filepath_to_uri(filename))
+        page.push("<li><a href=\"./$link\">${html_escape(filename)}</a></li>")
+    }
+    page.push("</ul></body></html>")
+    ctx.set_sequence("file_list",values)
+    if engine.sources.contains(view.index_template) { page = engine.render(view.index_template,ctx)? }
+    StaticDocument { directory: move path, file_list: move names, page: HttpResponse.new(page)? }
+}
+
+priv fn document_type(key: str) -> (str,str) {
+    let parts = key.split(".")
+    let extension = if parts.len() > 1 { parts[parts.len()-1].clone() } else { "" }
+    let encoding = match extension {
+        "gz" => "gzip", "bz2" => "bzip2", "xz" => "xz", "br" => "br", "Z" => "compress", _ => "",
+    }
+    let leaf = if encoding.is_empty() { key.clone() } else { key[0..key.len()-extension.len()-1].clone() }
+    let media = std.mime.from_path(leaf) ?? file_media_type(leaf)
+    (move media,move encoding)
+}
+
+/// Use a raw percent-encoded path only, without the query or fragment.
+/// For an already decoded path, call serve_decoded() instead.
+pub fn StaticDocuments.serve(view: StaticDocuments, raw_path: str, if_modified_since: str = "",
+        engine: Templates = Templates.new()) -> StaticDocument
+        needs { std.sys.Fs, std.sys.Clock } fails { TemplateError, ResponseError, FileError } {
+    let prefix = view.prefix.clone()
+    if !view.debug || !prefix.starts_with("/") || !prefix.ends_with("/") || prefix.starts_with("//")
+            || !raw_path.starts_with(prefix) { return static_document_missing()? }
+    let .Some(key) = document_key(raw_path[prefix.len()..raw_path.len()]) else { return static_document_missing()? }
+    if key.is_empty() { return document_index(view,key,engine)? }
+    let path = view.storage.path(key) ?? return static_document_missing()?
+    let meta = std.sys.Fs.lstat(path) ?? return static_document_missing()?
+    if meta.kind == .Dir { return document_index(view,key,engine)? }
+    if meta.kind != .File || meta.nlink > 1 || meta.len > view.storage.max_bytes { return static_document_missing()? }
+    let mtime = meta.modified.ns.to_f64() / 1000000000.0
+    if !was_modified_since(if_modified_since,mtime) { return StaticDocument { page: HttpResponse.not_modified() } }
+    let data = view.storage.open(key) ?? return static_document_missing()?
+    let (media,encoding) = document_type(key)
+    let reply = FileResponse.new(move data, FileReplyOptions { content_type: move media })?
+    if !encoding.is_empty() { reply.head.set_header("Content-Encoding",encoding)? }
+    if (try http_date(mtime)) is .Ok(date) { reply.head.set_header("Last-Modified",date)? }
+    reply.head.set_header("X-Content-Type-Options","nosniff")?
+    StaticDocument { page: reply.head.clone(), file: .Some(move reply) }
+}
+
+pub fn StaticDocuments.serve_decoded(view: StaticDocuments, path: str, if_modified_since: str = "",
+        engine: Templates = Templates.new()) -> StaticDocument
+        needs { std.sys.Fs, std.sys.Clock } fails { TemplateError, ResponseError, FileError } {
+    if path.contains("\\") { return static_document_missing()? }
+    view.serve(escape_uri_path(path),if_modified_since,engine)?
+}

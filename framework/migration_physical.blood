@@ -1,0 +1,182 @@
+namespace briar
+
+/// Convert supported logical definitions into executable migration
+/// snapshots. Reject features that would change the storage semantics.
+priv fn historical_table(item: HistoricalModel, prefix: bool) -> str {
+    if !item.definition.options.table.is_empty() { return item.definition.options.table.clone() }
+    if !prefix { return item.definition.model.clone() }
+    let name = std.text.lower(item.definition.model)
+    "${item.app}_$name"
+}
+
+priv fn historical_field(state: ProjectState, item: HistoricalModel, field: MigrationField, prefix: bool)
+    -> Field fails { StateError } {
+    let kind = field.field_type
+    let column = field.column.clone()
+    let matches = match column.kind {
+        .Integer => kind == "IntegerField" || kind == "BigIntegerField",
+        .Text => kind == "CharField" || kind == "TextField",
+        .Boolean => kind == "BooleanField",
+        .Foreign(_) => kind == "ForeignKey",
+    }
+    if (!kind.is_empty() && !matches) || field.db_default || !field.through.is_empty() ||
+        !field.from_fields.is_empty() || !field.to_fields.is_empty() || !field.through_fields.is_empty() ||
+        !field.attributes.is_empty() || !field.db_column.is_empty() { fail StateError.Unsupported(column.name.clone()) }
+    if field.column.kind is .Foreign(reference) {
+        let target = state_target(item,reference)
+        let other = state.get(target) ?? fail StateError.Missing(target.clone())
+        column.kind = .Foreign(historical_table(other,prefix))
+        if prefix { column.name.push("_id") }
+    }
+    column
+}
+
+priv fn historical_columns(model: HistoricalModel, names: [str], prefix: bool) -> Vec<str> {
+    let columns: Vec<str> = []
+    for name in names {
+        let desc = name.starts_with("-")
+        let key = if desc { name[1..name.len()].clone() } else { name.clone() }
+        if prefix && model.get_field(key) is .Some(field) && field.column.kind is .Foreign(_) {
+            columns.push("${name}_id")
+        } else { columns.push(name.clone()) }
+    }
+    columns
+}
+
+pub fn ProjectState.migration(state: ProjectState, version: u64, prefix: bool = true)
+    -> Migration fails { StateError, bsqlite.Error } {
+    let step = Migration { version, models: [] }
+    let tables: Set<str> = Set.new()
+    for item in state.ordered_models()? {
+        let options = item.definition.options
+        if item.abstract_base || item.proxy || !options.bases.is_empty() || !options.order_field.is_empty() ||
+            !options.metadata.is_empty() || !options.constraints.is_empty() || !options.table_comment.is_empty() {
+            fail StateError.Unsupported(item.key())
+        }
+        let table = historical_table(item,prefix)
+        let key = std.text.lower(table)
+        if tables.contains(key) || key == "briar_migrations" { fail StateError.Duplicate(move table) }
+        let _ = tables.insert(move key)
+        let model = Model { table: table.clone(),fields: [] }
+        for field in item.definition.fields {
+            if field.column.name == "id" {
+                if field.column.kind != .Integer || field.field_type != "AutoField" ||
+                    field.column.default_value.is_some() || field.column.nullable || !field.db_column.is_empty() {
+                    fail StateError.Unsupported("id")
+                }
+                continue
+            }
+            model.fields.push(historical_field(state,item,field,prefix)?)
+        }
+        let _ = model.create_sql()?
+        step.models.push(move model)
+        for key in options.indexes {
+            if !key.expression.is_empty() || !key.condition.is_empty() { fail StateError.Unsupported(key.name.clone()) }
+            step.indexes.push(DbIndex { name: key.name.clone(),table: table.clone(),unique: key.unique,
+                fields: historical_columns(item,key.fields,prefix) })
+        }
+        for i in 0..options.together.len() {
+            step.indexes.push(DbIndex { name: "${table}_unique_$i",table: table.clone(),unique: true,
+                fields: historical_columns(item,options.together[i],prefix) })
+        }
+        for i in 0..options.index_together.len() {
+            step.indexes.push(DbIndex { name: "${table}_index_$i",table: table.clone(),
+                fields: historical_columns(item,options.index_together[i],prefix) })
+        }
+    }
+    let _ = db_indexes(step,.SQLite)?
+    step
+}
+
+/// Carry explicit rename hints through to the existing reversible SQL
+/// planner. The planner still decides which transitions can be applied.
+pub fn ProjectState.step(state: ProjectState, app: str, op: SchemaChange, version: u64, prefix: bool = true)
+    -> Migration fails { StateError, bsqlite.Error } {
+    let next = state.project(app,[op.clone()])?
+    let step = next.migration(version,prefix)?
+    if op.kind == .RenameModel || op.kind == .RenameField {
+        let old_key = "$app.${std.text.lower(op.model)}"
+        let old = state.get(old_key) ?? fail StateError.Missing(old_key.clone())
+        let table = historical_table(old,prefix)
+        if op.kind == .RenameModel {
+            let new_key = "$app.${std.text.lower(op.target)}"
+            let current = next.get(new_key) ?? fail StateError.Missing(new_key.clone())
+            let name = historical_table(current,prefix)
+            if table != name { step.table_renames.push(RenameTable { old: table.clone(),new: move name }) }
+        } else {
+            let field = old.get_field(op.name) ?? fail StateError.Missing(op.name.clone())
+            let suffix = if prefix && field.column.kind is .Foreign(_) { "_id" } else { "" }
+            step.renames.push(RenameField { table: table.clone(),old: "${op.name}$suffix",new: "${op.target}$suffix" })
+        }
+    }
+    step
+}
+
+/// A normalized description suitable for reporting and rebuilding native
+/// schema operations. No Python objects or code are serialized.
+pub struct ChangeDefinition {
+    pub name: str,
+    pub args: Vec<str> = [],
+    pub keywords: Vec<str>,
+    pub operation: SchemaChange,
+}
+
+pub fn SchemaChange.describe(change: SchemaChange) -> str {
+    let model = change.model
+    let field = change.name
+    let target = change.target
+    match change.kind {
+        .CreateModel => "Create model $model",
+        .DeleteModel => "Delete model $model",
+        .RenameModel => "Rename model $model to $target",
+        .AddField => "Add field $field to $model",
+        .RemoveField => "Remove field $field from $model",
+        .RenameField => "Rename field $field on $model to $target",
+        .AlterField => "Alter field $field on $model",
+        .RenameIndex => "Rename index $field on $model to $target",
+        .RemoveIndex => "Remove index $field from $model",
+        .AddConstraint => "Create constraint $field on model $model",
+        .RemoveConstraint => "Remove constraint $field from model $model",
+        _ => change.name_fragment().replace("_"," "),
+    }
+}
+
+pub fn SchemaChange.formatted_description(change: SchemaChange) -> str {
+    let prefix = match change.kind {
+        .CreateModel | .AddField | .AddIndex | .AddConstraint => "+",
+        .DeleteModel | .RemoveField | .RemoveIndex | .RemoveConstraint => "-",
+        .Barrier | .Elidable => "?",
+        _ => "~",
+    }
+    "$prefix ${change.describe()}"
+}
+
+pub fn SchemaChange.deconstruct(change: SchemaChange) -> ChangeDefinition fails { StateError } {
+    let op = change.clone()
+    let keywords: Vec<str> = []
+    let name = match op.kind {
+        .CreateModel => {
+            keywords.push("fields")
+            keywords.push("name")
+            if op.options.managers == [("objects","Manager")] { op.options.managers = [] }
+            if !op.options.managers.is_empty() { keywords.push("managers") }
+            if !op.options.bases.is_empty() { keywords.push("bases") }
+            let options = op.options.clone()
+            options.bases = []
+            options.managers = []
+            if options != (MigrationOptions {}) { keywords.push("options") }
+            "CreateModel"
+        },
+        .RenameModel => { keywords = ["old_name","new_name"]; "RenameModel" },
+        .DeleteModel => { keywords = ["name"]; "DeleteModel" },
+        .RenameField => { keywords = ["model_name","old_name","new_name"]; "RenameField" },
+        .RemoveField => { keywords = ["model_name","name"]; "RemoveField" },
+        .AddField | .AlterField => {
+            keywords = ["field","model_name","name"]
+            if !op.preserve_default { keywords.push("preserve_default") }
+            if op.kind == .AddField { "AddField" } else { "AlterField" }
+        },
+        _ => fail StateError.Unsupported(change.describe()),
+    }
+    ChangeDefinition { name: name.clone(), keywords: move keywords, operation: move op }
+}

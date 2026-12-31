@@ -1,0 +1,120 @@
+namespace briar
+
+pub fn ModelSpec.check(spec: ModelSpec, catalog: [ModelSpec] = [], backend: ModelBackend = ModelBackend {})
+    -> Vec<ModelCheck> {
+    let issues: Vec<ModelCheck> = []
+    if spec.abstract_model { return issues }
+    let db = backend.clone()
+    db.required.append_cloned(spec.required)
+    let name = spec.name.clone()
+    if name.starts_with("_") || name.ends_with("_") {
+        issues.push(model_problem(name, "models.E023", "The model name '$name' cannot start or end with an underscore as it collides with the query lookup syntax."))
+    } else if name.contains("__") {
+        issues.push(model_problem(name, "models.E024", "The model name '$name' cannot contain double underscores as it collides with the query lookup syntax."))
+    }
+    if !spec.comment.is_empty() && model_lacks(db, .Comments) {
+        issues.push(model_warning(name, "models.W046", "${db.display} does not support comments on tables (db_table_comment)."))
+    }
+    let columns: Vec<str> = []
+    let primary: u64 = 0
+    for field in spec.fields {
+        issues.append_cloned(field.check(name, db))
+        if field.primary_key == .Some(true) || field.kind == .CompositeKey { primary += 1 }
+        if model_related(field) { model_check_relation(spec, field, catalog, mut issues) }
+        if field.kind == .ManyToMany || field.kind == .CompositeKey || field.inherited { continue }
+        let column = model_field_column(field)
+        let folded = std.text.ascii_lower_str(column)
+        if columns.contains(folded) {
+            issues.push(model_problem(name, "models.E007", "Field '${field.name}' has column name '$column' that is used by another field.",
+                .Some("Specify a 'db_column' for the field.")))
+        }
+        columns.push(move folded)
+    }
+    if primary > 1 {
+        issues.push(model_problem(name, "models.E026", "The model cannot have more than one field with 'primary_key=True'."))
+    }
+    for generated in spec.generated {
+        issues.append_cloned(generated.check(name, db))
+        let folded = std.text.ascii_lower_str(generated.name)
+        if columns.contains(folded) {
+            issues.push(model_problem(name, "models.E007", "Field '${generated.name}' has column name '${generated.name}' that is used by another field.",
+                .Some("Specify a 'db_column' for the field.")))
+        }
+        columns.push(move folded)
+        let refs: Vec<str> = []
+        constraint_expr_names(generated.expression, mut refs)
+        for key in refs { model_local_field(spec, "generated columns", key, mut issues) }
+    }
+    for group in spec.unique_together {
+        for field in group { model_local_field(spec, "unique_together", field, mut issues) }
+    }
+    for index in spec.indexes { model_index(spec, index, db, mut issues) }
+    model_ordering(spec, catalog, mut issues)
+    issues
+}
+
+pub fn Model.check_schema(model: Model, others: [Model] = [], backend: ModelBackend = ModelBackend {}) -> Vec<ModelCheck> {
+    let catalog: Vec<ModelSpec> = []
+    for other in others { catalog.push(other.specification()) }
+    model.specification().check(catalog, backend)
+}
+
+/// Check the actual migration renderer as well as schema declarations.
+/// Native metadata uses explicit relation paths and creates no implicit
+/// reverse accessors. Each snapshot owns a complete catalog of its models.
+pub fn Migration.check_models(step: Migration) -> Vec<ModelCheck> {
+    let issues: Vec<ModelCheck> = []
+    let catalog: Vec<ModelSpec> = []
+    let names: Vec<str> = ["briar_migrations"]
+    for model in step.models {
+        let folded = std.text.ascii_lower_str(model.table)
+        if names.contains(folded) || folded.starts_with("sqlite_") {
+            issues.push(model_problem(model.table, "briar.E107", "Duplicate or reserved table name '${model.table}'."))
+        }
+        names.push(move folded)
+        let spec = model.specification()
+        for index in step.indexes { if index.table == model.table { spec.indexes.push(index.specification()) } }
+        catalog.push(move spec)
+    }
+    for i in 0..step.models.len() {
+        let model = step.models[i]
+        let checks = catalog[i].check(catalog)
+        issues.append_cloned(checks)
+        if !model_errors(checks) && (try model.create_sql()).is_err() {
+            issues.push(model_problem(model.table, "briar.E108", "Cannot render the SQLite table. Check identifiers, defaults and storage types."))
+        }
+    }
+    for index in step.indexes {
+        let folded = std.text.ascii_lower_str(index.name)
+        if names.contains(folded) || folded.starts_with("sqlite_") {
+            issues.push(model_problem(index.table, "briar.E109", "Duplicate or reserved index name '${index.name}'."))
+        }
+        names.push(move folded)
+        if db_table_index(step.models, index.table).is_none() {
+            issues.push(model_problem(index.table, "briar.E110", "Index '${index.name}' targets an unknown table '${index.table}'."))
+        } else if (try index.create_sql(step.models, .SQLite)).is_err() {
+            let existing = false
+            for item in issues { if item.obj == index.table && item.level == .Error { existing = true } }
+            if !existing { issues.push(model_problem(index.table, "briar.E111", "Cannot render SQLite index '${index.name}'.")) }
+        }
+    }
+    issues
+}
+
+pub enum ModelPreflightError { Invalid(u64, Vec<ModelCheck>) }
+
+/// Opt-in preflight. This performs no DDL if any snapshot has errors.
+/// Warnings are returned to the caller. db_migrate still validates all
+/// operations, rename hints, backfills, version numbers and ledger state.
+pub fn checked_migrate(mut db: bsqlite.Database, history: [Migration], target: u64) -> Vec<ModelCheck>
+    needs { std.sys.Fs } fails { bsqlite.Error, ModelPreflightError } {
+    let warnings: Vec<ModelCheck> = []
+    for version in history {
+        let result = version.check_models()
+        if model_errors(result) { fail ModelPreflightError.Invalid(version.version, result.clone()) }
+        warnings.append_cloned(result)
+    }
+    db_migrate(mut db, history, target)?
+    warnings
+}
+
