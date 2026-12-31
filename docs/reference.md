@@ -27,9 +27,9 @@ This run establishes a baseline for Django itself. The [Django test runner](http
 
 ## Native tests on main
 
-[Briar's native report](../compatibility/reports/native.json) records 1,772 passing Blood tests in release mode and the same 1,772 with AddressSanitizer. These include 1,578 named Django ports, 44 partial adaptations and 150 additional tests. Each of the 1,578 named source methods also passed in the pinned Python implementation. No skips occurred in the named Python run. A separate default upstream sample ran 483 Python tests with seven skips.
+[Briar's native report](../compatibility/reports/native.json) records 1,980 passing Blood tests in release mode and the same 1,980 with AddressSanitizer. These include 1,771 named Django ports, 50 partial adaptations and 159 additional tests. Each of the 1,771 named source methods also passed in the pinned Python implementation. No skips occurred in the named Python run. A separate default upstream sample ran 483 Python tests with seven skips.
 
-The [method review](porting.md) and [mapping](../compatibility/reports/port-status.csv) account for all 16,660 static definitions. The strict completeness check still fails on 15,082 unresolved definitions. Applicability has not been determined for all of them.
+The [method review](porting.md) and [mapping](../compatibility/reports/port-status.csv) account for all 16,660 static definitions. The strict completeness check still fails on 14,889 unresolved definitions. Applicability has not been determined for all of them.
 
 ## Blood comparisons
 

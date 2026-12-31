@@ -90,6 +90,47 @@ assert picks.values_f(mut db, [("prefix", short), ("score", F.field("votes"))])?
 
 See the [predicate](../framework/db_or_tests.blood), [XOR](../framework/db_xor_tests.blood) and [expression](../framework/db_expression_tests.blood) tests for native adaptations of Django 5.2.20 cases. SQL dialects still differ in text folding, overflow and division by zero. Correlated subqueries and arbitrary expression aliases in filters are unsupported.
 
+## Combine, slice and group results
+
+`QuerySet.project(columns)?` captures a read-only selection without querying the database. Use `project_f` for computed columns and aliases. For example, `q.project_f([("title", F.field("title")), ("kind", F.text("book"))])?` binds a constant text label alongside the title. The projection preserves SQL NULL and column types through `select`. Use `values` for the text view. A selection keeps the query as it was at projection time.
+
+```blood
+let published = Book.model().objects()
+published.filter("published", .Eq, "1")
+let popular = Book.model().objects()
+popular.filter("votes", .Gte, "10")
+let left = published.project(["id", "title"])?
+let right = popular.project(["id", "title"])?
+let combined = left.combine(.Union, [right])?
+combined.order_by("title", false, .Last)?
+combined.order_by("id", false)?
+let first_page = combined.slice(0, .Some(20))?
+let results = first_page.values(mut db)?
+```
+
+`.Union` removes duplicate projected rows, `.UnionAll` retains them, `.Intersection` keeps common rows and `.Difference` subtracts later branches. Combine different models when projected column kinds match position by position. Names come from the first input. Branches may contain earlier combinations, filters, ordering and slices. Use `q.filter_selection("id", ids)?` to filter by a single-column selection. Passing `true` as a third argument uses SQL `NOT IN`, so a NULL in the subquery can exclude otherwise unmatched rows.
+
+Order by projected names before slicing. `.First` and `.Last` control NULL placement. The default depends on the database. Add a unique final key when deterministic pagination matters. The stop position is exclusive, `.None` means no upper bound, and nested slices cannot widen a previous slice. `count` and `exists` honor the current bounds. On SQLite, use `first` to retrieve an optional row in the selection's order and `one` to require exactly one row. The [set operation tests](../framework/db_set_tests.blood) exercise ordered subqueries, cross-model aliases and empty operands.
+
+### Aggregate by key
+
+```blood
+let rows = Book.model().objects().project(["category_id", "title", "votes"])?
+let stats = rows.group_by(["category_id"], [
+    DbMeasure { name: "books", op: .Count, column: "*" },
+    DbMeasure { name: "titles", op: .Count, column: "title", distinct: true },
+    DbMeasure { name: "score", op: .Sum, column: "votes" },
+])?
+let ranked = stats.having("books", .Gte, "2")?
+ranked.order_by("score", true)?
+let leaders = ranked.values(mut db)?
+let peak = stats.group_by([], [
+    DbMeasure { name: "highest", op: .Maximum, column: "score" },
+])?
+```
+
+Grouping applies after the input selection's filters and slice. Each row contains the grouping keys followed by the named measures in declaration order. Empty keys produce one summary row even for empty input. Only `.Count` accepts `"*"`. Distinct counts require a column. `.Average` produces a floating-point result. Integer sums use signed 64-bit results. `having` applies a comparison against a named output column through a derived table. Floating-point columns cannot be used with `having` or `filter_selection`. Aggregate results can be grouped again. See the [grouping tests](../framework/db_group_tests.blood).
+
 ## Many-to-many relationships
 
 The [many-to-many manager](../framework/db_many.blood) uses an intermediary table with two cascading foreign keys. A book from the example above can have a primary category and also appear under several topics. Continuing in the same SQLite database, add the intermediary model to the next migration.
@@ -231,6 +272,8 @@ The [PostgreSQL extension](../postgres/postgres.blood) uses Blood's `sql.pg` poo
 | Modify a filtered set | `q.pg_update([("published", .Some("1"))])?`, `q.pg_update_f(assignments)?`, `q.pg_delete()?` |
 
 `pg_one` raises `MatchError.NotFound` or `MatchError.Multiple` if the selection does not contain exactly one row. Queryset updates and deletes reject slices and distinct queries. Use `.None` in an update to clear a nullable field. Writes on an unfiltered queryset affect every row.
+
+For projected, grouped and combined selections, use `selection.pg_select()?`, `selection.pg_values()?`, `selection.pg_count()?` or `selection.pg_exists()?`. These use the same selection definitions as SQLite.
 
 Each batch executes one parameterized insert per row on one connection. A failed insert rolls back the batch. To include a batch in a larger transaction, call a helper that needs `sql.Db` inside `sql.tx` under `provide { sql.InTx(tx.id()) }`. This binds operations to the transaction's connection. A nested batch uses a savepoint. The [transaction scenarios](../postgres/postgres_tests.blood) show recovery after a duplicate key and rollback after a successful nested batch. PostgreSQL sequences can retain gaps after rollback.
 

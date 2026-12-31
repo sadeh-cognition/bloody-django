@@ -1,0 +1,229 @@
+namespace briar
+
+/// IDs always come from the server's query, never directly from posted data.
+/// Build a fresh instance for each request and use an explicit writable field list.
+pub struct ModelFormSet {
+    priv group: FormSet,
+    priv scope: QuerySet,
+    priv columns: Vec<str>,
+    priv snapshot: Vec<Vec<str>>,
+    priv fixed: Vec<(str,str)>,
+    priv edit_only: bool,
+    priv saved: bool = false,
+}
+
+pub struct FormSetChanges {
+    pub inserted: Vec<i64> = [],
+    pub updated: Vec<i64> = [],
+    pub deleted: Vec<i64> = [],
+}
+
+priv fn modelset_fields(columns: [str], row: [str]) -> Vec<(str,str)> {
+    let result: Vec<(str,str)> = []
+    for i in 0..columns.len { result.push((columns[i].clone(),row[i].clone())) }
+    result
+}
+
+pub fn ModelFormSet.new(mut db: bsqlite.Database, query: QuerySet, fields: [str],
+    options: FormSetOptions = FormSetOptions {}, edit_only: bool = false, fixed: [(str,str)] = [])
+    -> ModelFormSet needs { std.sys.Fs } fails { bsqlite.Error, FormSetError } {
+    if fields.len == 0 { fail FormSetError.Configuration }
+    let columns: Vec<str> = ["id"]
+    for field in fields {
+        if query.model.field(field).is_none() || columns.contains(field) { fail FormSetError.Configuration }
+        columns.push(field.clone())
+    }
+    let assigned = columns.clone()
+    for (name,value) in fixed {
+        let .Some(field) = query.model.field(name) else { fail FormSetError.Configuration }
+        if assigned.contains(name) { fail FormSetError.Configuration }
+        let _ = db_bound(field.kind,value)?
+        assigned.push(name.clone())
+    }
+    let prototype = Form.for_fields(query.model,fields)
+    prototype.add(FormField { name: "id", kind: .Hidden, required: false })
+    let group = FormSet.new(prototype,options)?
+    let scope = query.clone()
+    scope.order_by("id",false)
+    let limit = options.absolute_max+1
+    scope.limit(std.num.min<u64>(scope.max_rows ?? limit,limit))
+    let snapshot = scope.values(mut db,columns)?
+    if snapshot.len() > options.absolute_max { fail FormSetError.TooManyInitial }
+    let initial: Vec<Vec<(str,str)>> = []
+    for row in snapshot { initial.push(modelset_fields(columns,row)) }
+    group.initial(initial)?
+    ModelFormSet { group: move group, scope: move scope, columns: move columns,
+        snapshot: move snapshot, fixed: fixed.to_vec(), edit_only }
+}
+
+/// An inline formset limits both reads and writes to the selected parent.
+/// A submitted foreign key can never change the parent of an existing object.
+pub fn ModelFormSet.inline(mut db: bsqlite.Database, parent: Model, parent_id: i64,
+    child: Model, foreign_key: str, fields: [str], options: FormSetOptions,
+    edit_only: bool = false) -> ModelFormSet
+    needs { std.sys.Fs } fails { bsqlite.Error, FormSetError } {
+    if parent.get(mut db,parent_id)?.is_none() { fail bsqlite.Error.NotFound }
+    let children = child.children(parent,foreign_key,parent_id)?
+    ModelFormSet.new(mut db,children,fields,options,edit_only,[(foreign_key.clone(),"$parent_id")])?
+}
+
+pub fn ModelFormSet.forms(set: ModelFormSet) -> FormSet { set.group.clone() }
+pub fn ModelFormSet.is_valid(set: ModelFormSet) -> bool { set.group.is_valid() }
+pub fn ModelFormSet.render(set: ModelFormSet) -> str { set.group.render() }
+pub fn ModelFormSet.records(set: ModelFormSet) -> Vec<Vec<str>> { set.snapshot.clone() }
+
+priv fn modelset_title(name: str) -> str {
+    if name.is_empty() || !std.text.is_ascii(name) { return name.clone() }
+    let result = std.text.upper(name[0..1])
+    let tail = name[1..name.len()].clone()
+    result.push(tail.replace("_"," "))
+    result
+}
+
+priv fn modelset_unique(mut db: bsqlite.Database, mut group: FormSet, model: Model)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let object = modelset_title(model.table)
+    for field in model.fields {
+        if !field.unique { continue }
+        let title = modelset_title(field.name)
+        let name = field.name.clone()
+        let seen: Set<str> = Set.new()
+        for i in 0..group.rows.len() {
+            if group.rows[i].deleted || group.rows[i].empty { continue }
+            let value = group.rows[i].form.cleaned(field.name)
+            if value.is_empty() { continue }
+            let id = group.rows[i].form.cleaned("id")
+            let q = model.objects()
+            q.filter(field.name,.Eq,value)
+            if !id.is_empty() { q.filter("id",.Ne,id) }
+            if q.exists(mut db)? {
+                group.add_error(i,field.name,"$object with this $title already exists.")
+            } else if seen.contains(value) {
+                group.add_error(i,"","Please correct the duplicate values below.")
+                group.add_non_form_error("Please correct the duplicate data for $name.")
+            }
+            let _ = seen.insert(value.clone())
+        }
+    }
+}
+
+pub fn ModelFormSet.bind(mut set: ModelFormSet, mut db: bsqlite.Database, pairs: [(str,str)])
+    needs { std.sys.Fs } fails { bsqlite.Error, FormSetError } {
+    if set.saved { fail bsqlite.Error.Usage }
+    let prefix = set.group.options.prefix.clone()
+    let count = formset_count(pairs,"$prefix-INITIAL_FORMS",true) ?? 0
+    if count > set.group.options.absolute_max {
+        set.group.bind(pairs)
+        return
+    }
+    let authorized: Map<str,u64> = Map.new()
+    for i in 0..set.snapshot.len() { authorized.insert(set.snapshot[i][0].clone(),i) }
+    let buckets = formset_buckets(pairs,prefix,count)
+    let initial: Vec<Vec<(str,str)>> = []
+    let used: Set<str> = Set.new()
+    let invalid: Vec<(u64,str)> = []
+    for i in 0..count {
+        let id = formset_input(buckets[i],"id")
+        let submitted: u64 = 0
+        for (key,_) in buckets[i] { if key == "id" { submitted += 1 } }
+        let at = authorized.get(id) ?? set.snapshot.len()
+        if submitted == 1 && !used.contains(id) && at < set.snapshot.len() {
+            initial.push(modelset_fields(set.columns,set.snapshot[at]))
+            let _ = used.insert(id.clone())
+        } else {
+            initial.push([])
+            let message = if id.is_empty() { "This field is required." }
+                else { "Select a valid choice. That choice is not one of the available choices." }
+            invalid.push((i,move message))
+        }
+    }
+    set.group.initial(initial)?
+    set.group.bind(pairs)
+    if !set.group.non_form_errors().is_empty() { return }
+    for (i,message) in invalid {
+        if set.group.should_delete(i) { set.group.add_non_form_error("Invalid object selected for deletion.") }
+        else { set.group.add_error(i,"id",message) }
+    }
+    for i in count..set.group.form_count() {
+        if !set.group.rows[i].form.cleaned("id").is_empty() {
+            set.group.add_error(i,"id","New forms cannot specify an object ID.")
+        }
+    }
+    if set.group.is_valid() {
+        // A database error must not leave the group in a savable state.
+        errdefer { set.group.add_non_form_error("Could not check uniqueness.") }
+        modelset_unique(mut db,mut set.group,set.scope.model)?
+    }
+}
+
+priv fn modelset_write(mut db: bsqlite.Database, model: Model, id: Option<i64>,
+    values: [(str,str)]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db_name(model.table)?
+    let columns: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    let slots: Vec<str> = []
+    for (name,value) in values {
+        if name == "id" { continue }
+        let .Some(field) = model.field(name) else { fail bsqlite.Error.Usage }
+        let column = model.column(name)?
+        columns.push(if id.is_some() { "$column = ?" } else { column.clone() })
+        slots.push("?")
+        if field.nullable && value.is_empty() { params.push(.Null) }
+        else { params.push(db_bound(field.kind,value)?) }
+    }
+    let names = std.text.join(columns,", ")
+    if id is .Some(pk) {
+        params.push(.Int(pk))
+        if db.exec_params("UPDATE $table SET $names WHERE id = ?",params)? != 1 { fail bsqlite.Error.NotFound }
+        return pk
+    }
+    let placeholders = std.text.join(slots,", ")
+    let _ = db.exec_params("INSERT INTO $table ($names) VALUES ($placeholders)",params)?
+    db.last_insert_rowid()
+}
+
+/// Return the rows that would be written without opening a transaction.
+pub fn ModelFormSet.pending(set: ModelFormSet) -> Vec<FormSetRow> {
+    let rows: Vec<FormSetRow> = []
+    for row in set.group.cleaned_rows() {
+        if row.changed && (row.initial || !set.edit_only) { rows.push(row.clone()) }
+    }
+    rows
+}
+
+/// Apply deletes, edits and additions atomically. Recheck the authorized query
+/// inside the write transaction, failing closed if any projected row changed.
+pub fn ModelFormSet.save(mut set: ModelFormSet, mut db: bsqlite.Database, commit: bool = true) -> FormSetChanges
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !set.is_valid() || set.saved { fail bsqlite.Error.Usage }
+    let plan = FormSetChanges {}
+    for i in set.group.deleted_indices() {
+        plan.deleted.push(db_integer(formset_input(set.group.initial_rows[i],"id"))?)
+    }
+    let rows = set.pending()
+    for row in rows {
+        if row.initial { plan.updated.push(db_integer(formset_input(set.group.initial_rows[row.index],"id"))?) }
+    }
+    if !commit { return plan }
+    let inserted = db_atomic(mut db, |mut tx: bsqlite.Database| -> Vec<i64> {
+        if set.scope.values(mut tx,set.columns)? != set.snapshot { fail bsqlite.Error.Constraint }
+        let ids: Vec<i64> = []
+        for id in plan.deleted {
+            if set.scope.model.delete(mut tx,id)? != 1 { fail bsqlite.Error.NotFound }
+        }
+        for row in rows {
+            if row.initial {
+                let pk = db_integer(formset_input(set.group.initial_rows[row.index],"id"))?
+                let _ = modelset_write(mut tx,set.scope.model,.Some(pk),row.values)?
+            } else {
+                let values = row.values.clone()
+                values.append_cloned(set.fixed)
+                ids.push(modelset_write(mut tx,set.scope.model,.None,values)?)
+            }
+        }
+        ids
+    })?
+    plan.inserted = move inserted
+    set.saved = true
+    plan
+}

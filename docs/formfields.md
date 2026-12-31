@@ -1,5 +1,7 @@
 # Field validation and formsets
 
+See [Formsets and bulk editing](formsets.md) for management forms, cross-row validation and database-backed updates.
+
 Use [FormField](../framework/forms.blood) to declare a field. `validate` returns a typed `Result<FormValue, str>`. The error contains the validation message. `validate_optional(.None)` represents an absent key.
 
 ```blood

@@ -1,0 +1,212 @@
+namespace briar
+
+@derive(std.Eq, std.Show, Copy)
+pub enum HeaderError { InvalidEncoding, Limit, Malformed }
+
+priv fn header_parts(line: str, separator: u8, limit: u64) -> Vec<str> fails { HeaderError } {
+    let parts: Vec<str> = []
+    let quote = false
+    let at: u64 = 0
+    let start: u64 = 0
+    while at < line.len() {
+        let c = line.byte(at)
+        if c == 0 || c == '\r' || c == '\n' { fail HeaderError.Malformed }
+        if quote && c == '\\' && at+1 < line.len() {
+            at += 1
+            let escaped = line.byte(at)
+            if escaped == 0 || escaped == '\r' || escaped == '\n' { fail HeaderError.Malformed }
+        }
+        else if c == '"' { quote = !quote }
+        else if c == separator && !quote {
+            if parts.len()+1 >= limit { fail HeaderError.Limit }
+            parts.push(line[start..at].trim())
+            start = at+1
+        }
+        at += 1
+    }
+    parts.push(line[start..line.len()].trim())
+    parts
+}
+
+priv fn decode_parameter(value: str) -> str fails { HeaderError } {
+    let bits = value.split("'")
+    let codec = if bits.len() == 3 { std.text.ascii_lower_str(bits[0]) } else { "utf-8" }
+    let raw = if bits.len() == 3 { bits[2].clone() } else { value.clone() }
+    let out = ""
+    if codec == "iso-8859-1" || codec == "latin-1" {
+        let bytes = std.enc.percent_decode_bytes(raw) ?? fail HeaderError.InvalidEncoding
+        for b in bytes { out.push(std.text.from_scalar(b.to_u32())) }
+    } else if codec == "utf-8" || codec == "utf8" || codec == "us-ascii" || codec == "ascii" || codec.is_empty() {
+        std.enc.push_percent_decode_lossy(mut out,raw)
+    } else { fail HeaderError.InvalidEncoding }
+    out
+}
+
+pub fn parse_header_parameters(line: str) -> (str,QueryDict) fails { HeaderError } {
+    let items = header_parts(line,';',128)?
+    let name = std.text.ascii_lower_str(items[0])
+    let params = QueryDict { writable: true }
+    for i in 1..items.len() {
+        let part = items[i].clone()
+        let eq = part.find("=") ?? continue
+        let key = std.text.ascii_lower_str(part[0..eq].trim())
+        let value = part[eq+1..part.len()].trim()
+        if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+            value = value[1..value.len()-1].clone().replace("\\\\","\\").replace("\\\"","\"")
+        }
+        if key.ends_with("*") {
+            key = key[0..key.len()-1].clone()
+            value = decode_parameter(value)?
+        }
+        if !key.is_empty() { params.set(key,value) ?? fail HeaderError.Malformed }
+    }
+    params.writable = false
+    (move name,move params)
+}
+
+pub fn content_disposition_header(attachment: bool, filename: str = "") -> Option<str> {
+    let kind = if attachment { "attachment" } else { "inline" }
+    if filename.is_empty() { return if attachment { .Some("attachment") } else { .None } }
+    for c in std.bytes.of_str(filename) {
+        if (c < 32 && c != '\t') || c >= 127 {
+            let encoded = ""
+            encode_query_part(mut encoded,filename,"/")
+            return .Some("$kind; filename*=utf-8''$encoded")
+        }
+    }
+    let escaped = filename.replace("\\","\\\\").replace("\"","\\\"")
+    .Some("$kind; filename=\"$escaped\"")
+}
+
+pub struct MediaType {
+    pub main_type: str,
+    pub sub_type: str,
+    pub params: QueryDict,
+    pub range_params: QueryDict,
+    pub quality: f64,
+    pub specificity: u8,
+}
+
+pub fn MediaType.parse(raw: str) -> MediaType fails { HeaderError } {
+    let (name,params) = parse_header_parameters(raw)?
+    let split = name.find("/") ?? name.len()
+    let main = name[0..split].clone()
+    let sub = if split < name.len() { name[split+1..name.len()].clone() } else { "" }
+    let rest = params.mutable_copy()
+    let q = std.num.parse_f64(params.get("q") ?? "1") ?? 1.0
+    if !q.is_finite() || q < 0.0 || q > 1.0 { q = 1.0 }
+    let _ = rest.pop("q") ?? []
+    rest.writable = false
+    let specificity: u8 = if main == "*" { 0 } else if sub == "*" { 1 } else if rest.len() == 0 { 2 } else { 3 }
+    MediaType { main_type: move main, sub_type: move sub, params: move params, range_params: move rest,
+        quality: (q*1000.0).round()/1000.0, specificity }
+}
+
+pub fn MediaType.text(m: MediaType) -> str {
+    let value = m.main_type.clone()
+    if !m.sub_type.is_empty() { value.push("/"); value.push(m.sub_type) }
+    for (name,item) in m.params.items() { value.push("; $name=$item") }
+    value
+}
+
+pub fn MediaType.repr(m: MediaType) -> str {
+    let label = m.text()
+    "<MediaType: $label>"
+}
+
+pub fn MediaType.matches(m: MediaType, other: MediaType) -> bool {
+    if m.main_type.is_empty() || m.sub_type.is_empty() || other.main_type.is_empty() || other.sub_type.is_empty() { return false }
+    if m.main_type != "*" && other.main_type != "*" && m.main_type != other.main_type { return false }
+    if m.sub_type != "*" && other.sub_type != "*" && m.sub_type != other.sub_type { return false }
+    if other.range_params.len() == 0 { return true }
+    if m.range_params.len() != other.range_params.len() { return false }
+    for (k,v) in other.range_params.items() {
+        if m.range_params.get(k) != .Some(v.clone()) { return false }
+    }
+    true
+}
+
+pub struct AcceptHeader { pub accepted_types: Vec<MediaType> }
+
+priv fn preference(t: MediaType, precedence: bool) -> u64 {
+    let q = (t.quality*1000.0).round().to_u64()
+    let s = t.specificity.to_u64()
+    if precedence { s*1001 + q } else { q*4 + s }
+}
+
+pub fn AcceptHeader.parse(value: str = "*/*") -> AcceptHeader fails { HeaderError } {
+    let types: Vec<MediaType> = []
+    for token in header_parts(value,',',512)? {
+        if token.is_empty() { continue }
+        let item = MediaType.parse(token)?
+        if item.quality > 0.0 { types.push(move item) }
+    }
+    types.sort_by { a,b => std.Ord.cmp(preference(b,false),preference(a,false)) }
+    AcceptHeader { accepted_types: move types }
+}
+
+pub fn AcceptHeader.ordered(h: AcceptHeader, precedence: bool = false) -> Vec<str> {
+    let items = h.accepted_types.clone()
+    if precedence { items.sort_by { a,b => std.Ord.cmp(preference(b,true),preference(a,true)) } }
+    let result: Vec<str> = []
+    for item in items { result.push(item.text()) }
+    result
+}
+
+priv fn best_match(h: AcceptHeader, offer: str) -> Option<u64> {
+    let wanted = MediaType.parse(offer) ?? return .None
+    let best: Option<u64> = .None
+    for i in 0..h.accepted_types.len() {
+        let item = h.accepted_types[i]
+        if best is .Some(index) && h.accepted_types[index].specificity >= item.specificity { continue }
+        if wanted.matches(item) { best = .Some(i) }
+    }
+    best
+}
+
+pub fn AcceptHeader.accepted_type(h: AcceptHeader, offer: str) -> Option<MediaType> {
+    let index = best_match(h,offer) ?? return .None
+    .Some(h.accepted_types[index].clone())
+}
+
+pub fn AcceptHeader.accepts(h: AcceptHeader, offer: str) -> bool { best_match(h,offer).is_some() }
+
+pub fn AcceptHeader.get_preferred_type(h: AcceptHeader, offers: [str]) -> Option<str> {
+    let index = h.accepted_types.len()
+    let result: Option<str> = .None
+    for offer in offers {
+        let matched = best_match(h,offer) ?? continue
+        if matched < index {
+            result = .Some(offer.clone())
+            index = matched
+        }
+    }
+    result
+}
+
+pub fn WebRequest.accept_header(req: WebRequest) -> AcceptHeader fails { HeaderError } {
+    if req.header("Accept").is_none() { return AcceptHeader.parse()? }
+    AcceptHeader.parse(req.header_list("Accept"))?
+}
+
+pub fn WebRequest.accepts(req: WebRequest, offer: str) -> bool {
+    let header = req.accept_header() ?? return false
+    header.accepts(offer)
+}
+
+pub fn WebRequest.get_preferred_type(req: WebRequest, offers: [str]) -> Option<str> {
+    let header = req.accept_header() ?? return .None
+    header.get_preferred_type(offers)
+}
+
+pub fn HeaderError.message(e: HeaderError) -> str {
+    match e {
+        .InvalidEncoding => "Invalid encoding",
+        .Limit => "Too many header parameters",
+        .Malformed => "Malformed header",
+    }
+}
+
+pub fn MediaType.from_optional(line: Option<str>) -> MediaType fails { HeaderError } {
+    MediaType.parse(line ?? "")?
+}

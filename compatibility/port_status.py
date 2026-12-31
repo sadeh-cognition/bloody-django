@@ -139,6 +139,9 @@ def check_source(root, version):
         conditions = subprocess.check_output([sys.executable, HOME / "port_conditions.py", root], text=True)
         if conditions.strip() != (FRAMEWORK / "conditional_django_tests.blood").read_text().strip():
             raise ValueError("Regenerated conditional tests differ from checked-in assertions")
+        media = subprocess.check_output([sys.executable, HOME / "port_http.py", root], text=True)
+        if media.strip() != (FRAMEWORK / "media_django_tests.blood").read_text().strip():
+            raise ValueError("Regenerated HTTP tests differ from checked-in assertions")
         labels = sorted(n for n, (k, _, _) in port_index().items() if k == "django")
         if len(set(map(runnable, labels))) != len(labels):
             raise ValueError("Multiple source labels resolved to the same runnable method")

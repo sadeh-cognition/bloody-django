@@ -1,0 +1,174 @@
+namespace briar
+
+@derive(Copy, std.Eq)
+pub enum SetOperator { Union, UnionAll, Intersection, Difference }
+
+@derive(Copy, std.Eq)
+pub enum NullPlacement { Default, First, Last }
+
+/// A lazy, read-only projection. Store both renderings because compound
+/// branches may contain dialect-specific filters or an offset without a limit.
+pub struct DbSelection {
+    priv names: Vec<str>,
+    priv kinds: Vec<Option<FieldKind>>,
+    priv sqlite: str,
+    priv postgres: str,
+    priv args: Vec<bsqlite.OwnedVal>,
+    priv ordering: Vec<str> = [],
+    priv skip: u64 = 0,
+    priv take: Option<u64> = .None,
+}
+
+pub fn DbSelection.columns(s: DbSelection) -> Vec<str> { s.names.clone() }
+
+pub fn QuerySet.project(q: QuerySet, columns: [str]) -> DbSelection fails { bsqlite.Error } {
+    let projections: Vec<(str, F)> = []
+    for name in columns { projections.push((name.clone(), F.field(name))) }
+    q.project_f(projections)?
+}
+
+pub fn QuerySet.project_f(q: QuerySet, projections: [(str, F)]) -> DbSelection fails { bsqlite.Error } {
+    let names: Vec<str> = []
+    let kinds: Vec<Option<FieldKind>> = []
+    let folded: Vec<str> = []
+    let scratch: Vec<bsqlite.OwnedVal> = []
+    for (name, value) in projections {
+        let lower = std.text.ascii_lower_str(name)
+        if folded.contains(lower) || name.len() > 63 { fail bsqlite.Error.Usage }
+        folded.push(move lower)
+        let (_, kind) = db_expression(q.model, value, mut scratch)?
+        names.push(name.clone())
+        kinds.push(.Some(move kind))
+    }
+    let (a, args) = db_annotation_sql(q, projections, .SQLite)?
+    let (b, _) = db_annotation_sql(q, projections, .PostgreSQL)?
+    DbSelection { names: move names, kinds: move kinds, sqlite: move a, postgres: move b, args: move args }
+}
+
+/// Preserve selected column names from the first operand. All operands must
+/// have the same arity and corresponding kinds, even across different models.
+pub fn DbSelection.combine(s: DbSelection, op: SetOperator, others: [DbSelection])
+    -> DbSelection fails { bsqlite.Error } {
+    if others.len == 0 { return s.clone() }
+    let joiner = match op {
+        .Union => " UNION ", .UnionAll => " UNION ALL ",
+        .Intersection => " INTERSECT ", .Difference => " EXCEPT ",
+    }
+    let a: Vec<str> = [s.branch(.SQLite)]
+    let b: Vec<str> = [s.branch(.PostgreSQL)]
+    let params = s.args.clone()
+    for other in others {
+        if other.kinds != s.kinds { fail bsqlite.Error.Mismatch }
+        a.push(other.branch(.SQLite))
+        b.push(other.branch(.PostgreSQL))
+        params.append_cloned(other.args)
+    }
+    DbSelection {
+        names: s.names.clone(), kinds: s.kinds.clone(), args: move params,
+        sqlite: std.text.join(a, joiner), postgres: std.text.join(b, joiner),
+    }
+}
+
+priv fn DbSelection.branch(s: DbSelection, dialect: DbDialect) -> str {
+    let sql = db_selection_statement(s, dialect)
+    "SELECT * FROM ($sql) AS branch"
+}
+
+priv fn db_selection_statement(s: DbSelection, dialect: DbDialect) -> str {
+    let sql = if dialect == .SQLite { s.sqlite.clone() } else { s.postgres.clone() }
+    if !s.ordering.is_empty() {
+        let order = std.text.join(s.ordering, ", ")
+        sql = "SELECT * FROM ($sql) AS result_rows ORDER BY $order"
+    } else if s.skip > 0 || s.take.is_some() {
+        sql = "SELECT * FROM ($sql) AS result_rows"
+    }
+    if s.take is .Some(n) { sql.push(" LIMIT $n") }
+    else if dialect == .SQLite && s.skip > 0 { sql.push(" LIMIT -1") }
+    if s.skip > 0 { sql.push(" OFFSET ${s.skip}") }
+    sql
+}
+
+pub fn DbSelection.order_by(mut s: DbSelection, column: str, descending: bool, nulls: NullPlacement = .Default)
+    fails { bsqlite.Error } {
+    if !s.names.contains(column) || s.take.is_some() || s.skip > 0 { fail bsqlite.Error.Usage }
+    let col = db_name(column)?
+    let dir = if descending { "DESC" } else { "ASC" }
+    let placement = match nulls { .Default => "", .First => " NULLS FIRST", .Last => " NULLS LAST" }
+    s.ordering.push("$col $dir$placement")
+}
+
+/// Apply a half-open slice relative to the existing bounds without widening it.
+pub fn DbSelection.slice(s: DbSelection, start: u64, stop: Option<u64>) -> DbSelection fails { bsqlite.Error } {
+    let out = s.clone()
+    let max: u64 = 9223372036854775807
+    if start > max - s.skip { fail bsqlite.Error.Usage }
+    out.skip += start
+    if s.take is .Some(n) { out.take = .Some(if start >= n { 0 } else { n - start }) }
+    if stop is .Some(end) {
+        if end > max { fail bsqlite.Error.Usage }
+        let length = if start >= end { 0 } else { end - start }
+        if length < (out.take ?? max) || out.take.is_none() { out.take = .Some(length) }
+    }
+    out
+}
+
+pub fn DbSelection.none(s: DbSelection) -> DbSelection {
+    let copy = s.clone()
+    copy.take = .Some(0)
+    copy
+}
+
+pub fn QuerySet.none(q: QuerySet) -> QuerySet {
+    let copy = q.clone()
+    copy.where_q(Q.one_of("id", []))
+    copy
+}
+
+pub fn DbSelection.select(s: DbSelection, mut db: bsqlite.Database) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.query_params(db_selection_statement(s, .SQLite), s.args)?
+}
+
+pub fn DbSelection.values(s: DbSelection, mut db: bsqlite.Database) -> Vec<Vec<str>>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_strings(s.select(mut db)?)?
+}
+
+pub fn DbSelection.count(s: DbSelection, mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let inner = db_selection_statement(s, .SQLite)
+    let rows = db.query_params("SELECT COUNT(*) FROM ($inner) AS subset", s.args)?
+    let .Some(.Int(n)) = rows.cell(0, 0) else { fail bsqlite.Error.Mismatch }
+    n
+}
+
+pub fn DbSelection.exists(s: DbSelection, mut db: bsqlite.Database) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    !s.slice(0, .Some(1))?.select(mut db)?.rows.is_empty()
+}
+
+pub fn DbSelection.first(s: DbSelection, mut db: bsqlite.Database) -> Option<Vec<str>>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.slice(0, .Some(1))?.values(mut db)?.get_cloned(0)
+}
+
+pub fn DbSelection.one(s: DbSelection, mut db: bsqlite.Database) -> Vec<str>
+    needs { std.sys.Fs } fails { bsqlite.Error, MatchError } {
+    let rows = s.slice(0, .Some(2))?.values(mut db)?
+    if rows.is_empty() { fail MatchError.NotFound }
+    if rows.len() > 1 { fail MatchError.Multiple }
+    rows[0].clone()
+}
+
+/// Restrict by a projected column, including a compound query. EXCEPT and
+/// NOT IN have different semantics for NULL. This uses SQL NOT IN.
+pub fn QuerySet.filter_selection(mut q: QuerySet, column: str, inner: DbSelection, exclude: bool = false)
+    fails { bsqlite.Error } {
+    let .Some(field) = q.model.field(column) else { fail bsqlite.Error.Usage }
+    if inner.kinds.len() != 1 || inner.kinds[0] != .Some(field.kind) { fail bsqlite.Error.Mismatch }
+    let col = db_name(column)?
+    let op = if exclude { "NOT IN" } else { "IN" }
+    let a = db_selection_statement(inner, .SQLite)
+    let b = db_selection_statement(inner, .PostgreSQL)
+    q.subqueries.push(SubqueryPart { sqlite: "$col $op ($a)", postgres: "$col $op ($b)", args: inner.args.clone() })
+}

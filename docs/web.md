@@ -41,6 +41,14 @@ For an HTML form, place `req.csrf_token` in the context under `csrf_token`, rend
 
 Set `Settings.csrf_header` to replace the default header name. `Settings.trusted_origins` takes origins including scheme and any explicit port. A pattern like `https://*.example.com` trusts the base domain and its subdomains. Keep it empty unless those applications share the same trust boundary. The gateway accepts legacy masked cookies. [Token comparison](../framework/csrf.blood) uses [libsodium](https://doc.libsodium.org/helpers) through `briar.PasswordEngine`. Provide this service alongside `std.sys.Host` at the program or test root, including for the test client.
 
+## Content negotiation
+
+`req.get_preferred_type(["text/html", "application/json"])` returns a matching offer or `.None`. Use `req.accepts("application/json")` for one offer. The parser combines repeated Accept fields, treats an absent field as `*/*`, and distinguishes it from an empty field. It considers quality, media parameters, wildcard specificity and offer order. The helpers decline matches on a parse error. Call `req.accept_header()` directly to inspect the error or reuse one parsed header.
+
+When the response depends on Accept, call `patch_vary_headers(response, ["Accept"])` on all paths, including a 406 response. The [example tests](../framework/media_tests.blood) exercise this with a site provider and test client.
+
+`parse_header_parameters` reads quoted parameters and extended UTF-8, ASCII and Latin-1 values. Parsing is bounded to 512 media ranges and 127 parameters per range. `content_disposition_header` constructs an inline or attachment field with an optional filename. Treat incoming filenames as untrusted display text and apply storage rules independently.
+
 ## Middleware and concurrency
 
 Wrap a site with service layers. In Polls, `RequestIds` attaches a generated response ID and `ContentPolicy` adds a content security policy. The [middleware source](../framework/middleware.blood) shows how a layer delegates to the inner site's patterns and response. The gateway applies common security headers to rejected requests as well as successful results.
