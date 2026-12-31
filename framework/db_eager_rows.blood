@@ -1,0 +1,199 @@
+namespace briar
+
+priv struct EagerCache {
+    values: Map<i64, Option<FetchedRow>>,
+}
+
+/// Result-local object snapshots. A missing cache entry and a known
+/// absence are distinct, including on reverse one-to-one relationships.
+pub struct JoinedRows {
+    pub rows: Vec<FetchedRow> = [],
+    pub statements: Vec<PrefetchStatement> = [],
+    priv catalog: Vec<DbRelation>,
+    priv cache: Vec<EagerCache> = [],
+    priv extras: Vec<str> = [],
+    priv values: Vec<Vec<Option<str>>> = [],
+}
+
+pub fn JoinedRows.query_count(result: JoinedRows) -> u64 { result.statements.len() }
+
+pub fn JoinedRows.get(result: JoinedRows) -> FetchedRow fails { MatchError } {
+    if result.rows.is_empty() { fail MatchError.NotFound }
+    if result.rows.len() > 1 { fail MatchError.Multiple }
+    result.rows[0].clone()
+}
+
+pub fn JoinedRows.extra_value(result: JoinedRows, row: u64, name: str) -> Option<str> fails { bsqlite.Error } {
+    if row >= result.values.len() { fail bsqlite.Error.Usage }
+    for i in 0..result.extras.len() {
+        if result.extras[i] == name { return result.values[row][i].clone() }
+    }
+    fail bsqlite.Error.Usage
+}
+
+priv fn eager_inverse(a: DbRelation, b: DbRelation) -> bool {
+    if a.target != b.owner || a.owner != b.target || !b.scope.is_empty() { return false }
+    if a.edge is .Forward(key) && b.edge is .Reverse(back, true) { return back == key }
+    if b.edge is .Forward(key) && a.edge is .Reverse(back, true) { return back == key }
+    false
+}
+
+priv fn eager_remember(mut result: JoinedRows, edge: u64, owner: FetchedRow, target: Option<FetchedRow>) {
+    result.cache[edge].values.insert(owner.id, target.clone())
+    let .Some(child) = target else { return }
+    // A one-to-one join determines its inverse. Never pre-fill a scoped
+    // inverse without first evaluating that edge's own predicate.
+    for i in 0..result.catalog.len() {
+        if eager_inverse(result.catalog[edge], result.catalog[i]) {
+            result.cache[i].values.insert(child.id, .Some(owner.clone()))
+        }
+    }
+}
+
+priv fn eager_cache_row(mut result: JoinedRows, steps: [EagerStep], root: Model, raw: bsqlite.RowSet,
+    row: u64, values: [str]) fails { bsqlite.Error } {
+    let owner = prefetch_row(root, raw, values, row, 0)?
+    let offset = root.fields.len() + 1
+    if !result.extras.is_empty() {
+        let extras: Vec<Option<str>> = []
+        for _ in result.extras {
+            if raw.cell(row, offset) is .Some(.Null) { extras.push(.None) }
+            else { extras.push(.Some(values[offset].clone())) }
+            offset += 1
+        }
+        result.values.push(move extras)
+    }
+    let parents: Vec<Option<FetchedRow>> = []
+    for step in steps {
+        if !step.selected {
+            parents.push(.None)
+            continue
+        }
+        let target = result.catalog[step.edge].target.clone()
+        let current: Option<FetchedRow> = if raw.cell(row, offset) is .Some(.Null) { .None }
+            else { .Some(prefetch_row(target, raw, values, row, offset)?) }
+        // Every selected edge contributes a full projection even when its
+        // parent was absent. Skip the slot, never shift following siblings.
+        offset += target.fields.len() + 1
+        if step.parent is .Some(i) {
+            if parents[i] is .Some(parent) { eager_remember(mut result, step.edge, parent, current) }
+        } else { eager_remember(mut result, step.edge, owner, current) }
+        parents.push(move current)
+    }
+    result.rows.push(move owner)
+}
+
+pub fn JoinedQuery.fetch(q: JoinedQuery, mut db: bsqlite.Database) -> JoinedRows
+    needs { std.sys.Fs } fails { bsqlite.Error, JoinError } {
+    let steps = eager_plan(q)?
+    let (sql, args) = eager_statement(q, steps)?
+    let result = JoinedRows { catalog: q.catalog.clone() }
+    for _ in q.catalog { result.cache.push(EagerCache { values: Map.new() }) }
+    for (name, _) in q.extras { result.extras.push(name.clone()) }
+    if q.root.max_rows == .Some(0) { return result }
+    let raw = prefetch_execute(mut db, mut result.statements, "", sql, args)?
+    let rows = db_strings(raw)?
+    for i in 0..rows.len() { eager_cache_row(mut result, steps, q.root.model, raw, i, rows[i])? }
+    result
+}
+
+pub fn JoinedRows.cached(result: JoinedRows, owner: FetchedRow, name: str) -> bool {
+    for i in 0..result.catalog.len() {
+        let link = result.catalog[i]
+        if link.owner == owner.model && link.name == name { return result.cache[i].values.contains(owner.id) }
+    }
+    false
+}
+
+/// Traverse only cached links. Missing nullable forward targets return
+/// None. Unloaded links fail Usage. Use resolve() for opt-in lazy I/O.
+pub fn JoinedRows.related(result: JoinedRows, owner: FetchedRow, path: str) -> Option<FetchedRow>
+    fails { bsqlite.Error, JoinError, MatchError } {
+    if path.is_empty() { fail bsqlite.Error.Usage }
+    let current = owner.clone()
+    for name in path.split("__") {
+        let edge = eager_relation(result.catalog, current.model, name)?
+        let found = result.cache[edge].values.get_cloned(current.id) ?? fail bsqlite.Error.Usage
+        let .Some(next) = found else {
+            if result.catalog[edge].edge is .Reverse(_, _) { fail MatchError.NotFound }
+            return .None
+        }
+        current = next.clone()
+    }
+    .Some(move current)
+}
+
+pub fn JoinedRows.one(result: JoinedRows, owner: FetchedRow, path: str) -> FetchedRow
+    fails { bsqlite.Error, JoinError, MatchError } {
+    result.related(owner, path)? ?? fail MatchError.NotFound
+}
+
+priv fn eager_lazy(mut result: JoinedRows, mut db: bsqlite.Database, owner: FetchedRow, edge: u64)
+    needs { std.sys.Fs } fails { bsqlite.Error, MatchError } {
+    let link = result.catalog[edge].clone()
+    let key = prefetch_owner_key(link.edge, owner)?
+    let .Some(id) = key else {
+        eager_remember(mut result, edge, owner, .None)
+        return
+    }
+    let field = match link.edge {
+        .Forward(_) => "id",
+        .Reverse(fk, true) => fk.clone(),
+        _ => fail bsqlite.Error.Usage,
+    }
+    let q = link.target.objects()
+    q.where_q(link.scope)
+    q.filter(field, .Eq, "$id")
+    q.limit(2)
+    let (sql, args) = db_select_sql(q, prefetch_columns(link.target), .SQLite)?
+    let raw = prefetch_execute(mut db, mut result.statements, link.name, sql, args)?
+    if raw.rows.len() > 1 { fail MatchError.Multiple }
+    let row: Option<FetchedRow> = .None
+    if !raw.rows.is_empty() {
+        let rows = db_strings(raw)?
+        row = .Some(prefetch_row(link.target, raw, rows[0], 0, 0)?)
+    }
+    eager_remember(mut result, edge, owner, row)
+}
+
+pub fn JoinedRows.resolve(mut result: JoinedRows, mut db: bsqlite.Database, owner: FetchedRow, path: str)
+    -> Option<FetchedRow> needs { std.sys.Fs } fails { bsqlite.Error, JoinError, MatchError } {
+    if path.is_empty() { fail bsqlite.Error.Usage }
+    let current = owner.clone()
+    for name in path.split("__") {
+        let edge = eager_relation(result.catalog, current.model, name)?
+        if !result.cache[edge].values.contains(current.id) { eager_lazy(mut result, mut db, current, edge)? }
+        let .Some(next) = result.related(current, name)? else { return .None }
+        current = next.clone()
+    }
+    .Some(move current)
+}
+
+/// Build a normal scoped QuerySet for a reverse foreign-key accessor.
+/// No collection-valued access is ever implied by an eager single join.
+pub fn JoinedRows.children(result: JoinedRows, owner: FetchedRow, name: str) -> QuerySet fails { bsqlite.Error } {
+    for edge in result.catalog {
+        if edge.owner != owner.model || edge.name != name { continue }
+        let .Reverse(field, _) = edge.edge else { fail bsqlite.Error.Usage }
+        let q = edge.target.objects()
+        q.where_q(edge.scope)
+        q.filter(field, .Eq, "${owner.id}")
+        return q
+    }
+    fail bsqlite.Error.Usage
+}
+
+
+/// A reverse collection isn't cached by select_related. Request its first
+/// row explicitly and include this statement in the same trace.
+pub fn JoinedRows.first_child(mut result: JoinedRows, mut db: bsqlite.Database, owner: FetchedRow, name: str)
+    -> Option<FetchedRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let q = result.children(owner, name)?
+    q.order_by("id", false)
+    q.limit(1)
+    let (sql, args) = db_select_sql(q, prefetch_columns(q.model), .SQLite)?
+    let raw = prefetch_execute(mut db, mut result.statements, name, sql, args)?
+    if raw.rows.is_empty() { return .None }
+    let rows = db_strings(raw)?
+    .Some(prefetch_row(q.model, raw, rows[0], 0, 0)?)
+}

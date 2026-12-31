@@ -46,7 +46,7 @@ Supported Django diagnostics include invalid raw ID and autocomplete relations, 
 - Use `pk` or `id` for the primary key. `author__name` follows one foreign key to a registered model and fetches the page's related rows in one query per related column. `__str__` renders the table name and ID. An empty link list selects the first column. `.None` disables column links.
 - Use `q` for word or quoted phrase searches. Use `filter_<field>` or `<field>__exact` for exact list filters. Repeated values on the same field combine with OR.
 - `fields` and `fieldsets` determine the editor's writable candidates. Excluded and read-only fields never enter the bound form, even when submitted manually. Supply defaults for required columns omitted from the add form. List edits bind only `list_editable` fields.
-- Foreign keys use numeric IDs. `raw_id_fields` validates that the declared fields are relationships. `autocomplete_fields` adds a local suggestion list containing the first 50 related IDs and labels from the target's search fields. Additional IDs can be entered directly.
+- Foreign keys use numeric IDs. `raw_id_fields` validates relation types and adds [raw-ID lookups](admin-widgets.md) for registered targets the actor can view. `autocomplete_fields` adds a local suggestion list containing the first 50 related IDs and labels from the target's search fields. Additional IDs can be entered directly.
 
 ## Search and pagination
 

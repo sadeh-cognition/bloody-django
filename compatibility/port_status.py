@@ -127,6 +127,8 @@ def native(destination, modes=PRIMARY):
 # Source identifiers name the defining mixin. Django's runner needs a concrete
 # unittest class. Execute one supported concrete backend and preserve both names.
 MIXINS = {
+    "serializers.tests.SerializersTestBase": "serializers.test_json.JsonSerializerTestCase",
+    "serializers.tests.SerializersTransactionTestBase": "serializers.test_json.JsonSerializerTransactionTestCase",
     "staticfiles_tests.cases.TestDefaults": "staticfiles_tests.test_management.TestCollection",
     "staticfiles_tests.test_finders.TestFinders": "TestFileSystemFinder",
     "staticfiles_tests.test_management.TestNoFilesCreated": "TestCollectionDryRun",

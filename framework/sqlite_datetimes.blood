@@ -1,0 +1,217 @@
+namespace briar
+
+/// Explicit conversion policy for Django-style SQLite TEXT columns. Times
+/// are stored in the connection's timezone without a suffix. Use UTC for
+/// lossless storage across daylight saving time transitions.
+pub struct SQLiteDateTimes {
+    pub scope: ZoneContext,
+    pub connection: TimeZone = TimeZone.utc(),
+    pub warnings: Vec<str> = [],
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SQLiteTimeError { AwareDateTime, AwareTime, Invalid, Precision, Sliced }
+
+pub fn SQLiteTimeError.message(error: SQLiteTimeError) -> str {
+    match error {
+        .AwareDateTime => "SQLite backend does not support timezone-aware datetimes when USE_TZ is False.",
+        .AwareTime => "SQLite backend does not support timezone-aware times.",
+        .Invalid => "Invalid SQLite datetime value.",
+        .Precision => "SQLite datetimes must have microsecond precision.",
+        .Sliced => "Cannot filter a query once a slice has been taken.",
+    }
+}
+
+priv fn sqlite_civil_text(civil: std.time.DateTime) -> str {
+    let date = std.time.format_date(civil.date)
+    let clock = civil.time
+    let micro = clock.nano.to_u64()/1000
+    clock.nano = std.time.Nano(0)
+    let time = std.time.format_time(clock)
+    let out = "$date $time"
+    if micro != 0 { out.push(".${zone_digits(micro,6)}") }
+    out
+}
+
+/// Parse an ISO value and preserve an explicit offset on input.
+/// A missing offset always yields a naive civil datetime.
+pub fn ZonedDateTime.parse(raw: str) -> ZonedDateTime fails { SQLiteTimeError, ZoneError } {
+    let moment = (parse_datetime(raw) ?? fail SQLiteTimeError.Invalid) ?? fail SQLiteTimeError.Invalid
+    zoned_moment(moment)?
+}
+
+priv fn zoned_moment(moment: FormMoment) -> ZonedDateTime fails { ZoneError } {
+    let value = ZonedDateTime.naive(std.time.DateTime { date: moment.date, time: moment.time })
+    if moment.offset_minutes is .Some(minutes) { return make_aware(value,TimeZone.fixed(minutes)?)? }
+    value
+}
+
+/// Prepare raw cursor parameters. A raw cursor never interprets a naive
+/// value as local time, even when application timezone support is enabled.
+pub fn sqlite_cursor_datetime(value: ZonedDateTime) -> str fails { SQLiteTimeError } {
+    if value.is_aware() { fail SQLiteTimeError.AwareDateTime }
+    if value.civil.time.nano.to_u64()%1000 != 0 { fail SQLiteTimeError.Precision }
+    sqlite_civil_text(value.civil)
+}
+
+pub fn sqlite_cursor_time(clock: std.time.TimeOfDay, zone: Option<TimeZone> = .None)
+        -> str fails { SQLiteTimeError } {
+    if zone.is_some() { fail SQLiteTimeError.AwareTime }
+    if clock.nano.to_u64()%1000 != 0 { fail SQLiteTimeError.Precision }
+    let raw = sqlite_civil_text(std.time.DateTime {
+        date: std.time.date(1970,1,1) ?? fail SQLiteTimeError.Invalid, time: clock,
+    })
+    raw[11..raw.len()].clone()
+}
+
+/// Record naive-input diagnostics on this policy. The application may
+/// inspect, log or reject them. No warning state is shared across requests.
+pub fn SQLiteDateTimes.value(mut adapter: SQLiteDateTimes, value: ZonedDateTime, field: str = "(unbound)")
+        -> str fails { ZoneError, SQLiteTimeError } {
+    if !adapter.scope.use_tz { return sqlite_cursor_datetime(value)? }
+    let resolved = value.clone()
+    if resolved.is_naive() {
+        let text = sqlite_civil_text(value.civil)
+        adapter.warnings.push("DateTimeField $field received a naive datetime ($text) while time zone support is active.")
+        resolved = make_aware(value,adapter.scope.default_zone())?
+    }
+    let naive = make_naive(resolved,adapter.connection)?
+    sqlite_cursor_datetime(naive)?
+}
+
+/// Date passed to a DateTimeField. Midnight is interpreted in the default
+/// timezone and produces the same diagnostic as any other naive value.
+pub fn SQLiteDateTimes.midnight(mut adapter: SQLiteDateTimes, date: std.time.Date, field: str = "(unbound)")
+        -> str fails { ZoneError, SQLiteTimeError } {
+    let clock = std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 }
+    adapter.value(ZonedDateTime.naive(std.time.DateTime { date, time: clock }),field)?
+}
+
+/// DateField comparisons use the site's default zone, not a per-user override.
+pub fn SQLiteDateTimes.day(adapter: SQLiteDateTimes, value: ZonedDateTime) -> str fails { ZoneError } {
+    if adapter.scope.use_tz && value.is_aware() {
+        return std.time.format_date(localdate(value,adapter.scope.default_zone())?)
+    }
+    std.time.format_date(value.civil.date)
+}
+
+pub fn SQLiteDateTimes.read(adapter: SQLiteDateTimes, raw: str) -> ZonedDateTime
+        fails { ZoneError, SQLiteTimeError } {
+    let value = ZonedDateTime.parse(raw)?
+    if value.is_aware() { fail SQLiteTimeError.Invalid }
+    if adapter.scope.use_tz { return make_aware(value,adapter.connection)? }
+    value
+}
+
+pub fn SQLiteDateTimes.values(adapter: SQLiteDateTimes, mut db: bsqlite.Database, query: QuerySet, column: str)
+        -> Vec<Option<ZonedDateTime>> needs { std.sys.Fs } fails { bsqlite.Error, ZoneError, SQLiteTimeError } {
+    let result: Vec<Option<ZonedDateTime>> = []
+    let rows = query.select(mut db,[column.clone()])?
+    for row in rows.rows {
+        match row.vals[0] {
+            .Null => result.push(.None),
+            .Text(bytes) => {
+                let text = std.text.from_utf8_slice(bytes) ?? fail SQLiteTimeError.Invalid
+                result.push(.Some(adapter.read(text)?))
+            },
+            _ => fail SQLiteTimeError.Invalid,
+        }
+    }
+    result
+}
+
+/// Add automatic creation or update timestamps to a set of model values.
+/// The caller provides a create-only column on insert, omitting it on edit.
+pub fn SQLiteDateTimes.stamps(mut adapter: SQLiteDateTimes, updated: str, created: str = "")
+        -> Vec<(str,str)> needs { std.sys.Clock } fails { ZoneError, SQLiteTimeError } {
+    let now = adapter.scope.now()?
+    let nano = now.civil.time.nano.to_u64()/1000*1000
+    now.civil.time.nano = std.time.Nano(nano.to_u32())
+    let raw = adapter.value(now)?
+    let result: Vec<(str,str)> = []
+    if !created.is_empty() { result.push((created.clone(),raw.clone())) }
+    if !updated.is_empty() { result.push((updated.clone(),move raw)) }
+    result
+}
+
+priv fn sqlite_display(adapter: SQLiteDateTimes, raw: str) -> ZonedDateTime fails { SQLiteTimeError, ZoneError } {
+    let value = adapter.read(raw)?
+    if !adapter.scope.use_tz { return value }
+    localtime(value,adapter.scope.current())?
+}
+
+/// Evaluate a named calendar transform against a scoped snapshot. Return
+/// a chainable query retaining the original predicates and matching ids.
+/// All captured values stay bound parameters. Use one transaction when
+/// concurrent edits to the underlying data are possible.
+pub fn SQLiteDateTimes.filter_part(adapter: SQLiteDateTimes, mut db: bsqlite.Database, query: QuerySet,
+        column: str, part: str, expected: str) -> QuerySet
+        needs { std.sys.Fs } fails { bsqlite.Error, ZoneError, SQLiteTimeError, TemporalQueryError } {
+    if query.skip_rows != 0 || query.max_rows.is_some() { fail SQLiteTimeError.Sliced }
+    if part != "date" { let _ = temporal_field(column).extract(part)? }
+    let hits: Vec<str> = []
+    let projected = query.select(mut db,["id",column.clone()])?
+    for row in projected.rows {
+        if row.vals[1] is .Null { continue }
+        let .Text(bytes) = row.vals[1] else { fail SQLiteTimeError.Invalid }
+        let .Int(id) = row.vals[0] else { fail SQLiteTimeError.Invalid }
+        let raw = std.text.from_utf8_slice(bytes) ?? fail SQLiteTimeError.Invalid
+        let wall = sqlite_display(adapter,raw)?
+        let actual = if part == "date" { std.time.format_date(wall.civil.date) }
+            else { temporal_local_extract(wall.civil,part)? }
+        if actual == expected { hits.push("$id") }
+    }
+    if hits.is_empty() { return query.none() }
+    let filtered = query.clone()
+    filtered.where_q(Q.one_of("id",hits))
+    filtered
+}
+
+/// Distinct calendar boundaries in wall-clock order, including correct
+/// offsets at the start of each period across daylight saving transitions.
+pub fn SQLiteDateTimes.datetimes(adapter: SQLiteDateTimes, mut db: bsqlite.Database, query: QuerySet,
+        column: str, part: str, descending: bool = false) -> Vec<ZonedDateTime>
+        needs { std.sys.Fs } fails { bsqlite.Error, ZoneError, SQLiteTimeError, TemporalQueryError } {
+    if !temporal_calendar(part) && !temporal_clock(part) {
+        fail TemporalQueryError.Invalid("Invalid datetime truncation.")
+    }
+    let zone = if adapter.scope.use_tz { adapter.scope.current() } else { TimeZone.utc() }
+    let keys: Vec<str> = []
+    let seen: Map<str,bool> = Map.new()
+    for entry in adapter.values(mut db,query,column)? {
+        let .Some(value) = entry else { continue }
+        let wall = if adapter.scope.use_tz { localtime(value,zone)? } else { value.clone() }
+        let start = temporal_local_trunc(wall.civil,part,.DateTime,zone)?
+        let key = start[0..19].clone()
+        if seen.contains(key) { continue }
+        let _ = seen.insert(key.clone(),true)
+        keys.push(move key)
+    }
+    keys.sort()
+    let result: Vec<ZonedDateTime> = []
+    for i in 0..keys.len() {
+        let key = keys[if descending { keys.len()-1-i } else { i }]
+        let start = ZonedDateTime.parse(key)?
+        if adapter.scope.use_tz { result.push(make_aware(start,zone)?) }
+        else { result.push(move start) }
+    }
+    result
+}
+
+/// Lossless UTC microseconds for DateTime columns using ArithmeticQuery.
+/// Unlike SQLite TEXT values, this representation is independent of the
+/// connection's wall clock and preserves both sides of a repeated hour.
+pub fn ZonedDateTime.unix_micros(value: ZonedDateTime) -> i64 fails { ZoneError, SQLiteTimeError } {
+    let nano = value.civil.time.nano.to_i64()
+    if nano%1000 != 0 { fail SQLiteTimeError.Precision }
+    let seconds = value.unix_seconds()?
+    if seconds < -62135769600 || seconds >= 253402387200 { fail ZoneError.OutOfRange }
+    seconds*1000000 + nano/1000
+}
+
+pub fn TimeZone.from_micros(zone: TimeZone, micros: i64) -> ZonedDateTime fails { ZoneError } {
+    let seconds = micros/1000000
+    let remainder = micros%1000000
+    if remainder < 0 { seconds -= 1; remainder += 1000000 }
+    zone.from_unix(seconds,std.time.Nano((remainder*1000).to_u32()))?
+}

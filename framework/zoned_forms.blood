@@ -1,0 +1,151 @@
+namespace briar
+
+/// Convert initial values for presentation. The user's active zone is used
+/// here. Naive inputs are already wall times and are never shifted.
+pub fn ZoneContext.form_value(scope: ZoneContext, value: ZonedDateTime) -> str fails { ZoneError } {
+    if scope.use_tz && value.is_aware() {
+        return sqlite_civil_text(make_naive(value,scope.current())?.civil)
+    }
+    sqlite_civil_text(value.civil)
+}
+
+priv fn zoned_initial(scope: ZoneContext, values: [(str,ZonedDateTime)]) -> Vec<(str,str)> fails { ZoneError } {
+    let output: Vec<(str,str)> = []
+    for (name,value) in values { output.push((name.clone(),scope.form_value(value)?)) }
+    output
+}
+
+pub fn Form.initial_zoned(mut form: Form, scope: ZoneContext, values: [(str,ZonedDateTime)]) fails { ZoneError } {
+    form.initial(zoned_initial(scope,values)?)
+}
+
+pub fn ModelForm.initial_zoned(mut form: ModelForm, scope: ZoneContext, values: [(str,ZonedDateTime)])
+        fails { ZoneError, ModelFormError } {
+    form.initial(zoned_initial(scope,values)?)?
+}
+
+/// Initialize the public form from a scoped row, retaining the original
+/// database snapshot for ModelForm's stale-row check.
+pub fn ModelForm.edit_zoned(mut db: bsqlite.Database, query: QuerySet, id: i64, options: ModelFormOptions,
+        adapter: SQLiteDateTimes) -> ModelForm
+        needs { std.sys.Fs } fails { bsqlite.Error, ZoneError, SQLiteTimeError, ModelFormError } {
+    let form = ModelForm.edit(mut db,query,id,options)?
+    for field in mut form.fields.fields {
+        if field.kind != .DateTime || !form.writable.contains(field.name) || field.initial.is_empty() { continue }
+        let value = adapter.read(field.initial)?
+        field.initial = adapter.scope.form_value(value)?
+    }
+    form
+}
+
+priv fn form_zoned_data(mut form: Form, scope: ZoneContext, preserve: Vec<str> = []) -> Map<str,ZonedDateTime> fails { ZoneError } {
+    let result: Map<str,ZonedDateTime> = Map.new()
+    let zone = scope.current()
+    let zone_name = zone.key.clone()
+    for field in form.fields {
+        if field.kind != .DateTime || form.has_error(field.name) || preserve.contains(field.name) { continue }
+        let text = form.cleaned(field.name)
+        if text.is_empty() { continue }
+        let .Some(moment) = form_moment(field,text) else {
+            form.add_error(field.name,"Enter a valid date/time.","invalid")
+            continue
+        }
+        let value = zoned_moment(moment)?
+        if scope.use_tz && value.is_naive() {
+            if zone.ambiguous_or_missing(value.civil)? {
+                let plain = sqlite_civil_text(value.civil)
+                let explanation = "$plain couldn’t be interpreted in time zone $zone_name; it may be ambiguous or it may not exist."
+                form.add_error(field.name,explanation,"ambiguous_timezone")
+                continue
+            }
+            value = make_aware(value,zone)?
+        }
+        let _ = result.insert(field.name.clone(),move value)
+    }
+    result
+}
+
+/// Bind all fields normally, then resolve DateTime controls in the current
+/// zone. Pass names in split for date/time pairs using the _0 and _1 suffixes.
+/// A posted unsuffixed value cannot replace either member of a split pair.
+pub fn Form.bind_zoned(mut form: Form, pairs: [(str,str)], scope: ZoneContext, split: Vec<str> = [])
+        -> Map<str,ZonedDateTime> fails { ZoneError } {
+    let inputs: Vec<(str,str)> = []
+    let problems: Vec<(str,Vec<str>)> = []
+    let names: Vec<str> = []
+    for field in form.fields {
+        if field.kind == .DateTime && split.contains(field.name) { names.push(field.name.clone()) }
+    }
+    for (name,value) in pairs {
+        if !names.contains(name) { inputs.push((name.clone(),value.clone())) }
+    }
+    for field in form.fields {
+        if field.kind != .DateTime || field.disabled || !split.contains(field.name) { continue }
+        let name = field.name.clone()
+        let date = ""
+        let clock = ""
+        for (key,value) in pairs {
+            if key == "${name}_0" { date = value.clone() }
+            if key == "${name}_1" { clock = value.clone() }
+        }
+        let widget = SplitDateTimeField { name: name.clone(), required: field.required, messages: field.error_messages.clone() }
+        match widget.validate(.Many([.Text(date),.Text(clock)])) {
+            .Ok(moment) => inputs.push((name.clone(),field.prepare_value(moment) ?? "")),
+            .Err(errors) => problems.push((name.clone(),errors.clone())),
+        }
+    }
+    form.bind(inputs)
+    errdefer { form.bound = false }
+    for (name,errors) in problems {
+        let keep: Vec<(str,FormIssue)> = []
+        for (key,issue) in form.reported {
+            if key != name { keep.push((key.clone(),issue.clone())) }
+        }
+        form.reported = move keep
+        let _ = form.messages.fields.remove(name)
+        for error in errors { form.add_error(name,error,"invalid") }
+    }
+    form_zoned_data(mut form,scope)?
+}
+
+/// Like ModelForm.bind, with date conversions before uniqueness checks.
+/// Preserve the posted wall time for redisplay, including on failure.
+pub fn ModelForm.bind_zoned(mut form: ModelForm, mut db: bsqlite.Database, values: [(str,str)], adapter: SQLiteDateTimes)
+        needs { std.sys.Fs } fails { bsqlite.Error, ModelFormError, ZoneError, SQLiteTimeError } {
+    if form.saved { fail ModelFormError.AlreadySaved }
+    form.fields.bound = false
+    errdefer { form.fields.bound = false }
+    form.prepare(mut db)?
+    let pairs: Vec<(str,str)> = []
+    form.submitted = []
+    let prefix = if form.config.prefix.is_empty() { "" } else { "${form.config.prefix}-" }
+    for (key,value) in values {
+        if !key.starts_with(prefix) { continue }
+        let name = key[prefix.len()..key.len()].clone()
+        let field = form.field(name) ?? continue
+        if field.disabled { continue }
+        form.submitted.push(name.clone())
+        pairs.push((move name,value.clone()))
+    }
+    model_many_bind(mut form,mut db,mut pairs)?
+    // A disabled value is read from the original database snapshot. This
+    // preserves its exact instant even if its displayed clock repeats.
+    let preserve: Vec<str> = []
+    if !form.original.is_empty() {
+        for i in 0..form.model.fields.len() {
+            let name = form.model.fields[i].name.clone()
+            let field = form.field(name) ?? continue
+            if !field.disabled || field.kind != .DateTime || form.fields.has_error(name) { continue }
+            form.fields.data.set(name,form.original[i+1])
+            preserve.push(move name)
+        }
+    }
+    let instants = form_zoned_data(mut form.fields,adapter.scope,preserve)?
+    let codec = adapter.clone()
+    for field in form.fields.fields {
+        let value = instants.lookup(field.name) ?? continue
+        form.fields.data.set(field.name,codec.value(value,field.name)?)
+    }
+    if form.config.clean is .Some(clean) { clean(mut form.fields) }
+    model_validate(mut db,mut form)?
+}

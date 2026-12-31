@@ -1,0 +1,111 @@
+namespace briar
+
+priv fn eager_root(q: JoinedQuery) -> (str, Vec<bsqlite.OwnedVal>) fails { bsqlite.Error } {
+    let source = q.root.clone()
+    source.max_rows = .None
+    source.skip_rows = 0
+    source.ordering = []
+    let fields = prefetch_columns(source.model)
+    if q.extras.is_empty() { return db_select_sql(source, fields, .SQLite)? }
+    let columns: Vec<(str, F)> = []
+    let aliases: Vec<str> = []
+    for field in fields {
+        columns.push((field.clone(), F.field(field)))
+        aliases.push(std.text.ascii_lower_str(field))
+    }
+    for (name, value) in q.extras {
+        let folded = std.text.ascii_lower_str(name)
+        if aliases.contains(folded) { fail bsqlite.Error.Usage }
+        aliases.push(move folded)
+        columns.push((name.clone(), value.clone()))
+    }
+    db_annotation_sql(source, columns, .SQLite)?
+}
+
+priv fn eager_order(q: JoinedQuery, steps: [EagerStep]) -> str fails { bsqlite.Error } {
+    let parts: Vec<str> = []
+    let stable = false
+    for (name, desc) in q.root.ordering {
+        if name == "id" { stable = true }
+        let dir = if desc { "DESC" } else { "ASC" }
+        parts.push("src.${q.root.model.column(name)?} $dir")
+    }
+    for (path, field, desc) in q.ordering {
+        let dir = if desc { "DESC" } else { "ASC" }
+        if path.is_empty() && field == "id" { stable = true }
+        let source = eager_column(q, steps, path, field)?
+        parts.push("$source $dir")
+    }
+    if !stable { parts.push("src.id ASC") }
+    std.text.join(parts, ", ")
+}
+
+/// One SQL alias per path, not per model. Keep target scopes in the joined
+/// source so that inaccessible targets do not remove an optional parent.
+priv fn eager_statement(q: JoinedQuery, steps: [EagerStep], projection: str = "") -> (str, Vec<bsqlite.OwnedVal>)
+    fails { bsqlite.Error } {
+    let (source, args) = eager_root(q)?
+    let fields = "src.*"
+    let from = "($source) AS src"
+    let outer: Vec<bool> = []
+    for i in 0..steps.len {
+        let step = steps[i]
+        let edge = q.catalog[step.edge]
+        let parent = "src"
+        let optional = !edge.scope.is_empty()
+        if step.parent is .Some(previous) {
+            parent = "r$previous"
+            optional = optional || outer[previous]
+        }
+        let alias = "r$i"
+        let on = match edge.edge {
+            .Forward(key) => {
+                let fk = edge.owner.field(key) ?? fail bsqlite.Error.Usage
+                optional = optional || fk.nullable
+                "$parent.${db_name(key)?} = $alias.id"
+            }
+            .Reverse(key, true) => {
+                optional = true
+                "$parent.id = $alias.${db_name(key)?}"
+            }
+            _ => fail bsqlite.Error.Usage,
+        }
+        optional = optional && !step.required
+        outer.push(optional)
+        let join = if optional { "LEFT OUTER JOIN" } else { "INNER JOIN" }
+        let target = edge.target.objects()
+        target.where_q(step.predicate)
+        let (sql, params) = db_select_sql(target, prefetch_columns(edge.target), .SQLite)?
+        args.append_cloned(params)
+        from.push(" $join ($sql) AS $alias ON $on")
+        if step.selected { fields.push(", $alias.*") }
+    }
+    let order = eager_order(q, steps)?
+    if !projection.is_empty() { fields = projection.clone() }
+    let distinct = if !projection.is_empty() && q.root.distinct_rows { "DISTINCT " } else { "" }
+    let result = "SELECT $distinct$fields FROM $from ORDER BY $order"
+    if q.root.max_rows is .Some(n) {
+        if n > 9223372036854775807 { fail bsqlite.Error.Usage }
+        result.push(" LIMIT $n")
+    } else if q.root.skip_rows > 0 { result.push(" LIMIT -1") }
+    if q.root.skip_rows > 0 {
+        if q.root.skip_rows > 9223372036854775807 { fail bsqlite.Error.Usage }
+        result.push(" OFFSET ${q.root.skip_rows}")
+    }
+    (move result, move args)
+}
+
+pub fn JoinedQuery.statement(q: JoinedQuery) -> PrefetchStatement fails { bsqlite.Error, JoinError } {
+    let (sql, args) = eager_statement(q, eager_plan(q)?)?
+    PrefetchStatement { path: "", sql: move sql, parameter_count: args.len() }
+}
+
+pub fn JoinedQuery.count(q: JoinedQuery, mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error, JoinError } {
+    let (sql, args) = eager_statement(q, eager_plan(q)?)?
+    if q.root.max_rows == .Some(0) { return 0 }
+    let result = db.query_params("SELECT COUNT(*) FROM ($sql) AS selected", args)?
+    let .Some(.Int(n)) = result.cell(0, 0) else { fail bsqlite.Error.Mismatch }
+    n
+}
+

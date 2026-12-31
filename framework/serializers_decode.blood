@@ -1,0 +1,136 @@
+namespace briar
+
+pub struct FixtureReader {
+    priv codec: FixtureCodec,
+    priv nodes: Vec<std.json.Value>,
+    priv index: u64 = 0,
+}
+
+pub fn FixtureCodec.reader(codec: FixtureCodec, nodes: [std.json.Value]) -> FixtureReader fails { FixtureError } {
+    if nodes.len() > codec.max_objects { fail FixtureError.Limit }
+    FixtureReader { codec: codec.clone(), nodes: nodes.to_vec() }
+}
+
+pub fn FixtureCodec.deserialize(codec: FixtureCodec, source: str, format: FixtureFormat = .Json)
+    -> FixtureReader fails { FixtureError } {
+    if source.len() > codec.max_bytes { fail FixtureError.Limit }
+    let nodes: Vec<std.json.Value> = []
+    if format == .JsonLines {
+        for line in source.split("\n") {
+            if line.trim().is_empty() { continue }
+            if nodes.len() >= codec.max_objects { fail FixtureError.Limit }
+            nodes.push(std.json.Value.parse(line) ?? fail FixtureError.InvalidJson)
+        }
+    } else {
+        let doc = std.json.Value.parse(source) ?? fail FixtureError.InvalidJson
+        let .List { items } = doc else { fail FixtureError.InvalidJson }
+        if items.len() > codec.max_objects { fail FixtureError.Limit }
+        for i in 0..items.len() { nodes.push(items.get(i).clone()) }
+    }
+    FixtureReader { codec: codec.clone(), nodes: move nodes }
+}
+
+pub fn FixtureCodec.deserialize_bytes(codec: FixtureCodec, source: [u8], format: FixtureFormat = .Json)
+    -> FixtureReader fails { FixtureError } {
+    if source.len() > codec.max_bytes { fail FixtureError.Limit }
+    let text = std.text.from_utf8_slice(source) ?? fail FixtureError.InvalidJson
+    codec.deserialize(text,format)?
+}
+
+priv fn fixture_json_text(value: std.json.Value) -> str {
+    if value.is_null() { return "None" }
+    value.as_str() ?? std.json.encode(value)
+}
+
+priv fn fixture_components(value: std.json.Value, row: FixtureRecord) -> Vec<str> fails { FixtureError } {
+    let .List { items } = value else { fail fixture_bad(row,fixture_json_text(value)) }
+    let parts: Vec<str> = []
+    for i in 0..items.len() {
+        let text = items.get(i).as_str() ?? fail fixture_bad(row,fixture_json_text(value))
+        parts.push(move text)
+    }
+    if parts.is_empty() { fail fixture_bad(row,"[]") }
+    parts
+}
+
+priv fn fixture_links(row: FixtureRecord, value: std.json.Value) -> FixtureValue fails { FixtureError } {
+    let .List { items } = value else { fail fixture_bad(row,fixture_json_text(value)) }
+    let ids: Vec<i64> = []
+    let natural: Vec<Vec<str>> = []
+    for i in 0..items.len() {
+        let element = items.get(i)
+        if element is .List { .. } { natural.push(fixture_components(element,row)?) }
+        else {
+            let raw = fixture_json_text(element)
+            ids.push(std.num.parse_i64(raw) ?? fail fixture_bad(row,raw))
+        }
+    }
+    if natural.is_empty() { return .Ids(move ids) }
+    if !ids.is_empty() { fail fixture_bad(row,"mixed natural and integer keys") }
+    .NaturalIds(move natural)
+}
+
+priv fn fixture_decode_value(codec: FixtureCodec, field: FixtureField, row: FixtureRecord,
+    value: std.json.Value) -> FixtureValue fails { FixtureError } {
+    if field.kind is .Many(_) { return fixture_links(row,value)? }
+    if value.is_null() { return .Null }
+    let raw = fixture_json_text(value)
+    match field.kind {
+        .Integer => .Integer(std.num.parse_i64(raw) ?? fail fixture_bad(row,raw)),
+        .Text => .Text(value.as_str() ?? fail fixture_bad(row,raw)),
+        .Float => .Float(std.num.parse_f64(raw) ?? fail fixture_bad(row,raw)),
+        .Decimal => .Decimal(DbDecimal.parse(raw) ?? fail fixture_bad(row,raw)),
+        .Binary => .Binary(std.enc.base64_decode_vec(raw,.Standard) ?? fail fixture_bad(row,raw)),
+        .Boolean => .Boolean(value.as_bool() ?? fail fixture_bad(row,raw)),
+        .Foreign(reference) => {
+            if value is .List { .. } { return .Natural(fixture_components(value,row)?) }
+            if fixture_related(codec,reference)?.text_pk {
+                return .Text(value.as_str() ?? fail fixture_bad(row,raw))
+            }
+            .Integer(std.num.parse_i64(raw) ?? fail fixture_bad(row,raw))
+        },
+        .Many(_) => fail FixtureError.InvalidJson,
+    }
+}
+
+pub fn FixtureReader.next(mut reader: FixtureReader) -> Option<FixtureRecord> fails { FixtureError } {
+    if reader.index >= reader.nodes.len() { return .None }
+    let doc = reader.nodes[reader.index].clone()
+    reader.index += 1
+    let .Object { keys, values: _ } = doc else { fail FixtureError.InvalidJson }
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let name = keys.get(i)
+        if seen.contains(name) || (name != "model" && name != "fields" && name != "pk") { fail FixtureError.InvalidJson }
+        seen.push(name.clone())
+    }
+    let identifier = doc.get_view("model") ?? fail FixtureError.InvalidJson
+    let label = identifier.as_str() ?? fail FixtureError.InvalidJson
+    if reader.codec.model_resolver is .Some(resolve_label) { label = resolve_label(label.clone()).clone() }
+    let model = reader.codec.model(label)?
+    let row = FixtureRecord { model: move label }
+    if doc.get_view("pk") is .Some(pk) && !pk.is_null() {
+        let raw = fixture_json_text(pk)
+        if model.text_pk { row.pk = .Text(pk.as_str() ?? fail FixtureError.Invalid("Invalid text primary key.")) }
+        else {
+            let number = std.num.parse_i64(raw) ?? fail FixtureError.Invalid("(${row.model}:pk=$raw)")
+            row.pk = .Integer(number)
+        }
+    }
+    let fields = doc.get_view("fields") ?? fail FixtureError.InvalidJson
+    let .Object { keys: names, values } = fields else { fail FixtureError.InvalidJson }
+    for i in 0..names.len() {
+        let key = names.get(i)
+        let field = model.field(key) ?? fail FixtureError.Invalid("Unknown fixture field '$key'.")
+        let value = fixture_decode_value(reader.codec,field,row,values.get(i))?
+        row.fields.push((key.clone(),move value))
+    }
+    fixture_check_record(model,row)?
+    .Some(move row)
+}
+
+pub fn FixtureReader.remaining(mut reader: FixtureReader) -> Vec<FixtureRecord> fails { FixtureError } {
+    let rows: Vec<FixtureRecord> = []
+    while reader.next()? is .Some(row) { rows.push(row.clone()) }
+    rows
+}

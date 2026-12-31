@@ -1,0 +1,216 @@
+namespace briar
+
+priv fn fixture_bound(value: FixtureValue) -> bsqlite.OwnedVal fails { FixtureError } {
+    match value {
+        .Null => .Null,
+        .Integer(n) => .Int(n),
+        .Float(n) => .Real(n),
+        .Decimal(v) => .Text(std.bytes.of_str(v.text())),
+        .Text(text) => .Text(std.bytes.of_str(text)),
+        .Boolean(v) => .Int(if v { 1 } else { 0 }),
+        .Binary(bytes) => .Blob(bytes.clone()),
+        _ => fail FixtureError.Invalid("A database scalar is required."),
+    }
+}
+
+priv fn fixture_value(cell: bsqlite.OwnedVal, kind: FixtureKind) -> FixtureValue fails { FixtureError } {
+    match cell {
+        .Null => .Null,
+        .Int(n) => {
+            if kind is .Boolean {
+                if n != 0 && n != 1 { fail FixtureError.Invalid("Invalid Boolean value.") }
+                return .Boolean(n == 1)
+            }
+            if kind is .Float { return .Float(n.to_f64()) }
+            .Integer(n)
+        },
+        .Text(bytes) => {
+            let text = std.text.from_utf8_slice(bytes) ?? fail FixtureError.Invalid("Invalid UTF-8 data.")
+            if kind is .Decimal { return .Decimal(DbDecimal.parse(text) ?? fail FixtureError.Invalid("Invalid decimal.")) }
+            .Text(move text)
+        },
+        .Real(n) => .Float(n),
+        .Blob(bytes) => .Binary(bytes.clone()),
+    }
+}
+
+priv fn fixture_natural_lookup(codec: FixtureCodec, mut db: bsqlite.Database, target: str,
+    row: FixtureRecord, key: Vec<str>) -> FixtureValue needs { std.sys.Fs } fails { FixtureError, bsqlite.Error } {
+    let model = fixture_related(codec,target)?
+    let error = fixture_bad(row,fixture_literal(.Natural(key.clone())))
+    if key.is_empty() || key.len() != model.natural_key.len() { fail error.clone() }
+    let parts: Vec<str> = []
+    for name in model.natural_key {
+        let field = model.field(name) ?? fail FixtureError.Schema("Missing key field.")
+        let column = db_name(field.storage())?
+        parts.push("$column = ?")
+    }
+    let table = db_name(model.table)?
+    let pk = db_name(model.primary)?
+    let condition = std.text.join(parts," AND ")
+    let rows = db_rows(mut db,"SELECT $pk FROM $table WHERE $condition LIMIT 2",key)?
+    if rows.len() != 1 { fail error.clone() }
+    if model.text_pk { return .Text(rows[0][0].clone()) }
+    .Integer(std.num.parse_i64(rows[0][0]) ?? fail error.clone())
+}
+
+pub fn FixtureCodec.resolve(codec: FixtureCodec, mut db: bsqlite.Database, row: FixtureRecord)
+    -> FixtureRecord needs { std.sys.Fs } fails { FixtureError, bsqlite.Error } {
+    let model = codec.model(row.model)?
+    fixture_check_record(model,row)?
+    let result = FixtureRecord { model: row.model.clone(), pk: row.pk.clone() }
+    for (name,value) in row.fields {
+        let field = model.field(name) ?? fail FixtureError.Schema("Unknown field.")
+        let resolved = value.clone()
+        if field.kind is .Foreign(target) && value is .Natural(parts) {
+            resolved = fixture_natural_lookup(codec,mut db,target,row,parts)?
+        }
+        if field.kind is .Many(join) && value is .NaturalIds(keys) {
+            let ids: Vec<i64> = []
+            for key in keys {
+                let found = fixture_natural_lookup(codec,mut db,join.related,row,key)?
+                let .Integer(pk) = found else { fail FixtureError.Schema("Join targets require integer primary keys.") }
+                ids.push(pk)
+            }
+            resolved = .Ids(move ids)
+        }
+        result.fields.push((name.clone(),move resolved))
+    }
+    result
+}
+
+priv fn fixture_columns(model: FixtureModel) -> Vec<FixtureField> {
+    let fields: Vec<FixtureField> = []
+    for field in model.fields { if !(field.kind is .Many(_)) { fields.push(field.clone()) } }
+    fields
+}
+
+/// Read selected application tables in primary-key order. Join rows are
+/// fetched separately and sorted by the target key.
+pub fn FixtureCodec.rows(codec: FixtureCodec, mut db: bsqlite.Database, label: str)
+    -> Vec<FixtureRecord> needs { std.sys.Fs } fails { FixtureError, bsqlite.Error } {
+    let model = codec.model(label)?
+    let table = db_name(model.table)?
+    let pk = db_name(model.primary)?
+    let columns: Vec<str> = [pk.clone()]
+    let fields = fixture_columns(model)
+    for field in fields { columns.push(db_name(field.storage())?) }
+    let names = std.text.join(columns,", ")
+    let limit = std.num.min<u64>(codec.max_objects,10000000)+1
+    let data = db.query_params("SELECT $names FROM $table ORDER BY $pk LIMIT $limit",[])?
+    if data.rows.len() >= limit { fail FixtureError.Limit }
+    let out: Vec<FixtureRecord> = []
+    for entry in data.rows {
+        let row = FixtureRecord { model: label.clone(), pk: fixture_value(entry.vals[0],.Integer)? }
+        for i in 0..fields.len() {
+            let value = fixture_value(entry.vals[i+1],fields[i].kind)?
+            row.fields.push((fields[i].name.clone(),move value))
+        }
+        for field in model.fields {
+            let .Many(join) = field.kind else { continue }
+            let junction = db_name(join.table)?
+            let source = db_name(join.source)?
+            let target = db_name(join.target)?
+            let sql = "SELECT $target FROM $junction WHERE $source=? ORDER BY $target"
+            let links = db.query_params(sql,[fixture_bound(row.pk)?])?
+            let ids: Vec<i64> = []
+            for related in links.rows {
+                let .Int(id) = related.vals[0] else { fail FixtureError.Invalid("Join targets require integer keys.") }
+                ids.push(id)
+            }
+            row.fields.push((field.name.clone(),.Ids(move ids)))
+        }
+        fixture_check_record(model,row)?
+        out.push(move row)
+    }
+    out
+}
+
+priv fn fixture_write(mut db: bsqlite.Database, model: FixtureModel, mut row: FixtureRecord,
+    force_insert: bool) needs { std.sys.Fs } fails { FixtureError, bsqlite.Error } {
+    let table = db_name(model.table)?
+    let pk = db_name(model.primary)?
+    let generated = row.pk is .Null
+    if generated && model.text_pk { fail FixtureError.Invalid("A text primary key is required.") }
+    let existing = false
+    if !generated && !force_insert {
+        existing = !db.query_params("SELECT 1 FROM $table WHERE $pk=?",[fixture_bound(row.pk)?])?.rows.is_empty()
+    }
+    let columns: Vec<str> = []
+    let slots: Vec<str> = []
+    let values: Vec<bsqlite.OwnedVal> = []
+    for field in model.fields {
+        if field.kind is .Many(_) { continue }
+        let .Some(value) = row.get(field.name) else { continue }
+        let column = db_name(field.storage())?
+        columns.push(if existing { "$column=?" } else { column.clone() })
+        slots.push("?")
+        values.push(fixture_bound(value)?)
+    }
+    if existing {
+        if columns.is_empty() { return }
+        values.push(fixture_bound(row.pk)?)
+        let assignments = std.text.join(columns,", ")
+        let _ = db.exec_params("UPDATE $table SET $assignments WHERE $pk=?",values)?
+    } else {
+        if !generated {
+            columns.push(pk.clone())
+            slots.push("?")
+            values.push(fixture_bound(row.pk)?)
+        }
+        if columns.is_empty() { let _ = db.exec("INSERT INTO $table DEFAULT VALUES")? }
+        else {
+            let names = std.text.join(columns,", ")
+            let placeholders = std.text.join(slots,", ")
+            let _ = db.exec_params("INSERT INTO $table ($names) VALUES ($placeholders)",values)?
+        }
+        if generated { row.pk = .Integer(db.last_insert_rowid()) }
+    }
+}
+
+priv fn fixture_write_links(mut db: bsqlite.Database, model: FixtureModel, row: FixtureRecord)
+    needs { std.sys.Fs } fails { FixtureError, bsqlite.Error } {
+    for field in model.fields {
+        let .Many(join) = field.kind else { continue }
+        let .Some(.Ids(ids)) = row.get(field.name) else { continue }
+        let table = db_name(join.table)?
+        let source = db_name(join.source)?
+        let target = db_name(join.target)?
+        let _ = db.exec_params("DELETE FROM $table WHERE $source=?",[fixture_bound(row.pk)?])?
+        let seen: Vec<i64> = []
+        for id in ids {
+            if seen.contains(id) { continue }
+            seen.push(id)
+            let sql = "INSERT INTO $table ($source,$target) VALUES (?,?)"
+            let _ = db.exec_params(sql,[fixture_bound(row.pk)?,.Int(id)])?
+        }
+    }
+}
+
+/// Register parent models before children. Rows within a model retain their
+/// input order. All junction replacements occur after all scalar writes.
+pub fn FixtureCodec.save(codec: FixtureCodec, mut db: bsqlite.Database, records: [FixtureRecord],
+    force_insert: bool = false) -> Vec<FixtureRecord> needs { std.sys.Fs } fails { FixtureError, bsqlite.Error } {
+    if records.len() > codec.max_objects { fail FixtureError.Limit }
+    for row in records { fixture_check_record(codec.model(row.model)?,row)? }
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> Vec<FixtureRecord> {
+        let saved = records.to_vec()
+        for model in codec.models {
+            for i in 0..saved.len() {
+                if saved[i].model != model.label { continue }
+                let row = codec.resolve(mut tx,saved[i])?
+                fixture_write(mut tx,model,mut row,force_insert)?
+                saved[i] = move row
+            }
+        }
+        for row in saved { fixture_write_links(mut tx,codec.model(row.model)?,row)? }
+        saved
+    })?
+}
+
+pub fn FixtureCodec.load(codec: FixtureCodec, mut db: bsqlite.Database, source: str, format: FixtureFormat = .Json,
+    force_insert: bool = false) -> Vec<FixtureRecord> needs { std.sys.Fs } fails { FixtureError, bsqlite.Error } {
+    let reader = codec.deserialize(source,format)?
+    let rows = reader.remaining()?
+    codec.save(mut db,rows,force_insert)?
+}

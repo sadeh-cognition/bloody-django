@@ -1,0 +1,159 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum JoinError { Invalid(str) }
+
+/// A lazy, immutable graph of single-valued joins. The relation catalog is
+/// the entire allowlist for eager selection, filtering and subsequent loads.
+pub struct JoinedQuery {
+    priv root: QuerySet,
+    priv catalog: Vec<DbRelation>,
+    priv automatic: bool = false,
+    priv paths: Vec<str> = [],
+    priv checks: Vec<(str, Q)> = [],
+    priv ordering: Vec<(str, str, bool)> = [],
+    priv extras: Vec<(str, F)> = [],
+}
+
+pub fn QuerySet.joined(q: QuerySet, relations: [DbRelation]) -> JoinedQuery {
+    JoinedQuery { root: q.clone(), catalog: relations.to_vec() }
+}
+
+/// No arguments selects non-null forward FKs up to five levels deep.
+/// Explicit paths extend an earlier explicit list, replacing automatic mode.
+pub fn JoinedQuery.select_related(q: JoinedQuery, paths: [str] = []) -> JoinedQuery {
+    let next = q.clone()
+    next.automatic = paths.len == 0
+    if next.automatic { next.paths = [] }
+    for path in paths {
+        if !next.paths.contains(path) { next.paths.push(path.clone()) }
+    }
+    next
+}
+
+pub fn JoinedQuery.clear_related(q: JoinedQuery) -> JoinedQuery {
+    let next = q.clone()
+    next.paths = []
+    next.automatic = false
+    next
+}
+
+pub fn JoinedQuery.has_selection(q: JoinedQuery) -> bool { q.automatic || !q.paths.is_empty() }
+
+/// Require a visible matching row. Even Q.empty() requires a match. A path
+/// used only to filter or sort doesn't populate the relation cache.
+pub fn JoinedQuery.matching(q: JoinedQuery, path: str, where: Q) -> JoinedQuery {
+    let next = q.clone()
+    next.checks.push((path.clone(), where.clone()))
+    next
+}
+
+pub fn JoinedQuery.order_related(q: JoinedQuery, path: str, field: str, descending: bool = false) -> JoinedQuery {
+    let next = q.clone()
+    next.ordering.push((path.clone(), field.clone(), descending))
+    next
+}
+
+pub fn JoinedQuery.extra(q: JoinedQuery, name: str, expression: F) -> JoinedQuery {
+    let next = q.clone()
+    next.extras.push((name.clone(), expression.clone()))
+    next
+}
+
+priv struct EagerStep {
+    path: str,
+    parent: Option<u64>,
+    edge: u64,
+    selected: bool,
+    required: bool,
+    predicate: Q,
+}
+
+priv fn eager_relation(catalog: [DbRelation], owner: Model, key: str) -> u64 fails { JoinError } {
+    let options: Vec<str> = []
+    for i in 0..catalog.len {
+        let relation = catalog[i]
+        if relation.owner != owner || !prefetch_single(relation) { continue }
+        if relation.name == key { return i }
+        options.push(relation.name.clone())
+    }
+    let names = if options.is_empty() { "(none)" } else { std.text.join(options, ", ") }
+    if owner.field(key).is_some() {
+        fail JoinError.Invalid("Non-relational field given in select_related: '$key'. Choices are: $names")
+    }
+    fail JoinError.Invalid("Invalid field name(s) given in select_related: '$key'. Choices are: $names")
+}
+
+priv fn eager_find(steps: [EagerStep], path: str) -> Option<u64> {
+    for i in 0..steps.len { if steps[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv enum EagerUse { Select, Match(Q), Order }
+
+priv fn eager_extend(q: JoinedQuery, mut steps: Vec<EagerStep>, path: str, purpose: EagerUse)
+    fails { JoinError } {
+    if path.is_empty() { fail JoinError.Invalid("Expected a non-empty relation path.") }
+    let owner = q.root.model.clone()
+    let prefix = ""
+    let parent: Option<u64> = .None
+    let parts = path.split("__")
+    if parts.len() > 63 { fail JoinError.Invalid("SQLite supports at most 63 related joins.") }
+    for name in parts {
+        let branch = "$prefix$name"
+        let edge = eager_relation(q.catalog, owner, name)?
+        let index = eager_find(steps, branch) ?? steps.len()
+        if index == steps.len() {
+            if index >= 63 { fail JoinError.Invalid("SQLite supports at most 63 related joins.") }
+            steps.push(EagerStep {
+                path: branch.clone(), parent, edge, selected: false, required: false,
+                predicate: q.catalog[edge].scope.clone(),
+            })
+        }
+        match purpose {
+            .Select => { steps[index].selected = true }
+            .Match(condition) => {
+                steps[index].required = true
+                if branch == path { steps[index].predicate.extend(.And, condition) }
+            }
+            .Order => (),
+        }
+        prefix = "${branch}__"
+        parent = .Some(index)
+        owner = q.catalog[edge].target.clone()
+    }
+}
+
+priv fn eager_auto(q: JoinedQuery, mut steps: Vec<EagerStep>, owner: Model, prefix: str, depth: u64)
+    fails { JoinError } {
+    if depth == 5 { return }
+    for edge in q.catalog {
+        if edge.owner != owner { continue }
+        let .Forward(key) = edge.edge else { continue }
+        let .Some(field) = owner.field(key) else { continue }
+        if field.nullable { continue }
+        let path = "$prefix${edge.name}"
+        eager_extend(q, mut steps, path, .Select)?
+        eager_auto(q, mut steps, edge.target, "${path}__", depth + 1)?
+    }
+}
+
+priv fn eager_plan(q: JoinedQuery) -> Vec<EagerStep> fails { JoinError } {
+    for i in 0..q.catalog.len() {
+        let link = q.catalog[i]
+        for j in 0..i {
+            if link.name == q.catalog[j].name && link.owner == q.catalog[j].owner {
+                fail JoinError.Invalid("Duplicate relation '${link.owner.table}.${link.name}'.")
+            }
+        }
+    }
+    let steps: Vec<EagerStep> = []
+    if q.automatic { eager_auto(q, mut steps, q.root.model, "", 0)? }
+    for path in q.paths { eager_extend(q, mut steps, path, .Select)? }
+    for (path, condition) in q.checks { eager_extend(q, mut steps, path, .Match(condition.clone()))? }
+    for (path, _, _) in q.ordering {
+        if !path.is_empty() { eager_extend(q, mut steps, path, .Order)? }
+    }
+    steps
+}
+
