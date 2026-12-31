@@ -49,9 +49,9 @@ Visit [Notebook](http://127.0.0.1:8000/). The generator requires a new directory
 | Area | Start here |
 | --- | --- |
 | Requests, ordered URL patterns, middleware and worker threads | [Web guide](docs/web.md) · [Polls source](framework/polls.blood) |
-| Typed model definitions, query building, transactions, SQLite and PostgreSQL | [Database and migrations](docs/database.md) · [Named migrations](docs/migrations.md) |
+| Typed model definitions, query building, transactions, SQLite and PostgreSQL | [Database and migrations](docs/database.md) · [Named migrations](docs/migrations.md) · [Bulk writes](docs/bulk.md) |
 | Escaping, templates, forms, uploads, static assets, localization and messages | [Rendering guide](docs/templates.md) · [File storage](docs/files.md) · [Private uploads](docs/uploads.md) · [Text and HTML](docs/utilities.md) |
-| Widget validation, pagination and translated formatting | [Form fields](docs/formfields.md) · [Formsets](docs/formsets.md) · [Paginator](docs/pagination.md) · [Humanize](docs/humanize.md) |
+| Widget validation, pagination and translated formatting | [Form fields](docs/formfields.md) · [Widgets](docs/widgets.md) · [Formsets](docs/formsets.md) · [Paginator](docs/pagination.md) · [Humanize](docs/humanize.md) |
 | Anonymous sessions and notifications after redirects | [Sessions](docs/sessions.md) · [Messages](docs/messages.md) · [Signing and cookies](docs/signing.md) |
 | Application signals and subscriptions | [Signal guide](docs/signals.md) |
 | Flat pages and local redirects | [Optional content apps](docs/flatpages.md) |

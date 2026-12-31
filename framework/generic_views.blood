@@ -1,0 +1,144 @@
+namespace briar
+
+priv fn view_allow(methods: [http.Method]) -> str {
+    let names: Vec<str> = []
+    for m in methods {
+        let name = match m {
+            .Get => "GET", .Head => "HEAD", .Post => "POST", .Put => "PUT", .Patch => "PATCH",
+            .Delete => "DELETE", .Options => "OPTIONS", .Trace => "TRACE", _ => continue
+        }
+        if !names.contains(name) { names.push(name.clone()) }
+        if m == .Get && !names.contains("HEAD") { names.push("HEAD") }
+    }
+    std.text.join(names,", ")
+}
+
+/// Method dispatch for pure response handlers. Register view.methods() on
+/// the route so that the gateway can enforce the same allow list.
+pub struct View {
+    pub get: Option<fn(WebRequest) -> http.Response> = .None,
+    pub post: Option<fn(WebRequest) -> http.Response> = .None,
+    pub head: Option<fn(WebRequest) -> http.Response> = .None,
+    pub put: Option<fn(WebRequest) -> http.Response> = .None,
+    pub patch: Option<fn(WebRequest) -> http.Response> = .None,
+    pub delete: Option<fn(WebRequest) -> http.Response> = .None,
+    pub options: Option<fn(WebRequest) -> http.Response> = .None,
+    pub trace: Option<fn(WebRequest) -> http.Response> = .None,
+}
+
+pub fn View.methods(view: View) -> Vec<http.Method> {
+    let methods: Vec<http.Method> = []
+    if view.get.is_some() { methods.push(.Get) }
+    if view.post.is_some() { methods.push(.Post) }
+    if view.put.is_some() { methods.push(.Put) }
+    if view.patch.is_some() { methods.push(.Patch) }
+    if view.delete.is_some() { methods.push(.Delete) }
+    if view.head.is_some() && view.get.is_none() { methods.push(.Head) }
+    methods.push(.Options)
+    if view.trace.is_some() { methods.push(.Trace) }
+    methods
+}
+
+pub fn View.dispatch(view: View, req: WebRequest) -> http.Response {
+    let handler: Option<fn(WebRequest) -> http.Response> = match req.method {
+        .Get => view.get, .Post => view.post, .Put => view.put, .Patch => view.patch,
+        .Delete => view.delete, .Head => if view.head.is_some() { view.head } else { view.get },
+        .Options => view.options, .Trace => view.trace, _ => .None
+    }
+    if handler is .Some(respond) { let reply = respond(req); return reply.clone() }
+    let allow = view_allow(view.methods())
+    if req.method == .Options { return http.Response.empty(200).with_header("Allow",allow) }
+    http.Response.wrong_method(allow)
+}
+
+@derive(std.Eq, std.Show)
+pub enum ViewError { Configuration(str), NoReverseMatch(str), BadParameter(str), UnsafeLocation }
+
+pub struct TemplateView {
+    pub template_name: str = "",
+    pub content_type: str = "text/html; charset=utf-8",
+    pub extra_context: Vec<(str,str)> = [],
+}
+
+pub fn TemplateView.context(view: TemplateView, req: WebRequest, move initial: Context) -> Context {
+    for (name,value) in req.match_info.args.items() { initial.set(name,value) }
+    for (name,value) in view.extra_context { initial.set(name,value) }
+    initial
+}
+
+pub fn TemplateView.render(view: TemplateView, req: WebRequest, engine: Templates, move initial: Context)
+    -> http.Response fails { ViewError, TemplateError } {
+    if req.method == .Options { return http.Response.empty(200).with_header("Allow","GET, HEAD, OPTIONS") }
+    if req.method != .Get && req.method != .Head { return http.Response.wrong_method("GET, HEAD, OPTIONS") }
+    if view.template_name.is_empty() {
+        fail ViewError.Configuration("TemplateResponseMixin requires either a definition of 'template_name' or an implementation of 'get_template_names()'")
+    }
+    if !http.is_valid_header("Content-Type",view.content_type) { fail ViewError.Configuration("Invalid content type") }
+    let body = engine.render(view.template_name,view.context(req,move initial))?
+    http.Response.text(200,move body).with_content_type(view.content_type)
+}
+
+pub struct RedirectView {
+    pub url: str = "",
+    pub pattern_name: str = "",
+    pub permanent: bool = false,
+    pub query_string: bool = false,
+}
+
+priv fn redirect_format(pattern: str, values: QueryDict) -> str fails { ViewError } {
+    let out = ""
+    let start = 0u64
+    while start < pattern.len() {
+        let offset = pattern[start..pattern.len()].find("%") ?? pattern.len()
+        if offset == pattern.len() {
+            out.push(pattern[start..pattern.len()])
+            break
+        }
+        let i = start + offset
+        out.push(pattern[start..i])
+        if i+1 < pattern.len() && pattern.byte(i+1) == '%' {
+            out.push("%")
+            start = i+2
+            continue
+        }
+        if i+1 >= pattern.len() || pattern.byte(i+1) != '(' { fail ViewError.BadParameter(pattern.clone()) }
+        let end = pattern[i+2..pattern.len()].find(")") ?? fail ViewError.BadParameter(pattern.clone())
+        let key = pattern[i+2..i+2+end].clone()
+        let value = values.get(key) ?? fail ViewError.BadParameter(key.clone())
+        start = i+3+end
+        if start >= pattern.len() { fail ViewError.BadParameter(key.clone()) }
+        if pattern.byte(start) == 'd' {
+            let n = std.num.parse_i64(value) ?? fail ViewError.BadParameter(key.clone())
+            out.push("$n")
+        } else if pattern.byte(start) == 's' {
+            std.enc.push_percent(mut out,value,.Component)
+        } else { fail ViewError.BadParameter(key.clone()) }
+        start += 1
+    }
+    out
+}
+
+/// Only local absolute paths are accepted. Route parameters never choose a
+/// host. An optional raw query string preserves repeated keys and escapes.
+pub fn RedirectView.location(view: RedirectView, req: WebRequest, routes: [Route] = [])
+    -> Option<str> fails { ViewError } {
+    let url = if !view.url.is_empty() { redirect_format(view.url,req.match_info.args)? }
+        else if !view.pattern_name.is_empty() {
+            reverse(routes,view.pattern_name,req.match_info.args.items(),req.match_info.positional)
+                ?? fail ViewError.NoReverseMatch(view.pattern_name.clone())
+        } else { return .None }
+    if view.query_string {
+        let query = req.raw_query.clone() ?? req.query.urlencode()
+        if !query.is_empty() { url.push("?$query") }
+    }
+    if !local_location(url) { fail ViewError.UnsafeLocation }
+    .Some(move url)
+}
+
+pub fn RedirectView.dispatch(view: RedirectView, req: WebRequest, routes: [Route] = []) -> http.Response {
+    let methods: Vec<http.Method> = [.Get,.Head,.Post,.Put,.Patch,.Delete,.Options]
+    if !methods.contains(req.method) { return http.Response.wrong_method(view_allow(methods)) }
+    let target = view.location(req,routes) ?? return http.Response.status(400)
+    let .Some(url) = target else { return http.Response.status(410) }
+    http.Response.empty(if view.permanent { 301 } else { 302 }).with_header("Location",url)
+}

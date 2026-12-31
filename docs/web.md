@@ -96,6 +96,27 @@ The list view supports named URL and query parameters, `last`, orphans, an empty
 
 `DetailView` looks up the `id` URL argument in the primary key by default. Change `argument` and `lookup` to select another unique column. Missing or hidden objects return 404. More than one match is a configuration error. The default context includes keys such as `object.id`. Both views reject distinct projections. Detail views also reject sliced queries. These are native Blood value types. They use composition and do not implement Python's class hierarchy.
 
+## Generic views
+
+A `View` dispatches a request to a configured handler. Register its methods with the route. GET supplies a default HEAD handler. OPTIONS reports the supported methods unless explicitly overridden.
+
+```blood
+priv fn hello(_req: briar.WebRequest) -> http.Response {
+    http.Response.ok("Hello")
+}
+
+priv fn greeting() -> briar.View {
+    briar.View { get: .Some(hello) }
+}
+```
+
+Include `briar.route("hello","/hello/",greeting().methods())` in the site and call `greeting().dispatch(req)` in its response handler. The callback type here is a pure function. Database-backed handlers can use the site's providers and call the list or detail API directly.
+
+- `TemplateView` adds named URL arguments and then `extra_context` to an initial context. Call `render(req,templates,briar.Context.new())?`. Configure `template_name` and optionally `content_type`.
+- `RedirectView` accepts a local path such as `/archive/%(year)d/`, or a `pattern_name` to reverse with route arguments. Call `dispatch(req,routes)`. String substitutions are escaped as URL components. Set `permanent` for 301 or `query_string` to carry the raw query forward. An unconfigured target returns 410. External destinations are rejected.
+- `ListView` and `DetailView` expose the selected data via `object_list` or `object` and an alias. For model name `book` the aliases default to `book_list` and `book`. Supply `context_name` to override the alias. Without an explicit template, `app_label`, `model_name` and `template_suffix` select a name such as `library/book_detail.html`. The table name supplies the model name by default.
+- Detail lookup accepts the configured primary argument or a slug via `slug_argument` and `slug_field`. Set `query_pk_and_slug` to require both values. Keep visibility and authorization filters on the base query.
+
 ## Concurrent reads and deadlines
 
 Blood handlers can run several operations concurrently using `all` and scoped tasks. Provide `std.tasks.Tasks = std.tasks.PoolTasks`, register your site, then wrap it with `briar.ReadDeadline(std.time.seconds(2))`. The [tested example](../framework/deadlines_tests.blood) joins two child operations and checks that a cancelled request leaves the next one usable. The layer applies to GET and HEAD and returns HTTP 504 when the budget expires. It skips other methods.

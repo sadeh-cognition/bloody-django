@@ -1,0 +1,188 @@
+namespace briar
+
+priv struct BulkConflict {
+    clause: str = "",
+    target: Vec<str> = [],
+    returning: str = "id",
+}
+
+priv fn bulk_conflicts(model: Model, options: BulkOptions) -> BulkConflict fails { BulkError, bsqlite.Error } {
+    if options.ignore_conflicts && options.update_conflicts {
+        fail BulkError.Invalid("ignore_conflicts and update_conflicts are mutually exclusive")
+    }
+    if options.ignore_conflicts { return BulkConflict { clause: " ON CONFLICT DO NOTHING" } }
+    if !options.update_conflicts { return BulkConflict {} }
+    if options.update_fields.is_empty() {
+        fail BulkError.Invalid("Fields that will be updated when a row insertion fails on conflicts must be provided.")
+    }
+    if options.unique_fields.is_empty() { fail BulkError.Invalid("Unique fields that can trigger the upsert must be provided.") }
+    let columns: Vec<str> = []
+    let target: Vec<str> = []
+    for field in options.unique_fields {
+        let name = if field == "pk" { "id" } else { field.clone() }
+        let _ = bulk_column(model, name)?
+        if target.contains(name) { fail BulkError.Invalid("Duplicate bulk field '$name'.") }
+        target.push(name.clone())
+        columns.push(db_name(name)?)
+    }
+    let updates: Vec<str> = []
+    for field in options.update_fields {
+        if field == "id" || field == "pk" {
+            fail BulkError.Invalid("bulk_create() cannot be used with primary keys in update_fields.")
+        }
+        let _ = bulk_column(model, field)?
+        let column = db_name(field)?
+        let assignment = "$column = excluded.$column"
+        if updates.contains(assignment) { fail BulkError.Invalid("Duplicate bulk field '$field'.") }
+        updates.push(move assignment)
+    }
+    let sql = std.text.join(columns, ", ")
+    let assignments = std.text.join(updates, ", ")
+    BulkConflict { target: move target, returning: "id, $sql", clause: " ON CONFLICT ($sql) DO UPDATE SET $assignments" }
+}
+
+priv struct BulkInsert {
+    index: u64,
+    id: Option<i64>,
+    columns: str,
+    sql: str,
+    args: Vec<bsqlite.OwnedVal>,
+    key: Option<str>,
+}
+
+// Match returned UPSERT ids to concrete, non-null conflict keys. Use a
+// single-row statement when a default or expression generates the key.
+priv fn bulk_key(model: Model, row: BulkRow, target: [str]) -> Option<str> fails { BulkError, bsqlite.Error } {
+    let parts: Vec<str> = []
+    for name in target {
+        if name == "id" {
+            let .Some(id) = row.id else { return .None }
+            parts.push("$id")
+        } else {
+            let .Some(.Value(text)) = bulk_value(row, name) else { return .None }
+            let field = bulk_column(model, name)?
+            if field.kind == .Text { parts.push(text.clone()) }
+            else { parts.push("${db_integer(text)?}") }
+        }
+    }
+    .Some(std.json.encode(parts))
+}
+
+priv fn bulk_insert_row(model: Model, row: BulkRow, index: u64, target: [str]) -> BulkInsert fails { BulkError, bsqlite.Error } {
+    bulk_validate_row(model, row)?
+    let columns: Vec<str> = []
+    let atoms: Vec<str> = []
+    let args: Vec<bsqlite.OwnedVal> = []
+    if row.id is .Some(id) {
+        columns.push("id")
+        atoms.push("?")
+        args.push(.Int(id))
+    }
+    for field in model.fields {
+        if bulk_value(row, field.name) is .Some(value) {
+            let cell = bulk_cell(model, field, value, true)?
+            columns.push(db_name(field.name)?)
+            atoms.push(cell.sql.clone())
+            args.append_cloned(cell.args)
+        }
+    }
+    if columns.is_empty() {
+        columns.push("id")
+        atoms.push("NULL")
+    }
+    if args.len() > BULK_BIND_CAP { fail bsqlite.Error.ResourceLimit }
+    let values = std.text.join(atoms, ", ")
+    BulkInsert {
+        index, id: row.id, columns: std.text.join(columns, ", "), sql: "($values)", args: move args,
+        key: bulk_key(model, row, target)?,
+    }
+}
+
+priv fn bulk_insert_batch(mut db: bsqlite.Database, table: str, plan: BulkConflict,
+    ignore: bool, batch: [BulkInsert], mut ids: Vec<Option<i64>>) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = []
+    let values: Vec<str> = []
+    for item in batch {
+        args.append_cloned(item.args)
+        values.push(item.sql.clone())
+    }
+    let atoms = std.text.join(values, ", ")
+    let stmt = "INSERT INTO $table (${batch[0].columns}) VALUES $atoms${plan.clause}"
+    if ignore { return db.exec_params(stmt, args)? }
+    let result = db_strings(db.returning_params("$stmt RETURNING ${plan.returning}", args)?)?
+    if result.len() != batch.len { fail bsqlite.Error.Corrupt }
+    let returned: Vec<i64> = []
+    let keys: Vec<str> = []
+    for row in result {
+        if row.len() != plan.target.len() + 1 { fail bsqlite.Error.Corrupt }
+        returned.push(db_integer(row[0])?)
+        if !plan.target.is_empty() { keys.push(std.json.encode(row[1..row.len()].to_vec())) }
+    }
+    // Generated AUTOINCREMENT values increase in VALUES order. Explicit
+    // IDs are known already. Never depend on SQLite's RETURNING row order.
+    if plan.target.is_empty() { returned.sort() }
+    for i in 0..batch.len {
+        let id = returned[i]
+        if plan.target.is_empty() { id = batch[i].id ?? id }
+        else if batch.len > 1 {
+            let key = batch[i].key ?? fail bsqlite.Error.Corrupt
+            let pos: u64 = 0
+            while pos < keys.len() && keys[pos] != key { pos += 1 }
+            if pos == keys.len() { fail bsqlite.Error.Corrupt }
+            id = returned[pos]
+        }
+        ids[batch[i].index] = .Some(id)
+    }
+    batch.len.to_i64()
+}
+
+/// Stable partition by presence of a primary key, then batch contiguous
+/// rows with the same columns. Omitted values keep their database defaults.
+pub fn Model.bulk_create(model: Model, mut db: bsqlite.Database, rows: [BulkRow], options: BulkOptions = BulkOptions {})
+    -> BulkResult needs { std.sys.Fs } fails { BulkError, bsqlite.Error } {
+    let limit = bulk_limit(options.batch_size)?
+    let plan = bulk_conflicts(model, options)?
+    if rows.len == 0 { return BulkResult {} }
+    let table = db_name(model.table)?
+    let items: Vec<BulkInsert> = []
+    let automatic: Vec<BulkInsert> = []
+    for i in 0..rows.len {
+        let item = bulk_insert_row(model, rows[i], i, plan.target)?
+        if item.id.is_some() { items.push(move item) }
+        else { automatic.push(move item) }
+    }
+    items.append_move(move automatic)
+    db_atomic(mut db, |mut tx: bsqlite.Database| -> BulkResult {
+        let result = BulkResult {}
+        for row in rows { result.ids.push(row.id) }
+        let start: u64 = 0
+        while start < items.len() {
+            let end = start + 1
+            let used = items[start].args.len()
+            while end < items.len() && end - start < limit && used + items[end].args.len() <= BULK_BIND_CAP {
+                if items[end].columns != items[start].columns || items[end].id.is_some() != items[start].id.is_some() { break }
+                if items[end].key.is_none() || items[start].key.is_none() { break }
+                used += items[end].args.len()
+                end += 1
+            }
+            result.affected += bulk_insert_batch(mut tx, table, plan, options.ignore_conflicts, items[start..end], mut result.ids)?
+            result.statements += 1
+            start = end
+        }
+        result
+    })?
+}
+
+pub fn bulk_create_records<T: DBRecord>(mut db: bsqlite.Database, records: [T], options: BulkOptions = BulkOptions {})
+    -> BulkResult needs { std.sys.Fs } fails { BulkError, bsqlite.Error } {
+    let rows: Vec<BulkRow> = []
+    for record in records { rows.push(BulkRow.new(record.pairs())) }
+    T.model().bulk_create(mut db, rows, options)?
+}
+
+pub fn bulk_update_records<T: DBRecord>(mut db: bsqlite.Database, records: [(i64, T)], fields: [str], batch_size: i64 = 500)
+    -> BulkResult needs { std.sys.Fs } fails { BulkError, bsqlite.Error } {
+    let rows: Vec<BulkRow> = []
+    for (id, record) in records { rows.push(BulkRow.new(record.pairs(), .Some(id))) }
+    T.model().bulk_update(mut db, rows, fields, batch_size)?
+}

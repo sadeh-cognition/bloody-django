@@ -1,0 +1,198 @@
+namespace briar
+
+/// SQL writes are bounded by both bind count and row count. The conservative
+/// limits let an application use the same batch size on older SQLite builds.
+priv const BULK_BIND_CAP: u64 = 999
+priv const BULK_ROW_CAP: u64 = 500
+
+@derive(std.Eq, std.Show)
+pub enum BulkError { Invalid(str), UnknownField(str) }
+
+pub enum BulkValue { Value(str), Null, Related(Option<i64>), Expression(F), Now }
+
+pub struct BulkRow {
+    pub id: Option<i64> = .None,
+    pub values: Vec<(str, BulkValue)> = [],
+}
+
+pub fn BulkRow.new(values: [(str, str)], id: Option<i64> = .None) -> BulkRow {
+    let row = BulkRow { id }
+    for (name, value) in values { row.values.push((name.clone(), .Value(value.clone()))) }
+    row
+}
+
+pub struct BulkOptions {
+    pub batch_size: i64 = 500,
+    pub ignore_conflicts: bool = false,
+    pub update_conflicts: bool = false,
+    pub unique_fields: Vec<str> = [],
+    pub update_fields: Vec<str> = [],
+}
+
+/// statements counts executed data-changing SQL statements. Transaction and
+/// savepoint management are excluded. Updates leave ids empty. Creates
+/// retain the caller's order, even when explicit IDs are inserted first.
+pub struct BulkResult {
+    pub affected: i64 = 0,
+    pub statements: u64 = 0,
+    pub ids: Vec<Option<i64>> = [],
+}
+
+priv struct BulkCell {
+    sql: str,
+    args: Vec<bsqlite.OwnedVal>,
+}
+
+priv fn bulk_column(model: Model, name: str) -> Field fails { BulkError } {
+    let .Some(field) = model.field(name) else {
+        fail BulkError.UnknownField("${model.table} has no field named '$name'")
+    }
+    field
+}
+
+priv fn bulk_limit(batch_size: i64) -> u64 fails { BulkError } {
+    if batch_size <= 0 { fail BulkError.Invalid("Batch size must be a positive integer.") }
+    std.num.min<u64>(BULK_ROW_CAP, batch_size.to_u64())
+}
+
+priv fn bulk_value(row: BulkRow, name: str) -> Option<BulkValue> {
+    for (key, value) in row.values {
+        if key == name { return .Some(value.clone()) }
+    }
+    .None
+}
+
+priv fn bulk_validate_row(model: Model, row: BulkRow) fails { BulkError } {
+    let names: Vec<str> = []
+    for (key, _) in row.values {
+        if key == "id" || key == "pk" { fail BulkError.Invalid("Set the primary key with BulkRow.id.") }
+        if names.contains(key) { fail BulkError.Invalid("Duplicate bulk field '$key'.") }
+        let _ = bulk_column(model, key)?
+        names.push(key.clone())
+    }
+}
+
+priv fn bulk_cell(model: Model, field: Field, value: BulkValue, inserting: bool)
+    -> BulkCell fails { bsqlite.Error, BulkError } {
+    let args: Vec<bsqlite.OwnedVal> = []
+    let sql = "?"
+    match value {
+        .Value(text) => { args.push(db_bound(field.kind, text)?) }
+        .Null => { args.push(.Null) }
+        .Related(parent) => {
+            if !(field.kind is .Foreign(_)) { fail bsqlite.Error.Mismatch }
+            let .Some(id) = parent else {
+                let method = if inserting { "bulk_create" } else { "bulk_update" }
+                fail BulkError.Invalid("${method}() prohibited to prevent data loss due to unsaved related object '${field.name}'.")
+            }
+            args.push(.Int(id))
+        }
+        .Now => {
+            if field.kind != .Text { fail bsqlite.Error.Mismatch }
+            sql = "CURRENT_TIMESTAMP"
+        }
+        .Expression(expr) => {
+            if inserting {
+                for token in expr.code {
+                    if token is .Column(_) {
+                        fail BulkError.Invalid("Column references cannot be used to insert a new row.")
+                    }
+                }
+            }
+            let (expression, kind) = db_expression(model, expr, mut args)?
+            if field.kind != kind { fail bsqlite.Error.Mismatch }
+            sql = move expression
+        }
+    }
+    BulkCell { sql: move sql, args: move args }
+}
+
+priv struct BulkEdit {
+    id: i64,
+    bindings: u64,
+    cells: Vec<BulkCell>,
+}
+
+/// Compile one CASE expression per column. For duplicate primary keys
+/// within a statement, SQL chooses the first matching WHEN branch.
+priv fn bulk_edit_batch(mut db: bsqlite.Database, table: str, where_sql: str, filter_args: [bsqlite.OwnedVal],
+    fields: [Field], edits: [BulkEdit]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = []
+    let clauses: Vec<str> = []
+    for i in 0..fields.len {
+        let column = db_name(fields[i].name)?
+        let clause = "$column = CASE id"
+        for edit in edits {
+            let expr = edit.cells[i].sql.clone()
+            clause.push(" WHEN ? THEN $expr")
+            params.push(.Int(edit.id))
+            params.append_cloned(edit.cells[i].args)
+        }
+        clause.push(" ELSE $column END")
+        clauses.push(move clause)
+    }
+    let slots: Vec<str> = []
+    for arg in filter_args { params.push(arg.clone()) }
+    for edit in edits {
+        slots.push("?")
+        params.push(.Int(edit.id))
+    }
+    let joiner = if where_sql.is_empty() { " WHERE " } else { " AND " }
+    let assignments = std.text.join(clauses, ", ")
+    let ids = std.text.join(slots, ", ")
+    db.exec_params("UPDATE $table SET $assignments$where_sql${joiner}id IN ($ids)", params)?
+}
+
+pub fn QuerySet.bulk_update(q: QuerySet, mut db: bsqlite.Database, rows: [BulkRow], fields: [str], batch_size: i64 = 500)
+    -> BulkResult needs { std.sys.Fs } fails { bsqlite.Error, BulkError } {
+    let limit = bulk_limit(batch_size)?
+    let table = db_writable(q)?
+    if fields.len == 0 { fail BulkError.Invalid("Field names must be given to bulk_update().") }
+    let selected: Vec<Field> = []
+    for name in fields {
+        if name == "id" || name == "pk" { fail BulkError.Invalid("bulk_update() cannot be used with primary key fields.") }
+        let field = bulk_column(q.model, name)?
+        if selected.contains(field) { fail BulkError.Invalid("Duplicate bulk field '$name'.") }
+        selected.push(move field)
+    }
+    if rows.len == 0 { return BulkResult {} }
+    let params: Vec<bsqlite.OwnedVal> = []
+    let condition = db_conditions(q, .SQLite, mut params)?
+    let edits: Vec<BulkEdit> = []
+    for row in rows {
+        let .Some(id) = row.id else { fail BulkError.Invalid("All bulk_update() objects must have a primary key set.") }
+        bulk_validate_row(q.model, row)?
+        let edit = BulkEdit { id, bindings: 1, cells: [] }
+        for field in selected {
+            let .Some(value) = bulk_value(row, field.name) else {
+                fail BulkError.Invalid("Missing value for bulk field '${field.name}'.")
+            }
+            let cell = bulk_cell(q.model, field, value, false)?
+            edit.bindings += 1 + cell.args.len()
+            edit.cells.push(move cell)
+        }
+        if edit.bindings + params.len() > BULK_BIND_CAP { fail bsqlite.Error.ResourceLimit }
+        edits.push(move edit)
+    }
+    db_atomic(mut db, |mut tx: bsqlite.Database| -> BulkResult {
+        let result = BulkResult {}
+        let start: u64 = 0
+        while start < edits.len() {
+            let end = start
+            let used = params.len()
+            while end < edits.len() && end - start < limit && used + edits[end].bindings <= BULK_BIND_CAP {
+                used += edits[end].bindings
+                end += 1
+            }
+            result.affected += bulk_edit_batch(mut tx, table, condition, params, selected, edits[start..end])?
+            result.statements += 1
+            start = end
+        }
+        result
+    })?
+}
+
+pub fn Model.bulk_update(model: Model, mut db: bsqlite.Database, rows: [BulkRow], fields: [str], batch_size: i64 = 500)
+    -> BulkResult needs { std.sys.Fs } fails { bsqlite.Error, BulkError } {
+    model.objects().bulk_update(mut db, rows, fields, batch_size)?
+}

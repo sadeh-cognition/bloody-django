@@ -6,12 +6,12 @@ Briar 0.4.0 targets the behavior of Django 5.2.20 LTS. It remains a development 
 
 | Classification | Definitions | Evidence required |
 | --- | ---: | --- |
-| Ported | 2,109 | A named Blood adaptation, passing native tests in both configurations and a successful run of the original method under Python. |
-| Partial | 50 | A related Blood test passes in both configurations, but some inputs, outputs, provider behavior or diagnostics differ. |
-| Unreviewed | 14,643 | No accepted test port. This includes cases outside the current generators' capabilities, missing features and methods whose applicability still needs review. |
+| Ported | 2,377 | A named Blood adaptation, passing native tests in both configurations and a successful run of the original method under Python. |
+| Partial | 65 | A related Blood test passes in both configurations, but some inputs, outputs, provider behavior or diagnostics differ. |
+| Unreviewed | 14,360 | No accepted test port. This includes cases outside the current generators' capabilities, missing features and methods whose applicability still needs review. |
 | Total | 16,802 | Indexed methods and generated cases across 818 source files in 208 areas. |
 
-**14,693 entries remain unresolved.** There is no defensible count of all *applicable* methods yet. Methods can be inherited by multiple backends or depend on Python's runtime. The inventory includes them. None have been excluded wholesale. Two areas, `conditional_processing` and `xor_lookups`, have a named case for every inventoried method. This says nothing about untested behavior elsewhere.
+**14,425 entries remain unresolved.** There is no defensible count of all *applicable* methods yet. Methods can be inherited by multiple backends or depend on Python's runtime. The inventory includes them. None have been excluded wholesale. Two areas, `conditional_processing` and `xor_lookups`, have a named case for every inventoried method. This says nothing about untested behavior elsewhere.
 
 The label on a native method is a reviewable assertion about its scope. The audit verifies the source mapping and execution. It cannot prove that a translation captures every implication of a Python test. A test of equivalent behavior through a Blood API does not imply compatibility with Python imports, subclassing, third-party packages, exceptions or on-disk formats.
 
@@ -19,21 +19,24 @@ Five `queries.test_qs_combinators` ports are partial in the default report. The 
 
 ## What ran in Django
 
-The [complete SQLite run](../compatibility/reports/django-runtime.csv) found **14,674 distinct methods with at least one passing Python execution**. Of these, 2,109 have passing named Blood adaptations and **12,565 still need a full port**. This subset provides reproducible starting cases. The other 2,128 entries include expected failures, skips, and definitions that did not have a matched execution. Their applicability remains open.
+The [complete SQLite run](../compatibility/reports/django-runtime.csv) found **14,674 distinct methods with at least one passing Python execution**. Of these, 2,377 have passing named Blood adaptations and **12,297 still need a full port**. This subset provides reproducible starting cases. The other 2,128 entries include expected failures, skips, and definitions that did not have a matched execution. Their applicability remains open.
 
 The original scan found 16,660 definitions beginning with `test_`. The wider unittest prefix added 77 class methods, including names such as `test` and numbered GIS cases. A further 65 generated serializer tests map to the registration calls for JSON, JSONL, Python objects, XML and YAML. These changes increased the inventory by 142. They removed no prior entries.
 
-The [area breakdown](../compatibility/reports/runtime-areas.csv) counts inherited methods once per source. Examples of passing Python cases awaiting a full port include 753 in migrations, 637 in authentication, 592 in forms and 559 in templates. To list exact labels and source links, run `python3 scripts/runtime_report.py --area migrations --missing`.
+The [area breakdown](../compatibility/reports/runtime-areas.csv) counts inherited methods once per source. Examples of passing Python cases awaiting a full port include 753 in migrations, 637 in authentication, 426 in forms and 559 in templates. To list exact labels and source links, run `python3 scripts/runtime_report.py --area migrations --missing`.
 
 ### Examples
 
 | Area | Named ports | Partial | Source definitions |
 | --- | ---: | ---: | ---: |
 | Templates | 866 | 0 | 1,441 |
-| Forms | 202 | 12 | 822 |
+| Forms | 368 | 22 | 822 |
 | Migrations | 29 | 0 | 784 |
+| Bulk create | 33 | 2 | 52 |
+| Field defaults | 3 | 1 | 17 |
+| Generic views | 45 | 0 | 217 |
 | Model formsets | 21 | 0 | 81 |
-| Queries | 49 | 5 | 493 |
+| Queries | 70 | 7 | 493 |
 | Requests | 23 | 0 | 120 |
 | Utilities | 132 | 1 | 597 |
 | Files | 20 | 0 | 45 |
@@ -61,7 +64,7 @@ The [area breakdown](../compatibility/reports/runtime-areas.csv) counts inherite
 | Signing | 14 | 3 | 19 |
 | Signed cookies | 9 | 1 | 12 |
 
-Of the 2,109 methods, 1,090 come from five generators for templates, fields, conditional requests, HTTP utilities and migration graphs. The [template audit](../compatibility/reports/template-audit.csv) identifies 354 further methods with unsupported fixtures or assertions and 221 outside the syntax and filter groups. The [upstream manifest](../compatibility/reports/django-ports.json) identifies 98 source methods run via a concrete subclass. Running one backend does not verify every backend. Separate application comparisons, browser checks, property trials and a second run under AddressSanitizer do not increase the method count.
+Of the 2,377 methods, 1,229 come from six generators for templates, fields, widgets, conditional requests, HTTP utilities and migration graphs. The [template audit](../compatibility/reports/template-audit.csv) identifies 354 further methods with unsupported fixtures or assertions and 221 outside the syntax and filter groups. The [upstream manifest](../compatibility/reports/django-ports.json) identifies 98 source methods run via a concrete subclass. Running one backend does not verify every backend. Separate application comparisons, browser checks, property trials and a second run under AddressSanitizer do not increase the method count.
 
 ## Reproduce the review
 
