@@ -5,11 +5,13 @@ Use `parse_cookie(raw)` for a Django-style dictionary of an incoming Cookie head
 ## Building a response
 
 ```blood
-let cookies = ResponseCookies {}
-cookies.set_cookie(ResponseCookie {
-    name: "theme", value: "night", path: "/", max_age: .Some(3600),
-    same_site: "Lax", secure: true, http_only: true,
-})?
+let cookies = ResponseCookies.new()
+let item = ResponseCookie.new("theme","night")
+item.max_age = .Some(3600)
+item.same_site = "Lax"
+item.secure = true
+item.http_only = true
+cookies.set_cookie(move item)?
 cookies.delete_cookie("old_theme")?
 let response = cookies.apply(http.Response.empty(204))?
 ```

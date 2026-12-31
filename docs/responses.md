@@ -16,3 +16,21 @@ let answer = reply.to_http()
 - `HttpResponse.redirect("/account/",RedirectOptions { preserve_request: true })?` uses status 307. Set `permanent` for 301 or 308. Locations are percent-encoded. Supply a trusted destination. Scheme and syntax checks alone permit external hosts. For user-controlled return URLs use `url_has_allowed_host_and_scheme` with the application's host allowlist or use the stricter local `redirect_to` helper.
 
 This API buffers content in memory. Put an application limit on dynamically generated output.
+
+## One-pass responses and files
+
+Use `StreamingHttpResponse.new(["first","second"])?` for text chunks, or `StreamingHttpResponse.generated(producer)?` for a function taking a zero-based chunk number and returning `Option<Vec<u8>>`. Each call to `next()` pulls one chunk. Returning `.None` ends the stream. `wrap` registers a transformation on each remaining chunk. `replace` resets the cursor and transformations. `set_file` takes ownership of a `ContentFile`. Close the stream to close all assigned files.
+
+The standard `Site` transport still takes a buffered reply. Call `to_http(max_bytes,max_chunks)?` on a fresh stream to convert it. The defaults are 8 MiB and 65,536 chunks. Oversized responses fail instead of returning a truncated body. The producer must bound the size of one chunk. The iterator provides lazy application reads. Network streaming, backpressure and asynchronous generators remain open work.
+
+```blood
+let download = FileResponse.new(
+    ContentFile.new("team,points\nAway,1\n")?,
+    FileReplyOptions { attachment: true, filename: "standings.csv" }
+)?
+let answer = download.to_http()?
+```
+
+`FileResponse.new` starts at the file's current cursor. `FileResponse.open` snapshots a trusted regular file at a given offset. The entire input file must fit the configured limit, including any skipped bytes. `from_reader` takes a borrowed `ReplyReader` and buffers the remaining input. The caller closes that reader. Each response records its original remaining byte length for inspection. Use `next()?` to read blocks, or `to_http()?` for a fresh response. The transport calculates its own length.
+
+The filename is display metadata. Supply a trusted filename and media type. For user uploads, use the [private upload controls](uploads.md) and choose an attachment with an explicit safe type. The built-in type table covers common extensions. Compressed tar archives are served as compressed files without an extra Content-Encoding header.

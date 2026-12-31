@@ -1,0 +1,97 @@
+namespace briar
+
+/// Identity resolved from the current authenticated session. Anonymous,
+/// expired, revoked and inactive principals have no usable session key.
+pub struct RequestIdentity {
+    pub user: User,
+    pub session_key: Option<str> = .None,
+}
+
+pub fn request_identity(mut db: bsqlite.Database, req: WebRequest, backends: Option<AuthBackends> = .None)
+    -> RequestIdentity needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let anonymous = RequestIdentity { user: anonymous_user() }
+    let key = req.cookie("sessionid") ?? return anonymous
+    if !token_valid(key) { return anonymous }
+    if backends is .Some(chain) {
+        let identity = chain.resume(mut db,key)? ?? return anonymous
+        return RequestIdentity { user: identity.user.clone(), session_key: .Some(key.clone()) }
+    }
+    let user = session_user(mut db,key)? ?? return anonymous
+    RequestIdentity { user: user.clone(), session_key: .Some(key.clone()) }
+}
+
+/// Match by the route name supplied by the server's resolver. An unlisted
+/// route requires login. Always list the login form itself as public.
+pub struct LoginRule {
+    pub route_name: str,
+    pub login_required: bool = true,
+    pub login_url: Option<str> = .None,
+    pub redirect_field_name: Option<str> = .None,
+}
+
+pub fn LoginRule.public_route(name: str) -> LoginRule {
+    LoginRule { route_name: name.clone(), login_required: false }
+}
+
+pub struct LoginRequiredMiddleware {
+    pub login_url: str = "/accounts/login/",
+    pub return_origin: str = "",
+    pub redirect_field_name: str = "next",
+    pub rules: Vec<LoginRule> = [],
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LoginConfigError { MissingURL, UnknownURL, DuplicateRule, Unresolved, RedirectLoop }
+
+pub fn LoginConfigError.message(error: LoginConfigError) -> str {
+    match error {
+        .MissingURL => "No login URL to redirect to. Define settings.LOGIN_URL or provide a login_url via the 'django.contrib.auth.decorators.login_required' decorator.",
+        .UnknownURL => "The login route cannot be reversed.",
+        .DuplicateRule => "Multiple login rules match the current route.",
+        .Unresolved => "Login middleware requires a resolved route name.",
+        .RedirectLoop => "The login route must be public."
+    }
+}
+
+pub enum LoginDecision { Continue(RequestIdentity), Redirect(http.Response) }
+
+priv fn login_rule(layer_config: LoginRequiredMiddleware, name: str) -> LoginRule fails { LoginConfigError } {
+    if name.is_empty() { fail LoginConfigError.Unresolved }
+    let found: Option<LoginRule> = .None
+    for rule in layer_config.rules {
+        if rule.route_name != name { continue }
+        if found.is_some() { fail LoginConfigError.DuplicateRule }
+        found = .Some(rule.clone())
+    }
+    found ?? LoginRule { route_name: name.clone() }
+}
+
+/// Resolve a route override at request time. A non-path, non-URL value is
+/// the name of a route which must be reversible without arguments.
+pub fn LoginRequiredMiddleware.get_login_url(config: LoginRequiredMiddleware, rule: LoginRule, routes: [Route] = [])
+    -> str fails { LoginConfigError } {
+    let name = rule.login_url ?? config.login_url.clone()
+    if name.is_empty() { fail LoginConfigError.MissingURL }
+    if name.starts_with("/") || name.starts_with("https://") { return name.clone() }
+    reverse(routes,name,[]) ?? fail LoginConfigError.UnknownURL
+}
+
+pub fn LoginRequiredMiddleware.get_redirect_field_name(config: LoginRequiredMiddleware, rule: LoginRule) -> str {
+    rule.redirect_field_name.clone() ?? config.redirect_field_name.clone()
+}
+
+/// Run in Site.respond after routing and CSRF validation. A successful login
+/// check never replaces the view's own object, staff or permission checks.
+pub fn LoginRequiredMiddleware.process(config: LoginRequiredMiddleware, mut db: bsqlite.Database,
+    req: WebRequest, routes: [Route] = [], backends: Option<AuthBackends> = .None) -> LoginDecision
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, LoginConfigError, AccessError } {
+    let rule = login_rule(config,req.match_info.name)?
+    let identity = request_identity(mut db,req,backends)?
+    if identity.user.is_authenticated() || !rule.login_required { return .Continue(move identity) }
+    let url = config.get_login_url(rule,routes)?
+    let cut = url.find("?") ?? url.len()
+    if req.path == url[0..cut] { fail LoginConfigError.RedirectLoop }
+    let policy = AccessPolicy { login_url: move url, return_origin: config.return_origin.clone(),
+        redirect_parameter: config.get_redirect_field_name(rule) }
+    .Redirect(access_login_redirect(policy,req)?)
+}

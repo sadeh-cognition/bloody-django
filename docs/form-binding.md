@@ -3,7 +3,7 @@
 `FormPresentation` connects typed field validation to widgets. Define it once, then call `present()` on each request. The resulting `PresentedForm` owns that request's fields, errors and cleaned values. A GET uses `present()?`. A POST uses `present(.Some(post))?`, even when the submitted dictionary is empty.
 
 ```blood
-let registration = FormPresentation { name: "Registration", prefix: "signup" }
+let registration = FormPresentation.new("Registration","signup")
 registration.add(FormField { name: "email", kind: .Email })
 registration.add(FormField { name: "language", kind: .Select,
     choices: [("en","English"),("de","Deutsch")] }, .Some(Widget { kind: .Radio }))

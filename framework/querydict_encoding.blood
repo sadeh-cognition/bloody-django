@@ -1,0 +1,158 @@
+namespace briar
+
+/// Explicit conversion for callers constructing form values from integers.
+pub fn QueryDict.set_integer(mut q: QueryDict, name: str, value: i64) fails { QueryError } {
+    q.set(name,"$value")?
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum QueryEncoding { Utf8, Latin1, Latin9, Utf16 }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum QueryEncodingError { InvalidBytes, Unrepresentable }
+
+pub fn QueryEncoding.name(codec: QueryEncoding) -> str {
+    match codec { .Utf8 => "utf-8", .Latin1 => "iso-8859-1", .Latin9 => "iso-8859-15", .Utf16 => "utf-16" }
+}
+
+priv fn query_latin_scalar(codec: QueryEncoding, b: u8) -> u32 {
+    if codec == .Latin9 {
+        match b {
+            164 => return 8364, 166 => return 352, 168 => return 353, 180 => return 381,
+            184 => return 382, 188 => return 338, 189 => return 339, 190 => return 376,
+            _ => {}
+        }
+    }
+    b.to_u32()
+}
+
+priv fn query_read_unit(data: [u8], i: u64, little: bool) -> u32 {
+    let a = data[i].to_u32()
+    let b = data[i+1].to_u32()
+    if little { b*256+a } else { a*256+b }
+}
+
+priv fn query_decode(codec: QueryEncoding, data: [u8]) -> str fails { QueryEncodingError } {
+    if codec == .Utf8 { return std.text.from_utf8_slice(data) ?? fail QueryEncodingError.InvalidBytes }
+    let out = ""
+    if codec != .Utf16 {
+        for b in data { out.push(std.text.from_scalar(query_latin_scalar(codec,b))) }
+        return out
+    }
+    if data.len()%2 != 0 { fail QueryEncodingError.InvalidBytes }
+    let little = true
+    let i: u64 = 0
+    if data.len() >= 2 {
+        let marker = query_read_unit(data,0,true)
+        if marker == 65279 || marker == 65534 { little = marker == 65279; i = 2 }
+    }
+    while i < data.len() {
+        let code = query_read_unit(data,i,little)
+        i += 2
+        if code >= 55296 && code <= 56319 {
+            if i == data.len() { fail QueryEncodingError.InvalidBytes }
+            let low = query_read_unit(data,i,little)
+            if low < 56320 || low > 57343 { fail QueryEncodingError.InvalidBytes }
+            i += 2
+            code = 65536+(code-55296)*1024+low-56320
+        } else if code >= 56320 && code <= 57343 { fail QueryEncodingError.InvalidBytes }
+        out.push(std.text.from_scalar(code))
+    }
+    out
+}
+
+priv fn query_push_unit(mut out: Vec<u8>, unit: u32) {
+    out.push((unit%256).to_u8())
+    out.push((unit/256).to_u8())
+}
+
+priv fn query_encode(codec: QueryEncoding, text: str) -> Vec<u8> fails { QueryEncodingError } {
+    if codec == .Utf8 { return std.bytes.of_str(text) }
+    let out: Vec<u8> = []
+    if codec == .Utf16 { query_push_unit(mut out,65279) }
+    for ch in text.chars() {
+        let code: u32 = ch
+        if codec == .Utf16 {
+            if code < 65536 { query_push_unit(mut out,code) }
+            else {
+                query_push_unit(mut out,55296+(code-65536)/1024)
+                query_push_unit(mut out,56320+(code-65536)%1024)
+            }
+        } else if code < 256 && query_latin_scalar(codec,code.to_u8()) == code { out.push(code.to_u8()) }
+        else {
+            let found = false
+            let replacements: Vec<u8> = [164,166,168,180,184,188,189,190]
+            for b in replacements {
+                if query_latin_scalar(codec,b) == code { out.push(b); found = true; break }
+            }
+            if !found { fail QueryEncodingError.Unrepresentable }
+        }
+    }
+    out
+}
+
+/// The standard request parser remains tolerant UTF-8. Use this adapter
+/// for explicitly encoded form data requiring strict decoding.
+pub struct EncodedQueryDict {
+    pub data: QueryDict,
+    pub encoding: QueryEncoding,
+}
+
+priv fn query_component(codec: QueryEncoding, raw: str) -> str fails { QueryEncodingError } {
+    let bytes = std.enc.percent_decode_bytes(raw.replace("+"," ")) ?? fail QueryEncodingError.InvalidBytes
+    query_decode(codec,bytes)?
+}
+
+pub fn EncodedQueryDict.parse(raw: str, codec: QueryEncoding, writable: bool = false)
+    -> EncodedQueryDict fails { QueryEncodingError } {
+    let pairs: Vec<(str,str)> = []
+    for part in raw.split("&") {
+        if part.is_empty() { continue }
+        let eq = part.find("=") ?? part.len()
+        let key = query_component(codec,part[0..eq])?
+        let value = if eq < part.len() { query_component(codec,part[eq+1..part.len()])? } else { "" }
+        pairs.push((move key,move value))
+    }
+    EncodedQueryDict { data: QueryDict.from_pairs(pairs,writable), encoding: codec }
+}
+
+pub fn EncodedQueryDict.fromkeys(keys: [Vec<u8>], value: [u8], codec: QueryEncoding, writable: bool = false)
+    -> EncodedQueryDict fails { QueryEncodingError } {
+    let names: Vec<str> = []
+    for key in keys { names.push(query_decode(codec,key)?) }
+    EncodedQueryDict { data: QueryDict.fromkeys(names,query_decode(codec,value)?,writable), encoding: codec }
+}
+
+pub fn EncodedQueryDict.mutable_copy(q: EncodedQueryDict) -> EncodedQueryDict {
+    EncodedQueryDict { data: q.data.mutable_copy(), encoding: q.encoding }
+}
+
+priv fn query_push_encoded(mut out: str, codec: QueryEncoding, value: str, safe: str)
+    fails { QueryEncodingError } {
+    let digits = "0123456789ABCDEF"
+    for b in query_encode(codec,value)? {
+        let one = std.text.from_scalar(b.to_u32())
+        if b < 128 && (std.text.is_ascii_alnum(b) || "-._~".contains(one) || safe.contains(one)) { out.push(one) }
+        else if b == ' ' && safe.is_empty() { out.push("+") }
+        else {
+            let hi = b.to_u64()/16
+            let lo = b.to_u64()%16
+            out.push("%")
+            out.push(digits[hi..hi+1])
+            out.push(digits[lo..lo+1])
+        }
+    }
+}
+
+pub fn EncodedQueryDict.urlencode(q: EncodedQueryDict, safe: str = "") -> str fails { QueryEncodingError } {
+    let out = ""
+    for (name,values) in q.data.lists() {
+        for value in values {
+            if !out.is_empty() { out.push("&") }
+            query_push_encoded(mut out,q.encoding,name,safe)?
+            out.push("=")
+            query_push_encoded(mut out,q.encoding,value,safe)?
+        }
+    }
+    out
+}

@@ -1,0 +1,139 @@
+namespace briar
+
+pub struct TemporalQuery {
+    priv base: QuerySet,
+    priv annotations: Vec<(str, TemporalExpr)>,
+    priv condition: Q,
+    priv minutes: i64 = 0,
+}
+
+pub fn QuerySet.temporal(base: QuerySet, fields: [(str, TemporalExpr)] = []) -> TemporalQuery {
+    TemporalQuery { base: base.clone(), annotations: fields.to_vec(), condition: Q.empty() }
+}
+
+pub fn TemporalQuery.annotate(mut q: TemporalQuery, alias: str, expr: TemporalExpr) {
+    q.annotations.push((alias.clone(), expr.clone()))
+}
+
+pub fn TemporalQuery.filter(mut q: TemporalQuery, condition: Q) { q.condition.extend(.And, condition) }
+
+pub fn TemporalQuery.order_by(mut q: TemporalQuery, name: str, descending: bool = false) {
+    q.base.order_by(name, descending)
+}
+
+pub fn TemporalQuery.use_offset(mut q: TemporalQuery, minutes: i64) fails { TemporalQueryError } {
+    if minutes < -1439 || minutes > 1439 { fail TemporalQueryError.Invalid("Invalid UTC offset in minutes.") }
+    q.minutes = minutes
+}
+
+pub fn TemporalQuery.statement(q: TemporalQuery, columns: [str])
+    -> (str, Vec<bsqlite.OwnedVal>) fails { bsqlite.Error } {
+    if columns.len == 0 { fail bsqlite.Error.Usage }
+    let table = db_name(q.base.model.table)?
+    let outer = q.base.model.objects()
+    let reserved: Vec<str> = ["id"]
+    for field in q.base.model.fields { reserved.push(std.text.ascii_lower_str(field.name)) }
+    let inner = "SELECT *"
+    for (name, expr) in q.annotations {
+        let folded = std.text.ascii_lower_str(name)
+        if reserved.contains(folded) { fail bsqlite.Error.Usage }
+        reserved.push(move folded)
+        let alias = db_name(name)?
+        let (term, kind) = temporal_sql(q.base.model, expr, q.minutes)?
+        outer.model.fields.push(Field { name: name.clone(), kind, nullable: true })
+        inner.push(", $term AS $alias")
+    }
+    let args: Vec<bsqlite.OwnedVal> = []
+    let conditions = db_conditions(q.base, .SQLite, mut args)?
+    let names: Vec<str> = []
+    for name in columns { names.push(outer.model.column(name)?) }
+    let projection = std.text.join(names, ", ")
+    outer.where_q(q.condition)
+    outer.ordering = q.base.ordering.clone()
+    outer.max_rows = q.base.max_rows
+    outer.skip_rows = q.base.skip_rows
+    let tail = db_suffix(outer, .SQLite, mut args)?
+    let distinct = if q.base.distinct_rows { "DISTINCT " } else { "" }
+    ("SELECT $distinct$projection FROM ($inner FROM $table$conditions) AS temporal_rows$tail", move args)
+}
+
+pub fn TemporalQuery.select(q: TemporalQuery, mut db: bsqlite.Database, columns: [str]) -> bsqlite.RowSet
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let (sql, args) = q.statement(columns)?
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db.query_params(sql, args)?
+}
+
+pub fn TemporalQuery.values(q: TemporalQuery, mut db: bsqlite.Database, columns: [str]) -> Vec<Vec<str>>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db_strings(q.select(mut db, columns)?)?
+}
+
+pub fn TemporalQuery.count(q: TemporalQuery, mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let (sql, args) = q.statement(["id"])?
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let rows = db.query_params("SELECT COUNT(*) FROM ($sql) AS counted", args)?
+    let .Some(.Int(n)) = rows.cell(0, 0) else { fail bsqlite.Error.Mismatch }
+    n
+}
+
+pub fn QuerySet.update_temporal(q: QuerySet, mut db: bsqlite.Database, name: str, expr: TemporalExpr) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let table = db_writable(q)?
+    if name == "id" { fail bsqlite.Error.Usage }
+    let field = q.model.field(name) ?? fail bsqlite.Error.Usage
+    let column = db_name(name)?
+    let (sql, kind) = temporal_sql(q.model, expr, 0)?
+    if field.kind != kind { fail bsqlite.Error.Mismatch }
+    if expr.output == .DateTime && (expr.minutes ?? 0) != 0 { fail bsqlite.Error.Mismatch }
+    let args: Vec<bsqlite.OwnedVal> = []
+    let conditions = db_conditions(q, .SQLite, mut args)?
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db.exec_params("UPDATE $table SET $column = $sql$conditions", args)?
+}
+
+priv fn temporal_year_start(year: i32, iso: bool) -> std.time.Date fails { TemporalQueryError } {
+    let day = std.time.date(year,1,1) ?? fail TemporalQueryError.Invalid("Invalid year.")
+    if !iso { return day }
+    let jan4 = std.time.add_days(day,3)
+    let shift: i64 = match std.time.weekday(jan4) {
+        .Mon => 0, .Tue => 1, .Wed => 2, .Thu => 3, .Fri => 4, .Sat => 5, .Sun => 6
+    }
+    std.time.add_days(jan4,-shift)
+}
+
+/// Use an ordinary index on the UTC column for constant year comparisons.
+/// ISO years begin on the Monday of the week containing January 4.
+pub fn TemporalColumn.year_lookup(field: TemporalColumn, year: i32, op: Lookup = .Eq, iso: bool = false)
+    -> Q fails { TemporalQueryError } {
+    if year < 1 || year > 9998 || (field.kind != .Date && field.kind != .DateTime) {
+        fail TemporalQueryError.Invalid("A date or UTC timestamp and a year from 1 through 9998 are required.")
+    }
+    let start = std.time.format_date(temporal_year_start(year, iso)?)
+    let end = std.time.format_date(std.time.add_days(temporal_year_start(year+1, iso)?, -1))
+    if field.kind == .DateTime {
+        start.push("T00:00:00")
+        end.push("T23:59:59Z")
+    }
+    match op {
+        .Eq => Q.between(field.name, start, end),
+        .Gt => Q.compare(field.name, .Gt, end),
+        .Gte => Q.compare(field.name, .Gte, start),
+        .Lt => Q.compare(field.name, .Lt, start),
+        .Lte => Q.compare(field.name, .Lte, end),
+        _ => fail TemporalQueryError.Invalid("Unsupported year lookup."),
+    }
+}
+
+/// A filter-only annotation uses a fresh internal alias.
+pub fn TemporalQuery.filter_value(mut q: TemporalQuery, expr: TemporalExpr, op: Lookup, value: str) {
+    let names: Vec<str> = []
+    for field in q.base.model.fields { names.push(std.text.ascii_lower_str(field.name)) }
+    for (name, _) in q.annotations { names.push(std.text.ascii_lower_str(name)) }
+    let index: u64 = 0
+    while names.contains("__temporal_filter_$index") { index += 1 }
+    let alias = "__temporal_filter_$index"
+    q.annotate(alias, expr)
+    q.filter(Q.compare(alias, op, value))
+}

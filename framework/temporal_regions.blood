@@ -1,0 +1,117 @@
+namespace briar
+
+/// Named time zones require TZif transitions. Project these after one scoped
+/// read, leaving filters, ordering and slices on the original QuerySet.
+pub struct RegionalExpr {
+    priv expr: TemporalExpr,
+    priv zone: Option<TimeZone>,
+}
+
+pub fn TemporalExpr.regional(expr: TemporalExpr, zone: Option<TimeZone> = .None)
+    -> RegionalExpr fails { TemporalQueryError } {
+    if expr.source.kind != .DateTime { fail TemporalQueryError.Invalid("tzinfo can only be used with DateTimeField.") }
+    if expr.op is .Now(_) || expr.minutes.is_some() {
+        fail TemporalQueryError.Invalid("Use a timestamp column without a fixed offset for regional projection.")
+    }
+    RegionalExpr { expr: expr.clone(), zone: zone.clone() }
+}
+
+priv fn temporal_local_extract(dt: std.time.DateTime, part: str) -> str fails { ZoneError } {
+    let date = dt.date
+    let day = zone_sunday(date)
+    match part {
+        "year" => "${date.year}",
+        "iso_year" => date_calendar_marker(date, "o", "en")?,
+        "week" => date_calendar_marker(date, "W", "en")?,
+        "month" => "${date.month.to_u64()}",
+        "quarter" => "${(date.month.to_u64()-1)/3+1}",
+        "day" => "${date.day.to_u64()}",
+        "week_day" => "${day+1}",
+        "iso_week_day" => "${(day+6)%7+1}",
+        "hour" => "${dt.time.hour.to_u64()}",
+        "minute" => "${dt.time.minute.to_u64()}",
+        "second" => "${dt.time.second.to_u64()}",
+        _ => fail ZoneError.InvalidData,
+    }
+}
+
+priv fn temporal_local_trunc(dt: std.time.DateTime, part: str, kind: TemporalType, zone: TimeZone)
+    -> str fails { ZoneError } {
+    let date = dt.date
+    let clock = dt.time
+    if part == "time" {
+        let us = clock.nano.to_u64()/1000
+        clock.nano = std.time.Nano(0)
+        let text = std.time.format_time(clock)
+        if us > 0 { text.push(".${zone_digits(us, 6)}") }
+        return text
+    }
+    if part == "week" {
+        date = std.time.add_days(date,-((zone_sunday(date)+6)%7).to_i64())
+    } else if part == "quarter" || part == "month" || part == "year" {
+        let month = date.month.to_i64()
+        let delta = if part == "quarter" { (month-1)%3 } else if part == "year" { month-1 } else { 0 }
+        date = std.time.add_months(std.time.add_days(date,1-date.day.to_i64()), -delta)
+    }
+    if kind == .Date { return std.time.format_date(date) }
+    clock.nano = std.time.Nano(0)
+    if part != "second" { clock.second = std.time.Second(0) }
+    if part != "minute" && part != "second" { clock.minute = std.time.Minute(0) }
+    if !temporal_clock(part) { clock.hour = std.time.Hour(0) }
+    if kind == .Time { return std.time.format_time(clock) }
+    // A year or month start can have a different UTC offset from the input.
+    let start = std.time.DateTime { date, time: clock }
+    let (offset, _) = zone_local_offset(zone, start, false)?
+    let suffix = if offset.seconds == 0 { "Z" } else { zone_offset_text(offset.seconds, false) }
+    "${std.time.format_date(date)}T${std.time.format_time(clock)}$suffix"
+}
+
+priv fn temporal_local(text: str, expr: TemporalExpr, zone: TimeZone) -> str
+    fails { ZoneError, TemporalError } {
+    let stamp = parse_datetime(text)? ?? fail TemporalError.Invalid
+    if stamp.offset_minutes != .Some(0) { fail TemporalError.Invalid }
+    let epoch = zone_seconds(std.time.DateTime { date: stamp.date, time: stamp.time })
+    let offset = zone.at(epoch)?
+    let local = zone_civil(epoch+offset.seconds,stamp.time.nano)?
+    match expr.op {
+        .Extract(part) => temporal_local_extract(local, part)?,
+        .Trunc(part) => temporal_local_trunc(local, part, expr.output, zone)?,
+        .Now(_) => fail TemporalError.Invalid,
+    }
+}
+
+pub fn QuerySet.zoned_values(q: QuerySet, mut db: bsqlite.Database, projections: [RegionalExpr],
+    default_zone: TimeZone = TimeZone.utc()) -> Vec<Vec<str>>
+    needs { std.sys.Fs } fails { bsqlite.Error, ZoneError, TemporalError } {
+    if q.distinct_rows || projections.len == 0 { fail bsqlite.Error.Usage }
+    let fields: Vec<str> = []
+    let indices: Vec<u64> = []
+    for p in projections {
+        let name = p.expr.source.name
+        let field = q.model.field(name) ?? fail bsqlite.Error.Usage
+        if field.kind != .Text { fail bsqlite.Error.Mismatch }
+        if !fields.contains(name) { fields.push(name.clone()) }
+        let index: u64 = 0
+        while fields[index] != name { index += 1 }
+        indices.push(index)
+    }
+    let data = q.select(mut db, fields)?
+    let result: Vec<Vec<str>> = []
+    for row in data.rows {
+        let values: Vec<str> = []
+        for i in 0..projections.len {
+            let item = projections[i]
+            match row.vals[indices[i]] {
+                .Null => { values.push("") }
+                .Text(bytes) => {
+                    let text = std.text.from_utf8_slice(bytes) catch { _ => fail bsqlite.Error.Mismatch }
+                    if item.zone is .Some(zone) { values.push(temporal_local(text, item.expr, zone)?) }
+                    else { values.push(temporal_local(text, item.expr, default_zone)?) }
+                }
+                _ => fail bsqlite.Error.Mismatch,
+            }
+        }
+        result.push(move values)
+    }
+    result
+}

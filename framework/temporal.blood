@@ -1,0 +1,159 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum TemporalQueryError { Invalid(str) }
+
+/// Logical type of a stored calendar value. Date, DateTime, and Time use
+/// SQLite TEXT. Datetimes are UTC with a 'T' separator and a trailing 'Z'.
+@derive(Copy, std.Eq, std.Show)
+pub enum TemporalType { Date, DateTime, Time, Duration, Other }
+
+pub struct TemporalColumn {
+    pub name: str,
+    pub kind: TemporalType = .DateTime,
+}
+
+priv enum TemporalOp { Extract(str), Trunc(str), Now(i64) }
+
+pub struct TemporalExpr {
+    priv source: TemporalColumn,
+    priv op: TemporalOp,
+    priv output: TemporalType,
+    priv minutes: Option<i64> = .None,
+}
+
+pub fn temporal_field(name: str, kind: TemporalType = .DateTime) -> TemporalColumn {
+    TemporalColumn { name: name.clone(), kind }
+}
+
+priv fn temporal_clock(part: str) -> bool {
+    part == "hour" || part == "minute" || part == "second"
+}
+
+priv fn temporal_calendar(part: str) -> bool {
+    part == "year" || part == "quarter" || part == "month" || part == "week" || part == "day"
+}
+
+pub fn TemporalColumn.extract(field: TemporalColumn, part: str = "") -> TemporalExpr fails { TemporalQueryError } {
+    let name = field.name
+    if part.is_empty() { fail TemporalQueryError.Invalid("lookup_name must be provided") }
+    if !temporal_calendar(part) && !temporal_clock(part) && part != "iso_year" && part != "iso_week_day" && part != "week_day" {
+        fail TemporalQueryError.Invalid("Unsupported extraction component.")
+    }
+    if field.kind == .Other {
+        fail TemporalQueryError.Invalid("Extract input expression must be DateField, DateTimeField, TimeField, or DurationField.")
+    }
+    if field.kind == .Duration {
+        if part != "day" && !temporal_clock(part) {
+            fail TemporalQueryError.Invalid("Cannot extract component '$part' from DurationField '$name'.")
+        }
+        fail TemporalQueryError.Invalid("Extract requires native DurationField database support.")
+    }
+    if field.kind == .Date && temporal_clock(part) {
+        fail TemporalQueryError.Invalid("Cannot extract time component '$part' from DateField '$name'.")
+    }
+    if field.kind == .Time && !temporal_clock(part) {
+        fail TemporalQueryError.Invalid("Cannot extract date component '$part' from TimeField '$name'.")
+    }
+    TemporalExpr { source: field.clone(), op: .Extract(part.clone()), output: .Other }
+}
+
+pub fn TemporalColumn.trunc(field: TemporalColumn, part: str, output: Option<TemporalType> = .None)
+    -> TemporalExpr fails { TemporalQueryError } {
+    let name = field.name
+    let dest = output ?? field.kind
+    if field.kind == .Other || field.kind == .Duration {
+        fail TemporalQueryError.Invalid("'$name' isn't a DateField, TimeField, or DateTimeField.")
+    }
+    if dest == .Other || dest == .Duration {
+        fail TemporalQueryError.Invalid("output_field must be either DateField, TimeField, or DateTimeField")
+    }
+    if part == "date" && field.kind == .Time { fail TemporalQueryError.Invalid("Cannot truncate TimeField '$name' to DateField") }
+    if part == "time" && field.kind == .Date { fail TemporalQueryError.Invalid("Cannot truncate DateField '$name' to TimeField") }
+    if !temporal_calendar(part) && !temporal_clock(part) && part != "date" && part != "time" {
+        fail TemporalQueryError.Invalid("Unsupported truncation component.")
+    }
+    let kind: TemporalType = if part == "date" { .Date } else if part == "time" { .Time } else { dest }
+    if field.kind == .Time && (kind != .Time || temporal_calendar(part)) {
+        fail TemporalQueryError.Invalid("Cannot truncate TimeField '$name' to DateTimeField")
+    }
+    if field.kind == .Date && (kind != .Date || temporal_clock(part)) {
+        fail TemporalQueryError.Invalid("Cannot truncate DateField '$name' to DateTimeField")
+    }
+    if (kind == .Date && temporal_clock(part)) || (kind == .Time && temporal_calendar(part)) {
+        fail TemporalQueryError.Invalid("Truncation component does not match the output field.")
+    }
+    TemporalExpr { source: field.clone(), op: .Trunc(part.clone()), output: kind }
+}
+
+pub fn TemporalExpr.now(delta_seconds: i64 = 0) -> TemporalExpr {
+    TemporalExpr { source: temporal_field(""), op: .Now(delta_seconds), output: .DateTime }
+}
+
+pub fn TemporalExpr.at_offset(expr: TemporalExpr, minutes: i64) -> TemporalExpr fails { TemporalQueryError } {
+    if expr.source.kind != .DateTime { fail TemporalQueryError.Invalid("tzinfo can only be used with DateTimeField.") }
+    if expr.op is .Now(_) { fail TemporalQueryError.Invalid("Now returns a UTC timestamp.") }
+    if minutes < -1439 || minutes > 1439 { fail TemporalQueryError.Invalid("Invalid UTC offset in minutes.") }
+    let result = expr.clone()
+    result.minutes = .Some(minutes)
+    result
+}
+
+priv fn temporal_extract_sql(part: str, source: str) -> str {
+    let pattern = match part {
+        "year" => "%Y", "iso_year" => "%G", "month" | "quarter" => "%m", "day" => "%d",
+        "week" => "%V", "week_day" => "%w", "iso_week_day" => "%u",
+        "hour" => "%H", "minute" => "%M", _ => "%S",
+    }
+    let number = "CAST(STRFTIME('$pattern', $source) AS INTEGER)"
+    if part == "quarter" { return "(($number - 1) / 3 + 1)" }
+    if part == "week_day" { return "($number + 1)" }
+    number
+}
+
+priv fn temporal_trunc_sql(expr: TemporalExpr, part: str, column: str, source: str, minutes: i64) -> str {
+    if part == "time" {
+        // Preserve the original microseconds. SQLite's %f would round to milliseconds.
+        let pos: i64 = if expr.source.kind == .Time { 9 } else { 20 }
+        let fraction = "CASE WHEN SUBSTR($column, $pos, 1) = '.' THEN RTRIM(SUBSTR($column, $pos), 'Z') ELSE '' END"
+        return "(TIME($source) || $fraction)"
+    }
+    let zone = if minutes == 0 { "Z" } else { zone_offset_text(minutes*60, false) }
+    if temporal_clock(part) {
+        let clock = if part == "hour" { "%H:00:00" } else if part == "minute" { "%H:%M:00" } else { "%H:%M:%S" }
+        if expr.output == .Time { return "STRFTIME('$clock', $source)" }
+        return "STRFTIME('%Y-%m-%dT$clock$zone', $source)"
+    }
+    let date = if part == "year" { "STRFTIME('%Y-01-01', $source)" }
+        else if part == "quarter" {
+            let month = "CAST(STRFTIME('%m', $source) AS INTEGER)"
+            "DATE($source, 'start of month', '-' || (($month - 1) % 3) || ' months')"
+        } else if part == "month" { "STRFTIME('%Y-%m-01', $source)" }
+        else if part == "week" { "DATE($source, '-6 days', 'weekday 1')" }
+        else { "DATE($source)" }
+    if expr.output == .Date { return date }
+    "($date || 'T00:00:00$zone')"
+}
+
+priv fn temporal_sql(model: Model, expr: TemporalExpr, offset: i64) -> (str, FieldKind) fails { bsqlite.Error } {
+    if expr.op is .Now(delta) {
+        return ("STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'now', '$delta seconds')", .Text)
+    }
+    let field = model.field(expr.source.name) ?? fail bsqlite.Error.Usage
+    if field.kind != .Text { fail bsqlite.Error.Mismatch }
+    let col = db_name(field.name)?
+    // Drop fractional seconds before date arithmetic so .999999 never carries
+    // over to the next day. Preserve them separately for TruncTime.
+    let seconds = match expr.source.kind {
+        .DateTime => "CASE WHEN SUBSTR($col, -1) = 'Z' AND SUBSTR($col, 11, 1) = 'T' THEN SUBSTR($col, 1, 19) END",
+        .Time => "SUBSTR($col, 1, 8)",
+        _ => col.clone(),
+    }
+    let minutes = if expr.source.kind == .DateTime { expr.minutes ?? offset } else { 0 }
+    let source = if minutes == 0 { seconds } else { "$seconds, '$minutes minutes'" }
+    match expr.op {
+        .Extract(part) => (temporal_extract_sql(part, source), .Integer),
+        .Trunc(part) => (temporal_trunc_sql(expr, part, col, source, minutes), .Text),
+        .Now(_) => fail bsqlite.Error.Usage,
+    }
+}

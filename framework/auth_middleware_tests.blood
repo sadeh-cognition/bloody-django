@@ -1,0 +1,386 @@
+namespace briar
+
+// Adapted from tests/auth_tests/test_middleware.py, test_login.py,
+// test_views.py and test_decorators.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn middleware_fixture(path: str) needs { std.sys.Random, std.sys.Fs, std.sys.Clock, PasswordEngine }
+    fails { bsqlite.Error } {
+    let db = open_database(path)?
+    defer bsqlite.Database.close(move db)
+    db_migrate(mut db,[Migration { version: 1, models: auth_models() }],1)?
+    let _ = backend_principal(mut db,"test_user","test_password")?
+    let _ = backend_principal(mut db,"testclient","password")?
+    let staff = backend_principal(mut db,"staff","password")?
+    let _ = db_exec(mut db,"UPDATE auth_user SET is_staff=1 WHERE id=?",[staff.id.clone()])?
+}
+
+priv fn middleware_rules() -> LoginRequiredMiddleware {
+    let config = LoginRequiredMiddleware { rules: [
+        LoginRule.public_route("accounts:login"), LoginRule.public_route("admin:login"),
+        LoginRule.public_route("public_view"), LoginRule.public_route("public_function_view"),
+        LoginRule.public_route("login"),
+        LoginRule { route_name: "admin:index", login_url: .Some("admin:login") },
+    ]}
+    for name in ["login_required_cbv_view","login_required_decorator_view"] {
+        config.rules.push(LoginRule { route_name: name.clone(), login_url: .Some("/custom_login/"), redirect_field_name: .Some("step") })
+    }
+    config
+}
+
+priv fn middleware_routes() -> Vec<Route> {
+    let routes: Vec<Route> = []
+    account_patterns(mut routes)
+    admin_patterns(mut routes)
+    for name in ["public_view","public_function_view","protected_view","protected_function_view",
+        "login_required_cbv_view","login_required_decorator_view","login_required","login"] {
+        routes.push(route(name,"/$name/",[.Get]))
+    }
+    routes
+}
+
+priv layer MiddlewareTestSite(move file: str, move config: LoginRequiredMiddleware): Site
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, PasswordEngine } {
+    fn patterns() -> Vec<Route> { middleware_routes() }
+    fn respond(req: WebRequest) -> http.Response {
+        let db = open_database(file) ?? return http.Response.status(500)
+        defer bsqlite.Database.close(move db)
+        let decision = config.process(mut db,req,middleware_routes()) ?? return http.Response.status(500)
+        match decision {
+            .Redirect(response) => response.clone(),
+            .Continue(identity) => {
+                if req.match_info.name.starts_with("accounts:") { return account_view(req,mut db) ?? http.Response.status(500) }
+                if req.match_info.name.starts_with("admin:") { return admin_view(req,mut db,[]) ?? http.Response.status(500) }
+                http.Response.ok(identity.user.username.clone())
+            }
+        }
+    }
+}
+
+test "django auth_tests.test_login.TestLogin.test_user_login" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"testuser","password")?
+        let key = start_session(mut db,user,"")?
+        let stored = db_rows(mut db,"SELECT user_id FROM web_session WHERE session_key=?",[key.clone()])?
+        assert stored.len() == 1 && stored[0][0] == user.id
+    }
+}
+
+test "django auth_tests.test_middleware.TestAuthenticationMiddleware.test_no_password_change_doesnt_invalidate_session" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"test_user","test_password")?
+        let key = start_session(mut db,user,"")?
+        let req = generic_request(.Get)
+        req.cookies = "sessionid=$key"
+        let current = request_identity(mut db,req)?
+        assert !current.user.is_anonymous() && current.user.id == user.id
+        assert current.session_key == .Some(key.clone())
+    }
+}
+
+test "django auth_tests.test_middleware.TestAuthenticationMiddleware.test_changed_password_invalidates_session" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"test_user","test_password")?
+        let key = start_session(mut db,user,"")?
+        let req = generic_request(.Get)
+        req.cookies = "sessionid=$key"
+        let id = std.num.parse_i64(user.id) ?? fail bsqlite.Error.Corrupt
+        let _ = reset_password(mut db,id,"new_password")?
+        let current = request_identity(mut db,req)?
+        assert current.user.is_anonymous() && current.session_key.is_none()
+        assert db_rows(mut db,"SELECT user_id FROM web_session WHERE session_key=?",[key.clone()])?.is_empty()
+    }
+}
+
+test "django auth_tests.test_decorators.LoginNotRequiredTestCase.test_decorator_marks_view_as_login_not_required" {
+    let rule = LoginRule.public_route("anonymous")
+    assert !rule.login_required
+}
+
+test "django auth_tests.test_middleware.TestLoginRequiredMiddleware.test_get_login_url_from_view_func" {
+    let config = LoginRequiredMiddleware {}
+    let rule = LoginRule { route_name: "view", login_url: .Some("/custom_login/") }
+    assert config.get_login_url(rule)? == "/custom_login/"
+}
+
+test "django auth_tests.test_middleware.TestLoginRequiredMiddleware.test_get_login_url_from_settings" {
+    let config = LoginRequiredMiddleware { login_url: "/settings_login/" }
+    assert config.get_login_url(LoginRule { route_name: "view" })? == "/settings_login/"
+}
+
+test "django auth_tests.test_middleware.TestLoginRequiredMiddleware.test_get_login_url_no_login_url" {
+    let config = LoginRequiredMiddleware { login_url: "" }
+    let .Err(error) = try config.get_login_url(LoginRule { route_name: "view" }) else { assert false; return }
+    assert error.message() == "No login URL to redirect to. Define settings.LOGIN_URL or provide a login_url via the 'django.contrib.auth.decorators.login_required' decorator."
+}
+
+test "django auth_tests.test_middleware.TestLoginRequiredMiddleware.test_get_redirect_field_name_from_view_func" {
+    let config = LoginRequiredMiddleware {}
+    let rule = LoginRule { route_name: "view", redirect_field_name: .Some("next_page") }
+    assert config.get_redirect_field_name(rule) == "next_page"
+}
+
+test "django auth_tests.test_middleware.TestLoginRequiredMiddleware.test_get_redirect_field_name_default" {
+    let config = LoginRequiredMiddleware {}
+    assert config.get_redirect_field_name(LoginRule { route_name: "view" }) == "next"
+}
+
+test "django auth_tests.test_middleware.TestLoginRequiredMiddleware.test_public_paths" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("user.db")?
+        middleware_fixture(path)?
+        let config = middleware_rules()
+        provide { MiddlewareTestSite(move path,move config) } {
+            let client = TestClient.new()?
+            for name in ["public_view","public_function_view"] {
+                assert client.get("/$name/")?.status == 200
+            }
+        }
+    }
+}
+
+test "django auth_tests.test_middleware.TestLoginRequiredMiddleware.test_protected_paths" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("user.db")?
+        middleware_fixture(path)?
+        let config = middleware_rules()
+        provide { MiddlewareTestSite(move path,move config) } {
+            let client = TestClient.new()?
+            for name in ["protected_view","protected_function_view"] {
+                let response = client.get("/$name/")?
+                let location = response.header("Location") ?? ""
+                assert response.status == 302 && location == "/accounts/login/?next=/$name/"
+            }
+        }
+    }
+}
+
+test "django auth_tests.test_middleware.TestLoginRequiredMiddleware.test_login_required_paths" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("user.db")?
+        middleware_fixture(path)?
+        let config = middleware_rules()
+        provide { MiddlewareTestSite(move path,move config) } {
+            let client = TestClient.new()?
+            for name in ["login_required_cbv_view","login_required_decorator_view"] {
+                let response = client.get("/$name/")?
+                let location = response.header("Location") ?? ""
+                assert response.status == 302 && location == "/custom_login/?step=/$name/"
+            }
+        }
+    }
+}
+
+test "django auth_tests.test_middleware.TestLoginRequiredMiddleware.test_admin_path" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("user.db")?
+        middleware_fixture(path)?
+        let config = middleware_rules()
+        provide { MiddlewareTestSite(move path,move config) } {
+            let client = TestClient.new()?
+            let routes = middleware_routes()
+            let url = reverse(routes,"admin:index",[]) ?? fail bsqlite.Error.NotFound
+            let login = reverse(routes,"admin:login",[]) ?? fail bsqlite.Error.NotFound
+            assert client.get(url,true)?.status == 200
+            assert client.redirects.len() == 1 && client.redirects[0] == ("$login?next=$url",302)
+        }
+    }
+}
+
+test "django auth_tests.test_middleware.TestLoginRequiredMiddleware.test_non_existent_path" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("user.db")?
+        middleware_fixture(path)?
+        let config = middleware_rules()
+        provide { MiddlewareTestSite(move path,move config) } {
+            let client = TestClient.new()?
+            assert client.get("/non_existent/")?.status == 404
+        }
+    }
+}
+
+test "django auth_tests.test_middleware.TestLoginRequiredMiddleware.test_paths_with_logged_in_user" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("user.db")?
+        middleware_fixture(path)?
+        let config = middleware_rules()
+        provide { MiddlewareTestSite(move path,move config) } {
+            let client = TestClient.new()?
+            let form = client.get("/accounts/login/")?
+            assert client.submit("/accounts/login/",form,[("username","test_user"),("password","test_password")])?.status == 302
+            for name in ["public_view","public_function_view","protected_view","protected_function_view",
+                "login_required_cbv_view","login_required_decorator_view"] {
+                let response = client.get("/$name/")?
+                assert response.status == 200 && response.body_text()? == "test_user"
+            }
+        }
+    }
+}
+
+test "django auth_tests.test_middleware.TestLoginRequiredMiddleware.test_login_url_resolve_logic" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("user.db")?
+        middleware_fixture(path)?
+        let config = middleware_rules()
+        config.login_url = "/settings_login/"
+        config.redirect_field_name = "redirect_to"
+        provide { MiddlewareTestSite(move path,move config) } {
+            let client = TestClient.new()?
+            for name in ["login_required_cbv_view","login_required_decorator_view"] {
+                let response = client.get("/$name/")?
+                let location = response.header("Location") ?? ""
+                assert response.status == 302 && location == "/custom_login/?step=/$name/"
+            }
+            for name in ["protected_view","protected_function_view"] {
+                let response = client.get("/$name/")?
+                let location = response.header("Location") ?? ""
+                assert response.status == 302 && location == "/settings_login/?redirect_to=/$name/"
+            }
+        }
+    }
+}
+
+test "django auth_tests.test_views.LoginURLSettings.test_standard_login_url" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("user.db")?
+        middleware_fixture(path)?
+        let config = middleware_rules()
+        config.login_url = "/login/"
+        provide { MiddlewareTestSite(move path,move config) } {
+            let client = TestClient.new()?
+            let response = client.get("/login_required/")?
+            assert response.status == 302 && response.header("Location") == .Some("/login/?next=/login_required/")
+        }
+    }
+}
+
+test "django auth_tests.test_views.LoginURLSettings.test_named_login_url" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("user.db")?
+        middleware_fixture(path)?
+        let config = middleware_rules()
+        config.login_url = "login"
+        provide { MiddlewareTestSite(move path,move config) } {
+            let client = TestClient.new()?
+            let response = client.get("/login_required/")?
+            assert response.status == 302 && response.header("Location") == .Some("/login/?next=/login_required/")
+        }
+    }
+}
+
+test "django auth_tests.test_views.LoginURLSettings.test_login_url_with_querystring" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("user.db")?
+        middleware_fixture(path)?
+        let config = middleware_rules()
+        config.login_url = "/login/?pretty=1"
+        provide { MiddlewareTestSite(move path,move config) } {
+            let client = TestClient.new()?
+            let response = client.get("/login_required/")?
+            assert response.status == 302 && response.header("Location") == .Some("/login/?pretty=1&next=/login_required/")
+        }
+    }
+}
+
+test "django auth_tests.test_views.LoginTest.test_login_csrf_rotate" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("user.db")?
+        middleware_fixture(path)?
+        let config = middleware_rules()
+        provide { MiddlewareTestSite(move path,move config) } {
+            let client = TestClient.new()?
+            let page = client.get("/accounts/login/")?
+            assert page.status == 200
+            let before = client.cookie("csrftoken") ?? fail bsqlite.Error.Corrupt
+            let post = [("username","testclient"),("password","password"),("csrfmiddlewaretoken",before.clone())]
+            assert client.post("/accounts/login/",post)?.status == 302
+            let after = client.cookie("csrftoken") ?? fail bsqlite.Error.Corrupt
+            assert before != after
+        }
+    }
+}
+
+test "django auth_tests.test_views.LoginTest.test_session_key_flushed_on_login" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("user.db")?
+        middleware_fixture(path)?
+        let config = middleware_rules()
+        provide { MiddlewareTestSite(move path,move config) } {
+            let client = TestClient.new()?
+            let path = "/accounts/login/"
+            let initial = client.get(path)?
+            assert client.submit(path,initial,[("username","testclient"),("password","password")])?.status == 302
+            let key = client.cookie("sessionid") ?? fail bsqlite.Error.Corrupt
+            let second = client.get(path)?
+            assert client.submit(path,second,[("username","staff"),("password","password")])?.status == 302
+            let next = client.cookie("sessionid") ?? fail bsqlite.Error.Corrupt
+            assert key != next
+            assert client.get("/protected_view/")?.body_text()? == "staff"
+        }
+    }
+}
+
+test "middleware rejects a protected login destination and ambiguous public exemptions" {
+    provide { std.sys.Host } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let req = generic_request(.Get,"/accounts/login/")
+        req.match_info.name = "accounts:login"
+        let config = LoginRequiredMiddleware {}
+        let looped: Option<LoginDecision> = try config.process(mut db,req)
+        assert looped.is_none()
+        config.rules.push(LoginRule.public_route("accounts:login"))
+        assert config.process(mut db,req)? is .Continue(_)
+        config.rules.push(LoginRule { route_name: "accounts:login" })
+        let ambiguous: Option<LoginDecision> = try config.process(mut db,req)
+        assert ambiguous.is_none()
+    }
+}
+
+test "middleware requires the selected backend binding when an authentication chain is supplied" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"member")?
+        let chain = AuthBackends.new([AuthBackend.database("service")])?
+        let another = AuthBackends.new([AuthBackend.database("other")])?
+        let req = generic_request(.Get,"/private/")
+        let config = LoginRequiredMiddleware {}
+        let key = chain.start(mut db,user)?
+        req.cookies = "sessionid=$key"
+        assert config.process(mut db,req,[],.Some(chain.clone()))? is .Continue(_)
+        assert config.process(mut db,req,[],.Some(another.clone()))? is .Redirect(_)
+        end_session(mut db,key)?
+        assert config.process(mut db,req,[],.Some(chain.clone()))? is .Redirect(_)
+    }
+}
