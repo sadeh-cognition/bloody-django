@@ -3,6 +3,8 @@ namespace briar
 priv struct TemplateRenderer {
     priv issue: TemplateDiagnostic = TemplateDiagnostic {},
     priv includes: Map<str, TemplateDoc> = Map.new(),
+    priv ancestors: Map<str, TemplateDoc> = Map.new(),
+    priv persist: bool = false,
     priv keep_scope: bool = false,
     priv computed_lists: Map<str, Vec<Record>> = Map.new(),
     priv groups: Map<str, Vec<TemplateGroup>> = Map.new(),
@@ -86,17 +88,26 @@ priv fn TemplateRenderer.render_doc(mut r: TemplateRenderer, engine: Templates, 
         for ancestor in chain { if ancestor.name == name { consumed += 1 } }
         let doc = if inline is .Some(content) { template_compile_detail(content, name, engine.libraries, mut r.issue)? }
             else if consumed > 0 && engine.fallbacks.get_view(name) is .Some(other) && consumed <= other.len() {
-                template_compile_detail(other[consumed-1], name, engine.libraries, mut r.issue)?
+                let cache_key = "$consumed:$name"
+                if engine.ancestors.lookup(cache_key) is .Some(saved) { saved }
+                else if r.ancestors.lookup(cache_key) is .Some(local) { local }
+                else {
+                    let parsed = template_compile_detail(other[consumed-1], name, engine.libraries, mut r.issue)?
+                    if r.ancestors.len() < 128 { let _ = r.ancestors.insert(move cache_key, parsed.clone()) }
+                    parsed
+                }
+            } else if consumed > 0 && engine.origins.contains(name) {
+                tpl_attempts(engine, name, mut r.issue)
+                fail TemplateError.Missing
             } else if engine.compiled.lookup(name) is .Some(cached) { cached }
             else if r.includes.lookup(name) is .Some(included) { included }
             else {
                 let .Some(source) = engine.sources.get_view(name) else {
-                    r.issue.source = name.clone()
-                    r.issue.message = name.clone()
+                    tpl_attempts(engine, name, mut r.issue)
                     fail TemplateError.Missing
                 }
                 let loaded = template_compile_detail(source, name, engine.libraries, mut r.issue)?
-                if depth > 0 && r.includes.len() < 128 {
+                if (r.persist || depth > 0) && r.includes.len() < 128 {
                     let _ = r.includes.insert(name.clone(), loaded.clone())
                 }
                 loaded
@@ -114,7 +125,7 @@ priv fn TemplateRenderer.render_doc(mut r: TemplateRenderer, engine: Templates, 
         if value.kind == "template" {
             inline = .Some(value.text.clone())
             name = "<inline>"
-        } else { name = template_relative(name, value.text, true)? }
+        } else { name = template_relative(name, value.text, true, parent, mut r.issue)? }
     }
     let root = chain.len() - 1
     let local = Record.new()
@@ -201,39 +212,15 @@ priv fn TemplateRenderer.render_for(mut r: TemplateRenderer, engine: Templates, 
         return
     }
     let collection = tpl_list_key(words[2], r.scope)
-    if ctx.lists.get_view(collection) is .Some(rows) {
-        let n = rows.len()
-        for i in 0..n {
-            r.tick()?
-            let k = if words.len() == 4 { n - i - 1 } else { i }
-            let frame = template_loop_record(words[0], rows[k], i, n, ctx)
-            if words[0].contains(",") {
-                let aliases = words[0].split(",")
-                let cells: Vec<str> = []
-                if !rows[k].tuple.is_empty() {
-                    for item in rows[k].tuple { cells.push(item.text.clone()) }
-                } else if rows[k].scalar_kind == "text" { cells = tpl_chars(rows[k].get("")) }
-                else { cells.push(rows[k].get("")) }
-                let need = aliases.len()
-                let got = cells.len()
-                if need != got {
-                    r.issue.failure = .Unpack
-                    r.issue.message = "Need $need values to unpack in for loop; got $got."
-                    fail TemplateError.Syntax
-                }
-                for j in 0..cells.len() {
-                    frame.set(aliases[j], cells[j])
-                    if j < rows[k].tuple.len() && rows[k].tuple[j].kind == "integer" { frame.numbers.push(aliases[j].clone()) }
-                    if rows[k].trusted.contains("$j") { frame.trusted.push(aliases[j].clone()) }
-                }
-            }
-            r.scope.push(move frame)
-            r.section(engine, docs, index, start + 1, stop, ctx, escape, depth)?
-            r.pop()?
-        }
-        if n > 0 { return }
+    if ctx.lists.get_view(collection) is .Some(rows) && !rows.is_empty() {
+        r.loop_rows(engine, docs, index, start, stop, ctx, escape, depth, words, rows[0..rows.len()])?
+        return
     }
     let input = template_expr(words[2], ctx, r.scope)?
+    if !input.records.is_empty() {
+        r.loop_rows(engine, docs, index, start, stop, ctx, escape, depth, words, input.records)?
+        return
+    }
     if !input.list && !input.text.is_empty() && input.kind == "text" {
         let chars = tpl_chars(input.text)
         for i in 0..chars.len() {
@@ -248,6 +235,40 @@ priv fn TemplateRenderer.render_for(mut r: TemplateRenderer, engine: Templates, 
         return
     }
     if alt != 0 { r.section(engine, docs, index, alt + 1, end, ctx, escape, depth)? }
+}
+
+priv fn TemplateRenderer.loop_rows(mut r: TemplateRenderer, engine: Templates, docs: [TemplateDoc],
+    index: u64, start: u64, stop: u64, ctx: Context, escape: bool, depth: u64, words: [str], rows: [Record])
+    fails { TemplateError } {
+    let n = rows.len
+    for i in 0..n {
+        r.tick()?
+        let k = if words.len == 4 { n - i - 1 } else { i }
+        let frame = template_loop_record(words[0], rows[k], i, n, ctx)
+        if words[0].contains(",") {
+            let aliases = words[0].split(",")
+            let cells: Vec<str> = []
+            if !rows[k].tuple.is_empty() {
+                for item in rows[k].tuple { cells.push(item.text.clone()) }
+            } else if rows[k].scalar_kind == "text" { cells = tpl_chars(rows[k].get("")) }
+            else { cells.push(rows[k].get("")) }
+            let need = aliases.len()
+            let got = cells.len()
+            if need != got {
+                r.issue.failure = .Unpack
+                r.issue.message = "Need $need values to unpack in for loop; got $got."
+                fail TemplateError.Syntax
+            }
+            for j in 0..cells.len() {
+                frame.set(aliases[j], cells[j])
+                if j < rows[k].tuple.len() && rows[k].tuple[j].kind == "integer" { frame.numbers.push(aliases[j].clone()) }
+                if rows[k].trusted.contains("$j") { frame.trusted.push(aliases[j].clone()) }
+            }
+        }
+        r.scope.push(move frame)
+        r.section(engine, docs, index, start + 1, stop, ctx, escape, depth)?
+        r.pop()?
+    }
 }
 
 priv fn TemplateRenderer.render_if(mut r: TemplateRenderer, engine: Templates, docs: [TemplateDoc],
@@ -349,7 +370,7 @@ priv fn TemplateRenderer.section(mut r: TemplateRenderer, engine: Templates, doc
                     r.issue.message = "No template names provided"
                     fail TemplateError.Missing
                 }
-                if name.kind != "template" { name.text = template_relative(docs[index].name, name.text, false)? }
+                if name.kind != "template" { name.text = template_relative(docs[index].name, name.text, false, words[0], mut r.issue)? }
                 let previous = r.include_path.clone()
                 r.include_path.push("$source_name:$at/")
                 if words.len() > 1 && words[1] == "only" && words.len() > 2 {
@@ -598,6 +619,22 @@ pub fn Templates.render_checked(engine: Templates, key: str, ctx: Context) -> st
     let r = TemplateRenderer { scope: [Record.new()] }
     r.render_doc(engine, key, ctx, engine.autoescape, 0) catch {
         error => { template_issue_finish(mut r.issue, error); fail r.issue }
+    }
+    r.output.clone()
+}
+
+/// Keep compiled include and inheritance nodes between successful renders.
+/// Each fallback in a self-extending chain has a distinct cache entry.
+pub fn Templates.render_loaded(mut engine: Templates, key: str, ctx: Context) -> str fails { TemplateError } {
+    let r = TemplateRenderer { scope: [Record.new()], persist: true }
+    r.render_doc(engine, key, ctx, engine.autoescape, 0)?
+    for name in r.includes.keys() {
+        let parsed = r.includes.remove(name) ?? continue
+        let _ = engine.compiled.insert(name.clone(), move parsed)
+    }
+    for name in r.ancestors.keys() {
+        let parsed = r.ancestors.remove(name) ?? continue
+        let _ = engine.ancestors.insert(name.clone(), move parsed)
     }
     r.output.clone()
 }

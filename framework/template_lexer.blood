@@ -1,0 +1,164 @@
+namespace briar
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TemplateLexemeKind { Text, Block, Variable, Comment }
+
+@derive(std.Eq, std.Show)
+pub struct TemplateLexeme {
+    pub kind: TemplateLexemeKind,
+    pub contents: str,
+    pub line: u64,
+    pub position: Option<(u64,u64)> = .None,
+}
+
+pub fn TemplateLexeme.split_contents(token: TemplateLexeme) -> Vec<str> fails { TemplateError } {
+    template_split(token.contents, ' ')?
+}
+
+priv struct TemplateLexer {
+    priv tokens: Vec<TemplateLexeme> = [],
+    priv line: u64 = 1,
+    priv offset: u64 = 0,
+    priv debug: bool,
+}
+
+priv fn TemplateLexer.push(mut lexer: TemplateLexer, kind: TemplateLexemeKind, raw: str) {
+    let content = if kind == .Text { raw.clone() } else { raw[2..raw.len()-2].trim() }
+    let position: Option<(u64,u64)> = .None
+    if lexer.debug {
+        let start = lexer.offset
+        lexer.offset += std.text.char_count(raw)
+        position = .Some((start, lexer.offset))
+    }
+    lexer.tokens.push(TemplateLexeme { kind, contents: move content, line: lexer.line, position })
+    for i in 0..raw.len() { if raw.byte(i) == 10 { lexer.line += 1 } }
+}
+
+/// Split source into text, blocks, variables and comments. Debug positions
+/// are half-open Unicode character offsets, independent of UTF-8 byte length.
+pub fn template_lex(source: str, debug: bool = false) -> Vec<TemplateLexeme> {
+    let lexer = TemplateLexer { debug }
+    let verbatim = ""
+    let at: u64 = 0
+    let start: u64 = 0
+    while at < source.len() {
+        let pos = source.find_from("{", at) ?? source.len()
+        if pos + 1 >= source.len() { break }
+        let c = source.byte(pos+1)
+        if c != '{' && c != '%' && c != '#' { at = pos+1; continue }
+        let stop = if c == '{' { "}}" } else if c == '%' { "%}" } else { "#}" }
+        let end = source.find_from(stop, pos+2) ?? source.len()
+        if end == source.len() || source[pos+2..end].contains("\n") { at = pos+2; continue }
+        if pos > start { lexer.push(.Text, source[start..pos].clone()) }
+        let kind: TemplateLexemeKind = if c == '{' { TemplateLexemeKind.Variable } else if c == '%' { .Block } else { .Comment }
+        if !verbatim.is_empty() {
+            if kind == .Block && source[pos+2..end].trim() == verbatim { verbatim.clear() }
+            else { kind = .Text }
+        } else if kind == .Block {
+            let tag = source[pos+2..end].trim()
+            if tag == "verbatim" || tag.starts_with("verbatim ") { verbatim = "end$tag" }
+        }
+        start = end+2
+        at = start
+        lexer.push(kind, source[pos..start].clone())
+    }
+    if start < source.len() { lexer.push(.Text, source[start..].clone()) }
+    lexer.tokens.clone()
+}
+
+priv fn template_scan(source: str, mut issue: TemplateDiagnostic) -> Vec<TemplateToken> fails { TemplateError } {
+    let tokens: Vec<TemplateToken> = []
+    let end = ""
+    let raw = false
+    for part in template_lex(source) {
+        let line = part.line
+        issue.line = line
+        let value = part.contents.clone()
+        if !end.is_empty() {
+            if part.kind == .Block && value == end { end.clear(); raw = false }
+            else if raw { tokens.push(TemplateToken { kind: "text", body: move value, line }) }
+            continue
+        }
+        if part.kind == .Text { tokens.push(TemplateToken { kind: "text", body: move value, line }); continue }
+        if part.kind == .Comment { continue }
+        if value.is_empty() {
+            let category = if part.kind == .Variable { "variable" } else { "block" }
+            issue.message = "Empty $category tag on line $line"
+            fail TemplateError.Syntax
+        }
+        if part.kind == .Variable { tokens.push(TemplateToken { kind: "expr", body: move value, line }); continue }
+        let head = part.split_contents()?
+        if head.is_empty() { fail TemplateError.Syntax }
+        let name = head[0].clone()
+        let body = value[name.len()..value.len()].trim()
+        if name == "verbatim" || name == "comment" {
+            raw = name == "verbatim"
+            end = if raw { "end$value" } else { "endcomment" }
+            continue
+        }
+        if name == "expr" || name == "text" { fail TemplateError.Syntax }
+        tokens.push(TemplateToken { kind: move name, body: move body, line })
+    }
+    if !end.is_empty() { fail TemplateError.Syntax }
+    tokens
+}
+
+pub struct TemplateExpression {
+    priv source: str,
+    pub variable: str,
+    pub filters: Vec<str>,
+    pub literal: Option<TemplateItem> = .None,
+    priv library: TemplateLibrary,
+}
+
+priv fn tpl_integer_literal(text: str) -> bool {
+    let begin = if text.starts_with("-") || text.starts_with("+") { 1u64 } else { 0u64 }
+    if begin == text.len() { return false }
+    for i in begin..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    true
+}
+
+/// Return only compile-time numeric and quoted constants. Variable lookups
+/// and translated literals depend on the caller's context.
+pub fn template_literal(token: str) -> Option<TemplateItem> {
+    if tpl_integer_literal(token) { return .Some(TemplateItem { text: token.clone(), kind: "integer" }) }
+    if token.contains(".") && (try std.num.parse_f64(token)).is_ok() {
+        return .Some(TemplateItem { text: token.clone(), kind: "number" })
+    }
+    if token.len() >= 2 && ((token.starts_with("'") && token.ends_with("'")) || (token.starts_with("\"") && token.ends_with("\""))) {
+        let value = template_atom(token, Context.new(), []) ?? return .None
+        return .Some(TemplateItem { text: value.text.clone(), safe: true })
+    }
+    .None
+}
+
+pub fn template_expression(source: str, library: TemplateLibrary = TemplateLibrary.new()) -> TemplateExpression fails { TemplateDiagnostic } {
+    let issue = TemplateDiagnostic { message: "Invalid filter expression" }
+    let parts = template_split(source, '|') ?? fail issue
+    if parts.is_empty() || parts[0].is_empty() { fail issue }
+    let name = parts[0].clone()
+    if (name.starts_with("_") && !name.starts_with("_(")) || name.contains("._") {
+        issue.message = "Variables and attributes may not begin with underscores: '$name'"
+        fail issue
+    }
+    if (try tpl_validate_variable(source)).is_err() { fail issue }
+    let problem = tpl_filter_problem(source, library) ?? fail issue
+    if !problem.is_empty() { issue.message = move problem; fail issue }
+    let filters: Vec<str> = []
+    for i in 1..parts.len() { filters.push(parts[i].clone()) }
+    let literal = template_literal(name)
+    let variable = if literal is .Some(item) { item.text.clone() } else { name.clone() }
+    TemplateExpression { source: source.clone(), variable: move variable, filters: move filters, literal: move literal, library: library.clone() }
+}
+
+/// Resolve a compiled expression without applying final HTML escaping.
+pub fn TemplateExpression.resolve(expr: TemplateExpression, ctx: Context) -> TemplateItem fails { TemplateError } {
+    let record = Record.new()
+    record.library = .Some(expr.library.clone())
+    let value = template_expr(expr.source, ctx, [move record])?
+    TemplateItem { text: value.text.clone(), kind: value.kind.clone(), safe: value.safe }
+}
+
+pub fn render_lazy_template(source: HtmlValue, ctx: Context) -> str fails { TemplateError } {
+    render_template(source.value(), ctx)?
+}

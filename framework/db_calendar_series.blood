@@ -1,0 +1,126 @@
+namespace briar
+
+/// A deferred, ordered set of date or timestamp bucket starts.
+pub struct DateSeries {
+    priv sql: str,
+    priv args: Vec<bsqlite.OwnedVal>,
+    priv descending: bool,
+}
+
+priv fn calendar_column(c: DbCalendar, path: str) -> (str, str) fails { bsqlite.Error, CalendarError } {
+    let parts = path.split("__")
+    if parts.len() == 1 {
+        if c.base.model.field(path) is .Some(field) {
+            if field.kind != .Text { fail bsqlite.Error.Mismatch }
+            let col = db_name(path)?
+            return ("source.$col", "")
+        }
+    } else if parts.len() == 2 {
+        for link in c.joins {
+            if link.alias == parts[0] {
+                let field = link.model.field(parts[1]) ?? fail bsqlite.Error.Usage
+                if field.kind != .Text { fail bsqlite.Error.Mismatch }
+                let col = db_name(parts[1])?
+                return ("target.$col", link.sql.clone())
+            }
+        }
+    }
+    let names: Vec<str> = ["id"]
+    for field in c.base.model.fields { names.push(field.name.clone()) }
+    for link in c.joins {
+        if !names.contains(link.alias) { names.push(link.alias.clone()) }
+    }
+    names.sort()
+    let choices = std.text.join(names, ", ")
+    fail CalendarError.Invalid("Cannot resolve keyword '$path' into field. Choices are: $choices")
+}
+
+priv fn calendar_offset(minutes: i64) -> str fails { CalendarError } {
+    if minutes < -1439 || minutes > 1439 { fail CalendarError.Invalid("Invalid UTC offset in minutes.") }
+    if minutes == 0 { return "Z" }
+    let amount = if minutes < 0 { -minutes } else { minutes }
+    let sign = if minutes < 0 { "-" } else { "+" }
+    let h = amount / 60
+    let m = amount % 60
+    let hours = if h < 10 { "0$h" } else { "$h" }
+    let mins = if m < 10 { "0$m" } else { "$m" }
+    "$sign$hours:$mins"
+}
+
+priv fn calendar_bucket(column: str, kind: str, datetime: bool, minutes: i64) -> str fails { CalendarError } {
+    let zone = calendar_offset(minutes)?
+    let source = if minutes == 0 { column.clone() } else { "$column, '$minutes minutes'" }
+    let date = if kind == "year" { "STRFTIME('%Y-01-01', $source)" }
+        else if kind == "month" { "STRFTIME('%Y-%m-01', $source)" }
+        else if kind == "week" { "DATE($source, '-6 days', 'weekday 1')" }
+        else if kind == "day" { "DATE($source)" } else { "" }
+    if !datetime {
+        if date.is_empty() { fail CalendarError.Invalid("'kind' must be one of 'year', 'month', 'week', or 'day'.") }
+        return date
+    }
+    if !date.is_empty() { return "($date || 'T00:00:00$zone')" }
+    let pattern = if kind == "hour" { "%Y-%m-%dT%H:00:00" }
+        else if kind == "minute" { "%Y-%m-%dT%H:%M:00" }
+        else if kind == "second" { "%Y-%m-%dT%H:%M:%S" }
+        else { fail CalendarError.Invalid("'kind' must be one of 'year', 'month', 'week', 'day', 'hour', 'minute', or 'second'.") }
+    "(STRFTIME('$pattern', $source) || '$zone')"
+}
+
+priv fn calendar_series(c: DbCalendar, path: str, kind: str, order: str, datetime: bool, minutes: i64)
+    -> DateSeries fails { bsqlite.Error, CalendarError } {
+    calendar_unsliced(c.base)?
+    if order != "ASC" && order != "DESC" { fail CalendarError.Invalid("'order' must be either 'ASC' or 'DESC'.") }
+    let (column, join_sql) = calendar_column(c, path)?
+    if c.date_only.contains(path) {
+        if datetime { fail CalendarError.Invalid("Cannot truncate DateField '$path' to DateTimeField") }
+        if minutes != 0 { fail CalendarError.Invalid("A date-only field cannot be shifted by a UTC offset.") }
+    }
+    let bucket = calendar_bucket(column, kind, datetime, minutes)?
+    let table = db_name(c.base.model.table)?
+    let args: Vec<bsqlite.OwnedVal> = []
+    let conditions = db_conditions(c.base, .SQLite, mut args)?
+    let base = "(SELECT * FROM $table$conditions) AS source$join_sql"
+    let grouped = "SELECT DISTINCT $bucket AS bucket FROM $base WHERE $column IS NOT NULL"
+    let sql = "SELECT bucket FROM ($grouped) AS periods WHERE bucket IS NOT NULL"
+    DateSeries { sql, args: move args, descending: order == "DESC" }
+}
+
+pub fn DbCalendar.dates(c: DbCalendar, field: str, kind: str, order: str = "ASC", offset_minutes: i64 = 0)
+    -> DateSeries fails { bsqlite.Error, CalendarError } {
+    calendar_series(c, field, kind, order, false, offset_minutes)?
+}
+
+pub fn DbCalendar.datetimes(c: DbCalendar, field: str, kind: str, order: str = "ASC", offset_minutes: i64 = 0)
+    -> DateSeries fails { bsqlite.Error, CalendarError } {
+    calendar_series(c, field, kind, order, true, offset_minutes)?
+}
+
+pub fn QuerySet.dates(q: QuerySet, field: str, kind: str, order: str = "ASC", offset_minutes: i64 = 0)
+    -> DateSeries fails { bsqlite.Error, CalendarError } {
+    q.calendar().dates(field, kind, order, offset_minutes)?
+}
+
+pub fn QuerySet.datetimes(q: QuerySet, field: str, kind: str, order: str = "ASC", offset_minutes: i64 = 0)
+    -> DateSeries fails { bsqlite.Error, CalendarError } {
+    q.calendar().datetimes(field, kind, order, offset_minutes)?
+}
+
+pub fn DateSeries.values(series: DateSeries, mut db: bsqlite.Database, limit: Option<u64> = .None, offset: u64 = 0)
+    -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let direction = if series.descending { "DESC" } else { "ASC" }
+    let statement = "${series.sql} ORDER BY bucket $direction"
+    if limit is .Some(size) { statement.push(" LIMIT $size") }
+    else if offset > 0 { statement.push(" LIMIT -1") }
+    if offset > 0 { statement.push(" OFFSET $offset") }
+    let result: Vec<str> = []
+    for row in db_strings(db.query_params(statement, series.args)?)? { result.push(row[0].clone()) }
+    result
+}
+
+pub fn DateSeries.count(series: DateSeries, mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let statement = "SELECT COUNT(*) FROM (${series.sql}) AS all_periods"
+    let result = db.query_params(statement, series.args)?
+    let .Some(.Int(n)) = result.cell(0, 0) else { fail bsqlite.Error.Corrupt }
+    n
+}
+

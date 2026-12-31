@@ -27,7 +27,8 @@ GET also allows HEAD. A path with an unsupported method gets 405. A missing slas
 | --- | --- |
 | `req.match_info.name`, `req.match_info.args.get("id")` | Resolved name and converted path values |
 | `req.query`, `req.post` | QueryDict with ordered `entries()`, `get`, `getlist` and `urlencode` |
-| `req.files` | Uploaded files from multipart forms |
+| `req.files`, `req.files_by_field()` | Multipart files in arrival order or grouped by field name |
+| `req.headers()` | Case-insensitive HTTP metadata with `get`, `require`, `keys` and `items` |
 | `req.header("Accept")`, `req.cookie("sessionid")` | Optional header or cookie value |
 | `req.body`, `req.json<T>()?` | Owned request bytes and typed JSON decoding |
 | `req.csrf_token`, `req.csrf_secret` | Masked form token and cookie secret |
@@ -95,6 +96,12 @@ return listing.render(req, mut db, query, templates, briar.Context.new())?
 The list view supports named URL and query parameters, `last`, orphans, an empty first page and strict 404 responses for invalid page numbers. The default list name is `object_list`. With pagination, templates can access `paginator.count`, `paginator.num_pages`, `is_paginated`, `page_obj.number`, previous and next flags and numbers, and start and end indexes.
 
 `DetailView` looks up the `id` URL argument in the primary key by default. Change `argument` and `lookup` to select another unique column. Missing or hidden objects return 404. More than one match is a configuration error. The default context includes keys such as `object.id`. Both views reject distinct projections. Detail views also reject sliced queries. These are native Blood value types. They use composition and do not implement Python's class hierarchy.
+
+## Request collections
+
+Use `req.headers().get("user_agent")` for the same field as `req.header("User-Agent")`. The header collection reads the transport's values, keeps one value per name and skips literal underscore names to avoid confusing them with dash-separated names. For an existing environment mapping, `HttpHeaders.from_environ` selects `HTTP_*`, `CONTENT_TYPE` and `CONTENT_LENGTH` keys. This is a metadata adapter. Briar's native server handles the requests.
+
+`req.post.multi()` and `req.query.multi()` produce an owned [multi-value dictionary](utilities.md#ordered-collections). To select repeated uploaded files use `req.files_by_field().getlist("attachments")`. The grouped dictionary owns its data, including each file's bytes. Use `req.files` directly when a copy is unnecessary.
 
 ## Generic views
 

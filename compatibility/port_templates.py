@@ -11,6 +11,7 @@ import decimal
 import json
 from urllib.parse import urljoin
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SOURCE = Path.home() / ".cache/briar/django-source/django-5.2.20/tests/template_tests"
@@ -48,7 +49,7 @@ def quote(text):
 
 
 REFERENCE = datetime.datetime(2024, 1, 15, 12, 0)
-LOCAL = datetime.timezone(datetime.timedelta(hours=-6))
+LOCAL = ZoneInfo("America/Chicago")
 UTC_CLOCK = REFERENCE.replace(tzinfo=LOCAL)
 CLOCK_VALUES = {
     "self.now": REFERENCE,
@@ -375,7 +376,78 @@ def django_catalog(source):
     yield "}\n"
 
 
+class LazyText:
+    def __init__(self, value, callback="django_lazy_identity"):
+        self.value = value
+        self.callback = callback
+
+    def native(self):
+        return f'HtmlValue {{ text: {quote(self.value)}, resolve: .Some({self.callback}) }}'
+
+
+class LazyMessage(str):
+    pass
+
+
+class EmptyObject:
+    pass
+
+
+class LiteralSet(list):
+    pass
+
+
 def literal(expr, names):
+    if isinstance(expr, ast.Set):
+        return LiteralSet(literal(v, names) for v in expr.elts)
+    if isinstance(expr, ast.Call) and not expr.keywords:
+        fn = ast.unparse(expr.func)
+        if fn == "self.now_tz.tzinfo.tzname" and ast.unparse(expr.args[0]) == "self.now_tz":
+            return CLOCK_VALUES["self.now_tz"].tzname()
+        if fn == "timezone.get_fixed_timezone" and len(expr.args) == 1:
+            return datetime.timezone(datetime.timedelta(minutes=ast.literal_eval(expr.args[0])))
+        if fn == "gettext_lazy" and len(expr.args) == 1:
+            return LazyMessage(literal(expr.args[0], names))
+        if fn == "lazystr" and len(expr.args) == 1:
+            return LazyText(literal(expr.args[0], names))
+        if fn == "object" and not expr.args:
+            return EmptyObject()
+        if fn == "complex" and len(expr.args) == 2:
+            return complex(*[ast.literal_eval(v) for v in expr.args])
+        if fn == "float" and len(expr.args) == 1 and isinstance(expr.args[0], (ast.Constant, ast.UnaryOp)):
+            return float(ast.literal_eval(expr.args[0]))
+        if fn == "lazy" and len(expr.args) == 2 and ast.unparse(expr.args[1]) == "str":
+            return {
+                "lambda string: string": "django_lazy_identity",
+                "lambda string: 'Header\\n\\n' + string": "django_lazy_header",
+                "lambda string: '<script>this</script>' + string": "django_lazy_script",
+                "lambda url: 'www.' + url": "django_lazy_www",
+            }[ast.unparse(expr.args[0])]
+        if isinstance(expr.func, ast.Name) and isinstance(names.get(fn), str) and names[fn].startswith("django_lazy_"):
+            if len(expr.args) != 1:
+                raise ValueError
+            return LazyText(literal(expr.args[0], names), names[fn])
+        if fn == "dict" and not expr.args:
+            return {}
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "join" and len(expr.args) == 1:
+            return literal(expr.func.value, names).join(literal(expr.args[0], names))
+    if isinstance(expr, ast.Call) and ast.unparse(expr.func) in ("date","time","datetime") and expr.keywords:
+        factory = {"date": datetime.date, "time": datetime.time, "datetime": datetime.datetime}[ast.unparse(expr.func)]
+        if len(expr.keywords) != 1 or expr.keywords[0].arg != "tzinfo":
+            raise ValueError
+        return factory(*(literal(v, names) for v in expr.args), tzinfo=literal(expr.keywords[0].value, names))
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
+        left = literal(expr.left, names)
+        right = literal(expr.right, names)
+        if type(left) is int and type(right) is int and abs(left * right) < 2**64:
+            return left * right
+        if type(left) is list and type(right) is int and 0 <= right <= 256:
+            return left * right
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+        a,b = literal(expr.left, names), literal(expr.right, names)
+        if type(a) is float and type(b) is float and b != 0:
+            return a/b
+        raise ValueError
     if isinstance(expr, ast.Lambda) and ast.unparse(expr) == "lambda: 'foo bar'":
         return FixtureObject("lambda")
     if isinstance(expr, ast.Call) and not expr.args and not expr.keywords:
@@ -435,6 +507,8 @@ def literal(expr, names):
             return lhs % tuple(rhs)
         if isinstance(expr.op, ast.Add) and isinstance(lhs, (str, datetime.date, datetime.timedelta)):
             return lhs + rhs
+        if isinstance(expr.op, ast.Sub) and type(lhs) is int and type(rhs) is int:
+            return lhs - rhs
         if isinstance(expr.op, ast.Sub) and isinstance(lhs, (datetime.date, datetime.timedelta)):
             return lhs - rhs
         if isinstance(expr.op, ast.Mult) and isinstance(lhs, str) and isinstance(rhs, int) and len(lhs)*rhs < 4096:
@@ -478,18 +552,43 @@ def literal(expr, names):
     raise ValueError
 
 
+def native_item(v):
+    if isinstance(v, list):
+        items = ", ".join(native_item(item) for item in v)
+        kind = "tuple" if type(v) is LiteralTuple else "list"
+        return f'TemplateItem {{ text: "{len(v)}", kind: "{kind}", children: [{items}] }}'
+    if isinstance(v, LazyText):
+        return f'TemplateItem {{ text: "", lazy: .Some({v.native()}) }}'
+    if isinstance(v, LazyMessage):
+        return native_item(LazyText(str(v)))
+    if isinstance(v, dict) and not v:
+        return 'TemplateItem { text: "{}", kind: "mapping" }'
+    kind = {int: "integer", TemplateSource: "template", bool: "boolean", type(None): "none", str: "text", Safe: "text"}[type(v)]
+    return f'TemplateItem {{ text: {quote(v)}, safe: {str(type(v) is Safe).lower()}, kind: "{kind}" }}'
+
+
 def val(x):
+    if isinstance(x, LazyText):
+        return f'TemplateValue {{ text: "", lazy: .Some({x.native()}) }}'
+    if isinstance(x, LazyMessage):
+        return f'TemplateValue {{ text: {quote(x)}, kind: "message" }}'
+    if isinstance(x, EmptyObject):
+        return 'TemplateValue { text: "opaque object", kind: "object" }'
+    if isinstance(x, dict):
+        fields = [f'TemplateEntry {{ key: {quote(k)}, value: {native_item(v)}, integer_key: {str(type(k) is int).lower()} }}'
+                  for k,v in x.items() if type(k) in (str,int)]
+        if len(fields) != len(x):
+            raise ValueError
+        return 'TemplateValue { text: "{}", kind: "mapping", fields: [' + ", ".join(fields) + '] }'
+    if isinstance(x, datetime.timedelta) and x.seconds == 0 and x.microseconds == 0:
+        return f'TemplateValue {{ text: "{x.days}", kind: "days" }}'
+    if isinstance(x, LiteralSet):
+        return f'TemplateValue {{ text: "{len(x)}", list: true, kind: "set", items: [' + ", ".join(map(native_item, x)) + "] }"
     if isinstance(x, list):
-        items = []
-        for v in x:
-            if type(v) not in (int, str, Safe, TemplateSource):
-                raise ValueError
-            kind = {int: "integer", TemplateSource: "template"}.get(type(v), "text")
-            items.append(f'TemplateItem {{ text: {quote(v)}, safe: {str(type(v) is Safe).lower()}, kind: "{kind}" }}')
-        return "template_sequence([" + ", ".join(items) + "], " + str(isinstance(x, LiteralTuple)).lower() + ")"
+        return "template_sequence([" + ", ".join(map(native_item, x)) + "], " + str(isinstance(x, LiteralTuple)).lower() + ")"
     if isinstance(x, datetime.datetime) and x.tzinfo:
         return f'TemplateValue {{ text: {quote(x.isoformat())}, kind: "instant" }}'
-    kind = {str: "text", decimal.Decimal: "decimal", float: "number", datetime.datetime: "datetime", datetime.date: "date", datetime.time: "time", Safe: "text", bool: "boolean", int: "integer", type(None): "none"}[type(x)]
+    kind = {str: "text", decimal.Decimal: "decimal", float: "number", complex: "complex", datetime.datetime: "datetime", datetime.date: "date", datetime.time: "time", Safe: "text", bool: "boolean", int: "integer", type(None): "none"}[type(x)]
     return f'TemplateValue {{ text: {quote(x)}, kind: "{kind}", safe: {str(type(x) is Safe).lower()} }}'
 
 
@@ -499,6 +598,8 @@ def bind_value(name, data):
     if (isinstance(data, dict) and list(data) == ["callable"] and isinstance(data["callable"], FixtureObject)
             and data["callable"].owner == "lambda"):
         data = FixtureObject("dict")
+    if isinstance(data, LazyMessage):
+        return [f'    ctx.set_message({quote(name)}, {quote(data)})']
     if isinstance(data, FixtureObject):
         return [f"    ctx.set_object({quote(name)}, django_fixture_object, {quote(data.owner)})"]
     if isinstance(data, TemplateSource):
@@ -597,6 +698,8 @@ def render(method, decorator, libraries, constants, routes=False, tag_name=None,
         if key not in templates or not isinstance(ctx, dict):
             raise ValueError
         code.extend(["{", "    let ctx = Context.new()"])
+        if not i18n and id(expr) in locales and locales[id(expr)] != "en":
+            code.append(f'    ctx.set("LANGUAGE_CODE", {quote(locales[id(expr)])})')
         if i18n:
             code.append(f"    django_test_locale(mut ctx, {quote(locales.get(id(expr), 'en'))})")
         if "settings.STATIC_URL" in constants:
@@ -604,6 +707,8 @@ def render(method, decorator, libraries, constants, routes=False, tag_name=None,
             code.append('    ctx.media_url = "/media/"')
         if routes:
             code.append("    django_template_routes(mut ctx)")
+        if any(isinstance(v, ast.Call) and ast.unparse(v.func) == "self.now_tz.tzinfo.tzname" for v in ast.walk(method)):
+            code.append(f'    ctx.set_zone_name({quote(CLOCK_VALUES["self.now_tz"].tzname())})')
         if "self.now" in constants:
             code.append('    ctx.set_reference_time(std.time.parse_rfc3339("2024-01-15T18:00:00Z")?, -21600)?')
         for name, data in ctx.items():
@@ -625,7 +730,17 @@ def render(method, decorator, libraries, constants, routes=False, tag_name=None,
             checks += 1
         statements = []
     else:
-        statements = list(localized_statements(method.body)) if i18n else [(s, "en") for s in method.body]
+        statements = list(localized_statements(method.body))
+    if len(statements) == 1 and isinstance(statements[0][0], ast.Expr) and isinstance(statements[0][0].value, ast.Call):
+        group = statements[0][0].value
+        if ast.unparse(group.func) == "self.check_values" and not group.keywords and list(templates) == ["t"]:
+            for args in group.args:
+                value, expected = literal(args, names)
+                names["value_ctx"] = {"value": value}
+                add_step(ast.Call(args=[ast.Constant(value="t"), ast.Name(id="value_ctx")], keywords=[]), expected)
+                checks += 1
+                renders += 1
+            statements = []
     for index, (st, locale) in enumerate(statements):
         invalid_result = None
         # A word-count assertion followed by a membership assertion for
@@ -774,6 +889,224 @@ def render(method, decorator, libraries, constants, routes=False, tag_name=None,
     return code
 
 
+def dictsort_cases(method, module):
+    """Check all output fields, including projected nested keys and tuple indices."""
+    code = []
+    values = {}
+    pending = {}
+
+    def flat(data, head=""):
+        for key, value in data.items():
+            name = head + key
+            if type(value) is dict:
+                yield from flat(value, name + ".")
+            elif type(value) in (str,int):
+                yield name, value
+            else:
+                raise ValueError
+
+    def sorted_check(call, expected, projection):
+        if not (isinstance(call, ast.Call) and ast.unparse(call.func) == module and len(call.args) == 2 and not call.keywords):
+            raise ValueError
+        data, column = [literal(a, values) for a in call.args]
+        code.extend(["{", "    let ctx = Context.new()"])
+        if type(data) is list and all(isinstance(row, dict) for row in data):
+            for row in data:
+                code.extend(["    {", "        let row = Record.new()"])
+                for key, value in flat(row):
+                    code.append(f'        row.set_item({quote(key)}, {native_item(value)})')
+                code.extend(['        ctx.append("x", move row)', "    }"])
+        else:
+            code.extend(bind_value("x", data))
+        code.append(f'    template_bind(mut ctx, "key", {val(column)})')
+        code.append(f'    let result = template_expr("x|{module}:key", ctx, [])?')
+        if expected == "":
+            code.append('    assert !result.list && result.text == ""')
+        else:
+            code.append(f'    assert result.list && result.records.len() == {len(expected)}')
+            for index, row in enumerate(expected):
+                root = f"result.records[{index}]"
+                if projection == "bar":
+                    code.append(f'    assert {root}.get("foo.bar") == {quote(row)}')
+                    code.append(f'    assert {root}.types.lookup("foo.bar") == .Some("integer")')
+                    continue
+                if projection == "items":
+                    row = dict(row)
+                cells = list(flat(row)) if type(row) is dict else [(str(i),v) for i,v in enumerate(row)]
+                code.append(f'    assert {root}.fields.len() == {len(cells)}')
+                if isinstance(row, LiteralTuple):
+                    code.append(f'    assert {root}.tuple.len() == {len(cells)}')
+                for key, value in cells:
+                    code.append(f'    assert {root}.get({quote(key)}) == {quote(value)}')
+                    if type(value) is int:
+                        code.append(f'    assert {root}.types.lookup({quote(key)}) == .Some("integer")')
+        code.append("}")
+
+    for st in method.body:
+        if isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant):
+            continue
+        if isinstance(st, ast.Assign) and len(st.targets)==1 and isinstance(st.targets[0], ast.Name):
+            key = st.targets[0].id
+            if isinstance(st.value, ast.Call) and ast.unparse(st.value.func) == module:
+                pending[key] = st.value
+            else:
+                values[key] = literal(st.value, values)
+            continue
+        if not (isinstance(st, ast.Expr) and isinstance(st.value, ast.Call)
+                and ast.unparse(st.value.func) == "self.assertEqual" and len(st.value.args) == 2 and not st.value.keywords):
+            raise ValueError
+        expr, expected = st.value.args
+        projection = ""
+        if isinstance(expr, ast.ListComp):
+            projection = {
+                "[sorted(dict.items()) for dict in sorted_dicts]": "items",
+                "[d['foo']['bar'] for d in sorted_data]": "bar",
+            }[ast.unparse(expr)]
+            expr = pending.pop(expr.generators[0].iter.id)
+        sorted_check(expr, literal(expected, values), projection)
+    if pending or not code:
+        raise ValueError
+    return code
+
+
+def filter_cases(method, module):
+    """Expand literal table tests with all loop rows, type assertions and locale scopes."""
+    if module in ("dictsort", "dictsortreversed"):
+        return dictsort_cases(method, module)
+    if module == "wordwrap" and method.name == "test_wrap_long_text":
+        assign, assertion = method.body
+        left, right = assign.value.left, assign.value.right
+        if not isinstance(assign.value.op, ast.Mult) or ast.unparse(assertion.value.func) != "self.assertIn":
+            raise ValueError
+        needle, wrapped = assertion.value.args
+        if ast.unparse(wrapped) != "wordwrap(long_text, 10)":
+            raise ValueError
+        return [f'let text = std.text.repeat({quote(ast.literal_eval(left))}, {ast.literal_eval(right)})',
+                'let ctx = Context.new()', 'ctx.set("text", text)',
+                f'assert template_expr("text|wordwrap:10", ctx, [])?.text.contains({quote(ast.literal_eval(needle))})']
+    if module == "floatformat" and method.name == "test_too_many_digits_to_render_very_long":
+        assignment, check = method.body
+        if not (ast.unparse(assignment) == "value = '1' + '0' * 1000000" and isinstance(check, ast.If)
+                and ast.unparse(check.test) == "PYPY" and len(check.orelse) == 1
+                and ast.unparse(check.orelse[0]) == "self.assertEqual(floatformat(value), value)"):
+            raise ValueError
+        # The pinned reference runner is CPython.
+        return ['let value = "1"', 'value.push(std.text.repeat("0", 1000000))',
+                'let ctx = Context.new()', 'ctx.set("number", value)',
+                'assert template_expr("number|floatformat", ctx, [])?.text == value']
+    if module == "force_escape" and method.name == "test_escape":
+        assignment, check, safe = method.body
+        if not (ast.unparse(assignment.value.func) == "force_escape" and ast.unparse(safe) == "self.assertIsInstance(escaped, SafeData)"
+                and ast.unparse(check.value.func) == "self.assertEqual" and ast.unparse(check.value.args[0]) == "escaped"):
+            raise ValueError
+        return ['let ctx = Context.new()', f'ctx.set("x", {quote(ast.literal_eval(assignment.value.args[0]))})',
+                'let result = template_expr("x|force_escape", ctx, [])?',
+                f'assert result.text == {quote(ast.literal_eval(check.value.args[1]))}', 'assert result.safe']
+    code = []
+
+    def unpack(target, value, names):
+        if isinstance(target, ast.Name):
+            names[target.id] = value
+        elif isinstance(target, ast.Tuple):
+            for child, entry in zip(target.elts, value, strict=True):
+                unpack(child, entry, names)
+        else:
+            raise ValueError
+
+    def expand(statements, names, language="en", grouping=None):
+        for st in statements:
+            if isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant):
+                continue
+            if isinstance(st, ast.Assign) and len(st.targets) == 1:
+                unpack(st.targets[0], literal(st.value, names), names)
+                continue
+            if isinstance(st, ast.For) and not st.orelse:
+                cases = literal(st.iter, names)
+                if not isinstance(cases, list) or not cases or len(cases) > 256:
+                    raise ValueError
+                for row in cases:
+                    local = names.copy()
+                    unpack(st.target, row, local)
+                    expand(st.body, local, language, grouping)
+                continue
+            if isinstance(st, ast.With) and len(st.items) == 1:
+                expr = st.items[0].context_expr
+                if not isinstance(expr, ast.Call):
+                    raise ValueError
+                op = ast.unparse(expr.func)
+                if op == "self.subTest":
+                    expand(st.body, names, language, grouping)
+                elif op == "translation.override" and len(expr.args) == 1 and all(k.arg=="deactivate" for k in expr.keywords):
+                    expand(st.body, names, ast.literal_eval(expr.args[0]), grouping)
+                elif op == "self.settings" and not expr.args:
+                    options = {k.arg: ast.literal_eval(k.value) for k in expr.keywords}
+                    if set(options) != {"USE_THOUSAND_SEPARATOR", "NUMBER_GROUPING", "THOUSAND_SEPARATOR"} or not options["USE_THOUSAND_SEPARATOR"]:
+                        raise ValueError
+                    expand(st.body, names, language, (options["THOUSAND_SEPARATOR"], options["NUMBER_GROUPING"]))
+                else:
+                    raise ValueError
+                continue
+            if not isinstance(st, ast.Expr) or not isinstance(st.value, ast.Call) or st.value.keywords:
+                raise ValueError
+            assertion = st.value
+            if ast.unparse(assertion.func) == "self.assertIsNone":
+                call, = assertion.args
+                expected = None
+            elif ast.unparse(assertion.func) in ("self.assertEqual", "self.assertIs"):
+                call, right = assertion.args
+                expected = literal(right, names)
+            else:
+                raise ValueError
+            if not isinstance(call, ast.Call) or not 1 <= len(call.args) <= 2 or any(k.arg != "autoescape" for k in call.keywords):
+                raise ValueError
+            name = ast.unparse(call.func)
+            if name == "len" and len(call.args)==1 and not call.keywords:
+                text = literal(call.args[0], names)
+                if type(text) is not str or type(expected) is not int:
+                    raise ValueError
+                code.append(f'assert std.text.char_count({quote(text)}) == {expected}')
+                continue
+            if name not in (module, module + "_filter"):
+                raise ValueError
+            source = call.args[0]
+            prefix = ""
+            if isinstance(source, ast.Call) and ast.unparse(source.func) == "urlencode" and not source.keywords and len(source.args) == 1:
+                prefix = "|urlencode"
+                source = source.args[0]
+            incoming = literal(source, names)
+            auto = literal(call.keywords[0].value, names) if call.keywords else True
+            arg = literal(call.args[1], names) if len(call.args) == 2 else None
+            expr = f"x{prefix}|{module}" + (":arg" if len(call.args)==2 else "")
+            code.extend(["{", "    let ctx = Context.new()"])
+            if language != "en":
+                code.append(f'    ctx.set("LANGUAGE_CODE", {quote(language)})')
+            if grouping:
+                code.append(f'    ctx.set_number_grouping({quote(grouping[0])}, {grouping[1]})')
+            code.append(f'    template_bind(mut ctx, "x", {val(incoming)})')
+            if len(call.args)==2:
+                code.append(f'    template_bind(mut ctx, "arg", {val(arg)})')
+            code.append(f'    let result = template_expr({quote(expr)}, ctx, [], {str(auto).lower()})?')
+            if type(expected) in (int, str, bool, type(None)):
+                kind = {str: "text", int: "integer", bool: "boolean", type(None): "none"}[type(expected)]
+                code.extend([f'    assert result.text == {quote(expected)}', f'    assert result.kind == "{kind}"'])
+            elif type(expected) is list and all(type(v) is str for v in expected):
+                code.append(f'    assert result.list && !result.tuple && result.items.len() == {len(expected)}')
+                for i, value in enumerate(expected):
+                    code.append(f'    assert result.items[{i}].text == {quote(value)} && result.items[{i}].kind == "text"')
+            elif type(expected) is dict and not expected:
+                code.append('    assert result.kind == "mapping" && result.fields.is_empty()')
+            elif isinstance(expected, EmptyObject) and expected is incoming:
+                code.append('    assert result.kind == "object" && result.text == "opaque object"')
+            else:
+                raise ValueError
+            code.append("}")
+
+    expand(method.body, {})
+    if not code:
+        raise ValueError
+    return code
+
+
 def direct(method, module):
     code = []
     for st in method.body:
@@ -824,6 +1157,256 @@ def source_templates(path):
             except (TypeError, ValueError, KeyError):
                 continue
     return result
+
+
+def engine_cases(source):
+    """Use MemFs with pinned paths and bytes and the actual loader APIs."""
+    def put(paths):
+        code = []
+        dirs = set()
+        for name in paths:
+            path = Path(name)
+            for parent in reversed(path.parents):
+                if parent != Path(".") and parent not in dirs:
+                    dirs.add(parent)
+                    code.append(f'    std.sys.Fs.create_dir({quote("/" + parent.as_posix())})?')
+            code.append(f'    std.sys.write_text({quote("/" + path.as_posix())}, {quote((source / path).read_text())})?')
+        return code
+
+    def snapshot(root="templates", names=("index.html",), mode="Filesystem"):
+        return ["provide { std.sys.MemFs } {", "    let engine = Templates.new()",
+                *put([root + "/" + name for name in names]),
+                f'    let _ = engine.load_directories([{quote("/"+root)}], .{mode})?']
+
+    def layer(data):
+        pairs = ", ".join(f"({quote(name)}, {quote(body)})" for name, body in data.items())
+        return f'    engine.load_memory([{pairs}])'
+
+    def assertion(st, expected):
+        if not (isinstance(st.value, ast.Call) and ast.unparse(st.value.func) == "self.assertEqual"
+                and ast.unparse(st.value.args[0]) == expected):
+            raise ValueError(f"Unmatched loader assertion {ast.unparse(st)}")
+        return quote(ast.literal_eval(st.value.args[1]))
+
+    for module in ("test_origin", "test_engine", "test_loaders", "test_extends", "test_extends_relative"):
+        root = ast.parse((source / (module + ".py")).read_bytes())
+        for cls in root.body:
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            for method in cls.body:
+                if not isinstance(method, ast.FunctionDef) or not method.name.startswith("test_"):
+                    continue
+                case = f"template_tests.{module}.{cls.name}.{method.name}"
+                name = method.name
+                body = [st for st in method.body if not (isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant))]
+                if module == "test_origin":
+                    if name == "test_repr":
+                        load, path, check = body
+                        key = ast.literal_eval(load.value.args[0])
+                        assert ast.unparse(check.value.args[0]) == "repr(a.origin)"
+                        assert ast.unparse(check.value.args[1]) == "'<Origin name=%r>' % name"
+                        assert ast.literal_eval(path.value.args[-1]) == key
+                        code = snapshot(names=[key])
+                        expected = "<Origin name=%r>" % ("/templates/" + key)
+                        code += [f'    let loaded = engine.get_template({quote(key)})?',
+                                 f'    assert loaded.origin.repr() == {quote(expected)}']
+                    elif name in ("test_origin_compares_equal", "test_origin_compares_not_equal"):
+                        left, right, check, yes, no = body
+                        a,b = ast.literal_eval(left.value.args[0]), ast.literal_eval(right.value.args[0])
+                        code = snapshot(names=sorted({a,b}))
+                        op = {"self.assertEqual": "==", "self.assertNotEqual": "!="}[ast.unparse(check.value.func)]
+                        code += [f'    let a = engine.get_template({quote(a)})?',
+                                 f'    let b = engine.get_template({quote(b)})?',
+                                 f'    assert a.origin {op} b.origin']
+                        for st in (yes,no):
+                            expr, value = st.value.args
+                            assert ast.unparse(expr) in ("a.origin == b.origin", "a.origin != b.origin")
+                            code.append(f'    assert ({ast.unparse(expr)}) == {str(ast.literal_eval(value)).lower()}')
+                    else:
+                        continue
+                elif module == "test_engine" and cls.name == "GetDefaultTests":
+                    settings = ast.literal_eval(method.decorator_list[0].keywords[0].value)
+                    code = ["let options = TemplateEngines.new()"]
+                    for item in settings:
+                        assert item["BACKEND"] == "django.template.backends.django.DjangoTemplates"
+                        code += ["{", "    let engine = Templates.new()",
+                                 f'    engine.file_charset = {quote(item["OPTIONS"]["file_charset"])}',
+                                 f'    options.register({quote(item["NAME"])}, move engine)', "}"]
+                    if settings:
+                        check, = body
+                        code.append(f'assert options.get_default()?.file_charset == {assertion(check, "Engine.get_default().file_charset")}')
+                    else:
+                        msg, block = body
+                        assert ast.unparse(block.items[0].context_expr) == "self.assertRaisesMessage(ImproperlyConfigured, msg)"
+                        assert ast.unparse(block.body[0]) == "Engine.get_default()"
+                        code += ['let .Err(problem) = try options.get_default() else { fail TemplateError.Syntax }',
+                                 f'assert problem.failure == .Configuration && problem.message.contains({quote(ast.literal_eval(msg.value))})']
+                    yield case, code
+                    continue
+                elif module == "test_engine" and name in ("test_loader_priority", "test_cached_loader_priority"):
+                    loaders, engine, *pairs = body
+                    assert len(pairs) in (2,4)
+                    assert ast.unparse(engine.value.keywords[0].value) == "[OTHER_DIR, TEMPLATE_DIR]"
+                    code = ["provide { std.sys.MemFs } {", "    let engine = Templates.new()",
+                            *put(["other_templates/priority/foo.html","templates/priority/foo.html"]),
+                            '    let _ = engine.load_directories(["/other_templates", "/templates"])?',
+                            '    let _ = engine.load_directories(["/templates"], .AppDirectories)?']
+                    for load, check in zip(pairs[::2], pairs[1::2], strict=True):
+                        key = ast.literal_eval(load.value.args[0])
+                        value = assertion(check, "template.render(Context())")
+                        if len(pairs)==4:
+                            code.append(f'    let _ = engine.get_template({quote(key)})?')
+                        code.append(f'    assert engine.render({quote(key)}, Context.new())? == {value}')
+                elif module == "test_loaders":
+                    if name == "test_get_template":
+                        memory = cls.name == "LocmemLoaderTests"
+                        app = cls.name == "AppDirectoriesLoaderTests"
+                        if memory:
+                            setup = next(st for st in cls.body if isinstance(st, ast.FunctionDef) and st.name == "setUpClass")
+                            config = next(st.value for st in setup.body if isinstance(st, ast.Assign))
+                            _, data = ast.literal_eval(config.keywords[0].value)[0]
+                            code = ['{', '    let engine = Templates.new()', layer(data)]
+                        else:
+                            code = snapshot(mode="AppDirectories" if app else "Filesystem")
+                        for st in body:
+                            if isinstance(st, ast.Assign):
+                                if ast.unparse(st.targets[0]) == "cache":
+                                    continue
+                                key = ast.literal_eval(st.value.args[0])
+                                code.append(f'    let template = engine.get_template({quote(key)})?')
+                                continue
+                            left, right = st.value.args
+                            if ast.unparse(left) == "template.origin.name" and not memory:
+                                expected = "/templates/" + ast.literal_eval(right.args[1])
+                                code.append(f'    assert template.origin.name == {quote(expected)}')
+                            elif ast.unparse(left) in ("template.origin.name","template.origin.template_name"):
+                                code.append(f'    assert {ast.unparse(left)} == {quote(ast.literal_eval(right))}')
+                            elif ast.unparse(left) == "template.origin.loader":
+                                code.append('    assert template.origin.loader == engine.loaders()[0]')
+                            elif ast.unparse(left) == "template.origin.loader_name":
+                                code.append(f'    assert template.origin.loader.name() == {quote(ast.literal_eval(right))}')
+                            elif ast.unparse(left) == "cache['index.html']" and ast.unparse(right) == "template":
+                                code.append('    assert engine.cached_template("index.html") == .Some(template.clone())')
+                            else:
+                                raise ValueError(case)
+                    elif name == "test_get_dirs":
+                        code = snapshot()
+                        code += ['    let inner = engine.loaders()[0].directories.clone()',
+                                 '    assert engine.get_dirs() == inner']
+                    elif name in ("test_template_name_lazy_string", "test_template_name_leading_dash_caching"):
+                        check, = body
+                        key, skipped = check.value.args[0].args
+                        assert ast.literal_eval(skipped) == []
+                        value = literal(key,{})
+                        item = value.native() if isinstance(value,LazyText) else f'HtmlValue {{ text: {quote(value)} }}'
+                        yield case, [f'assert template_cache_key({item}) == {quote(ast.literal_eval(check.value.args[1]))}']
+                        continue
+                    elif name in ("test_get_template_missing_debug_off","test_get_template_missing_debug_on"):
+                        setting, check, _, *tests = body
+                        key = ast.literal_eval(check.body[0].value.args[0])
+                        code = snapshot()
+                        debug = ast.literal_eval(setting.value)
+                        code += [f'    engine.debug = {str(debug).lower()}',
+                                 f'    assert (try engine.get_template({quote(key)})) is .Err(.Missing)']
+                        if debug:
+                            assert len(tests) == 2 and ast.unparse(tests[0]) == "self.assertIsInstance(e, TemplateDoesNotExist)"
+                            code += [f'    let .Some(.Debug(problem)) = engine.miss({quote(key)}) else {{ fail TemplateError.Syntax }}',
+                                     f'    assert problem.failure == .Missing && problem.message == {assertion(tests[1], "e.args[0]")}']
+                        else:
+                            assert len(tests) == 1 and ast.unparse(tests[0]) == "self.assertEqual(e, TemplateDoesNotExist)"
+                            code += [f'    assert engine.miss({quote(key)}) is .Some(.Missing)']
+                    elif name in ("test_not_installed", "test_loaders_dirs_empty", "test_file_does_not_exist", "test_notafile_error"):
+                        check = body[-1]
+                        key = ast.literal_eval(check.body[0].value.args[0])
+                        if name in ("test_not_installed", "test_loaders_dirs_empty"):
+                            loader = "AppDirectories" if name == "test_not_installed" else "Filesystem"
+                            code = ['provide { std.sys.MemFs } {','    let engine = Templates.new()',
+                                    *put(["templates/index.html"]), f'    let _ = engine.load_directories([], .{loader})?']
+                        else:
+                            code = snapshot(names=["first/test.html","index.html"])
+                        error = "IsDirectory" if name == "test_notafile_error" else "Missing"
+                        code.append(f'    assert (try engine.get_template({quote(key)})) is .Err(.{error})')
+                    else:
+                        continue
+                elif module == "test_extends_relative" and name in ("test_mixing_loop", "test_extend_error", "test_include_error"):
+                    _, msg, failure = body
+                    assert ast.unparse(failure.items[0].context_expr) == "self.assertRaisesMessage(TemplateSyntaxError, msg)"
+                    key = ast.literal_eval(failure.body[0].value.args[0])
+                    code = snapshot("relative_templates", [key])
+                    code += [f'    let .Err(problem) = try engine.render_checked({quote(key)}, Context.new()) else {{ fail TemplateError.Syntax }}',
+                             f'    assert problem.failure == .Syntax && problem.message.contains({quote(ast.literal_eval(msg.value))})']
+                elif module == "test_extends" and name.startswith("test_extends_not_first_tag"):
+                    if method.decorator_list:
+                        yield case, render(method, method.decorator_list[0], {}, {})
+                    else:
+                        value, msg, check = body
+                        assert ast.unparse(check.body[0]) == "Engine().from_string(template_string)"
+                        yield case, ['let engine = Templates.new()',
+                                     f'let .Err(problem) = try engine.check_source({quote(ast.literal_eval(value.value))}) else {{ fail TemplateError.Syntax }}',
+                                     f'assert problem.failure == .Syntax && problem.message.contains({quote(ast.literal_eval(msg.value))})']
+                    continue
+                elif module == "test_extends" and name in (
+                    "test_block_override_in_extended_included_template", "test_extend_cached", "test_extend_missing",
+                    "test_extend_self_error","test_recursive_multiple_loaders", "test_unique_history_per_loader",
+                ):
+                    configure, *operations = body
+                    code = ["provide { std.sys.MemFs } {", "    let engine = Templates.new()"]
+                    config = {kw.arg: kw.value for kw in configure.value.keywords}
+                    if "loaders" in config:
+                        for item in ast.literal_eval(config["loaders"]):
+                            if isinstance(item, (list, tuple)) and item[0].endswith(".locmem.Loader"):
+                                code.append(layer(item[1]))
+                    if "dirs" in config:
+                        roots = ["recursive_templates/" + ast.literal_eval(item.args[-1]) for item in config["dirs"].elts]
+                        files = [path.relative_to(source).as_posix() for root in roots for path in sorted((source/root).glob("*.html"))]
+                        code.extend(put(files))
+                        code.append('    let _ = engine.load_directories([' + ", ".join(quote("/"+root) for root in roots) + '])?')
+                    if name in ("test_extend_missing","test_extend_self_error"):
+                        load, error, tried, size, *checks = operations
+                        assert ast.unparse(error.items[0].context_expr) == "self.assertRaises(TemplateDoesNotExist)"
+                        assert ast.unparse(tried) == "tried = e.exception.tried"
+                        assert ast.unparse(size) == "self.assertEqual(len(tried), 1)"
+                        key = ast.literal_eval(load.value.args[0])
+                        code += [f'    engine.prepare_name({quote(key)})?',
+                                 f'    let .Err(problem) = try engine.render_checked({quote(key)}, Context.new()) else {{ fail TemplateError.Syntax }}',
+                                 '    assert problem.failure == .Missing && problem.tried.len() == 1']
+                        if len(checks) == 3:
+                            code += [f'    assert problem.tried[0].origin.template_name == {assertion(checks[1],"origin.template_name")}',
+                                     f'    assert problem.tried[0].reason == {assertion(checks[2],"message")}']
+                        else:
+                            code += [f'    assert problem.tried[0].origin.template_name == {assertion(checks[0],"tried[0][0].template_name")}']
+                    elif name == "test_extend_cached":
+                        for st in operations:
+                            text = ast.unparse(st)
+                            if text.startswith("template = engine.get_template("):
+                                key = ast.literal_eval(st.value.args[0])
+                                code.append(f'    let _ = engine.get_template({quote(key)})?')
+                            elif text == "output = template.render(Context({}))" or text == "cache = engine.template_loaders[0].get_template_cache":
+                                continue
+                            elif text.startswith("self.assertEqual(output.strip(), "):
+                                code.append(f'    assert engine.render_loaded({quote(key)}, Context.new())?.trim() == {assertion(st, "output.strip()")}')
+                            elif text.startswith("self.assertEqual(len(cache), "):
+                                code.append(f'    assert engine.cache_size() == {ast.literal_eval(st.value.args[1])}')
+                            elif text.startswith("expected_path = os.path.join("):
+                                suffix = "/".join(ast.literal_eval(x) for x in st.value.args)
+                            elif text.startswith("self.assertTrue(cache["):
+                                code += [f'    let cached = engine.cached_template({quote(key)}) ?? fail TemplateError.Missing',
+                                         f'    assert cached.origin.name.ends_with({quote(suffix)})']
+                            else:
+                                raise ValueError(case)
+                    else:
+                        key = ast.literal_eval(operations[0].value.args[0])
+                        if len(operations) == 3:
+                            assert ast.unparse(operations[1]) == "output = template.render(Context({}))"
+                            expected = assertion(operations[2], "output.strip()")
+                            code.append(f'    assert engine.render({quote(key)}, Context.new())?.trim() == {expected}')
+                        else:
+                            assert len(operations)==2
+                            expected = assertion(operations[1], "template.render(Context({}))")
+                            code.append(f'    assert engine.render({quote(key)}, Context.new())? == {expected}')
+                else:
+                    continue
+                yield case, code + ["}"]
 
 
 def loader_cases(source):
@@ -1118,10 +1701,107 @@ def setup_cases(source):
     yield f"template_tests.syntax_tests.test_setup.{suite.name}.{method.name}", lines
 
 
+def lexer_cases(source):
+    tree = ast.parse((source / "test_base.py").read_bytes())
+    mixin = next(c for c in tree.body if isinstance(c,ast.ClassDef) and c.name == "LexerTestMixin")
+    template, expected = [n.value for n in mixin.body if isinstance(n,ast.Assign)]
+    kinds = {"TEXT":"Text", "BLOCK":"Block", "VAR":"Variable", "COMMENT":"Comment"}
+    lines = []
+    # The source mixin runs on both concrete lexer classes in Django.
+    for debug in (False, True):
+        lines.extend(["{", f"    let tokens = template_lex({quote(ast.literal_eval(template))}, {str(debug).lower()})",
+                      f"    assert tokens.len() == {len(expected.elts)}"])
+        for i,row in enumerate(expected.elts):
+            kind, content, number, span = row.elts
+            begin, end = ast.literal_eval(span)
+            lines += [f"    assert tokens[{i}].kind == .{kinds[kind.attr]}",
+                      f"    assert tokens[{i}].contents == {quote(ast.literal_eval(content))}",
+                      f"    assert tokens[{i}].line == {ast.literal_eval(number)}"]
+            if debug:
+                lines += [f"    let .Some((start{i}, end{i})) = tokens[{i}].position else {{ fail TemplateError.Syntax }}",
+                          f"    assert start{i} == {begin} && end{i} == {end}"]
+            else:
+                lines.append(f"    assert tokens[{i}].position.is_none()")
+        lines.append("}")
+    yield "template_tests.test_base.LexerTestMixin.test_tokenize", lines
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        for method in cls.body:
+            if not isinstance(method,ast.FunctionDef):
+                continue
+            name = f"template_tests.test_base.{cls.name}.{method.name}"
+            if method.name == "test_lazy_template_string":
+                assign, check = method.body
+                assert ast.unparse(check) == "self.assertEqual(Template(template_string).render(Context()), template_string)"
+                text = ast.literal_eval(assign.value.args[0])
+                yield name, [f'let source = {LazyText(text).native()}', 'assert render_lazy_template(source, Context.new())? == source.value()']
+            elif method.name == "test_integer_literals":
+                call, = method.body
+                var, expected = call.value.args
+                assert ast.unparse(var.value.func) == "Variable" and var.attr == "literal"
+                yield name, [f'let value = template_literal({quote(ast.literal_eval(var.value.args[0]))}) ?? fail TemplateError.Syntax',
+                             f'assert value.kind == "integer" && value.text == {quote(ast.literal_eval(expected))}']
+            elif method.name == "test_nonliterals":
+                _, _, loop, check = method.body
+                assert ast.unparse(check.body[0].body[0]) == "self.assertIsNone(Variable(var).literal)"
+                names = ast.literal_eval(loop.iter)
+                yield name, [f"assert template_literal({quote(sign + token)}).is_none()" for token in names for sign in ("","-","+")]
+    tree = ast.parse((source / "test_parser.py").read_bytes())
+    cls = next(node for node in tree.body if isinstance(node,ast.ClassDef) and node.name=="ParserTests")
+    for method in cls.body:
+        if not isinstance(method,ast.FunctionDef):
+            continue
+        name = f"template_tests.test_parser.{cls.name}.{method.name}"
+        if method.name == "test_token_smart_split":
+            _, token, split, check = method.body
+            assert ast.unparse(split) == "split = token.split_contents()"
+            contents = ast.literal_eval(token.value.args[1])
+            expected = ast.literal_eval(check.value.args[1])
+            lines = [f"let token = TemplateLexeme {{ kind: .Block, contents: {quote(contents)}, line: 1 }}",
+                     "let pieces = token.split_contents()?", f"assert pieces.len() == {len(expected)}"]
+            for i, piece in enumerate(expected):
+                lines.append(f"assert pieces[{i}] == {quote(piece)}")
+            yield name,lines
+        elif method.name == "test_filter_parsing":
+            ctx, config, helper, *statements = method.body
+            assert ast.unparse(helper.body[0]) == "self.assertEqual(FilterExpression(s, p).resolve(c), val)"
+            lines = ["let ctx = Context.new()"]
+            for key, value in ast.literal_eval(ctx.value).items():
+                lines.extend(bind_value(key,value))
+            for call in statements[:-5]:
+                assert ast.unparse(call.value.func)=="fe_test"
+                expr, expected = [ast.literal_eval(a) for a in call.value.args]
+                lines.append(f'assert template_expression({quote(expr)})?.resolve(ctx)?.text == {quote(expected)}')
+            fe, filters, var, msg, raises = statements[-5:]
+            assert ast.unparse(filters) == "self.assertEqual(fe.filters, [])"
+            assert ast.unparse(raises.items[0].context_expr) == "self.assertRaisesMessage(TemplateSyntaxError, msg)"
+            lines += [f'let fe = template_expression({quote(ast.literal_eval(fe.value.args[0]))})?',
+                      'assert fe.filters.is_empty()', f'assert fe.variable == {quote(ast.literal_eval(var.value.args[1]))}',
+                      f'let .Err(problem) = try template_expression({quote(ast.literal_eval(raises.body[0].value.args[0]))}) else {{ fail TemplateError.Syntax }}',
+                      f'assert problem.failure == .Syntax && problem.message.contains({quote(ast.literal_eval(msg.value))})']
+            yield name,lines
+        elif method.name == "test_filter_args_count":
+            lines = ["let library = TemplateLibrary.new()"]
+            for st in method.body:
+                if isinstance(st, ast.FunctionDef):
+                    maximum = len(st.args.args)-1
+                    required = maximum-len(st.args.defaults)
+                    lines.append(f'library.filter({quote(st.name)}, django_noop, FilterArguments {{ required: {required}, maximum: {maximum} }})')
+                elif isinstance(st, ast.For):
+                    fail = isinstance(st.body[0],ast.With)
+                    for text in ast.literal_eval(st.iter):
+                        call = f'template_expression({quote(text)}, library)'
+                        lines.append(f'assert (try {call}).is_err()' if fail else f'let _ = {call}?')
+            yield name,lines
+
+
 def generate(source):
+    yield from lexer_cases(source)
     yield from setup_cases(source)
     yield from direct_syntax_cases(source)
     yield from loader_cases(source)
+    yield from engine_cases(source)
     lorem = source.parents[1] / "django/utils/lorem_ipsum.py"
     latin = {
         node.targets[0].id: ast.literal_eval(node.value)
@@ -1176,6 +1856,8 @@ def generate(source):
                 if not isinstance(method, ast.FunctionDef) or not method.name.startswith("test_"):
                     continue
                 decorators = method.decorator_list
+                if len(decorators) == 2 and ast.unparse(decorators[0]) == "requires_tz_support" and path.stem in ("test_timesince", "test_timeuntil"):
+                    decorators = decorators[1:]
                 try:
                     setup = len(decorators) == 1 and isinstance(decorators[0], ast.Call) and ast.unparse(decorators[0].func) == "setup"
                     if i18n and not setup:
@@ -1197,7 +1879,10 @@ def generate(source):
                             else:
                                 code.extend(block)
                     elif not decorators and path.parent.name == "filter_tests":
-                        code = direct(method, path.stem[5:])
+                        try:
+                            code = direct(method, path.stem[5:])
+                        except (TypeError, KeyError, ValueError):
+                            code = filter_cases(method, path.stem[5:])
                     else:
                         continue
                 except (ValueError, KeyError, TypeError):
@@ -1214,6 +1899,11 @@ namespace briar
 // fixture callbacks used below. Register them only in declaring test classes.
 // Direct translations of template_tests/utils.py's object fixtures.
 // These callbacks are only reachable in tests that explicitly register them.
+priv fn django_lazy_identity(text: str) -> str { text.clone() }
+priv fn django_lazy_header(text: str) -> str { "Header\\n\\n$text" }
+priv fn django_lazy_script(text: str) -> str { "<script>this</script>$text" }
+priv fn django_lazy_www(text: str) -> str { "www.$text" }
+
 priv fn django_method(_args: [str]) -> TemplateResult { .Value(TemplateItem { text: "SomeClass.method" }) }
 priv fn django_other(_args: [str]) -> TemplateResult { .Value(TemplateItem { text: "OtherClass.method" }) }
 priv fn django_echo_argument(args: [str]) -> TemplateResult {

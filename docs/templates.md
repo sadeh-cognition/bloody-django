@@ -39,8 +39,9 @@ Additional filters support the following operations.
 
 - Use `first`, `last`, `make_list`, `slice` on text, `join`, `safeseq` and `escapeseq` to process sequences.
 - Use `center`, `ljust`, `rjust`, `capfirst`, `title`, `linebreaks`, `linenumbers`, `wordwrap`, `truncatechars`, `truncatewords` and basic string widths in `stringformat` to format text.
-- Use `urlize` and `urlizetrunc` for links, `unordered_list` for flat lists and `truncatewords_html` or `truncatechars_html` for balanced markup. The latter preserve input tags and are unsuitable for sanitizing untrusted HTML.
-- Other filters include `floatformat`, `get_digit`, `yesno`, `phone2numeric`, `addslashes`, `striptags`, `iriencode`, `escapejs` and ASCII `slugify` with common Latin accent folding. Never use `striptags` as an HTML sanitizer.
+- Use `urlize` and `urlizetrunc` for links, `unordered_list` for nested lists and `truncatewords_html` or `truncatechars_html` for balanced markup. The latter preserve input tags and are unsuitable for sanitizing untrusted HTML.
+- Format byte counts with `filesizeformat` and test divisibility with `divisibleby`. The `floatformat` filter supports a precision and the grouping and localization suffixes `g` and `u`. Use `ctx.set_number_grouping(separator, width)` to customize grouping with `gu` or `ug`. English, French and German formatting rules cover selected numeric and date values.
+- Other filters include `get_digit`, `yesno`, `phone2numeric`, `addslashes`, `striptags`, `iriencode`, `escapejs` and ASCII `slugify` with common Latin accent folding. Never use `striptags` as an HTML sanitizer.
 
 Use the typed context setters to distinguish strings from integers, booleans and null values. For example, the string `"0"` is truthy and the integer zero is false.
 
@@ -77,6 +78,10 @@ To include a template value, use `ctx.set_template("component", trusted_source)`
 
 Use `engine.render_into("index", mut ctx)?` if a view needs top-level variables assigned during rendering, such as `{% firstof display_name email as label %}`. Scoped variables remain local. If rendering fails the context retains its original values.
 
+Sort records with `{% for person in people|dictsort:'age' %}` or `dictsortreversed`. Use `row.set_item("age", TemplateItem { text: "12", kind: "integer" })` for integer ordering. Text sorts by Unicode code point. Equal values retain their original order. Integer indices select tuple cells. Missing, private and incompatible keys produce an empty result. The public `dictsort(rows, field, reverse)` helper accepts a `TemplateItem` for the key and returns an optional vector of records.
+
+To render nested bullets, follow a parent item with a `TemplateItem` whose `kind` is `"list"` and whose `children` hold its nested items. Rendering supports 48 levels and escapes each item independently. `ctx.set_lazy(key, value)` defers an `HtmlValue` callback until access. `ctx.set_message(key, id)` resolves translated text in the active locale. `ctx.set_days(key, days)` supplies a whole-day offset for `date_value|add:offset`.
+
 ### Load templates from directories
 
 Call `engine.load_directory(root)?` with the `std.sys.Fs` capability to snapshot a trusted template directory. Call it for each directory in priority order. Files in an earlier directory take precedence, and a template extending its own name can use the next matching source. The directory loader skips symbolic links, reads UTF-8 files eagerly and stops at 32 directory levels. Create a fresh registry to reload a snapshot. Applications should restrict the roots to reviewed template files.
@@ -89,6 +94,14 @@ let html = engine.render("polls/index.html", Context.new())?
 ```
 
 A plain template name starts at the registry root. Relative names in `extends` and `include` resolve from the containing source, including paths such as `../base.html` and `./item.html`. Relative paths cannot escape the root. `engine.origin(name)` returns file metadata for directory entries. To cache just one source use `prepare_name`, which leaves unrelated sources untouched.
+
+### Compose loaders and cache parsed templates
+
+Use `engine.load_memory([("index.html", source)])` to append a layer of named sources and `engine.load_directories(roots, .Filesystem)?` to load a group of trusted roots. Pass `.AppDirectories` with the directories of explicitly installed apps. The first matching layer wins. A template extending its own name advances to the next matching layer. The filesystem loader accepts UTF-8 only.
+
+`engine.get_template(key)?` returns a handle carrying origin metadata and caches the parsed template. `engine.render_loaded(key, ctx)?` keeps successfully parsed parents and includes, including the distinct layers of a self-extending chain. Use `engine.cached_template(key)`, `engine.cache_size()` and `engine.clear_cache()` to inspect and reset the cache. `engine.miss(key)` reports a cached lookup failure. When debugging is enabled the entry contains a diagnostic with the paths tried. Loading a new source clears its miss. Avoid exposing these paths in HTTP responses.
+
+`TemplateEngines.new()` creates a registry of named snapshots. Register an engine using `registry.register("main", move engine)`. `registry.get_default()?` retrieves the first configured engine and `registry.get(alias)` selects one by name.
 
 ### Bind dictionaries and JSON
 
@@ -120,6 +133,8 @@ priv fn greeting_page() -> str fails { TemplateError } {
 This renders `Hi Jo &amp; Sam`. A regular tag receives resolved string values and may use `as name` to assign the result. For source tokens, pass `true` as the third argument to `lib.tag`. Both variants escape output by default. A filter registered with `lib.filter` receives a `TemplateItem` and a slice of zero or one argument. Return `.None` to reject the call or `.Some(item)` with the transformed result. Only set `safe` on output that is safe as HTML.
 
 Use `{% load display %}` for the whole library, or `{% load hello separator from display %}` to select names. Put load tags before use in each source, including included templates. Re-registering a library invalidates the parsed template cache. See the [callback tests](../framework/template_library_tests.blood) for filters, escaping, nested templates and missing names. Python decorators and context-aware Python tags require native adapters.
+
+Pass `FilterArguments { required: 1, maximum: 1 }` as the third argument of `lib.filter` to require a filter operand, or use `maximum: 0` to reject operands. The template syntax accepts at most one operand.
 
 Use `lib.indexed_tag` for a callback that also receives its invocation number as the first argument. Numbering starts at zero for each node and each render. A repeated include shares state within its call site. Use `lib.validate_tag(name, callback)` to validate the raw argument string during compilation and return `.Some(message)` on failure.
 
@@ -165,7 +180,11 @@ let page = engine.render_cached("card", ctx, mut store, 1000)?
 
 Pass a consistent clock in whole seconds as the last argument. Keep the store between calls, and include every dimension affecting visibility in the key. A cached fragment may contain private content. Never share it between users with different permissions. `None` skips expiry until `store.clear()` or eviction. This local store clears at 128 entries and bypasses bodies over 128 KiB and keys over 64 KiB. Plain `render` has no cross-request cache. Use `store.register("template_fragments")` to configure a preferred namespace for the cache tag. Select another registered namespace explicitly with `using="default"` or `using=backend`. All names share the local store and its eviction limit.
 
-This is a subset of Django's template language. There is no live Python object traversal, custom Python tag library or lazy queryset evaluation. Tags and filters with the same name can support fewer arguments. Rendering errors use `TemplateError.Syntax`, `.Missing`, `.UnknownFilter`, `.Lookup(reason)` or `.Limit`. Limits include 16 inheritance levels, 48 nested render levels, 500,000 evaluation steps and 8 MiB of rendered output.
+This is a subset of Django's template language. There is no live Python object traversal, custom Python tag library or lazy queryset evaluation. Tags and filters with the same name can support fewer arguments. Rendering errors use `TemplateError.Syntax`, `.Missing`, `.UnknownFilter`, `.IsDirectory`, `.Lookup(reason)` or `.Limit`. Limits include 16 inheritance levels, 48 nested render levels, 500,000 evaluation steps and 8 MiB of rendered output.
+
+### Inspect tokens and expressions
+
+`template_lex(source, true)` returns text, variable, block and comment tokens with one-based lines and half-open Unicode character offsets. Omit the debug flag to skip position tracking. `template_expression("article.section|upper")?` validates an isolated expression. Call `expr.resolve(ctx)?` to obtain a `TemplateItem` before final HTML escaping. Use the regular renderer for HTML output. The [coverage tests](../framework/template_coverage_tests.blood) exercise Unicode positions, stable sorting and cache invalidation.
 
 ### Inspect errors
 
@@ -183,7 +202,7 @@ python3 compatibility/port_templates.py --check
 (cd framework && blood test --frozen template_django_tests.blood)
 ```
 
-The audit lists all 1,441 upstream template methods. The port has 1,114 passing methods, including 726 of 746 syntax tests. Every currently translatable candidate passes, so the explicit `PENDING` set is empty. The generator maps declared custom libraries and selected Python objects to test-only native callbacks. Language metadata and translation fixtures come from the pinned Django source. The date fixtures use a fixed reference clock and timezone offsets. Filesystem tests retain the upstream folder layout and bytes in Blood’s in-memory filesystem. Another 106 methods need more support for Python fixtures, values, decorators or assertions. These include NumPy arrays, Python class behavior, debug output, nested generator reentry and node representations. The remaining 221 are outside the currently converted filter, syntax and loader cases. To inspect all literal cases, including any future pending cases, pass `--candidates --output /tmp/template_candidates.blood`. The generator never runs tests to decide which cases to emit. Review exclusions manually as support improves.
+The audit lists all 1,441 upstream template methods. The port has 1,228 passing methods, including 726 of 746 syntax tests and 442 of 453 filter tests. The lexer mixin runs in both debug and normal mode within its native method. Every currently translatable candidate passes, so the explicit `PENDING` set is empty. The generator maps declared custom libraries and selected Python objects to test-only native callbacks. Language metadata and translation fixtures come from the pinned Django source. The date fixtures use a fixed reference clock and timezone offsets. Filesystem tests retain the upstream folder layout and bytes in Blood’s in-memory filesystem. Another 31 filter and syntax methods need more support for Python fixtures, values, decorators or assertions. These include NumPy arrays, Python class behavior, debug output, nested generator reentry and node representations. The remaining 182 methods are outside the currently converted cases. To inspect all literal cases, including any future pending cases, pass `--candidates --output /tmp/template_candidates.blood`. The generator never runs tests to decide which cases to emit. Review exclusions manually as support improves.
 
 ## Validate and display a form
 

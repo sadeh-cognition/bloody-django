@@ -56,6 +56,25 @@ let message = palette.style("error", "Invalid input")
 
 Parsing supports `dark`, `light`, `nocolor` and semicolon-separated role overrides. A later palette resets earlier changes. A disabled palette returns `.None`. Use `colorize` to provide foreground, background and effects directly. These helpers add ANSI codes. They do not strip existing control characters supplied by the caller.
 
+## Ordered collections
+
+`OrderedSet.new<str>(["a","b","a"])` keeps one entry per distinct value in first-insertion order. Use `add`, `discard`, `remove`, `contains` or `values`. A reverse cursor owns a snapshot. This implementation scans a vector and suits short lists.
+
+`CaseInsensitiveMapping.new([("Accept","text/html")])` builds an immutable string mapping. Key lookup ignores case. Repeated keys retain their original position and most recent spelling. Use `keys`, `items` or `dict` to enumerate the values.
+
+```blood
+let values = briar.MultiValueDict.new<str>()
+values.appendlist("tags","writing")
+values.appendlist("tags","science")
+assert values.get("tags") == .Some("science")
+assert values.getlist("tags") == ["writing","science"]
+values.setlist("empty",[])
+assert values.contains("empty")
+assert values.require("empty") == .Ok(.None)
+```
+
+`getlist` returns an independent copy. Use `setlist` to replace an entire group, `set` for a single value and `update` or `extend` to append. `require` distinguishes a missing key from an empty group. `lists` preserves key insertion order. Values in one dictionary share a single Blood type.
+
 ## Verification
 
 Run the following command from the framework directory.

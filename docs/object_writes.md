@@ -55,5 +55,5 @@ See the [related manager tests](../framework/db_resolve_related_tests.blood) for
 
 The resolve operations use a SQLite immediate transaction before selecting a row, or a savepoint inside an existing transaction. A competing writer can receive `bsqlite.Error.Busy`. Retry the entire transaction if appropriate, keeping callbacks free of irreversible external effects. An existing outer transaction determines its own locking and final commit. This API has no database routing, row-level locking, automatic model property setters, per-field save hooks, multi-table inheritance or PostgreSQL support.
 
-The [resolution tests](../framework/db_resolve_tests.blood) and [update tests](../framework/db_resolve_update_tests.blood) include native ports from Django 5.2.20.
+The [two-connection test](../framework/db_writer_tests.blood) verifies that a competing writer gets a busy error and can find the winning row when it retries after commit. The [resolution tests](../framework/db_resolve_tests.blood) and [update tests](../framework/db_resolve_update_tests.blood) include native ports from Django 5.2.20.
 

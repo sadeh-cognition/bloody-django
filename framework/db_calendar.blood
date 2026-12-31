@@ -1,0 +1,131 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum CalendarError { Invalid(str) }
+
+priv fn calendar_unsliced(q: QuerySet) fails { CalendarError } {
+    if q.skip_rows != 0 || q.max_rows.is_some() {
+        fail CalendarError.Invalid("Cannot change a query once a slice has been taken.")
+    }
+}
+
+/// Replace ordering on a copy. Prefix a field with '-' for descending.
+pub fn QuerySet.ordered(q: QuerySet, fields: [str]) -> QuerySet fails { CalendarError, bsqlite.Error } {
+    calendar_unsliced(q)?
+    let result = q.clone()
+    result.ordering = []
+    for key in fields {
+        let descending = key.starts_with("-")
+        let name = if descending { key[1..key.len()].clone() } else { key.clone() }
+        let column = if name == "pk" { "id" } else { name.clone() }
+        let _ = q.model.column(column)?
+        result.order_by(column, descending)
+    }
+    result
+}
+
+/// Invert all explicit sort directions on a copy. An unordered queryset
+/// stays unordered. last() uses the primary key when ordering is absent.
+pub fn QuerySet.reverse(q: QuerySet) -> QuerySet fails { CalendarError } {
+    if q.skip_rows != 0 || q.max_rows.is_some() {
+        fail CalendarError.Invalid("Cannot reverse a query once a slice has been taken.")
+    }
+    let result = q.clone()
+    result.ordering = []
+    for (name, descending) in q.ordering { result.order_by(name, !descending) }
+    result
+}
+
+pub fn QuerySet.last(q: QuerySet, mut db: bsqlite.Database) -> Option<Vec<str>>
+    needs { std.sys.Fs } fails { bsqlite.Error, CalendarError } {
+    let inverted = q.reverse()?
+    if inverted.ordering.is_empty() { inverted.order_by("id", true) }
+    inverted.first(mut db)?
+}
+
+priv fn calendar_extreme(q: QuerySet, mut db: bsqlite.Database, fields: [str], latest: bool)
+    -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, CalendarError, MatchError } {
+    calendar_unsliced(q)?
+    if fields.len == 0 {
+        fail CalendarError.Invalid("earliest() and latest() require either fields as positional arguments or 'get_latest_by' in the model's Meta.")
+    }
+    let ordered = q.ordered(fields)?
+    let row = if latest { ordered.last(mut db)? } else { ordered.first(mut db)? }
+    row ?? fail MatchError.NotFound
+}
+
+pub fn QuerySet.earliest(q: QuerySet, mut db: bsqlite.Database, fields: [str] = [])
+    -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, CalendarError, MatchError } {
+    calendar_extreme(q, mut db, fields, false)?
+}
+
+pub fn QuerySet.latest(q: QuerySet, mut db: bsqlite.Database, fields: [str] = [])
+    -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, CalendarError, MatchError } {
+    calendar_extreme(q, mut db, fields, true)?
+}
+
+priv struct CalendarJoin {
+    alias: str,
+    model: Model,
+    sql: str,
+}
+
+/// Query-local metadata for ordering defaults, date-only text fields
+/// and one-hop relations. Does not mutate global model state.
+pub struct DbCalendar {
+    priv base: QuerySet,
+    priv latest_by: Vec<str>,
+    priv date_only: Vec<str>,
+    priv joins: Vec<CalendarJoin> = [],
+}
+
+pub fn QuerySet.calendar(q: QuerySet, latest_by: [str] = [], date_only: [str] = []) -> DbCalendar {
+    DbCalendar { base: q.clone(), latest_by: latest_by.to_vec(), date_only: date_only.to_vec() }
+}
+
+pub fn DbCalendar.earliest(c: DbCalendar, mut db: bsqlite.Database, fields: [str] = [])
+    -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, CalendarError, MatchError } {
+    if fields.len == 0 { return c.base.earliest(mut db, c.latest_by)? }
+    c.base.earliest(mut db, fields)?
+}
+
+pub fn DbCalendar.latest(c: DbCalendar, mut db: bsqlite.Database, fields: [str] = [])
+    -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, CalendarError, MatchError } {
+    if fields.len == 0 { return c.base.latest(mut db, c.latest_by)? }
+    c.base.latest(mut db, fields)?
+}
+
+priv fn calendar_join(mut c: DbCalendar, name: str, target: Model, move sql: str) fails { bsqlite.Error } {
+    let _ = db_name(name)?
+    if name.contains("__") { fail bsqlite.Error.Usage }
+    for link in c.joins {
+        if link.alias == name { fail bsqlite.Error.Usage }
+    }
+    c.joins.push(CalendarJoin { alias: name.clone(), model: target.clone(), sql })
+}
+
+pub fn DbCalendar.parent(mut c: DbCalendar, alias: str, model: Model, foreign_key: str) fails { bsqlite.Error } {
+    let field = c.base.model.field(foreign_key) ?? fail bsqlite.Error.Usage
+    if field.kind != .Foreign(model.table.clone()) { fail bsqlite.Error.Mismatch }
+    let table = db_name(model.table)?
+    let column = db_name(foreign_key)?
+    calendar_join(mut c, alias, model, " JOIN $table AS target ON source.$column = target.id")?
+}
+
+pub fn DbCalendar.children(mut c: DbCalendar, alias: str, model: Model, foreign_key: str) fails { bsqlite.Error } {
+    let field = model.field(foreign_key) ?? fail bsqlite.Error.Usage
+    if field.kind != .Foreign(c.base.model.table.clone()) { fail bsqlite.Error.Mismatch }
+    let table = db_name(model.table)?
+    let column = db_name(foreign_key)?
+    calendar_join(mut c, alias, model, " JOIN $table AS target ON target.$column = source.id")?
+}
+
+pub fn DbCalendar.many(mut c: DbCalendar, alias: str, relation: ManyToMany) fails { bsqlite.Error } {
+    if relation.owner != c.base.model { fail bsqlite.Error.Mismatch }
+    let table = db_name(relation.target.table)?
+    let link = db_name(relation.link.table)?
+    let local = db_name(relation.local)?
+    let remote = db_name(relation.remote)?
+    calendar_join(mut c, alias, relation.target, " JOIN $link AS rel ON rel.$local = source.id JOIN $table AS target ON target.id = rel.$remote")?
+}
+
