@@ -1,0 +1,90 @@
+namespace briar
+
+@derive(std.Eq)
+priv enum DispatchProblem { ForcedError(str) }
+
+priv fn dispatch_send(mut db: bsqlite.Database, event: i64) -> Result<(), CommitFailure<DispatchProblem>>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    assert !db.is_in_transaction()
+    if event == 0 { return .Err(CommitFailure { cause: .ForcedError("robust callback"), detail: "robust callback" }) }
+    let _ = db.exec_params("INSERT INTO notified VALUES (?)", [.Int(event)])?
+    .Ok(())
+}
+
+priv fn dispatch_ignore(_record: CommitDiagnostic<DispatchProblem>) {
+    assert false
+}
+
+priv fn dispatch_exercise(mut db: bsqlite.Database, transaction: bool)
+    needs { std.sys.Fs } fails { bsqlite.Error, CommitDispatchError } {
+    let _ = db.exec("CREATE TABLE thing(num INTEGER); CREATE TABLE notified(num INTEGER)")?
+    let method = if transaction { "test_robust_transaction" } else { "test_robust_if_no_transaction" }
+    let callback = "TestConnectionOnCommit.$method.<locals>.robust_callback"
+    let failed = CommitAction { name: callback.clone(), payload: 0i64, robust: true }
+    let good = CommitAction { name: "notify", payload: 1i64 }
+    let logged: u64 = 0
+    if transaction {
+        db_with_hooks(mut db, |mut tx: bsqlite.Database, mut queue: CommitQueue<CommitAction<i64>>| {
+            queue.on_commit(failed.clone())
+            let _ = tx.exec("INSERT INTO thing VALUES (1)")?
+            queue.on_commit(good.clone())
+        }, |mut conn: bsqlite.Database, event: CommitAction<i64>| {
+            event.dispatch(mut conn, dispatch_send, |record: CommitDiagnostic<DispatchProblem>| {
+                assert record.level == "ERROR" && record.logger == "django.db.backends"
+                assert record.message == "Error calling TestConnectionOnCommit.test_robust_transaction.<locals>.robust_callback in on_commit() during transaction (robust callback)."
+                assert record.exception.cause == .ForcedError("robust callback")
+                assert record.exception.detail == "robust callback"
+                logged += 1
+            }, true)?
+        })?
+    } else {
+        failed.dispatch(mut db, dispatch_send, |record: CommitDiagnostic<DispatchProblem>| {
+            assert record.level == "ERROR" && record.logger == "django.db.backends.base"
+            assert record.message == "Error calling TestConnectionOnCommit.test_robust_if_no_transaction.<locals>.robust_callback in on_commit() (robust callback)."
+            assert record.exception.cause == .ForcedError("robust callback")
+            assert record.exception.detail == "robust callback"
+            logged += 1
+        })?
+        let _ = db.exec("INSERT INTO thing VALUES (1)")?
+        good.dispatch(mut db, dispatch_send, dispatch_ignore)?
+    }
+    assert logged == 1
+    assert db_rows(mut db, "SELECT num FROM thing", [])? == [["1"]]
+    assert db_rows(mut db, "SELECT num FROM notified", [])? == [["1"]]
+}
+
+test "django transaction_hooks.tests.TestConnectionOnCommit.test_robust_transaction" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        dispatch_exercise(mut db, true)?
+    }
+}
+
+test "django transaction_hooks.tests.TestConnectionOnCommit.test_robust_if_no_transaction" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        dispatch_exercise(mut db, false)?
+    }
+}
+
+test "django transaction_hooks.tests.TestConnectionOnCommit.test_raises_exception_non_autocommit_mode" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN")?
+        let action = CommitAction { name: "should_never_be_called", payload: 1i64 }
+        let rejected = false
+        action.dispatch(mut db, dispatch_send, dispatch_ignore) catch {
+            CommitDispatchError.Manual(text) => {
+                assert text == "on_commit() cannot be used in manual transaction management"
+                rejected = true
+            }
+            err => fail err,
+        }
+        let _ = db.exec("ROLLBACK")?
+        assert rejected
+    }
+}
+

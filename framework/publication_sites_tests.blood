@@ -1,0 +1,171 @@
+namespace briar
+
+// Adapted from tests/flatpages_tests/test_csrf.py, redirects_tests/tests.py
+// and sitemaps_tests/test_http.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+test "django flatpages_tests.test_csrf.FlatpageCSRFTests.test_post_unknown_page" {
+    provide { std.sys.Host, PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("publication")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("site.db")?
+        let config = FlatpageConfig { mount: "/flatpage_root/", trusted_html: true, redirects: false }
+        publication_fixture(file,publication_samples(false,false),[])?
+        let routes = {
+            let db = open_database(file)?
+            defer bsqlite.Database.close(move db)
+            PublicationRoutes.load(mut db,config)?
+        }
+        provide { PublicationTestSite(file.clone(),config.clone(),false) } {
+            provide { RoutedPages(move file,move routes) } {
+                let client = TestClient.new()?
+                assert client.post("/no_such_page/",[])?.status == 404
+                assert client.post("/flatpage/",[])?.status == 403
+                assert client.post("/flatpage_root/flatpage/",[])?.status == 403
+                assert client.get("/flatpage/")?.body_text()?.contains("<p>Isn't it flat!</p>")
+                assert client.get("/flatpage_root/sekrit/")?.status == 302
+            }
+        }
+    }
+}
+
+test "django redirects_tests.tests.RedirectTests.test_sites_not_installed" {
+    let result = try RedirectFallbackMiddleware.new(.None)
+    assert result is .Err(.Configuration("You cannot use RedirectFallbackMiddleware when django.contrib.sites is not installed."))
+}
+
+priv fn publishing_request(path: str) -> WebRequest {
+    WebRequest { method: .Get, path: path.clone(), origin: "http://example.com",
+        match_info: Resolution { name: "publication", args: QueryDict {}, methods: [.Get] },
+        query: QueryDict {}, post: QueryDict {}, csrf_secret: "", csrf_token: "", cookies: "",
+        content_type: "", language: "", body: [] }
+}
+
+test "redirect fallback keeps original responses and uses the configured current site" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let model = publication_site_model()
+        model.create(mut db)?
+        for item in publication_models() { item.create(mut db)? }
+        let _ = model.insert(mut db,[("name","Example"),("domain","example.com")])?
+        let site = model.insert(mut db,[("name","Second"),("domain","other.example.com")])?
+        let _ = Redirect { old_path: "/former/", new_path: "/other/" }.save(mut db,1)?
+        let _ = Redirect { old_path: "/former/", new_path: "/current/" }.save(mut db,site)?
+        let view = RedirectFallbackMiddleware.new(.Some(PublicationSites { current_id: site }))?
+        let req = publishing_request("/former/")
+        assert view.apply(mut db,req,http.Response.status(200))?.status == 200
+        let hit = view.apply(mut db,req,http.Response.status(404))?
+        assert hit.status == 301 && hit.header("Location") == .Some("/current/")
+        let _ = model.delete(mut db,site)?
+        assert view.apply(mut db,req,http.Response.status(404))?.status == 404
+    }
+}
+
+priv fn sitemap_unconfigured(mut db: bsqlite.Database, enabled: bool) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error, PublishError, PublicationError } {
+    let sites = publication_site_model()
+    sites.create(mut db)?
+    let key = sites.insert(mut db,[("name","example.com"),("domain","example.com")])?
+    let directory: Option<PublicationSites> = .None
+    if enabled {
+        let _ = sites.delete(mut db,key)?
+        directory = .Some(PublicationSites {})
+    }
+    let map = GenericSitemap {}
+    let _ = map.get_urls(mut db,[],"",directory) catch {
+        PublicationError.Configuration(reason) => return reason.clone(),
+        err => fail err,
+    }
+    ""
+}
+
+test "django sitemaps_tests.test_http.HTTPSitemapTests.test_sitemap_get_urls_no_site_1" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        assert sitemap_unconfigured(mut db,true)? == "To use sitemaps, either enable the sites framework or pass a Site/RequestSite object in your view."
+    }
+}
+
+test "django sitemaps_tests.test_http.HTTPSitemapTests.test_sitemap_get_urls_no_site_2" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        assert sitemap_unconfigured(mut db,false)? == "To use sitemaps, either enable the sites framework or pass a Site/RequestSite object in your view."
+    }
+}
+
+test "django sitemaps_tests.test_http.HTTPSitemapTests.test_sitemap_item" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let sites = publication_site_model()
+        sites.create(mut db)?
+        let _ = sites.insert(mut db,[("name","example.com"),("domain","example.com")])?
+        let model = map_record_model()
+        model.create(mut db)?
+        let pk = model.insert(mut db,[("name","Test Object")])?
+        let q = model.objects()
+        q.order_by("id",false)
+        let map = GenericSitemap { queryset: .Some(move q) }
+        let routes = [route("testmodel","/testmodel/<int:id>/",[.Get])]
+        let urls = map.get_urls(mut db,routes,"testmodel",.Some(PublicationSites {}))?
+        assert urls.len() == 1
+        for url in urls {
+            assert url.item.table() == model.table && url.item.get("name") == "Test Object"
+            assert url.item.id() == "$pk" && url.location == "https://example.com/testmodel/$pk/"
+        }
+    }
+}
+
+test "django sitemaps_tests.test_http.HTTPSitemapTests.test_cached_sitemap_index" {
+    provide { std.sys.Host } {
+        let today = map_today()
+        let map = map_fixture(today,"/cached/sitemap-simple.xml")
+        let cache = PageCache.new()
+        let req = publishing_request("/cached/index.xml")
+        let expected = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><sitemap><loc>http://example.com/cached/sitemap-simple.xml</loc><lastmod>$today</lastmod></sitemap></sitemapindex>"
+        for warm in [false,true] {
+            let response = map.cached_view(mut cache,req,true)?
+            assert response.status == 200 && response.body is .Text(content) && map_compact(content) == expected
+            assert response.header("Age").is_some() == warm
+        }
+        let secure = req.clone()
+        secure.secure = true
+        let response = map.cached_view(mut cache,secure,true)?
+        assert response.body is .Text(content) && content.contains("https://example.com/")
+        assert cache.len() == 2
+    }
+}
+
+test "related sitemaps_tests.test_http.HTTPSitemapTests.test_simple_i18n_sitemap_index" {
+    provide { std.sys.Host, PasswordEngine } {
+        let section = SitemapSection { name: "simple", path: "/simple/i18n.xml" }
+        section.localized(SitemapPage { path: "/i18n/testmodel/1/", changefreq: "never", priority: "0.5" },["en","pt"],false)?
+        let map = SitemapCollection { domain: "example.com", sections: [move section] }
+        let response = map_request(map,"/simple/i18n.xml")?
+        let expected = r#"<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml"><url><loc>http://example.com/en/i18n/testmodel/1/</loc><changefreq>never</changefreq><priority>0.5</priority></url><url><loc>http://example.com/pt/i18n/testmodel/1/</loc><changefreq>never</changefreq><priority>0.5</priority></url></urlset>"#
+        assert map_compact(response.body_text()?) == expected
+    }
+}
+
+test "django sitemaps_tests.test_generic.GenericViewsSitemapTests.test_generic_sitemap_attributes" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let model = map_record_model()
+        model.create(mut db)?
+        let _ = model.insert(mut db,[("name","Test Object")])?
+        let now = std.time.Timestamp { ns: std.sys.Clock.wall().ns }
+        let query = model.objects()
+        let generic = GenericSitemap { queryset: .Some(query.clone()), date_field: std.time.format_rfc3339(now),
+            priority: "0.6", changefreq: "monthly", protocol: "https" }
+        assert publication_stamp(generic.date_field)?.ns == now.ns
+        assert generic.priority == "0.6" && generic.changefreq == "monthly" && generic.protocol == "https"
+        let selected = generic.queryset.clone() ?? fail PublishError.Invalid
+        assert selected.all(mut db)? == query.all(mut db)?
+        let routes = [route("object","/testmodel/<int:id>/",[.Get])]
+        let map = generic.collection(mut db,"example.com","all","/all.xml",routes,"object")?
+        assert map.sections[0].entries[0].lastmod == generic.date_field
+    }
+}

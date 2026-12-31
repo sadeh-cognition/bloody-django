@@ -1,0 +1,113 @@
+namespace briar
+
+/// For dynamic query builders where the kind of input is not known until
+/// runtime. Plain typed code can continue to construct When directly.
+pub enum CaseNode { Where(Q), Value(CaseValue), Branch(When) }
+
+pub fn When.from_inputs(input: Option<CaseNode>, lookups: [(str, str)] = [], then: CaseValue = .Null)
+    -> When fails { CaseError } {
+    let bad = "When() supports a Q object, a boolean expression, or lookups as a condition."
+    let q = match input {
+        .Some(.Where(cond)) => cond.clone(),
+        .Some(.Value(.Boolean(flag))) => {
+            let yes = Q { code: [.All] }
+            if flag { yes } else { yes.negate() }
+        }
+        .None => {
+            if lookups.len == 0 { fail CaseError.Invalid(bad) }
+            Q.empty()
+        }
+        _ => fail CaseError.Invalid(bad),
+    }
+    q.extend(.And, Q.equals(lookups))
+    When.new(q, then)?
+}
+
+pub fn Case.from_nodes(nodes: [CaseNode], otherwise: CaseValue = .Null) -> Case fails { CaseError } {
+    let expr = Case { default_value: otherwise.clone() }
+    for node in nodes {
+        let .Branch(branch) = node else { fail CaseError.Invalid("Positional arguments must all be When objects.") }
+        expr.when(branch.condition, branch.then)?
+    }
+    expr
+}
+
+/// Parameterized assignments for SQLite columns whose values cannot be
+/// losslessly encoded as text by update_cases(). The target declaration is
+/// checked against the live catalog before the single UPDATE executes.
+@derive(std.Eq, Copy)
+pub enum StorageKind { Binary, Real, File }
+
+pub struct StorageCase {
+    pub kind: StorageKind,
+    pub branches: Vec<(Q, bsqlite.OwnedVal)> = [],
+    pub fallback: bsqlite.OwnedVal = .Null,
+}
+
+pub fn StorageCase.when(mut expr: StorageCase, condition: Q, result: bsqlite.OwnedVal) fails { CaseError } {
+    if condition.is_empty() { fail CaseError.Invalid("An empty Q() can't be used as a When() condition.") }
+    expr.branches.push((condition.clone(), result.clone()))
+}
+
+priv fn storage_parameter(kind: StorageKind, value: bsqlite.OwnedVal, mut args: Vec<bsqlite.OwnedVal>)
+    -> str fails { bsqlite.Error } {
+    if value is .Null { return "NULL" }
+    let valid = match kind { .Binary => value is .Blob(_), .Real => value is .Real(_), .File => value is .Text(_) }
+    if !valid { fail bsqlite.Error.Mismatch }
+    args.push(value.clone())
+    "?"
+}
+
+pub fn QuerySet.update_storage_cases(q: QuerySet, mut db: bsqlite.Database, updates: [(str, StorageCase)])
+    -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db_writable(q)?
+    if updates.len == 0 { fail bsqlite.Error.Usage }
+    let info = describe_table(mut db, q.model.table)?
+    let seen: Vec<str> = []
+    let columns: Vec<str> = []
+    let args: Vec<bsqlite.OwnedVal> = []
+    for (name, expr) in updates {
+        if seen.contains(name) || name == "id" { fail bsqlite.Error.Usage }
+        let target = q.model.column(name)?
+        let valid = for field in info.columns {
+            if field.name == name && field.primary_position == 0 && !field.hidden {
+                let kind = field.field_type()
+                let fits = match expr.kind {
+                    .Binary => kind == .Some("BinaryField"),
+                    .Real => kind == .Some("FloatField"),
+                    .File => kind == .Some("TextField") || kind == .Some("CharField"),
+                }
+                break fits
+            }
+        } else { false }
+        if !valid { fail bsqlite.Error.Mismatch }
+        seen.push(name.clone())
+        let assignment = "$target = "
+        if !expr.branches.is_empty() {
+            assignment.push("CASE")
+            for (condition, result) in expr.branches {
+                if condition.is_empty() { fail bsqlite.Error.Usage }
+                let predicate = db_compile_q(q.model, condition, .SQLite, mut args)?
+                let param = storage_parameter(expr.kind, result, mut args)?
+                assignment.push(" WHEN $predicate THEN $param")
+            }
+            assignment.push(" ELSE ")
+        }
+        assignment.push(storage_parameter(expr.kind, expr.fallback, mut args)?)
+        if !expr.branches.is_empty() { assignment.push(" END") }
+        columns.push(move assignment)
+    }
+    let set = std.text.join(columns, ", ")
+    let suffix = db_conditions(q, .SQLite, mut args)?
+    db.exec_params("UPDATE $table SET $set$suffix", args)?
+}
+
+/// FileField's name presentation for SQL NULL and empty file references.
+pub fn file_reference(value: bsqlite.OwnedVal) -> str fails { bsqlite.Error } {
+    match value {
+        .Null => "",
+        .Text(bytes) => std.text.from_utf8_slice(bytes) catch { _ => fail bsqlite.Error.Mismatch },
+        _ => fail bsqlite.Error.Mismatch,
+    }
+}
+

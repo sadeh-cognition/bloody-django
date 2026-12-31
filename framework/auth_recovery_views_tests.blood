@@ -1,0 +1,545 @@
+namespace briar
+
+// Adapted from tests/auth_tests/test_views.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+priv fn reset_view_db() -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PasswordEngine } fails { bsqlite.Error, RecoveryError } {
+    let db = recovery_test_db()?
+    errdefer bsqlite.Database.close(move db)
+    session_model().create(mut db)?
+    backend_session_model().create(mut db)?
+    let _ = recovery_test_user(mut db,"staffmember","staffmember@example.com")?
+    db
+}
+
+priv fn reset_view_request(path: str, data: [(str,str)] = [], cookie: str = "") -> WebRequest {
+    let routes = password_reset_routes()
+    let found = resolve(routes,path) ?? Resolution { name: "", args: QueryDict {}, methods: [.Get] }
+    WebRequest { method: if data.is_empty() { .Get } else { .Post }, path: path.clone(),
+        match_info: move found, query: QueryDict {}, post: QueryDict.from_pairs(data), secure: true,
+        csrf_secret: CSRF_SAMPLE, csrf_token: SAMPLE_TWO, cookies: cookie.clone(),
+        content_type: "application/x-www-form-urlencoded", body: [], language: "en" }
+}
+
+priv fn reset_view_cookie(resp: http.Response, name: str) -> str {
+    let prefix = "Set-Cookie: $name="
+    for header in resp.headers.split("\r\n") {
+        if header.starts_with(prefix) { return header[prefix.len()..header.find(";") ?? header.len()].clone() }
+    }
+    ""
+}
+
+priv struct ResetBrowser {
+    pub link: str,
+    pub path: str,
+    pub cookie: str,
+    pub key: str,
+}
+
+priv fn reset_view_open(mut db: bsqlite.Database, config: PasswordResetViews) -> ResetBrowser
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, SignatureProvider, PasswordEngine }
+    fails { bsqlite.Error, SigningError, ResetViewError, AuthFormError, RecoveryError, BackendError, EmailError } {
+    let tokens = recovery_test_keys()?
+    let req = reset_view_request("/password_reset/",[("email","staffmember@example.com")])
+    let sent = config.dispatch(req,mut db,tokens)?
+    assert sent.response.status == 302 && sent.messages.len() == 1
+    let email = sent.messages[0].body.clone()
+    assert email.starts_with("https://example.com/reset/")
+    let link = email["https://example.com".len()..email.len()].clone()
+    let opened = config.dispatch(reset_view_request(link),mut db,tokens)?
+    assert opened.response.status == 302
+    assert opened.response.header("Referrer-Policy") == .Some("no-referrer")
+    let path = opened.response.header("Location") ?? ""
+    let key = reset_view_cookie(opened.response,"briar_recovery")
+    assert !key.is_empty() && path == "/reset/1/${config.marker}/"
+    assert !opened.response.headers.contains(link)
+    ResetBrowser { link: move link, path: move path, cookie: "briar_recovery=$key", key: move key }
+}
+
+priv fn reset_view_post(browser: ResetBrowser, again: str = "anewpassword") -> WebRequest {
+    reset_view_request(browser.path,[("new_password1","anewpassword"),("new_password2",again.clone())],browser.cookie)
+}
+
+priv fn reset_view_text(page_result: ResetPage) -> str {
+    std.text.from_utf8_lossy(page_result.response.body.as_bytes())
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_email_not_found" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        assert config.dispatch(reset_view_request("/password_reset/"),mut db,tokens)?.response.status == 200
+        let sent = config.dispatch(reset_view_request("/password_reset/",[("email","missing@example.com")]),mut db,tokens)?
+        assert sent.response.status == 302 && sent.messages.is_empty()
+    }
+}
+
+test "related auth_tests.test_views.PasswordResetTest.test_email_found" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let sent = config.dispatch(reset_view_request("/password_reset/",[("email","staffmember@example.com")]),mut db,tokens)?
+        assert sent.response.status == 302 && sent.messages.len() == 1
+        assert sent.messages[0].from_email == "webmaster@example.com"
+        assert sent.messages[0].body.contains("https://")
+        assert sent.messages[0].message()?.parts.is_empty()
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_email_found_custom_from" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        config.mail.sender = "staffmember@example.com"
+        let sent = config.dispatch(reset_view_request("/password_reset/",[("email","staffmember@example.com")]),mut db,tokens)?
+        assert sent.response.status == 302 && sent.messages.len() == 1
+        assert sent.messages[0].from_email == "staffmember@example.com"
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_html_mail_template" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        config.mail.html = true
+        let sent = config.dispatch(reset_view_request("/password_reset/",[("email","staffmember@example.com")]),mut db,tokens)?
+        assert sent.response.status == 302 && sent.messages.len() == 1
+        let msg = sent.messages[0].message()?
+        assert msg.parts.len() == 2 && msg.mimetype == "multipart/alternative"
+        assert msg.parts[0].mimetype == "text/plain" && msg.parts[1].mimetype == "text/html"
+        assert !sent.messages[0].body.contains("<html>")
+        assert sent.messages[0].alternatives.len() == 1
+        assert sent.messages[0].alternatives[0].content is .Text(text) && text.contains("<html>")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_valid" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let browser = reset_view_open(mut db,config)?
+        let result = config.dispatch(reset_view_request(browser.path,[],browser.cookie),mut db,tokens)?
+        assert result.validlink && reset_view_text(result).contains("Please enter your new password")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_invalid" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let result = config.dispatch(reset_view_request("/reset/1/1-1/"),mut db,tokens)?
+        assert !result.validlink && reset_view_text(result).contains("The password reset link was invalid")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_invalid_user" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let result = config.dispatch(reset_view_request("/reset/zzzzzzzzzzzzz/1-1/"),mut db,tokens)?
+        assert !result.validlink && reset_view_text(result).contains("The password reset link was invalid")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_overflow_user" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let result = config.dispatch(reset_view_request("/reset/99999999999999999999999999999999999999/1-1/"),mut db,tokens)?
+        assert !result.validlink && reset_view_text(result).contains("The password reset link was invalid")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_invalid_post" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let browser = reset_view_open(mut db,config)?
+        let result = config.dispatch(reset_view_post(browser," anewpassword"),mut db,tokens)?
+        assert result.validlink && authenticate(mut db,"staffmember","anewpassword")?.is_none()
+        assert authenticate(mut db,"staffmember","testpw")?.is_some()
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_invalid_hash" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let before = db_rows(mut db,"SELECT password FROM auth_user",[])?
+        let input = reset_view_request("/reset/1/1-1/",[("new_password1","anewpassword"),("new_password2","anewpassword")])
+        let result = config.dispatch(input,mut db,tokens)?
+        assert !result.validlink
+        assert db_rows(mut db,"SELECT password FROM auth_user",[])? == before
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_complete" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let browser = reset_view_open(mut db,config)?
+        let request = reset_view_post(browser)
+        let result = config.dispatch(request,mut db,tokens)?
+        assert result.response.status == 302
+        assert authenticate(mut db,"staffmember","anewpassword")?.is_some()
+        let proof = Session.open(mut db,.Some(browser.key.clone()),reset_session_opts())?
+        assert !proof.has_key("_password_reset_token")
+        assert !config.dispatch(request,mut db,tokens)?.validlink
+        let result = config.dispatch(reset_view_request(browser.link),mut db,tokens)?
+        assert !result.validlink && reset_view_text(result).contains("The password reset link was invalid")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_different_passwords" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let browser = reset_view_open(mut db,config)?
+        let result = config.dispatch(reset_view_post(browser,"x"),mut db,tokens)?
+        assert result.validlink && reset_view_text(result).contains("The two password fields didn’t match.")
+        assert !reset_view_text(result).contains("anewpassword")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_reset_redirect_default" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let sent = config.dispatch(reset_view_request("/password_reset/",[("email","staffmember@example.com")]),mut db,tokens)?
+        assert sent.response.status == 302 && sent.messages.len() == 1
+        assert sent.response.header("Location") == .Some("/password_reset/done/")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_reset_custom_redirect" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        config.requested = .Path("/custom/")
+        let sent = config.dispatch(reset_view_request("/password_reset/",[("email","staffmember@example.com")]),mut db,tokens)?
+        assert sent.response.status == 302 && sent.messages.len() == 1
+        assert sent.response.header("Location") == .Some("/custom/")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_reset_custom_redirect_named" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        config.requested = .Named("password_reset")
+        let sent = config.dispatch(reset_view_request("/password_reset/",[("email","staffmember@example.com")]),mut db,tokens)?
+        assert sent.response.status == 302 && sent.messages.len() == 1
+        assert sent.response.header("Location") == .Some("/password_reset/")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_redirect_default" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let browser = reset_view_open(mut db,config)?
+        let done = config.dispatch(reset_view_post(browser),mut db,tokens)?
+        assert done.response.status == 302 && done.response.header("Location") == .Some("/reset/done/")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_redirect_custom" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        config.completed = .Path("/custom/")
+        let browser = reset_view_open(mut db,config)?
+        let done = config.dispatch(reset_view_post(browser),mut db,tokens)?
+        assert done.response.status == 302 && done.response.header("Location") == .Some("/custom/")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_redirect_custom_named" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        config.completed = .Named("password_reset")
+        let browser = reset_view_open(mut db,config)?
+        let done = config.dispatch(reset_view_post(browser),mut db,tokens)?
+        assert done.response.status == 302 && done.response.header("Location") == .Some("/password_reset/")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_custom_reset_url_token" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        config.marker = "set-passwordcustom"
+        let browser = reset_view_open(mut db,config)?
+        let done = config.dispatch(reset_view_post(browser),mut db,tokens)?
+        assert done.response.status == 302 && done.response.header("Location") == .Some("/reset/done/")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_login_post_reset" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let expected = "django.contrib.auth.backends.ModelBackend"
+        let chain = AuthBackends.new([AuthBackend { name: "django.contrib.auth.backends.ModelBackend", model: true }])?
+        config.login = .Some(ResetLogin { chain: chain.clone() })
+        let browser = reset_view_open(mut db,config)?
+        let request = reset_view_post(browser)
+        let done = config.dispatch(request,mut db,tokens)?
+        assert done.response.status == 302 && done.response.header("Location") == .Some("/reset/done/")
+        let key = reset_view_cookie(done.response,"sessionid")
+        let current = chain.resume(mut db,key)? ?? fail bsqlite.Error.Corrupt
+        assert current.user.username == "staffmember" && current.backend == expected
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_login_post_reset_custom_backend" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let expected = "django.contrib.auth.backends.AllowAllUsersModelBackend"
+        let chain = AuthBackends.new([AuthBackend { name: "django.contrib.auth.backends.ModelBackend", model: true },AuthBackend { name: expected.clone(), model: true }])?
+        config.login = .Some(ResetLogin { chain: chain.clone(), backend: .Some(expected.clone()) })
+        let browser = reset_view_open(mut db,config)?
+        let request = reset_view_post(browser)
+        let done = config.dispatch(request,mut db,tokens)?
+        assert done.response.status == 302 && done.response.header("Location") == .Some("/reset/done/")
+        let key = reset_view_cookie(done.response,"sessionid")
+        let current = chain.resume(mut db,key)? ?? fail bsqlite.Error.Corrupt
+        assert current.user.username == "staffmember" && current.backend == expected
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_login_post_reset_already_logged_in" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let expected = "django.contrib.auth.backends.ModelBackend"
+        let chain = AuthBackends.new([AuthBackend { name: "django.contrib.auth.backends.ModelBackend", model: true }])?
+        config.login = .Some(ResetLogin { chain: chain.clone() })
+        let browser = reset_view_open(mut db,config)?
+        let request = reset_view_post(browser)
+        let other = backend_principal(mut db,"other")?
+        let previous = chain.start(mut db,other)?
+        request.cookies.push("; sessionid=$previous")
+        let done = config.dispatch(request,mut db,tokens)?
+        assert done.response.status == 302 && done.response.header("Location") == .Some("/reset/done/")
+        let key = reset_view_cookie(done.response,"sessionid")
+        let current = chain.resume(mut db,key)? ?? fail bsqlite.Error.Corrupt
+        assert current.user.username == "staffmember" && current.backend == expected
+        assert chain.resume(mut db,previous)?.is_none()
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_display_user_from_form" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        config.show_username = true
+        let browser = reset_view_open(mut db,config)?
+        let result = config.dispatch(reset_view_request(browser.path,[],browser.cookie),mut db,tokens)?
+        assert reset_view_text(result).contains("Hello, staffmember.")
+        let missing = config.dispatch(reset_view_request("/reset/zzzzzzzzzzzzz/1-1/"),mut db,tokens)?
+        assert reset_view_text(missing).contains("Hello, .") && !reset_view_text(missing).contains("staffmember")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_link_redirects_to_set_password_page" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let browser = reset_view_open(mut db,config)?
+        assert browser.path == "/reset/1/set-password/"
+        let proof = Session.open(mut db,.Some(browser.key.clone()),reset_session_opts())?
+        let link = reset_view_request(browser.link)
+        let token = link.match_info.args.get("token") ?? ""
+        assert !token.is_empty() && proof.get("_password_reset_token") == .Some(.Text(token))
+        assert config.dispatch(reset_view_request(browser.path,[],browser.cookie),mut db,tokens)?.validlink
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_confirm_custom_reset_url_token_link_redirects_to_set_password_page" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        config.marker = "set-passwordcustom"
+        let browser = reset_view_open(mut db,config)?
+        assert browser.path == "/reset/1/set-passwordcustom/"
+        let proof = Session.open(mut db,.Some(browser.key.clone()),reset_session_opts())?
+        let link = reset_view_request(browser.link)
+        let token = link.match_info.args.get("token") ?? ""
+        assert !token.is_empty() && proof.get("_password_reset_token") == .Some(.Text(token))
+        assert config.dispatch(reset_view_request(browser.path,[],browser.cookie),mut db,tokens)?.validlink
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_invalid_link_if_going_directly_to_the_final_reset_password_url" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let browser = reset_view_open(mut db,config)?
+        let result = config.dispatch(reset_view_request(browser.path),mut db,tokens)?
+        assert !result.validlink && reset_view_text(result).contains("The password reset link was invalid")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_missing_kwargs" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let request = reset_view_request("/reset/missing_parameters/")
+        request.match_info.name = "password_reset_confirm"
+        let message = ""
+        let _ = config.dispatch(request,mut db,tokens) catch {
+            ResetViewError.MissingParameters => {
+                message = ResetViewError.MissingParameters.message()
+                ResetPage { response: http.Response.status(500) }
+            },
+            other => fail other
+        }
+        assert message == "The URL path must contain 'uidb64' and 'token' parameters."
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_access_under_login_required_middleware" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let policy = LoginRequiredMiddleware { rules: password_reset_public_rules() }
+        for path in ["/password_reset/","/password_reset/done/","/reset/abc/def/","/reset/done/"] {
+            let req = reset_view_request(path)
+            assert policy.process(mut db,req)? is .Continue(_)
+            assert config.dispatch(req,mut db,tokens)?.response.status == 200
+        }
+    }
+}
+
+test "a rejected post-reset backend login rolls back password, session and proof writes" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let chain = AuthBackends.new([AuthBackend.database()])?
+        config.login = .Some(ResetLogin { chain: chain.clone() })
+        let user = find_user(mut db,"staffmember")? ?? fail bsqlite.Error.Corrupt
+        let key = chain.start(mut db,user)?
+        let tokens = recovery_test_keys()?
+        let before = db_rows(mut db,"SELECT password FROM auth_user WHERE id=1",[])?
+        let browser = reset_view_open(mut db,config)?
+        let _ = db.exec("CREATE TRIGGER forbid_insert BEFORE INSERT ON auth_session_backend BEGIN SELECT RAISE(ABORT,'no'); END")?
+        let result: Option<ResetPage> = try config.dispatch(reset_view_post(browser),mut db,tokens)
+        assert result.is_none()
+        assert chain.resume(mut db,key)?.is_some()
+        assert db_rows(mut db,"SELECT password FROM auth_user WHERE id=1",[])? == before
+        let _ = db.exec("DROP TRIGGER forbid_insert")?
+        let success = config.dispatch(reset_view_post(browser),mut db,tokens)?
+        assert success.response.status == 302
+        assert chain.resume(mut db,key)?.is_none()
+        assert !config.dispatch(reset_view_post(browser),mut db,tokens)?.validlink
+        assert db_rows(mut db,"SELECT password FROM auth_user WHERE id=1",[])? != before
+    }
+}
+
+test "reset sessions require HTTPS and the same user and reject expired proofs" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let _ = recovery_test_user(mut db,"second","test2@example.com")?
+        let tokens = recovery_test_keys()?
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let browser = reset_view_open(mut db,config)?
+        let request = reset_view_post(browser)
+        request.secure = false
+        assert config.dispatch(request,mut db,tokens)?.response.status == 400
+        request.secure = true
+        request.match_info = reset_view_request("/reset/2/set-password/").match_info
+        let mismatch = config.dispatch(request,mut db,tokens)?
+        assert mismatch.response.status == 200 && !mismatch.validlink
+        assert config.dispatch(reset_view_request(browser.path,[],browser.cookie),mut db,tokens)?.validlink
+        assert revoke_recovery_links(mut db,1)?
+        let revoked = config.dispatch(reset_view_post(browser),mut db,tokens)?
+        assert revoked.response.status == 200 && !revoked.validlink
+    }
+}
+
+test "invalid password reset settings cannot leak tokens or commit password updates" {
+    provide { std.sys.Host, PasswordEngine, SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let tokens = recovery_test_keys()?
+        let config = PasswordResetViews { mail: recovery_test_mail() }
+        let browser = reset_view_open(mut db,config)?
+        let request = reset_view_request(browser.link)
+        for marker in ["", "a/b", "abc?", "a\r\nb", "#"] {
+            config.marker = marker.clone()
+            let denied: Option<ResetPage> = try config.dispatch(request,mut db,tokens)
+            assert denied.is_none()
+        }
+        config.marker = "set-password"
+        for redirect in ["//outside.example/", "https://outside.example", "/\\outside.example", "/\n"] {
+            config.completed = .Path(redirect.clone())
+            let denied: Option<ResetPage> = try config.dispatch(reset_view_post(browser),mut db,tokens)
+            assert denied.is_none()
+        }
+        config.completed = .Named("password_reset_complete")
+        let done = config.dispatch(reset_view_post(browser),mut db,tokens)?
+        assert done.response.status == 302
+        assert done.response.header("Location") == .Some("/reset/done/")
+    }
+}

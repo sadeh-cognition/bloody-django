@@ -1,0 +1,146 @@
+namespace briar
+
+priv fn locale_arg(argument: str) -> str {
+    let n = argument.len()
+    if n >= 2 && (argument.byte(0) == 39 || argument.byte(0) == 34) && argument.byte(n-1) == argument.byte(0) {
+        return argument[1..n-1].clone()
+    }
+    argument.clone()
+}
+
+priv fn locale_filter(profile: LocaleFormats, value: FormValue, chain: str, enabled: bool)
+    -> str fails { TemplateError, NumberFormatError, ZoneError } {
+    if chain == "localize" || chain == "unlocalize" { return profile.localize(value,"",chain == "localize")? }
+    let cut = chain.find(":") ?? chain.len()
+    let name = chain[0..cut].clone()
+    let arg = if cut < chain.len() { locale_arg(chain[cut+1..chain.len()].clone()) } else { "" }
+    if name == "date" || name == "time" {
+        let marker = if arg.is_empty() {
+            if name == "time" { "TIME_FORMAT" } else { "DATE_FORMAT" }
+        } else { arg.clone() }
+        return profile.localize(value,marker,enabled)?
+    }
+    if name == "floatformat" {
+        let groups = arg.ends_with("g") || arg.ends_with("gu")
+        let unlocalized = arg.ends_with("u") || arg.ends_with("ug")
+        let digits = arg.replace("g","").replace("u","")
+        let raw = profile.localize(value,"",false)?
+        let rounded = tpl_float(raw,if digits.is_empty() { "-1" } else { digits.clone() })
+        if rounded.is_empty() || unlocalized { return rounded }
+        return format_number(.Text(rounded.clone()),profile.numbers(groups))?
+    }
+    fail TemplateError.Syntax
+}
+
+priv struct LocaleRender {
+    priv output: str = "",
+    priv ctx: Context,
+    priv prefix: str = "localizedResult",
+    priv index: u64 = 0,
+    priv stack: Vec<bool> = [true],
+}
+
+// Place untrusted values in the context. Never concatenate their content
+// into the template source, even when they resemble tags or expressions.
+priv fn LocaleRender.emit(mut active: LocaleRender, text: str, rest: [str]) {
+    let key = "${active.prefix}${active.index}"
+    while active.ctx.typed.contains(key) || active.ctx.values.fields.contains(key) {
+        active.index += 1
+        key = "${active.prefix}${active.index}"
+    }
+    active.index += 1
+    active.ctx.set(key,text)
+    active.output.push("{{ $key")
+    for filter in rest { active.output.push("|$filter") }
+    active.output.push(" }}")
+}
+
+/// Render a template with localized top-level scalar bindings. Use the
+/// ordinary Context for forms, records, choice lists and other controls.
+pub fn LocaleFormats.render(profile: LocaleFormats, source: str, bindings: [(str,FormValue)] = [],
+        context: Context = Context.new(), now: Option<FormMoment> = .None)
+    -> str fails { TemplateError, NumberFormatError, ZoneError } {
+    if source.len() > 1048576 { fail TemplateError.Limit }
+    let values: Map<str,FormValue> = Map.new()
+    let active = LocaleRender { ctx: context.clone() }
+    while source.contains(active.prefix) { active.prefix.push("X") }
+    active.ctx.set("LANGUAGE_CODE",profile.language)
+    for (name,value) in bindings {
+        let _ = values.insert(name.clone(),value.clone())
+        match value {
+            .Date(day) => active.ctx.set_date(name,day),
+            .DateTime(moment) => active.ctx.set_datetime(name,moment.date,moment.time),
+            .Time(clock) => active.ctx.set_time(name,clock),
+            .Float(n) => active.ctx.set_float(name,n),
+            .Decimal(n) => {
+                let _ = format_number(.Decimal(n.clone()))?
+                template_bind(mut active.ctx,name,TemplateValue { text: n.clone(), kind: "decimal" })
+            },
+            .Boolean(flag) => active.ctx.set_bool(name,flag),
+            .Null => active.ctx.set_null(name),
+            _ => active.ctx.set(name,profile.localize(value,"",false)?),
+        }
+    }
+    let loaded = false
+    for part in template_lex(source) {
+        if active.index > 10000 || active.output.len() > 4194304 { fail TemplateError.Limit }
+        let content = part.contents
+        let enabled = active.stack[active.stack.len()-1]
+        match part.kind {
+            .Text => active.output.push(content),
+            .Comment => active.output.push("{# $content #}"),
+            .Block => {
+                let words = part.split_contents()?
+                if words.is_empty() { fail TemplateError.Syntax }
+                if words[0] == "load" && words.contains("l10n") {
+                    loaded = true
+                    if words.len() > 2 {
+                        active.output.push("{% load")
+                        for i in 1..words.len() { if words[i] != "l10n" { active.output.push(" ${words[i]}") } }
+                        active.output.push(" %}")
+                    }
+                } else if words[0] == "localize" {
+                    if !loaded || words.len() > 2 || (words.len() == 2 && words[1] != "off" && words[1] != "on") { fail TemplateError.Syntax }
+                    if active.stack.len() > 128 { fail TemplateError.Limit }
+                    active.stack.push(words.len() == 1 || words[1] == "on")
+                } else if words[0] == "endlocalize" {
+                    if words.len() != 1 || active.stack.len() == 1 { fail TemplateError.Syntax }
+                    let _ = active.stack.pop() ?? fail TemplateError.Syntax
+                } else if words[0] == "now" && words.len() == 2 && now is .Some(moment) {
+                    let output = profile.localize(.DateTime(moment),locale_arg(words[1]),enabled)?
+                    active.emit(output,[])
+                } else { active.output.push("{% $content %}") }
+            },
+            .Variable => {
+                let bits = template_split(content,'|')?
+                if bits.is_empty() { fail TemplateError.Syntax }
+                let .Some(value) = values.lookup(bits[0].trim()) else { active.output.push("{{ $content }}"); continue }
+                if bits.len() == 1 {
+                    let output = profile.localize(value,"",enabled)?
+                    active.emit(output,[])
+                } else {
+                    let filter = bits[1].trim()
+                    let name = filter[0..filter.find(":") ?? filter.len()].clone()
+                    if (name == "localize" || name == "unlocalize") && !loaded { fail TemplateError.Syntax }
+                    if name == "localize" || name == "unlocalize" || name == "date" || name == "time" || name == "floatformat" {
+                        let output = locale_filter(profile,value,filter,enabled)?
+                        active.emit(output,bits[2..bits.len()])
+                    } else { active.output.push("{{ $content }}") }
+                }
+            },
+        }
+    }
+    if active.stack.len() != 1 { fail TemplateError.Syntax }
+    render_template(active.output,active.ctx)?
+}
+
+pub fn LocaleFormats.bind_form(profile: LocaleFormats, mut context: Context, key: str, form: PresentedForm)
+    fails { NumberFormatError, ZoneError, TemplateError } {
+    let rendered = profile.display(form)?
+    context.set_form(key,rendered.with_renderer())?
+    for field in rendered.fields {
+        let path = "$key.${field.field.name}"
+        context.set_safe("$path.as_text",field.as_control(.Text))
+        context.set_safe("$path.as_hidden",field.as_hidden())
+    }
+}

@@ -410,3 +410,59 @@ test "a generated site can apply a planned SQLite schema alteration" {
         let _ = target.verify(mut db)?
     }
 }
+
+// Fixture only. A deployment needs a persistent queue and a secret key.
+priv layer TestRecoveryQueue: briar.RecoveryApplication {
+    fn settings() -> briar.PasswordResetViews {
+        briar.PasswordResetViews { mail: briar.RecoveryMail {
+            domain: "example.com", sender: "support@example.com" } }
+    }
+    fn enqueue(address: str) fails { std.sys.IoError } {
+        assert address == "river@example.com" || address == "missing@example.com"
+    }
+}
+
+test "a generated site exchanges a reset link via HTTPS and requires CSRF and a scoped cookie" {
+    provide { std.sys.Host, briar.PasswordEngine, briar.SignatureProvider } {
+        let dir = std.r#test.TempDir.with_prefix("reset-http")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("accounts.sqlite")?
+        let db = briar.open_database(file)?
+        defer bsqlite.Database.close(move db)
+        let models = briar.auth_models()
+        models.push(briar.recovery_model())
+        models.push(briar.session_model())
+        briar.db_migrate(mut db,[briar.Migration { version: 1, models }],1)?
+        let id = briar.create_user(mut db,"river","first password!",.Member)?
+        briar.set_verified_recovery_email(mut db,id,"river@example.com")?
+        let tokens = briar.PasswordResetTokens.new(b"private test recovery key material")?
+        let token = tokens.issue(mut db,"$id")? ?? fail bsqlite.Error.Corrupt
+        let paths = "/reset/$id/$token/"
+        let target = "/reset/$id/set-password/"
+        provide { TestRecoveryQueue, briar.PasswordResetSite(move file,move tokens) } {
+            let client = briar.TestClient.new(briar.Settings { scheme: "https", allowed_hosts: ["example.com"] },"example.com")?
+            let request = client.get("/password_reset/")?
+            assert request.status == 200
+            let sent = client.submit("/password_reset/",request,[("email","river@example.com")],true)?
+            assert sent.status == 200 && !sent.body_text()?.contains("river@example.com")
+            let missing = client.submit("/password_reset/",request,[("email","missing@example.com")],true)?
+            assert missing.status == sent.status && missing.body_text()? == sent.body_text()?
+            let form = client.get(paths,true)?
+            assert form.status == 200 && client.path == target
+            assert form.header("Referrer-Policy") == .Some("no-referrer")
+            assert !form.body_text()?.contains(token)
+            assert client.cookie("briar_recovery").is_none()
+            assert client.cookie("briar_recovery",target).is_some()
+            let fields = [("new_password1","green meadow 42"),("new_password2","green meadow 42")]
+            assert client.post(target,fields)?.status == 403
+            let before = client.cookie("csrftoken")
+            let complete = client.submit(target,form,fields,true)?
+            assert complete.status == 200 && complete.body_text()?.contains("Your password has been set.")
+            assert client.cookie("briar_recovery",target).is_none()
+            assert client.cookie("csrftoken") != before
+            assert client.get(paths,true)?.body_text()?.contains("invalid")
+        }
+        assert briar.authenticate(mut db,"river","green meadow 42")?.is_some()
+        assert briar.authenticate(mut db,"river","first password!")?.is_none()
+    }
+}

@@ -1,0 +1,183 @@
+namespace briar
+
+/// Django's SQLite field families, inferred solely from the declared type
+/// and primary-key flag. Unknown declarations retain their original spelling
+/// in ColumnInfo and have no inferred field type.
+pub fn ColumnInfo.field_type(col: ColumnInfo) -> Option<str> {
+    let parts = std.text.ascii_lower_str(col.declared_type).split("(")
+    let name = parts[0].trim()
+    let kind = match name {
+        "bool" | "boolean" => "BooleanField",
+        "smallint" | "smallinteger" => "SmallIntegerField",
+        "int" | "integer" => "IntegerField", "bigint" => "BigIntegerField",
+        "smallint unsigned" => "PositiveSmallIntegerField",
+        "integer unsigned" => "PositiveIntegerField", "bigint unsigned" => "PositiveBigIntegerField",
+        "decimal" => "DecimalField", "real" => "FloatField", "text" => "TextField",
+        "char" | "varchar" => "CharField", "blob" => "BinaryField",
+        "date" => "DateField", "time" => "TimeField", "datetime" => "DateTimeField",
+        _ => return .None,
+    }
+    if col.primary_position != 0 && (kind == "SmallIntegerField" || kind == "IntegerField" || kind == "BigIntegerField") {
+        return .Some("AutoField")
+    }
+    .Some(kind)
+}
+
+pub fn ColumnInfo.display_size(col: ColumnInfo) -> Option<u64> {
+    if col.field_type() != .Some("CharField") { return .None }
+    let parts = col.declared_type.trim().split("(")
+    if parts.len() != 2 || !parts[1].ends_with(")") { return .None }
+    let digits = parts[1][0..parts[1].len()-1].trim()
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
+    try std.num.parse_u64(digits)
+}
+
+/// One catalog object. Composite foreign keys preserve each referenced
+/// column, including the empty names in implicit primary-key references.
+@derive(std.Eq)
+pub struct CatalogConstraint {
+    pub name: str,
+    pub columns: Vec<str>,
+    pub primary_key: bool = false,
+    pub unique: bool = false,
+    pub index: bool = false,
+    pub check: bool = false,
+    pub foreign_table: Option<str> = .None,
+    pub targets: Vec<str> = [],
+    pub orders: Vec<str> = [],
+    pub partial: bool = false,
+    pub expression: Option<str> = .None,
+}
+
+priv struct CatalogWord {
+    text: str,
+    start: u64,
+    keyword: bool = false,
+    symbol: bool = false,
+}
+
+priv fn catalog_ident(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_' || b == '$' || b >= 128
+}
+
+// SQLite has no CHECK pragma. Lex the stored definition as data, excluding
+// comments and literal contents. Quoted identifiers are never SQL keywords.
+priv fn catalog_tokens(sql: str) -> Vec<CatalogWord> fails { bsqlite.Error } {
+    let tokens: Vec<CatalogWord> = []
+    let i: u64 = 0
+    while i < sql.len() {
+        let start = i
+        let b = sql.byte(i)
+        i += 1
+        if b <= 32 { continue }
+        if i < sql.len() && b == '-' && sql.byte(i) == '-' {
+            while i < sql.len() && sql.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if i < sql.len() && b == '/' && sql.byte(i) == '*' {
+            i += 1
+            while i+1 < sql.len() && !(sql.byte(i) == '*' && sql.byte(i+1) == '/') { i += 1 }
+            if i+1 >= sql.len() { fail bsqlite.Error.Corrupt }
+            i += 2
+            continue
+        }
+        if b == '\'' || b == '"' || b == '[' || b == 96 {
+            let close = if b == '[' { 93u8 } else { b }
+            let part = i
+            let word = ""
+            while i < sql.len() {
+                if sql.byte(i) != close { i += 1; continue }
+                word.push(sql[part..i])
+                i += 1
+                if b != '[' && i < sql.len() && sql.byte(i) == close {
+                    part = i
+                    i += 1
+                    continue
+                }
+                break
+            }
+            if b != '\'' { tokens.push(CatalogWord { text: move word, start }) }
+            continue
+        }
+        let ident = catalog_ident(b)
+        if ident { while i < sql.len() && catalog_ident(sql.byte(i)) { i += 1 } }
+        tokens.push(CatalogWord { text: sql[start..i].clone(), start, keyword: ident, symbol: !ident })
+    }
+    tokens
+}
+
+priv fn catalog_keyword(word: CatalogWord, keyword: str) -> bool {
+    word.keyword && std.text.eq_ignore_ascii_case(word.text, keyword)
+}
+
+priv fn catalog_checks(info: TableInfo, sql: str, mut out: Vec<CatalogConstraint>) fails { bsqlite.Error } {
+    let words = catalog_tokens(sql)?
+    let i: u64 = 0
+    let serial: u64 = 0
+    while i+1 < words.len() {
+        if !catalog_keyword(words[i], "check") || !words[i+1].symbol || words[i+1].text != "(" { i += 1; continue }
+        let name = if i >= 2 && catalog_keyword(words[i-2], "constraint") { words[i-1].text.clone() }
+            else { "__check_$serial" }
+        serial += 1
+        let start = words[i+1].start+1
+        i += 2
+        let depth: u64 = 1
+        let columns: Vec<str> = []
+        while i < words.len() {
+            let word = words[i]
+            if word.symbol {
+                if word.text == "(" { depth += 1 }
+                if word.text == ")" {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+            } else if !(i+1 < words.len() && words[i+1].symbol && words[i+1].text == "(") &&
+                    !catalog_keyword(words[i-1], "collate") && !catalog_keyword(words[i-1], "as") {
+                for col in info.columns {
+                    if std.text.eq_ignore_ascii_case(col.name, word.text) && !columns.contains(col.name) {
+                        columns.push(col.name.clone())
+                    }
+                }
+            }
+            i += 1
+        }
+        if depth != 0 { fail bsqlite.Error.Corrupt }
+        out.push(CatalogConstraint { name, columns: move columns, check: true,
+            expression: .Some(sql[start..words[i].start].clone()) })
+        i += 1
+    }
+}
+
+pub fn describe_constraints(mut db: bsqlite.Database, table: str) -> Vec<CatalogConstraint>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let info = describe_table(mut db, table)?
+    let sql = db_rows(mut db, "SELECT sql FROM sqlite_schema WHERE name = ? COLLATE NOCASE AND type = 'table'", [table.clone()])?
+    if sql.len() != 1 { fail bsqlite.Error.Usage }
+    let result: Vec<CatalogConstraint> = []
+    catalog_checks(info, sql[0][0], mut result)?
+    let primary: Vec<str> = []
+    for position in 1..info.columns.len()+1 {
+        for col in info.columns { if col.primary_position == position { primary.push(col.name.clone()) } }
+    }
+    if !primary.is_empty() {
+        result.push(CatalogConstraint { name: "__primary__", columns: move primary, primary_key: true })
+    }
+    for ix in info.indexes {
+        if ix.origin == "pk" { continue }
+        result.push(CatalogConstraint { name: ix.name.clone(), columns: ix.columns.clone(), unique: ix.unique,
+            index: ix.origin == "c", orders: ix.orders.clone(), partial: ix.partial })
+    }
+    for link in info.relations {
+        if link.position != 0 { continue }
+        let item = CatalogConstraint { name: "fk_${link.group_id}", columns: [], foreign_table: .Some(link.table.clone()) }
+        for part in info.relations {
+            if part.group_id != link.group_id { continue }
+            if part.position != item.columns.len() { fail bsqlite.Error.Corrupt }
+            item.columns.push(part.column.clone())
+            item.targets.push(part.target.clone())
+        }
+        result.push(move item)
+    }
+    result
+}
+

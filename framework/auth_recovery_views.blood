@@ -1,0 +1,237 @@
+namespace briar
+
+/// Password reset endpoints are opt-in. The application supplies the signing
+/// keys, trusted mail configuration, database and delivery service.
+pub fn password_reset_routes() -> Vec<Route> {
+    [route("password_reset","/password_reset/",[.Get,.Post]),
+        route("password_reset_done","/password_reset/done/",[.Get]),
+        route("password_reset_complete","/reset/done/",[.Get]),
+        route("password_reset_confirm","/reset/<str:uidb64>/<str:token>/",[.Get,.Post])]
+}
+
+pub fn password_reset_public_rules() -> Vec<LoginRule> {
+    [LoginRule.public_route("password_reset"),LoginRule.public_route("password_reset_done"),
+        LoginRule.public_route("password_reset_confirm"),LoginRule.public_route("password_reset_complete")]
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ResetViewError { MissingParameters, UnsafeLocation, InvalidMarker, UnknownView }
+
+pub fn ResetViewError.message(e: ResetViewError) -> str {
+    match e {
+        .MissingParameters => "The URL path must contain 'uidb64' and 'token' parameters.",
+        .UnsafeLocation => "Password reset redirects must resolve to a local path.",
+        .InvalidMarker => "The password entry path must contain one URL-safe marker.",
+        .UnknownView => "Unrecognized password reset route.",
+    }
+}
+
+pub enum ResetRedirect { Path(str), Named(str) }
+
+pub struct ResetLogin {
+    pub chain: AuthBackends,
+    pub backend: Option<str> = .None,
+}
+
+pub struct PasswordResetViews {
+    pub mail: RecoveryMail,
+    pub requested: ResetRedirect = .Path("/password_reset/done/"),
+    pub completed: ResetRedirect = .Path("/reset/done/"),
+    pub marker: str = "set-password",
+    pub login: Option<ResetLogin> = .None,
+    pub form_options: AuthFormOptions = AuthFormOptions {},
+    pub show_username: bool = false,
+}
+
+/// Only send response to the browser. Messages contain single-use URLs for
+/// delivery via the application's private mail queue. Keep them out of the web response.
+pub struct ResetPage {
+    pub response: http.Response,
+    pub messages: Vec<EmailMessage> = [],
+    pub validlink: bool = false,
+}
+
+priv fn reset_target(location: ResetRedirect, routes: [Route]) -> str fails { ResetViewError } {
+    let path = match location {
+        .Path(value) => value.clone(),
+        .Named(name) => reverse(routes,name,[]) ?? fail ResetViewError.UnsafeLocation,
+    }
+    if !local_location(path) { fail ResetViewError.UnsafeLocation }
+    path
+}
+
+priv fn reset_response(move response: http.Response) -> http.Response {
+    response.with_header("Cache-Control","private, no-store, max-age=0")
+        .with_header("Referrer-Policy","no-referrer")
+        .with_header("X-Robots-Tag","noindex, nofollow")
+}
+
+priv fn reset_invalid(show_username: bool) -> ResetPage {
+    let greeting = if show_username { "<p>Hello, .</p>" } else { "" }
+    let html = "$greeting<p>The password reset link was invalid. Please request a new link.</p>"
+    ResetPage { response: reset_response(page(200,move html)) }
+}
+
+priv fn reset_form_page(req: WebRequest, heading: str, markup: str, label: str) -> http.Response {
+    let token = html_escape(req.csrf_token)
+    let html = "<h1>$heading</h1><form method=\"post\"><input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"$token\">$markup<button>$label</button></form>"
+    reset_response(add_csrf_cookie(page(200,move html),req.csrf_secret,req.secure))
+}
+
+priv fn reset_password_page(req: WebRequest, form: AuthForm, show_username: bool, username: str) -> ResetPage {
+    let greeting = if show_username { "<p>Hello, ${html_escape(username)}.</p>" } else { "" }
+    let fields = form.render()
+    ResetPage { validlink: true, response: reset_form_page(req,"Please enter your new password","$greeting$fields","Change my password") }
+}
+
+priv fn reset_marker_valid(marker: str) -> bool {
+    if marker.is_empty() || marker.len() > 40 { return false }
+    for c in std.bytes.of_str(marker) {
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn reset_session_opts() -> SessionOptions {
+    SessionOptions { name: "briar_recovery", path: "/reset/", age: 900, secure: true, http_only: true }
+}
+
+/// Handle the emailed URL once, put the proof in a fresh server-side
+/// session, then redirect to the token-free password entry path.
+priv fn reset_begin(mut db: bsqlite.Database, options: PasswordResetViews,
+    tokens: PasswordResetTokens, uid: str, token: str, routes: [Route]) -> ResetPage
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, SignatureProvider, PasswordEngine }
+    fails { bsqlite.Error, SigningError, ResetViewError } {
+    if !tokens.check(mut db,uid,token)? { return reset_invalid(options.show_username) }
+    let target = reverse(routes,"password_reset_confirm",[("uidb64",uid.clone()),("token",options.marker.clone())])
+        ?? fail ResetViewError.UnsafeLocation
+    if !target.starts_with("/reset/") || !local_location(target) { fail ResetViewError.UnsafeLocation }
+    let session = Session.new(reset_session_opts())
+    session.set("_password_reset_user",.Text(uid.clone()))
+    session.set("_password_reset_token",.Text(token.clone()))
+    let redirect = session.finish(mut db,redirect_to(target))?
+    ResetPage { response: reset_response(move redirect) }
+}
+
+priv fn reset_confirm(req: WebRequest, mut db: bsqlite.Database, options: PasswordResetViews,
+    tokens: PasswordResetTokens, routes: [Route]) -> ResetPage
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, SignatureProvider, PasswordEngine }
+    fails { bsqlite.Error, SigningError, ResetViewError, AuthFormError, RecoveryError, BackendError } {
+    if !reset_marker_valid(options.marker) { fail ResetViewError.InvalidMarker }
+    let uid = req.match_info.args.get("uidb64") ?? fail ResetViewError.MissingParameters
+    let token = req.match_info.args.get("token") ?? fail ResetViewError.MissingParameters
+    if token != options.marker { return reset_begin(mut db,options,tokens,uid,token,routes)? }
+    let session = Session.from_request(req,mut db,reset_session_opts())?
+    if session.get("_password_reset_user") != .Some(.Text(uid.clone())) { return reset_invalid(options.show_username) }
+    let .Some(.Text(proof)) = session.get("_password_reset_token") else { return reset_invalid(options.show_username) }
+    let state = recovery_find(mut db,uid)? ?? return reset_invalid(options.show_username)
+    if !recovery_verify(tokens,state,proof,now_seconds())? { return reset_invalid(options.show_username) }
+    if req.method != .Post {
+        let form = AuthForm.set_password(state.user,options.form_options.clone())
+        return reset_password_page(req,form,options.show_username,state.user.username)
+    }
+    // Validate configuration before the password change commits.
+    let target = reset_target(options.completed,routes)?
+    let backend: Option<str> = .None
+    if options.login is .Some(login) { backend = .Some(login.chain.select_backend(login.backend)?) }
+    if db.is_in_transaction() { fail RecoveryError.NestedTransaction }
+    let form = AuthForm.set_password(state.user,options.form_options.clone())
+    form.bind(mut db,req.post.entries())?
+    if !form.is_valid() { return reset_password_page(req,form,options.show_username,state.user.username) }
+    let password = form.cleaned("new_password1")
+    let rotated = random_token() ?? fail bsqlite.Error.Io
+    // Bind the password update, proof consumption and optional new session
+    // to the same writer transaction. A failed login also rolls back the reset.
+    let answer = db_atomic(mut db,|mut tx: bsqlite.Database| -> Option<http.Response> {
+        let active = Session.from_request(req,mut tx,reset_session_opts())?
+        if active.get("_password_reset_user") != .Some(.Text(uid.clone())) ||
+            active.get("_password_reset_token") != .Some(.Text(proof.clone())) ||
+            !tokens.check(mut tx,uid,proof)? { return .None }
+        let user = auth_persist(form,mut tx,password)?
+        active.flush(mut tx)?
+        let response = redirect_to(target)
+        if options.login is .Some(login) {
+            let previous = req.cookie("sessionid") ?? ""
+            let key = login.chain.start(mut tx,user,previous,backend)?
+            response = session_redirect(target,key,true)
+        }
+        let cleared = active.finish(mut tx,move response)?
+        .Some(reset_response(add_csrf_cookie(move cleared,rotated,true)))
+    })?
+    let .Some(response) = answer else { return reset_invalid(options.show_username) }
+    let hooks = Record.new()
+    password_changed(password,form.options.rules,auth_profile(form),mut hooks)
+    ResetPage { response: move response }
+}
+
+/// Call only after Gateway has validated the method, host, body and CSRF.
+/// Reset links originate from RecoveryMail.domain, never the Host header.
+pub fn PasswordResetViews.dispatch(views: PasswordResetViews, req: WebRequest, mut db: bsqlite.Database,
+    tokens: PasswordResetTokens, routes: [Route] = []) -> ResetPage
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, SignatureProvider, PasswordEngine }
+    fails { bsqlite.Error, SigningError, ResetViewError, AuthFormError, RecoveryError, BackendError, EmailError } {
+    if !req.secure { return ResetPage { response: reset_response(http.Response.status(400)) } }
+    let name = req.match_info.name.clone()
+    if req.method != .Get && req.method != .Head && req.method != .Post {
+        return ResetPage { response: http.Response.status(405) }
+    }
+    let paths = if routes.is_empty() { password_reset_routes() } else { routes.to_vec() }
+    if name == "password_reset_confirm" { return reset_confirm(req,mut db,views,tokens,paths)? }
+    if name == "password_reset" {
+        let form = PasswordResetForm.new()
+        let response = reset_request(views,req,paths,mut form)?
+        let messages = if response.status == 302 { form.messages(mut db,tokens,views.mail)? } else { [] }
+        return ResetPage { response: move response, messages: move messages }
+    }
+    if name != "password_reset_done" && name != "password_reset_complete" { fail ResetViewError.UnknownView }
+    if req.method == .Post { return ResetPage { response: http.Response.status(405) } }
+    let message = if name == "password_reset_done" {
+        "If an account matches your address, check your email for instructions."
+    } else { "Your password has been set." }
+    ResetPage { response: reset_response(page(200,"<p>$message</p>")) }
+}
+
+priv fn reset_request(views: PasswordResetViews, req: WebRequest, paths: [Route], mut form: PasswordResetForm)
+    -> http.Response fails { ResetViewError } {
+    if req.method == .Post {
+        form.bind(req.post.entries())
+        if form.is_valid() {
+            let target = reset_target(views.requested,paths)?
+            return reset_response(redirect_to(target))
+        }
+    }
+    let fields = form.fields.error_html("email")
+    fields.push(form.widget().as_widget())
+    reset_form_page(req,"Password reset",fields,"Reset my password")
+}
+
+/// Persist every syntactically valid request for a trusted worker, including
+/// those for unknown, inactive or unusable accounts. No lookup on the web path.
+pub shareable service RecoveryApplication {
+    fn settings() -> PasswordResetViews
+    fn enqueue(address: str) fails { std.sys.IoError }
+}
+
+/// A standalone site for applications serving the recovery routes on a
+/// dedicated HTTPS origin. Account lookup and delivery run in a separate worker.
+pub layer PasswordResetSite(move file: str, move tokens: PasswordResetTokens): Site
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine, SignatureProvider, RecoveryApplication } {
+    fn patterns() -> Vec<Route> { password_reset_routes() }
+    fn respond(req: WebRequest) -> http.Response {
+        let views = RecoveryApplication.settings()
+        if !req.secure { return reset_response(http.Response.status(400)) }
+        if req.match_info.name == "password_reset" {
+            if req.method != .Get && req.method != .Head && req.method != .Post { return http.Response.status(405) }
+            let form = PasswordResetForm.new()
+            let response = reset_request(views,req,password_reset_routes(),mut form) ?? return http.Response.status(500)
+            if response.status == 302 {
+                RecoveryApplication.enqueue(form.email()) ?? return reset_response(http.Response.status(503))
+            }
+            return response
+        }
+        let db = open_database(file) ?? return http.Response.status(500)
+        defer bsqlite.Database.close(move db)
+        let result = views.dispatch(req,mut db,tokens) ?? return http.Response.status(500)
+        result.response
+    }
+}

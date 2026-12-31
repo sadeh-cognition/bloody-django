@@ -1,0 +1,95 @@
+namespace briar
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ResponseBufferError { Limit, Uncacheable, InvalidSnapshot }
+
+pub trait ResponseSource {
+    fn next_part(mut source: Self) -> Option<ResponsePart> from {}
+}
+
+/// Consume a finite, non-rewindable source once. Both byte count and part
+/// count are bounded, including empty chunks. The caller owns the source.
+pub fn HttpResponse.from_generator<G: ResponseSource>(mut source: G, status: u16 = 200,
+    max_bytes: u64 = 8388608, max_parts: u64 = 100000) -> HttpResponse
+    fails { ResponseError, ResponseBufferError } {
+    let output = HttpResponse.new("",status)?
+    let seen: u64 = 0
+    loop {
+        let .Some(part) = source.next_part() else { break }
+        if seen >= max_parts { fail ResponseBufferError.Limit }
+        seen += 1
+        let bytes = match part {
+            .Text(text) => response_encode(output,text)?,
+            .Bytes(data) => data.clone(),
+            .Integer(n) => response_encode(output,"$n")?,
+        }
+        if bytes.len() > max_bytes-output.data.len() { fail ResponseBufferError.Limit }
+        response_writeable(output,bytes.len())?
+        output.data.append_move(move bytes)
+    }
+    output
+}
+
+/// A text sink which owns its response until close(). The closed response
+/// retains its bytes and headers, and no longer accepts further writes.
+pub struct ResponseTextWriter { priv response: HttpResponse }
+
+pub fn HttpResponse.text_writer(move response: HttpResponse, encoding: str = "utf-8")
+    -> ResponseTextWriter fails { ResponseError } {
+    response_writeable(response,0)?
+    if !response.data.is_empty() && !std.text.eq_ignore_ascii_case(response.charset(),encoding) {
+        fail ResponseError.BadCharset
+    }
+    let canonical = match std.text.ascii_lower_str(encoding) {
+        "utf-8" | "utf8" => "utf-8",
+        "iso-8859-1" | "latin1" | "latin-1" => "iso-8859-1",
+        _ => fail ResponseError.BadCharset,
+    }
+    let kind = response.get("Content-Type") ?? "text/plain"
+    let segments: Vec<str> = []
+    for value in kind.split(";") {
+        let parameter = value.trim()
+        let key = parameter.split("=")[0].trim()
+        if !std.text.eq_ignore_ascii_case(key,"charset") { segments.push(parameter.clone()) }
+    }
+    segments.push("charset=$canonical")
+    response.set_header("Content-Type",std.text.join(segments,"; "))?
+    response.set_charset(canonical)?
+    ResponseTextWriter { response: move response }
+}
+
+pub fn ResponseTextWriter.write(mut writer: ResponseTextWriter, value: str) -> u64 fails { ResponseError } {
+    writer.response.write(value)?
+    std.text.char_count(value)
+}
+
+pub fn ResponseTextWriter.close(move writer: ResponseTextWriter) -> HttpResponse {
+    writer.response.close()
+    move writer.response
+}
+
+priv fn response_public_buffer(response: HttpResponse) -> bool {
+    if response.status_code() != 200 || response.has_header("Set-Cookie") || response.has_header("Vary") { return false }
+    let control = response.get("Cache-Control") ?? ""
+    !page_uncacheable(control) && page_directive(control,"max-age") != .Some("0")
+}
+
+/// Store a public buffered response under a trusted application key. This
+/// API has no request context. Use PageCache when a representation varies.
+pub fn LocMemCache.set_response(mut cache: LocMemCache, key: str, response: HttpResponse,
+    timeout: CacheTimeout = .Default, max_bytes: u64 = 8388608) needs { std.sys.Clock }
+    fails { ResponseBufferError, ResponseCookieError } {
+    if !response_public_buffer(response) { fail ResponseBufferError.Uncacheable }
+    if response.data.len() > max_bytes { fail ResponseBufferError.Limit }
+    let saved = BakedResponse { reply: response.clone() }.snapshot()?
+    cache.set(key,.Json(move saved),timeout)
+}
+
+pub fn LocMemCache.get_response(mut cache: LocMemCache, key: str) -> Option<HttpResponse>
+    needs { std.sys.Clock } fails { ResponseBufferError } {
+    let .Some(value) = cache.get(key) else { return .None }
+    let .Json(snapshot) = value else { fail ResponseBufferError.InvalidSnapshot }
+    let restored = BakedResponse.restore(snapshot) ?? fail ResponseBufferError.InvalidSnapshot
+    if !restored.cookies.items.is_empty() || !response_public_buffer(restored.reply) { fail ResponseBufferError.InvalidSnapshot }
+    .Some(move restored.reply)
+}

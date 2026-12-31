@@ -1,0 +1,132 @@
+namespace briar
+
+@derive(std.Eq, std.Show)
+pub enum PublicationError { Configuration(str), Limit }
+
+/// Optional site registry. Include this model in application migrations
+/// only when resolving site metadata from the database.
+pub fn publication_site_model() -> Model {
+    Model { table: "publication_site", fields: [
+        Field { name: "domain", kind: .Text, unique: true, max_length: 253 },
+        Field { name: "name", kind: .Text, max_length: 128 },
+    ] }
+}
+
+@derive(Copy)
+pub struct PublicationSites { pub current_id: i64 = 1 }
+
+pub fn PublicationSites.current_domain(sites: PublicationSites, mut db: bsqlite.Database) -> Option<str>
+    needs { std.sys.Fs } fails { bsqlite.Error, PublishError } {
+    let .Some(site) = publication_site_model().get(mut db,sites.current_id)? else { return .None }
+    let domain = site[1].clone()
+    if !valid_authority(domain) { fail PublishError.Origin }
+    .Some(move domain)
+}
+
+/// Wrap only a failed response. A missing site directory is a configuration
+/// error, distinct from a missing redirect in an installed directory.
+pub struct RedirectFallbackMiddleware {
+    priv sites: PublicationSites,
+    priv config: FlatpageConfig,
+}
+
+pub fn RedirectFallbackMiddleware.new(sites: Option<PublicationSites>, config: FlatpageConfig = FlatpageConfig {})
+    -> RedirectFallbackMiddleware fails { PublicationError } {
+    let installed = sites.clone() ?? fail PublicationError.Configuration("You cannot use RedirectFallbackMiddleware when django.contrib.sites is not installed.")
+    let options = config.clone()
+    options.site_id = installed.current_id
+    RedirectFallbackMiddleware { sites: move installed, config: move options }
+}
+
+pub fn RedirectFallbackMiddleware.apply(middleware: RedirectFallbackMiddleware, mut db: bsqlite.Database,
+    req: WebRequest, move original: http.Response) -> http.Response
+    needs { std.sys.Fs } fails { bsqlite.Error, PublishError } {
+    if original.status != 404 || !content_path(req.path) { return original }
+    if middleware.sites.current_domain(mut db)?.is_none() { return original }
+    let result = publication_redirect(mut db,middleware.config,req)?
+    if result.status == 404 { return original }
+    result
+}
+
+/// Register literal publication paths before the gateway's CSRF phase.
+/// Rebuild after adding, removing or renaming URLs. Content and access checks
+/// always come from the live database, even if a route snapshot is stale.
+pub struct PublicationRoutes {
+    priv config: FlatpageConfig,
+    priv paths: Vec<str> = [],
+    priv capacity: u64,
+}
+
+priv fn publication_add_path(mut routes: PublicationRoutes, value: str) fails { PublicationError } {
+    if !content_path(value) || value.contains("<") || value.contains(">") {
+        fail PublicationError.Configuration("Publication routes must be literal local paths.")
+    }
+    if routes.paths.len() >= routes.capacity { fail PublicationError.Limit }
+    routes.paths.push(value.clone())
+}
+
+priv fn publication_add_slash(mut routes: PublicationRoutes, path: str) fails { PublicationError } {
+    publication_add_path(mut routes,path)?
+    if routes.config.append_slash && path.len() > 1 && path.ends_with("/") {
+        publication_add_path(mut routes,path[0..path.len()-1].clone())?
+    }
+}
+
+pub fn PublicationRoutes.load(mut db: bsqlite.Database, config: FlatpageConfig, capacity: u64 = 4096)
+    -> PublicationRoutes needs { std.sys.Fs } fails { PublicationError, bsqlite.Error } {
+    if capacity == 0 || capacity > 50000 { fail PublicationError.Limit }
+    if config.site_id <= 0 || (!config.mount.is_empty() && !config.mount.ends_with("/")) {
+        fail PublicationError.Configuration("Invalid publication site or mount.")
+    }
+    let routes = PublicationRoutes { config: config.clone(), capacity }
+    let models = publication_models()
+    let prefix = "${config.site_id}:"
+    for i in 0..models.len() {
+        if i == 1 && !config.redirects { continue }
+        let query = models[i].objects()
+        query.filter("site_path",.StartsWith,prefix)
+        query.limit(capacity+1)
+        let rows = query.values(mut db,["site_path"])?
+        if rows.len() > capacity { fail PublicationError.Limit }
+        for row in rows {
+            let path = row[0][prefix.len()..row[0].len()].clone().split("?")[0].clone()
+            if !content_path(path) { fail PublicationError.Configuration("Invalid stored publication path.") }
+            if i == 1 || config.fallback { publication_add_slash(mut routes,path)? }
+            if i == 1 { continue }
+            if !config.mount.is_empty() {
+                let mounted = config.mount.clone()
+                mounted.push(path[1..path.len()])
+                publication_add_slash(mut routes,mounted)?
+            }
+            for (url,alias) in config.aliases {
+                if url == path { publication_add_path(mut routes,alias)? }
+            }
+        }
+    }
+    routes.paths.sort()
+    let selected: Vec<str> = []
+    for path in routes.paths {
+        if selected.is_empty() || selected[selected.len()-1] != path { selected.push(path.clone()) }
+    }
+    routes.paths = move selected
+    routes
+}
+
+pub layer RoutedPages(move file: str, move routes: PublicationRoutes): Site
+    needs { Site, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    fn patterns() -> Vec<Route> {
+        let patterns = Site.patterns()
+        for path in routes.paths { patterns.push(route("publication:known",path,[.Get,.Post])) }
+        patterns
+    }
+
+    fn respond(req: WebRequest) -> http.Response {
+        let original = if req.match_info.name == "publication:known" { http.Response.status(404) } else { Site.respond(req) }
+        if original.status != 404 || !routes.paths.contains(req.path) { return original }
+        let db = open_database(file) ?? return http.Response.status(500)
+        defer bsqlite.Database.close(move db)
+        let reply = publication_view(mut db,routes.config,req) ?? return http.Response.status(500)
+        if reply.status == 404 { return original }
+        reply
+    }
+}
