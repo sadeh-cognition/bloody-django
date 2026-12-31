@@ -4,6 +4,8 @@ Briar's runtime is Blood. Python lives in this directory to provide a Django ref
 
 ## Run the checks
 
+Use the uv-managed CPython version in [.python-version](.python-version) to reproduce the reference results. The Linux x86-64 build used here provides SQLite 3.53.1. On SQLite versions before 3.47, Django skips the JSON path test for keys containing double quotes. The named-port check treats a skipped method as a failed verification. To see the runtime versions, run `uv run --locked python -c 'import sqlite3, sys; print(sys.version, sqlite3.sqlite_version)'`.
+
 ```sh
 # Optional on WSL. Keep the environment on Linux storage for faster imports.
 export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"

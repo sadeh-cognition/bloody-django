@@ -124,7 +124,11 @@ def runnable(name):
 
 def check_source(root, version):
     """Regenerate fixtures and rerun precisely the upstream labels in the verified sdist."""
+    import sqlite3
+
     from inventory import write_inventory
+
+    print(f"Reference Python {sys.version.split()[0]} with SQLite {sqlite3.sqlite_version}", flush=True)
     digest = evidence_hash()
     with tempfile.TemporaryDirectory(prefix="briar-port-audit-") as tmp:
         directory = Path(tmp)
@@ -167,10 +171,15 @@ def check_source(root, version):
         # Stay under the platform command-line length with room for environment variables.
         for start in range(0, len(labels), 800):
             batch = [runnable(n) for n in labels[start:start + 800]]
-            p = subprocess.run([sys.executable, "tests/runtests.py", "--parallel", "1", *batch],
+            p = subprocess.run([sys.executable, "tests/runtests.py", "--parallel", "1", "--verbosity", "2", *batch],
                                check=False, cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            print(p.stdout[-1800:])
+            print(p.stdout[-700:])
             if p.returncode or not re.search(rf"Ran {len(batch)} tests? in ", p.stdout) or not re.search(r"^OK$", p.stdout, re.MULTILINE):
+                for line in p.stdout.splitlines():
+                    if re.search(r"\.\.\. (skipped|expected failure|unexpected success|ERROR|FAIL)\b", line):
+                        print(line, file=sys.stderr)
+                if p.returncode:
+                    print(p.stdout[-6000:], file=sys.stderr)
                 raise ValueError("Django did not pass every requested label, including skip checks")
         if digest != evidence_hash():
             raise ValueError("Source changed during upstream verification")
