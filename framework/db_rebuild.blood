@@ -1,0 +1,150 @@
+namespace briar
+
+/// SQLite accepts only a subset of schema changes through ALTER TABLE.
+/// Rebuilds copy explicit primary keys and seed the new AUTOINCREMENT
+/// sequence before writing, including for previously emptied tables.
+priv const REBUILD_TABLE: str = "__briar_rebuild"
+
+/// Populate a newly added field on existing rows only. Future inserts
+/// continue to use the target model's own default, if any.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FieldFill {
+    pub table: str,
+    pub column: str,
+    pub value: str,
+}
+
+priv fn db_fill_literal(field: Field, value: str) -> str fails { bsqlite.Error } {
+    if field.kind == .Text {
+        if value.contains("\0") { fail bsqlite.Error.Usage }
+        let escaped = value.replace("'", "''")
+        return "'$escaped'"
+    }
+    let _ = db_bound(field.kind, value)?
+    let n = db_integer(value)?
+    "$n"
+}
+
+priv fn db_fill_tables(before: [Model], after: [Model], fills: [FieldFill]) -> Vec<str> fails { bsqlite.Error } {
+    let tables: Vec<str> = []
+    let names: Vec<str> = []
+    for fill in fills {
+        let .Some(a) = db_table_index(before, fill.table) else { fail bsqlite.Error.Usage }
+        let .Some(b) = db_table_index(after, fill.table) else { fail bsqlite.Error.Usage }
+        if before[a].field(fill.column).is_some() { fail bsqlite.Error.Usage }
+        let .Some(field) = after[b].field(fill.column) else { fail bsqlite.Error.Usage }
+        let _ = db_fill_literal(field, fill.value)?
+        let key = "${fill.table}.${fill.column}"
+        if names.contains(key) { fail bsqlite.Error.Usage }
+        names.push(move key)
+        tables.push(fill.table.clone())
+    }
+    tables
+}
+
+priv fn db_needs_rebuild(older: Model, newer: Model) -> bool fails { bsqlite.Error } {
+    let modified = false
+    for field in older.fields {
+        let .Some(replacement) = newer.field(field.name) else { fail bsqlite.Error.Unsupported }
+        if field == replacement { continue }
+        // Conversion to or from a foreign key changes the constraint only.
+        // Every other type change would require a data migration.
+        if field.kind != replacement.kind {
+            let from_id = field.kind == .Integer || field.kind is .Foreign(_)
+            let to_id = replacement.kind == .Integer || replacement.kind is .Foreign(_)
+            if !from_id || !to_id { fail bsqlite.Error.Unsupported }
+        }
+        modified = true
+    }
+    for field in newer.fields {
+        if field.unique && older.field(field.name).is_none() { modified = true }
+    }
+    modified
+}
+
+priv fn db_rebuild_source(field: Field, prior: Field) -> str fails { bsqlite.Error } {
+    let col = db_name(field.name)?
+    if !prior.nullable || field.nullable { return col }
+    let .Some(value) = field.default_value else { return col }
+    let replacement = db_fill_literal(field, value)?
+    "COALESCE($col, $replacement)"
+}
+
+priv fn db_rebuild_sql(source: Model, target: Model, fills: [FieldFill]) -> Vec<str> fails { bsqlite.Error } {
+    let table = db_name(source.table)?
+    let name = source.table.clone()
+    let temp = db_name(REBUILD_TABLE)?
+    let replacement = target.clone()
+    replacement.table = REBUILD_TABLE
+    let dest: Vec<str> = ["id"]
+    let copy: Vec<str> = ["id"]
+    for field in target.fields {
+        let .Some(prior) = source.field(field.name) else {
+            for fill in fills {
+                if fill.table == target.table && fill.column == field.name {
+                    dest.push(db_name(field.name)?)
+                    copy.push(db_fill_literal(field, fill.value)?)
+                    break
+                }
+            }
+            continue
+        }
+        dest.push(db_name(field.name)?)
+        copy.push(db_rebuild_source(field, prior)?)
+    }
+    let columns = std.text.join(dest, ", ")
+    let values = std.text.join(copy, ", ")
+    [
+        replacement.create_sql()?,
+        "INSERT INTO sqlite_sequence (name, seq) SELECT '$REBUILD_TABLE', seq FROM sqlite_sequence WHERE name = '$name'",
+        "INSERT INTO $temp ($columns) SELECT $values FROM $table",
+        "DROP TABLE $table",
+        "ALTER TABLE $temp RENAME TO $table",
+    ]
+}
+
+priv fn db_has_rebuild(history: [Migration]) -> bool {
+    for i in 1..history.len {
+        let operations = db_step(history, i, false, .SQLite) ?? continue
+        for op in operations {
+            if op.starts_with("CREATE TABLE \"__briar_rebuild\" (") { return true }
+        }
+    }
+    false
+}
+
+/// A rebuild must not silently discard external indexes or triggers. All
+/// managed names have already been dropped by the index planner at this point.
+priv fn db_run_plan(mut db: bsqlite.Database, operations: [str], check_foreign_keys: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let shadow = db_name(REBUILD_TABLE)?
+    for i in 0..operations.len {
+        let stmt = operations[i].clone()
+        if stmt.starts_with("DROP TABLE ") && i + 1 < operations.len && operations[i+1].starts_with("ALTER TABLE $shadow RENAME TO ") {
+            if !check_foreign_keys { fail bsqlite.Error.Usage }
+            let prefix = "DROP TABLE \""
+            let table = stmt[prefix.len()..stmt.len()-1].clone()
+            let sql = "SELECT name FROM sqlite_schema WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+            if !db_rows(mut db, sql, [table])?.is_empty() { fail bsqlite.Error.Unsupported }
+        }
+        let _ = db.exec(stmt)?
+    }
+    if check_foreign_keys && !db.query("PRAGMA foreign_key_check")?.rows.is_empty() {
+        fail bsqlite.Error.Constraint
+    }
+}
+
+priv fn db_checked_apply(mut db: bsqlite.Database, history: [Migration], target: u64)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db.is_in_transaction() { fail bsqlite.Error.Usage }
+    let enabled = db_rows(mut db, "PRAGMA foreign_keys", [])? == [["1"]]
+    if enabled { let _ = db.exec("PRAGMA foreign_keys = OFF")? }
+    errdefer {
+        if enabled { let _ = try db.exec("PRAGMA foreign_keys = ON") }
+    }
+    if db_rows(mut db, "PRAGMA foreign_keys", [])? != [["0"]] { fail bsqlite.Error.Unsupported }
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        db_apply(mut tx, history, target, true)?
+    })?
+    if enabled { let _ = db.exec("PRAGMA foreign_keys = ON")? }
+}

@@ -31,8 +31,8 @@ The renderer resolves named templates from the in-memory registry. Call `engine.
 | Branches | `if`, `elif`, `else`, `endif`. Conditions accept `and`, `or`, `not`, equality, `is`, `is not`, `in`, `not in` and integer comparisons. |
 | Lists | `for p in polls`, optional `reversed`, `empty`, `endfor`. Loop metadata includes counters, reverse counters, first and last. `regroup rows by category as groups` groups consecutive records. Access `group.grouper` and iterate `group.list` inside the outer loop. |
 | Composition | `extends`, `block`, `block.super`, `include` with optional `with` assignments and `only`, `with`, `comment`, `{# ... #}` and `verbatim`. |
-| Links | Set routes on the context. `{% url 'polls:detail' id=p.id %}` uses the request router's reverse lookup. `as target` permits an absent URL. `{% static 'site.css' %}` uses the fixed `/static/` prefix. |
-| Other tags | `csrf_token`, `cycle` with optional name and `silent`, `ifchanged`, `firstof`, `spaceless`, `templatetag`, `widthratio`, `filter`, `autoescape`, `load static i18n cache`, `trans`, `translate`, `blocktrans` and `blocktranslate`. |
+| Links | Set routes on the context. `{% url 'polls:detail' id=p.id %}` uses the request router's reverse lookup. `as target` permits an absent URL. `{% static 'site.css' %}` uses `ctx.static_url` (default `/static/`) and URL-escapes the path. `get_static_prefix` and `get_media_prefix` expose the active prefixes, with optional `as name` assignment. |
+| Other tags | `csrf_token`, `cycle` with optional name and `silent`, `resetcycle` with optional name, `ifchanged`, `firstof`, `spaceless`, `templatetag`, `widthratio`, `filter`, `autoescape`, `load static i18n cache`, `trans`, `translate`, `blocktrans` and `blocktranslate`. |
 | Filters | `escape`, `force_escape`, `safe`, `default`, `default_if_none`, `upper`, `lower`, `length`, `pluralize`, `add`, `cut`, `wordcount`, `linebreaksbr`, `urlencode`. |
 
 Additional filters support the following operations.
@@ -54,7 +54,24 @@ let result = render_template("{{ names|join:', ' }}", ctx)?
 assert result == "Jo, Lee &amp; Pat"
 ```
 
-For dates and times, call `ctx.set_date(key, day)`, `ctx.set_time(key, clock)` or `ctx.set_datetime(key, day, clock)` with Blood's `std.time.Date` and `std.time.TimeOfDay`. The `date` and `time` filters support common Django markers and English month and weekday names. `timesince` and `timeuntil` require an explicit comparison value, with precision from weeks down to minutes. Timezone conversion, locale-specific date formats and calendar-month differences are outside this implementation.
+For dates and times, call `ctx.set_date(key, day)`, `ctx.set_time(key, clock)` or `ctx.set_datetime(key, day, clock)` with Blood's `std.time.Date` and `std.time.TimeOfDay`. The `date` and `time` filters support common Django markers and English month and weekday names. For `timesince` and `timeuntil`, supply an explicit comparison or call `ctx.set_reference_time(now, offset_seconds)?` before rendering. Elapsed periods use calendar years and months down to minutes. `ctx.set_instant` accepts UTC timestamps. Mixing naive and aware inputs returns an empty result. Named time zones and locale-specific date formats are outside this implementation.
+
+### Load templates from directories
+
+Call `engine.load_directory(root)?` with the `std.sys.Fs` capability to snapshot a trusted template directory. Call it for each directory in priority order. Files in an earlier directory take precedence, and a template extending its own name can use the next matching source. The directory loader skips symbolic links, reads UTF-8 files eagerly and stops at 32 directory levels. Create a fresh registry to reload a snapshot. Applications should restrict the roots to reviewed template files.
+
+```blood
+let engine = Templates.new()
+let _ = engine.load_directory("/srv/site/templates")?
+engine.prepare_name("polls/index.html")?
+let html = engine.render("polls/index.html", Context.new())?
+```
+
+A plain template name starts at the registry root. Relative names in `extends` and `include` resolve from the containing source, including paths such as `../base.html` and `./item.html`. Relative paths cannot escape the root. `engine.origin(name)` returns file metadata for directory entries. To cache just one source use `prepare_name`, which leaves unrelated sources untouched.
+
+### Bind dictionaries and JSON
+
+`ctx.set_mapping(key, entries)` stores a flat dictionary of `TemplateEntry` values. Each entry has a string `key`, a scalar `TemplateItem` value and an optional `integer_key` flag. Dotted lookups prefer string keys. `{{ data|json_script:"payload" }}` wraps a mapping, scalar or scalar sequence in a JSON script element. Escaping protects the HTML boundary. Read the element's text as JSON in client code. Nested arbitrary Python values require application-specific serialization.
 
 ### Register application tags and filters
 
@@ -118,7 +135,7 @@ python3 compatibility/port_templates.py --check
 (cd framework && blood test --frozen template_django_tests.blood)
 ```
 
-The audit lists all 1,441 upstream template methods. The port has 674 passing methods. Every currently translatable candidate passes, so the explicit `PENDING` set is empty. The generator maps declared custom libraries to test-only native fixtures. Another 525 methods need more support for Python fixtures, values, decorators or assertions. The remaining 242 fall outside the filter and syntax modules. To inspect all literal cases, including any future pending cases, pass `--candidates --output /tmp/template_candidates.blood`. The generator never runs tests to decide which cases to emit. Review exclusions manually as support improves.
+The audit lists all 1,441 upstream template methods. The port has 866 passing methods. Every currently translatable candidate passes, so the explicit `PENDING` set is empty. The generator maps declared custom libraries to test-only native fixtures. The date fixtures use a fixed reference clock and timezone offsets. Filesystem tests retain the upstream folder layout and bytes in Blood’s in-memory filesystem. Another 354 methods need more support for Python fixtures, values, decorators or assertions. The remaining 221 are outside the currently converted filter, syntax and loader cases. To inspect all literal cases, including any future pending cases, pass `--candidates --output /tmp/template_candidates.blood`. The generator never runs tests to decide which cases to emit. Review exclusions manually as support improves.
 
 ## Validate and display a form
 

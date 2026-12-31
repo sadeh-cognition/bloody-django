@@ -40,11 +40,33 @@ For HTML, use `field.widget(raw)`, `field.render(raw, error)` or `form.render()`
 
 `validate_combo(fields, raw, required)` passes each normalized scalar value to the next field. `has_changed` compares normalized values. Multiple selections use `changed_many` and ignore order. A bound formset exposes `has_changed()`, `row_changed(index)` and `cleaned_data()`. The latter preserves blank extras as empty rows. Use `cleaned_rows()` to skip blank and deleted rows before saving.
 
+## Temporal values
+
+Date, time and datetime fields accept typed initial values with `validate_value` and compare them with submitted strings using `changed_value`. The [temporal parser](../framework/forms_temporal.blood) checks leap years, calendar limits, and clock ranges. Set `input_formats` for custom formats. Supported directives are `%Y %y %m %b %B %d %H %I %M %S %f %p %z`. English month names and US numerical dates are the defaults. Datetimes also recognize ISO dates and timestamps even when custom formats are set. A `FormMoment` keeps a civil date, clock and optional fixed UTC offset in minutes. Named time zones and daylight saving transitions require separate handling.
+
+```blood
+let when = briar.FormField {
+    name: "appointment", kind: .DateTime,
+    input_formats: ["%d/%m/%Y %I:%M %p"],
+}
+assert when.clean("25/10/2006 2:30 PM") == "2006-10-25 14:30:00"
+assert when.validate("2023-02-29").is_err()
+```
+
+A `.Duration` field uses [FormDuration](../framework/forms_duration.blood), storing a signed day count and a nonnegative microsecond remainder within that day. Use `duration.format()` for the Django representation or `duration.format(true)` for ISO. The parser accepts day and clock strings, plain seconds, Python timedelta text, PostgreSQL day-time intervals and the day/time subset of ISO 8601. Components are bounded to 14 integer digits, fractional components are truncated at six places and the parser rejects input longer than 256 bytes.
+
+## Structured data, validators and files
+
+- A [JSON field](../framework/forms_json.blood) uses `kind: .Json` and returns `.Json(std.json.Value)` or `.Null`. Passing an already decoded value to `validate_value` avoids a second parse. Object order is ignored for changes. Number spelling remains significant. Default rendering uses a textarea, preserves malformed input and escapes HTML. Set `display: .Text` for a single-line input.
+- Scalar `validators` are functions of type `fn(str) -> Option<str>`. They receive nonempty normalized values after built-in checks. Return `.None` on success or `.Some(message)` for the first error. Use `coerce_choice` or `coerce_choices` for a typed conversion after checking choice membership.
+- [FileField](../framework/forms_files.blood) accepts the framework's parsed multipart data. Use `field.bind(data, initial_key)` with a trusted existing storage key. Handle `.Empty`, `.Existing(key)`, `.Upload(file)` and `.Cleared` separately. For multiple uploads call `field.validate_many(data.files)`, which filters by field name and validates all matches before returning a list. Set upload limits at the multipart parser. Extension checks use filename metadata and cannot establish the actual file type. Validation never writes or deletes files.
+- Set `display: .Hidden` or `.Radio` to change presentation independently of the cleaner. Radio widgets use the field's choice pairs. Hidden inputs are still untrusted submitted data.
+
 ## Scope and verification
 
 Numeric lower and upper bounds and step comparisons use floating point, even when the decimal digits themselves are preserved. Avoid those comparisons for exact financial calculations. Input and exponent expansion are bounded. Localization uses explicit field options. The fields do not implement every Django widget, locale, Python callable, date format, or file type.
 
-Run `blood test --frozen --engine native form*_tests.blood` from `framework/`. The [generator](../compatibility/port_forms.py) runs selected Django 5.2.20 methods and records each input, expected result, field limit, validation error and normalized widget assertion as a [static Blood test](../framework/forms_django_tests.blood). The [manual tests](../framework/formset_django_tests.blood) cover formsets and additional field cases. Names starting with `related` identify partial adaptations, such as a callable source of choices reduced to its returned choices.
+Run `blood test --frozen --engine native form*_tests.blood` from `framework/`. The [generator](../compatibility/port_forms.py) runs selected Django 5.2.20 methods and records each input, expected result, field limit, validation error and normalized widget assertion as a [static Blood test](../framework/forms_django_tests.blood). Manual tests cover [formsets](../framework/formset_django_tests.blood), [JSON](../framework/forms_json_tests.blood), [uploads](../framework/forms_files_tests.blood) and [additional fields](../framework/forms_extra_tests.blood). The generator also exercises Django duration utility methods and round trips. Names starting with `related` identify partial adaptations, such as a callable source of choices reduced to its returned choices.
 
 To reproduce the generated tests in Linux, use the verified source checkout containing both `django/` and `tests/`. Run from the repository root.
 

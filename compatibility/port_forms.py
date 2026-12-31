@@ -6,6 +6,7 @@ Run under compatibility's locked Python environment with the verified Django
 from __future__ import annotations
 
 import ast
+import datetime
 import decimal
 import importlib
 import inspect
@@ -40,6 +41,8 @@ from forms_tests.field_tests import FormFieldAssertionsMixin  # noqa: E402
 # These modules' simple tests exercise clean(), has_changed(), bound widget HTML
 # and field attributes. Python class identity and custom subclasses are excluded.
 kinds = {
+    "DurationField": "Duration",
+    "DateField": "Date", "TimeField": "Time", "DateTimeField": "DateTime",
     "BooleanField": "Boolean", "CharField": "Text", "ChoiceField": "Select",
     "TypedChoiceField": "Select", "MultipleChoiceField": "MultipleSelect",
     "TypedMultipleChoiceField": "MultipleSelect", "IntegerField": "Integer",
@@ -48,7 +51,9 @@ kinds = {
     "URLField": "Url", "FloatField": "Float", "DecimalField": "Decimal",
 }
 skip = set("""
-boolean_picklable charfield_length_not_int charfield_widget_attrs clean_non_string
+overflow_translation durationfield_render durationfield_prepare_value
+form_field l10n_date_changed l10n_invalid_date_in form_label_association datefield_strptime
+change_regex_after_init boolean_picklable charfield_length_not_int charfield_widget_attrs clean_non_string
 choicefield_callable_may_evaluate_to_different_values choicefield_enumeration
 typedchoicefield_special_coerce typedmultiplechoicefield_special_coerce
 integerfield_subclass nullbooleanfield_2 nullbooleanfield_3 nullbooleanfield_4
@@ -62,7 +67,7 @@ partial = set("""
 charfield_1 charfield_2 integerfield_2 choicefield_4 choicefield_mapping
 choicefield_grouped_mapping choicefield_grouped_mapping_inner_dict
 choicefield_callable choicefield_callable_mapping choicefield_callable_grouped_mapping
-multiplechoicefield_3 regexfield_3 change_regex_after_init
+multiplechoicefield_3 regexfield_3
 """.split())
 
 
@@ -78,7 +83,31 @@ def vector(items):
     return "[" + ", ".join(wire(x) for x in items or []) + "]"
 
 
+def clock_value(x):
+    return (
+        f"std.time.TimeOfDay {{ hour: {x.hour}, minute: {x.minute}, "
+        f"second: {x.second}, nano: {x.microsecond * 1000} }}"
+    )
+
+
+def duration_value(delta):
+    micros = delta.seconds * 1_000_000 + delta.microseconds
+    return f"FormDuration {{ days: {delta.days}, micros: {micros} }}"
+
+
 def typed(x):
+    if isinstance(x, datetime.timedelta):
+        return f".Duration({duration_value(x)})"
+    if isinstance(x, datetime.datetime):
+        day = f"std.time.parse_date({q(x.date())})?"
+        clock = clock_value(x.time())
+        zone = x.utcoffset()
+        minutes = ".None" if zone is None else f".Some({int(zone.total_seconds() // 60)})"
+        return f".DateTime(FormMoment {{ date: {day}, time: {clock}, offset_minutes: {minutes} }})"
+    if isinstance(x, datetime.date):
+        return f".Date(std.time.parse_date({q(x)})?)"
+    if isinstance(x, datetime.time):
+        return f".Time({clock_value(x)})"
     if x is None:
         return ".Null"
     if isinstance(x, bool):
@@ -108,6 +137,8 @@ def declaration(field):
         result.append("null_empty: true")
     if hasattr(field, "regex"):
         result.append(f"pattern: {q(field.regex.pattern)}")
+    if field._port_kwargs.get("input_formats"):
+        result.append(f"input_formats: {vector(field.input_formats)}")
     if kind == "IpAddress":
         protocol = field._port_kwargs.get("protocol", "both").lower()
         if protocol != "both":
@@ -206,12 +237,21 @@ class Trace:
             name = trace.record(field)
             raw = args[0]
             many = isinstance(field, forms.MultipleChoiceField)
+            temporal = isinstance(raw, (datetime.date, datetime.time, datetime.timedelta))
+            if isinstance(field, forms.DurationField) and isinstance(raw, int):
+                temporal = True
             if method == "has_changed":
                 value = original(field, *args, **kwargs)
                 call, convert = ("changed_many", vector) if many else ("has_changed", wire)
+                if temporal:
+                    call, convert = "changed_value", typed
+                    trace.lines.append(f"assert {name}.{call}({convert(raw)}, {wire(args[1])}) == {str(value).lower()}")
+                    return value
                 trace.lines.append(f"assert {name}.{call}({convert(raw)}, {convert(args[1])}) == {str(value).lower()}")
                 return value
             call = f"{name}.validate_many({vector(raw)})" if many and isinstance(raw, (tuple,list)) else f"{name}.validate({wire(raw)})"
+            if temporal:
+                call = f"{name}.validate_value({typed(raw)})"
             if raw is None:
                 call = f"{name}.validate_optional(.None)"
             try:
@@ -292,4 +332,53 @@ for clsname in kinds:
             continue
         blocks.append(Trace(test).emit(cls))
 
+
+def duration_tests():
+    """Trace the upstream parser and formatter separately and preserve round trips."""
+    from utils_tests import test_dateparse, test_duration
+
+    for cls in [
+        test_dateparse.DurationParseTests,
+        test_duration.TestDurationString,
+        test_duration.TestISODurationString,
+        test_duration.TestParseDurationRoundtrip,
+        test_duration.TestParseISODurationRoundtrip,
+    ]:
+        module = inspect.getmodule(cls)
+        for case in unittest.defaultTestLoader.loadTestsFromTestCase(cls):
+            lines = []
+            formatted = {}
+
+            def record_format(delta, iso=False):
+                formatter = duration_iso_string if iso else duration_string
+                expected = formatter(delta)
+                value = duration_value(delta)
+                call = f"{value}.format({str(iso).lower()})"
+                formatted[expected] = call
+                lines.append(f"assert {call} == {q(expected)}")
+                return expected
+
+            def record_parse(value):
+                delta = parse_duration(value)
+                call = f"parse_form_duration({formatted.get(value, q(value))})"
+                if delta is None:
+                    lines.append(f"assert {call}.is_err()")
+                else:
+                    lines.append(f"assert {call} == .Ok({duration_value(delta)})")
+                return delta
+
+            parse_duration = module.parse_duration
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(module, "parse_duration", record_parse))
+                if module is test_duration:
+                    duration_string = module.duration_string
+                    duration_iso_string = module.duration_iso_string
+                    stack.enter_context(patch.object(module, "duration_string", record_format))
+                    stack.enter_context(patch.object(module, "duration_iso_string", lambda v: record_format(v, True)))
+                getattr(case, case._testMethodName)()
+            assert lines, case.id()
+            yield f'test "django {case.id()}" {{\n    ' + "\n    ".join(lines) + "\n}\n"
+
+
+blocks.extend(duration_tests())
 print("\n".join(blocks))

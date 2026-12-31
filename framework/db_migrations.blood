@@ -7,6 +7,15 @@ pub struct Migration {
     pub models: Vec<Model>,
     pub renames: Vec<RenameField> = [],
     pub indexes: Vec<DbIndex> = [],
+    pub table_renames: Vec<RenameTable> = [],
+    pub fills: Vec<FieldFill> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RenameTable {
+    pub old: str,
+    pub new: str,
 }
 
 /// Renames are explicit. A missing field and a new field may hold unrelated data.
@@ -30,7 +39,7 @@ priv fn db_order(models: [Model]) -> Vec<u64> fails { bsqlite.Error } {
     let tables: Vec<str> = []
     for model in models {
         let name = std.text.ascii_lower_str(model.table)
-        if name == "briar_migrations" || tables.contains(name) { fail bsqlite.Error.Usage }
+        if name == "briar_migrations" || name == REBUILD_TABLE || tables.contains(name) { fail bsqlite.Error.Usage }
         tables.push(move name)
         let _ = model.create_sql()?
     }
@@ -55,12 +64,14 @@ priv fn db_order(models: [Model]) -> Vec<u64> fails { bsqlite.Error } {
 priv fn db_snapshot(step: Migration, dialect: DbDialect) -> str fails { bsqlite.Error } {
     let tables: Vec<str> = []
     for i in db_order(step.models)? { tables.push(step.models[i].create_sql_for(dialect)?) }
+    if !step.fills.is_empty() { tables.push(std.json.encode(step.fills)) }
+    if !step.table_renames.is_empty() { tables.push(std.json.encode(step.table_renames)) }
     if !step.renames.is_empty() { tables.push(std.json.encode(step.renames)) }
     if !step.indexes.is_empty() { tables.push(std.json.encode(db_indexes(step, dialect)?)) }
     std.json.encode(tables)
 }
 
-/// Preview the forward or reverse operations for one additive schema change.
+/// Preview operations for one schema change. Use Migration.plan_after when indexes are managed.
 /// Reverse operations intentionally discard data held by the added fields.
 /// A removed, retyped or renamed field in a forward migration is rejected.
 pub fn db_plan(older: [Model], newer: [Model], reverse: bool) -> Vec<str> fails { bsqlite.Error } {
@@ -68,13 +79,16 @@ pub fn db_plan(older: [Model], newer: [Model], reverse: bool) -> Vec<str> fails 
 }
 
 pub fn db_plan_for(older: [Model], newer: [Model], reverse: bool, dialect: DbDialect) -> Vec<str> fails { bsqlite.Error } {
+    db_change_plan(older, newer, reverse, dialect, [])?
+}
+
+priv fn db_change_plan(older: [Model], newer: [Model], reverse: bool, dialect: DbDialect, fills: [FieldFill])
+    -> Vec<str> fails { bsqlite.Error } {
     let _ = db_order(older)?
+    let fill_tables = db_fill_tables(older, newer, fills)?
     let order = db_order(newer)?
     for model in older {
-        let .Some(i) = db_table_index(newer, model.table) else { fail bsqlite.Error.Unsupported }
-        for f in model.fields {
-            if newer[i].field(f.name) != .Some(f.clone()) { fail bsqlite.Error.Unsupported }
-        }
+        if db_table_index(newer, model.table).is_none() { fail bsqlite.Error.Unsupported }
     }
     let sql: Vec<str> = []
     for i in order {
@@ -84,9 +98,18 @@ pub fn db_plan_for(older: [Model], newer: [Model], reverse: bool, dialect: DbDia
             sql.push(if reverse { "DROP TABLE $table" } else { model.create_sql_for(dialect)? })
             continue
         }
+        if db_needs_rebuild(older[old], model)? || fill_tables.contains(model.table) {
+            if dialect != .SQLite { fail bsqlite.Error.Unsupported }
+            if reverse {
+                let ops = db_rebuild_sql(model, older[old], [])?
+                for j in 0..ops.len() { sql.push(ops[ops.len() - 1 - j].clone()) }
+            } else {
+                sql.append_move(db_rebuild_sql(older[old], model, fills)?)
+            }
+            continue
+        }
         for field in model.fields {
             if older[old].field(field.name).is_some() { continue }
-            if field.unique { fail bsqlite.Error.Unsupported }
             if reverse {
                 let col = db_name(field.name)?
                 sql.push("ALTER TABLE $table DROP COLUMN $col")
@@ -111,9 +134,29 @@ pub fn Migration.plan(step: Migration, older: [Model], reverse: bool, dialect: D
 
 priv fn db_table_changes(step: Migration, older: [Model], reverse: bool, dialect: DbDialect)
     -> Vec<str> fails { bsqlite.Error } {
-    if step.renames.is_empty() { return db_plan_for(older, step.models, reverse, dialect)? }
+    if step.renames.is_empty() && step.table_renames.is_empty() { return db_change_plan(older, step.models, reverse, dialect, step.fills)? }
     let before = older.to_vec()
     let renamed: Vec<str> = []
+    for change in step.table_renames {
+        let .Some(i) = db_table_index(before, change.old) else { fail bsqlite.Error.Usage }
+        for model in before {
+            if std.text.eq_ignore_ascii_case(model.table, change.new) { fail bsqlite.Error.Usage }
+        }
+        if db_table_index(step.models, change.new).is_none() { fail bsqlite.Error.Usage }
+        if dialect == .PostgreSQL && change.new.len() > 63 { fail bsqlite.Error.Usage }
+        let src = db_name(change.old)?
+        let dst = db_name(change.new)?
+        before[i].table = change.new.clone()
+        for j in 0..before.len() {
+            for k in 0..before[j].fields.len() {
+                if before[j].fields[k].kind == .Foreign(change.old.clone()) {
+                    before[j].fields[k].kind = .Foreign(change.new.clone())
+                }
+            }
+        }
+        if reverse { renamed.push("ALTER TABLE $dst RENAME TO $src") }
+        else { renamed.push("ALTER TABLE $src RENAME TO $dst") }
+    }
     for change in step.renames {
         let .Some(i) = db_table_index(before, change.table) else { fail bsqlite.Error.Usage }
         if change.old == "id" || before[i].field(change.new).is_some() { fail bsqlite.Error.Usage }
@@ -131,7 +174,7 @@ priv fn db_table_changes(step: Migration, older: [Model], reverse: bool, dialect
         if reverse { renamed.push("ALTER TABLE $table RENAME COLUMN $dst TO $src") }
         else { renamed.push("ALTER TABLE $table RENAME COLUMN $src TO $dst") }
     }
-    let delta = db_plan_for(before, step.models, reverse, dialect)?
+    let delta = db_change_plan(before, step.models, reverse, dialect, step.fills)?
     if reverse {
         for i in 0..renamed.len() { delta.push(renamed[renamed.len() - 1 - i].clone()) }
         return delta
@@ -145,7 +188,7 @@ priv fn db_step(history: [Migration], i: u64, reverse: bool, dialect: DbDialect)
     history[i].plan_after(history[i - 1], reverse, dialect)?
 }
 
-priv fn db_apply(mut db: bsqlite.Database, history: [Migration], target: u64)
+priv fn db_apply(mut db: bsqlite.Database, history: [Migration], target: u64, check_foreign_keys: bool = false)
     needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("CREATE TABLE IF NOT EXISTS briar_migrations (version INTEGER PRIMARY KEY, snapshot TEXT NOT NULL)")?
     let rows = db_strings(db.query("SELECT version, snapshot FROM briar_migrations ORDER BY version")?)?
@@ -158,16 +201,12 @@ priv fn db_apply(mut db: bsqlite.Database, history: [Migration], target: u64)
     }
     let current = rows.len()
     while current > target {
-        for statement in db_step(history, current - 1, true, .SQLite)? {
-            let _ = db.exec(statement)?
-        }
+        db_run_plan(mut db, db_step(history, current - 1, true, .SQLite)?, check_foreign_keys)?
         let _ = db_exec(mut db, "DELETE FROM briar_migrations WHERE version = ?", ["$current"])?
         current -= 1
     }
     while current < target {
-        for statement in db_step(history, current, false, .SQLite)? {
-            let _ = db.exec(statement)?
-        }
+        db_run_plan(mut db, db_step(history, current, false, .SQLite)?, check_foreign_keys)?
         let snapshot = db_snapshot(history[current], .SQLite)?
         current += 1
         let _ = db_exec(mut db, "INSERT INTO briar_migrations(version,snapshot) VALUES (?,?)", ["$current", snapshot])?
@@ -182,6 +221,7 @@ pub fn db_migrate(mut db: bsqlite.Database, history: [Migration], target: u64)
     for i in 0..history.len {
         if history[i].version != i + 1 { fail bsqlite.Error.Usage }
     }
+    if db_has_rebuild(history) { return db_checked_apply(mut db, history, target)? }
     db.transaction_immediate(|mut tx: bsqlite.Database| {
         db_apply(mut tx, history, target)?
     })?

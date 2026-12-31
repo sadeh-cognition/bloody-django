@@ -130,11 +130,22 @@ Writes are transactional and can nest inside `db_atomic`. A missing target rolls
 Keep a frozen copy of every historical model definition. The short example above uses the current structs for a new database. Before editing those structs, preserve the original schema separately. Each `Migration` describes **all** models at that version. Start with 1 and increment by one. Parent tables are created first.
 
 - Use `step.plan(previous_models, false, .SQLite)?` to preview a step. Pass `true` for its reverse.
-- Add tables or non-unique columns. For a new required column on existing data, supply a compatible default.
+- Add tables or columns. For a new required column on existing data, supply a compatible default or a one-time fill on SQLite.
 - For a rename, change the name in the next snapshot and include `renames: [RenameField { table: "books", old: "title", new: "caption" }]` in that migration. The planner refuses to guess.
+- To rename a table, supply `table_renames: [RenameTable { old: "books", new: "volumes" }]` and update all foreign keys that refer to it in the new models. Column renames in the same step use the new table name.
 - Use `db_migrate(mut db, history, target)?` with the full history. The ledger records schema definitions and renames. Changing a recorded definition causes a mismatch. This check compares the ledger to the supplied history and cannot detect every manual edit to the database.
 
-**Reversing an addition removes the added columns or tables and their contents.** Target zero removes the entire managed schema. Reversing a rename preserves the existing values. Removed or retyped fields, constraint changes, cyclic dependencies between tables and automatic data transformations remain unsupported. See the [migration tests](../framework/db_migrations_tests.blood).
+**Reversing an addition removes the added columns or tables and their contents.** Target zero removes the entire managed schema. Reversing a rename preserves the existing values. Forward removal of columns or tables, general type conversions, cyclic dependencies between tables and arbitrary data transformations remain unsupported. See the [migration tests](../framework/db_migrations_tests.blood).
+
+### Change SQLite field constraints
+
+Change `nullable`, `default_value`, `unique` or `max_length` in the next model snapshot. You can also add a unique field, convert an integer ID to or from a foreign key, change its target or switch between one-to-one and many-to-one relationships by changing the foreign key's `unique` flag.
+
+When a nullable column becomes required, a supplied default replaces existing NULLs. Reversing restores the old schema and retains those replacement values. To supply an initial value only for rows already present when adding a column, include `fills: [FieldFill { table: "books", column: "edition", value: "1" }]` in the new migration. Future inserts follow the column definition. Fills are stored in migration history, so use public constants.
+
+Briar copies changed tables inside one transaction, preserves primary keys and their allocation counters and rebuilds managed indexes. The process needs space for a second copy of each affected table in turn. Use `db_migrate` outside any transaction on a dedicated connection. SQL previews omit transaction and connection setup. For histories with table rebuilds, Briar temporarily disables foreign key enforcement on that connection to preserve dependent rows, checks references after each step and restores enforcement afterward. Duplicate values, orphaned rows or incompatible values abort the migration, including changes to the ledger. A rollback can also fail if new rows violate the old constraints.
+
+Use only tables fully described by the snapshots. Rebuilds reject unmanaged indexes and triggers on the affected table. External views, manual column edits and extra constraints are outside the planner's scope. Reserve the table name `__briar_rebuild` for the migration engine. See the [rebuild tests](../framework/db_rebuild_tests.blood) and [failure cases](../framework/db_rebuild_guard_tests.blood).
 
 ## Generate versioned JSON migrations
 
@@ -168,7 +179,9 @@ if !steps.is_empty() { db_migrate(mut db, steps, steps.len())? }
 
 The loader checks file numbering, format, each version's contents and the transition from its predecessor. It rejects missing versions, unsafe schema changes, nonregular JSON files and files over 16 MiB. A missing directory returns an empty history. Keep unrelated JSON files elsewhere.
 
-To rename a column, pass the updated models and the explicit change to `make_renamed_migration("migrations", models, [RenameField { table: "books", old: "title", new: "caption" }], false)?`. To switch from inline migrations, reproduce each historical version in order before generating new versions. Saving only the latest models as version one would conflict with an existing database's ledger. The [snapshot tests](../framework/db_snapshot_tests.blood) show a complete dry run, rename, upgrade and rollback.
+To rename a column, pass the updated models and the explicit change to `make_renamed_migration("migrations", models, [RenameField { table: "books", old: "title", new: "caption" }], false)?`. Use `make_table_migration(directory, models, tables, renames, dry_run)?` with a list of `RenameTable` changes and optional column renames (pass `[]` for none). Both rename helpers update existing named indexes. Use `make_filled_migration(directory, models, fills, dry_run)?` for a one-time fill when adding columns. Existing format 1 snapshots remain readable.
+
+To switch from inline migrations, reproduce each historical version in order before generating new versions. Saving only the latest models as version one would conflict with an existing database's ledger. The [snapshot tests](../framework/db_snapshot_tests.blood) show a complete dry run, rename, upgrade and rollback.
 
 ## Named indexes and composite uniqueness
 
@@ -186,7 +199,7 @@ let preview = revision.plan_after(history[0], false, .SQLite)?
 assert preview[0].starts_with("CREATE UNIQUE INDEX ")
 ```
 
-For file-backed migrations, use `make_indexed_migration(directory, models, renames, indexes, dry_run)?`. Omitting an existing index from that list drops it. The simpler `make_migration` keeps existing indexes. If a column in an index changes name, supply its updated index alongside the rename. The planner drops affected indexes before table changes, then recreates them in the same transaction. Existing snapshots without an index list remain readable. See the [schema tests](../framework/db_index_tests.blood). Expression, partial and covering indexes are unsupported.
+For file-backed migrations, use `make_indexed_migration(directory, models, renames, indexes, dry_run)?`. Omitting an existing index from that list drops it. The simpler `make_migration` keeps existing indexes. When using the indexed generator, supply the updated indexes alongside any column renames. The planner drops affected indexes before table changes, then recreates them in the same transaction. Existing snapshots without an index list remain readable. See the [schema tests](../framework/db_index_tests.blood). Expression, partial and covering indexes are unsupported.
 
 ## Commit hooks and transaction boundaries
 
@@ -229,4 +242,4 @@ python3 postgres/test_pg.py --version 16
 python3 postgres/test_pg.py --version 17
 ```
 
-The standalone tests also cover compound filters, subqueries, expression projections, constraints, migration history, indexes and reversals. The Polls server still uses SQLite. PostgreSQL lacks the many-to-many manager and commit hooks. [Blood's PostgreSQL driver](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/sql/pg/README.md) warns that its cryptography and TLS are unaudited. Keep this adapter in development environments.
+PostgreSQL supports explicit table and column renames in either direction. One-time fills and changes requiring a SQLite table rebuild return `Unsupported` on PostgreSQL. The standalone tests also cover compound filters, subqueries, expression projections, constraints, migration history, indexes and reversals. The Polls server still uses SQLite. PostgreSQL lacks the many-to-many manager and commit hooks. [Blood's PostgreSQL driver](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/sql/pg/README.md) warns that its cryptography and TLS are unaudited. Keep this adapter in development environments.

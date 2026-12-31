@@ -25,11 +25,11 @@ OK (skipped=1931, expected failures=5)
 
 This run establishes a baseline for Django itself. The [Django test runner](https://docs.djangoproject.com/en/5.2/internals/contributing/writing-code/unit-tests/) uses Django's Python classes and database infrastructure. Its results cannot be counted as Blood test passes. The JavaScript suite, alternative database servers and optional integrations were outside this run.
 
-## Named native ports
+## Native tests on main
 
-[Briar's native report](../compatibility/reports/native.json) records 1,444 passing Blood tests in release mode and the same 1,444 with AddressSanitizer. These include 1,267 named Django ports, 40 partial adaptations and 137 additional tests. Each of the 1,267 named source methods also passed in the pinned Python implementation. No skips occurred in the named Python run. A separate default upstream sample ran 483 Python tests with seven skips.
+[Briar's native report](../compatibility/reports/native.json) records 1,772 passing Blood tests in release mode and the same 1,772 with AddressSanitizer. These include 1,578 named Django ports, 44 partial adaptations and 150 additional tests. Each of the 1,578 named source methods also passed in the pinned Python implementation. No skips occurred in the named Python run. A separate default upstream sample ran 483 Python tests with seven skips.
 
-The [method review](porting.md) and [mapping](../compatibility/reports/port-status.csv) account for all 16,660 static definitions. The strict completeness check still fails on 15,393 unresolved definitions. Applicability has not been determined for all of them.
+The [method review](porting.md) and [mapping](../compatibility/reports/port-status.csv) account for all 16,660 static definitions. The strict completeness check still fails on 15,082 unresolved definitions. Applicability has not been determined for all of them.
 
 ## Blood comparisons
 
@@ -46,7 +46,7 @@ These are 339 comparisons against Django and 69 independent admin checks. They m
 
 An additional browser smoke test passed using Playwright 1.66.1 and Chromium 161.0.8219.4. It covered a missing choice, successful vote, administrator sign-in, generated add and edit forms, sign-out, denial of subsequent admin access and publication of the edited question.
 
-## Linux development build
+## Linux development build from the initial 0.2.0 archive
 
 The components of `bash scripts/verify.sh --browser --postgres --edge --load` were exercised locally. The build, upstream, application, database and load checks were run in separate processes using copies of the verified sources. The generated Notebook project passed its two native tests, three additional [public API tests](../scripts/consumer_tests.blood) and real HTTP checks for submitting, listing and opening a note, a schema rollback and an upgrade. An offline SQLite backup restored Polls to another file. The harness compared rows, checked foreign keys and integrity, then restarted the server on the restored file. The optional PostgreSQL adapter passed on disposable PostgreSQL 16 and 17 instances. The worker-pool run repeated all 65 Polls comparisons with four workers and 16 concurrent votes.
 

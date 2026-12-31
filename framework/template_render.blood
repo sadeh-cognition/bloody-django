@@ -66,14 +66,18 @@ priv fn TemplateRenderer.render_doc(mut r: TemplateRenderer, engine: Templates, 
     loop {
         if chain.len() >= 16 { fail TemplateError.Limit }
         let .Some(source) = engine.sources.get_view(name) else { fail TemplateError.Missing }
-        let doc = if engine.compiled.lookup(name) is .Some(cached) { cached }
+        let consumed: u64 = 0
+        for ancestor in chain { if ancestor.name == name { consumed += 1 } }
+        let doc = if consumed > 0 && engine.fallbacks.get_view(name) is .Some(other) && consumed <= other.len() {
+                template_compile(other[consumed-1], name, engine.libraries)?
+            } else if engine.compiled.lookup(name) is .Some(cached) { cached }
             else { template_compile(source, name, engine.libraries)? }
         if engine.debug { r.trace.push(name.clone()) }
         let parent = doc.parent.clone()
         chain.push(move doc)
         if parent.is_empty() { break }
         let value = template_expr(parent, ctx, r.scope)?
-        name = value.text.clone()
+        name = template_relative(name, value.text, true)?
     }
     let root = chain.len() - 1
     let local = Record.new()
@@ -117,7 +121,8 @@ priv fn TemplateRenderer.render_block(mut r: TemplateRenderer, engine: Templates
 
 priv fn TemplateRenderer.render_for(mut r: TemplateRenderer, engine: Templates, docs: [TemplateDoc],
     index: u64, start: u64, ctx: Context, escape: bool, depth: u64) fails { TemplateError } {
-    let words = template_split(docs[index].tokens[start].body, ' ')?
+    let clause = docs[index].tokens[start].body.replace(", ", ",")
+    let words = template_split(clause, ' ')?
     if words.len() < 3 || words.len() > 4 || words[1] != "in" { fail TemplateError.Syntax }
     if words.len() == 4 && words[3] != "reversed" { fail TemplateError.Syntax }
     let end = docs[index].tokens[start].end
@@ -130,9 +135,17 @@ priv fn TemplateRenderer.render_for(mut r: TemplateRenderer, engine: Templates, 
             let k = if words.len() == 4 { groups.len() - i - 1 } else { i }
             let row = Record.new()
             row.set("grouper", groups[k].key)
-            r.scope.push(template_loop_record(alias, row, i, groups.len()))
+            let frame = template_loop_record(alias, row, i, groups.len())
+            let list = "$alias.list"
+            if alias.contains(",") {
+                let aliases = alias.split(",")
+                if aliases.len() != 2 { fail TemplateError.Syntax }
+                frame.set(aliases[0], groups[k].key)
+                list = aliases[1].clone()
+            }
+            r.scope.push(move frame)
             let inner = ctx.clone()
-            let _ = inner.lists.insert("$alias.list", groups[k].rows.clone())
+            let _ = inner.lists.insert(move list, groups[k].rows.clone())
             r.section(engine, docs, index, start + 1, stop, inner, escape, depth)?
             r.pop()?
         }
@@ -220,7 +233,11 @@ priv fn TemplateRenderer.section(mut r: TemplateRenderer, engine: Templates, doc
             "autoescape" => r.section(engine, docs, index, at + 1, end, ctx, body == "on", depth + 1)?,
             "with" => {
                 let words = template_split(body, ' ')?
-                let frame = template_assign(words, 0, ctx, r.scope)?
+                let frame = if words.len() == 3 && words[1] == "as" {
+                    let local = Record.new()
+                    local.set(words[2], template_expr(words[0], ctx, r.scope)?.text)
+                    local
+                } else { template_assign(words, 0, ctx, r.scope)? }
                 r.scope.push(move frame)
                 r.section(engine, docs, index, at + 1, end, ctx, escape, depth + 1)?
                 r.pop()?
@@ -245,9 +262,19 @@ priv fn TemplateRenderer.section(mut r: TemplateRenderer, engine: Templates, doc
                 let words = template_split(body, ' ')?
                 if words.is_empty() { fail TemplateError.Syntax }
                 let name = template_expr(words[0], ctx, r.scope)?
+                name.text = template_relative(docs[index].name, name.text, false)?
+                if words.len() > 1 && words[1] == "only" && words.len() > 2 {
+                    let reordered = words.slice(2, words.len())
+                    let first = words[0].clone()
+                    words.clear()
+                    words.push(move first)
+                    for part in reordered { words.push(part.clone()) }
+                    words.push("only")
+                }
                 if words.len() > 1 && words[words.len()-1] == "only" {
                     let _ = words.pop() ?? fail TemplateError.Syntax
                     let isolated = Context.new()
+                    isolated.invalid = ctx.invalid.clone()
                     isolated.routes = ctx.routes.clone()
                     isolated.catalog = ctx.catalog.clone()
                     if words.len() > 1 { isolated.values = template_assign(words, 2, ctx, r.scope)? }
@@ -283,6 +310,19 @@ priv fn TemplateRenderer.section(mut r: TemplateRenderer, engine: Templates, doc
                 }
             },
             "cache" => r.render_fragment(engine, docs, index, at, ctx, escape, depth + 1)?,
+            "resetcycle" => {
+                let target = docs[index].tokens[at].next
+                let field = docs[index].tokens[target].next
+                if field == 0 {
+                    let _ = r.positions.remove("$source_name:$target")
+                } else {
+                    let args = template_split(docs[index].tokens[target].body, ' ')?
+                    if r.cycles.remove(args[field]) is .Some(cycle) {
+                        cycle.index = 0
+                        let _ = r.cycles.insert(args[field].clone(), move cycle)
+                    }
+                }
+            },
             "cycle" | "ifchanged" => {
                 let id = "$source_name:$at"
                 if kind == "cycle" { tpl_cycle(mut r, ctx, body, escape, id)? }
@@ -303,11 +343,7 @@ priv fn TemplateRenderer.section(mut r: TemplateRenderer, engine: Templates, doc
                     template_emit(mut r, result.text)?
                 }
             },
-            "static" => {
-                let path = template_expr(body, ctx, r.scope)?
-                let encoded = html_escape(path.text)
-                template_emit(mut r, "/static/$encoded")?
-            },
+            "static" | "get_static_prefix" | "get_media_prefix" => tpl_static(mut r, kind, body, ctx, escape)?,
             "blocktranslate" | "blocktrans" => template_blocktranslate(mut r, ctx, docs[index].tokens, at, escape)?,
             "url" | "translate" | "trans" => template_named_tag(mut r, kind, body, ctx, escape)?,
             "lorem" => template_emit(mut r, tpl_lorem(body, ctx, r.scope)?)?,
@@ -322,7 +358,7 @@ priv fn TemplateRenderer.section(mut r: TemplateRenderer, engine: Templates, doc
 /// must come from the application. Treat user input solely as context data.
 pub fn Templates.render(engine: Templates, key: str, ctx: Context) -> str fails { TemplateError } {
     let r = TemplateRenderer { scope: [Record.new()] }
-    r.render_doc(engine, key, ctx, true, 0)?
+    r.render_doc(engine, key, ctx, engine.autoescape, 0)?
     r.output.clone()
 }
 
@@ -334,7 +370,7 @@ pub fn render_template(source: str, ctx: Context) -> str fails { TemplateError }
 
 pub fn Templates.render_trace(engine: Templates, key: str, ctx: Context) -> (str, Vec<str>) fails { TemplateError } {
     let r = TemplateRenderer { scope: [Record.new()] }
-    r.render_doc(engine, key, ctx, true, 0)?
+    r.render_doc(engine, key, ctx, engine.autoescape, 0)?
     (r.output.clone(), r.trace.clone())
 }
 
@@ -370,7 +406,7 @@ priv fn TemplateRenderer.render_changed(mut r: TemplateRenderer, engine: Templat
 
 pub fn Templates.render_cached(engine: Templates, key: str, ctx: Context, mut store: TemplateFragments, now: u64) -> str fails { TemplateError } {
     let r = TemplateRenderer { scope: [Record.new()], fragments: store.clone(), now }
-    r.render_doc(engine, key, ctx, true, 0)?
+    r.render_doc(engine, key, ctx, engine.autoescape, 0)?
     store.entries = move r.fragments.entries
     r.output.clone()
 }
