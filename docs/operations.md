@@ -9,7 +9,7 @@ The executable targets Linux x86-64 on Ubuntu 24.04 with `libsodium.so.23`. HTTP
 3. For PostgreSQL, supply the local Docker images `postgres:16` and `postgres:17`. The test uses a new container with temporary storage, a random password and an ephemeral loopback port per run. It does not use a pre-existing application database.
 4. For browser tests, run `cd compatibility && uv run --locked --extra browser playwright install --only-shell chromium` first. The command `bash scripts/verify.sh --browser --postgres --edge --load` runs the combined verification from the project root.
 
-The project's lint configuration allows `unwired_export` because the framework includes public library APIs that the Polls executable never calls. Other lint checks are enabled. The [workflow](../.github/workflows/verify.yml) includes the release archive and SHA-256 digest used for a fresh Linux runner. This workflow has only been exercised via its local verification script.
+The project's lint configuration allows `unwired_export` because the framework includes public library APIs that the Polls executable never calls. Other lint checks are enabled. The [workflow](../.github/workflows/verify.yml) includes the release archive and SHA-256 digest used for a fresh Linux runner. [The first hosted run](https://github.com/sadeh-cognition/bloody-django/actions/runs/52986375352) verified release and sanitizer tests, sample applications, PostgreSQL, Chromium, HTTPS and the loopback workload. The workflow now also checks the Linux archive in an isolated directory and uploads the archive and checksum as CI artifacts.
 
 ## Local HTTPS verification
 
