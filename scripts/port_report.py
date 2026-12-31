@@ -31,6 +31,11 @@ def audit():
     if results["release_passed"] != results["asan_passed"] or results["release_passed"] < len(names):
         raise ValueError("Native verdict counts disagree")
 
+    extras = {key for key in results if key.endswith("_passed")} - {"release_passed", "asan_passed"}
+    if extras and (extras != {"ubsan_passed", "tsan_passed"} or
+                   any(results[key] != results["release_passed"] for key in extras)):
+        raise ValueError("Additional native verdict counts disagree")
+
     def rows(name):
         with (ports.FILES / name).open(encoding="utf-8", newline="") as stream:
             return list(csv.DictReader(stream))

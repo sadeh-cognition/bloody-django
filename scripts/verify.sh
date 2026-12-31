@@ -10,7 +10,12 @@ blood lint --frozen
 cd "$ROOT/compatibility"
 export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
 uv run --locked python upstream.py --ports
-uv run --locked python port_status.py
+native_flags=()
+if [[ " $* " == *" --all-sanitizers "* ]]; then
+  native_flags+=(--all-sanitizers)
+fi
+python3 ../scripts/test_native_reports.py
+uv run --locked python port_status.py "${native_flags[@]}"
 python3 ../scripts/port_report.py --csv reports/port-areas.csv --check-doc
 python3 ../scripts/test_port_document.py
 python3 ../scripts/test_runtime_report.py

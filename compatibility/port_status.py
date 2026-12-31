@@ -1,4 +1,4 @@
-"""Cross-check named Blood ports with the source inventory and two native verdicts."""
+"""Cross-check named Blood ports with the source inventory and native workspace verdicts."""
 
 import argparse
 import csv
@@ -54,7 +54,13 @@ def inventory_hashes():
     return hashes
 
 
+PRIMARY = ("release", "asan")
+ALL_MODES = (*PRIMARY, "ubsan", "tsan")
+
+
 def validate_report(path, index, mode):
+    if mode not in ALL_MODES:
+        raise ValueError(f"Unknown native mode {mode}")
     result = json.loads(path.read_text())
     if not result["ok"] or result["failed"] or result["skipped"] or result["refused"] or result["omitted"]:
         raise ValueError(f"Incomplete or failing Blood run in {path}")
@@ -63,8 +69,8 @@ def validate_report(path, index, mode):
         raise ValueError("A full native workspace run is required")
     if mode == "release" and (not result["release"] or result["sanitizer"] != "none"):
         raise ValueError("Use a release build for the first report")
-    if mode == "asan" and result["sanitizer"] != "asan":
-        raise ValueError("Use AddressSanitizer for the second report")
+    if mode != "release" and (result["release"] or result["sanitizer"] != mode):
+        raise ValueError(f"Expected {mode} instrumentation")
     executed = set()
     for choice in result["choices"]:
         name = choice["name"]
@@ -81,8 +87,23 @@ def validate_report(path, index, mode):
     return executed
 
 
-def native(destination):
-    for mode, flags in [("release", ["--release", "--trials", "100"]), ("asan", ["--asan"])]:
+def validate_native(directory, index, modes=PRIMARY):
+    """Compare exact names, including the framework-only regression suite."""
+    if modes not in (PRIMARY, ALL_MODES):
+        raise ValueError("Expected the primary or full set of native configurations")
+    baseline = None
+    for mode in modes:
+        names = validate_report(directory / f"{mode}.json", index, mode)
+        if baseline is None:
+            baseline = names
+        elif names != baseline:
+            raise ValueError(f"{mode} and release selected different tests: {sorted(names ^ baseline)[:3]}")
+    return len(baseline)
+
+
+def native(destination, modes=PRIMARY):
+    for mode in modes:
+        flags = ["--release", "--trials", "100"] if mode == "release" else [f"--{mode}"]
         path = destination / (mode + ".json")
         print(f"Native Blood {mode}", flush=True)
         with path.open("wb") as stream:
@@ -200,7 +221,7 @@ def check_source(root, version):
         print(f"All {len(labels)} original Django cases passed in Python")
 
 
-def record(directory):
+def record(directory, modes=PRIMARY):
     index = port_index()
     source = json.loads((FILES / "django-ports.json").read_text())
     if source.get("inventory_sha256") != inventory_hashes():
@@ -208,10 +229,7 @@ def record(directory):
     if source["source_sha256"] != evidence_hash() or source["labels"] != sorted(
             n for n, (kind, _, _) in index.items() if kind == "django"):
         raise ValueError("Stale Django evidence. Rerun upstream.py --ports")
-    release = validate_report(directory / "release.json", index, "release")
-    asan = validate_report(directory / "asan.json", index, "asan")
-    if release != asan:
-        raise ValueError("Native configurations selected different tests")
+    passed = validate_native(directory, index, modes)
     with (FILES / "django-tests.csv").open() as stream:
         inventory = list(csv.DictReader(stream))
     with (FILES / "template-audit.csv").open() as stream:
@@ -239,7 +257,7 @@ def record(directory):
         writer.writerow(("source_name", "status", "native_file", "line", "release", "asan", "python", "note", "upstream"))
         writer.writerows(rows)
     summary = {"django": source["django"], "definitions": len(rows), "statuses": counts,
-               "release_passed": len(release), "asan_passed": len(asan), "source_sha256": source["source_sha256"]}
+               **{f"{mode}_passed": passed for mode in modes}, "source_sha256": source["source_sha256"]}
     print(json.dumps(summary, indent=2))
     (FILES / "native.json").write_text(json.dumps(summary, indent=2) + "\n")
     return counts.get("ported", 0) == len(rows)
@@ -248,14 +266,17 @@ def record(directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--require-complete", action="store_true", help="Reject any unresolved source definition")
+    parser.add_argument("--all-sanitizers", action="store_true",
+                        help="Also run UndefinedBehaviorSanitizer and ThreadSanitizer on the entire workspace")
     args = parser.parse_args()
+    modes = ALL_MODES if args.all_sanitizers else PRIMARY
     port_index()  # Reject unmapped labels before the expensive native builds.
     digest = evidence_hash()
     with tempfile.TemporaryDirectory(prefix="briar-ports-") as tmp:
-        native(Path(tmp))
+        native(Path(tmp), modes)
         if digest != evidence_hash():
             raise SystemExit("Source changed during native tests")
-        complete = record(Path(tmp))
+        complete = record(Path(tmp), modes)
         if args.require_complete and not complete:
             raise SystemExit("Incomplete Django ports. See reports/port-status.csv")
 
