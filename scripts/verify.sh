@@ -23,6 +23,8 @@ python3 scripts/check_storage.py
 python3 scripts/check_staticfiles.py
 python3 scripts/check_mail.py
 python3 scripts/check_apps.py
+python3 -B scripts/test_snapshot.py
+python3 -B scripts/check_snapshot.py
 if [[ " $* " == *"--edge"* ]]; then
   python3 scripts/check_deployment.py
   python3 scripts/check_recovery.py --report compatibility/reports/recovery.json
