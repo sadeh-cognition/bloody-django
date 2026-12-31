@@ -1,0 +1,182 @@
+namespace briar
+
+// Native regressions for SQLite fixture transactions and key assignment.
+// The helpers use the same schema as the Django JSON and JSON Lines ports.
+
+priv fn fixture_regression_wire(first: str, second: str, format: FixtureFormat) -> str {
+    if format == .Json { "[$first,$second]" } else { "$first\n$second\n" }
+}
+
+test "fixture generation cannot capture an explicit primary key from the same batch" {
+    provide { std.sys.Host } {
+        let db = serial_test_database(false)?
+        defer bsqlite.Database.close(move db)
+        let codec = serial_test_codec()?
+        let first = r#"{"model":"serializers.author","pk":null,"fields":{"name":"A"}}"#
+        let second = r#"{"model":"serializers.author","pk":1,"fields":{"name":"B"}}"#
+        for format in [FixtureFormat.Json,FixtureFormat.JsonLines] {
+            let source = fixture_regression_wire(first,second,format)
+            let failed: Option<Vec<FixtureRecord>> = try codec.load(mut db,source,format)
+            assert failed.is_none() && !db.is_in_transaction()
+            assert db_rows(mut db,"SELECT * FROM author",[])?.is_empty()
+        }
+        let source = fixture_regression_wire(second,first,.Json)
+        let saved = codec.load(mut db,source)?
+        assert saved.len() == 2 && saved[0].pk is .Integer(1) && saved[1].pk is .Integer(2)
+        assert db_rows(mut db,"SELECT id,name FROM author ORDER BY id",[])? == [["1","B"],["2","A"]]
+    }
+}
+
+test "generated and explicit fixture keys are compared by physical table across model aliases" {
+    provide { std.sys.Host } {
+        let db = serial_test_database(false)?
+        defer bsqlite.Database.close(move db)
+        let author = FixtureModel { label: "books.author", table: "author", fields: [FixtureField { name: "name" }] }
+        let alias = FixtureModel { label: "books.editor", table: "AUTHOR", fields: [FixtureField { name: "name" }] }
+        let codec = FixtureCodec.new([author,alias])?
+        let source = r#"[{"model":"books.editor","pk":1,"fields":{"name":"B"}},{"model":"books.author","fields":{"name":"A"}}]"#
+        let result: Option<Vec<FixtureRecord>> = try codec.load(mut db,source)
+        assert result.is_none()
+        assert db_rows(mut db,"SELECT * FROM author",[])?.is_empty()
+    }
+}
+
+test "generated keys can match an explicit primary key from another table" {
+    provide { std.sys.Host } {
+        let db = serial_test_database(false)?
+        defer bsqlite.Database.close(move db)
+        let codec = serial_test_codec()?
+        let saved = codec.load(mut db,r#"[{"model":"serializers.author","fields":{"name":"A"}},{"model":"serializers.topic","pk":1,"fields":{"name":"B"}}]"#)?
+        assert saved.len() == 2 && saved[0].pk is .Integer(1) && saved[1].pk is .Integer(1)
+        assert db_rows(mut db,"SELECT name FROM author",[])? == [["A"]]
+        assert db_rows(mut db,"SELECT name FROM topic",[])? == [["B"]]
+    }
+}
+
+test "repeated explicit keys still update supplied fields and preserve omitted fields and links" {
+    provide { std.sys.Host } {
+        let db = serial_test_database()?
+        defer bsqlite.Database.close(move db)
+        let codec = serial_test_codec()?
+        let first = r#"{"model":"serializers.article","pk":1,"fields":{"headline":"A","author":1,"categories":[2,2]}}"#
+        let second = r#"{"model":"serializers.article","pk":1,"fields":{"headline":"B"}}"#
+        let saved = codec.load(mut db,fixture_regression_wire(first,second,.Json))?
+        assert saved.len() == 2 && saved[0].pk is .Integer(1) && saved[1].pk is .Integer(1)
+        assert db_rows(mut db,"SELECT headline,author_id,pub_date FROM article WHERE id=1",[])? == [["B","1","2006-06-16T11:00:00"]]
+        assert db_rows(mut db,"SELECT item_id FROM article_category WHERE owner_id=1",[])? == [["2"]]
+        let inserted = codec.save(mut db,[serial_author(0,"first"),serial_author(0,"updated")])?
+        assert inserted.len() == 2 && inserted[1].pk is .Integer(0)
+        assert db_rows(mut db,"SELECT name FROM author WHERE id=0",[])? == [["updated"]]
+    }
+}
+
+test "fixture generation reads the declared key when it differs from SQLite rowid" {
+    provide { std.sys.Host } {
+        let db = serial_test_database(false)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE custom_key(code INT PRIMARY KEY DEFAULT 42, data TEXT)")?
+        let model = FixtureModel { label: "custom.entry", table: "custom_key", primary: "code",
+            fields: [FixtureField { name: "data" }] }
+        let codec = FixtureCodec.new([model])?
+        let saved = codec.load(mut db,r#"[{"model":"custom.entry","fields":{"data":"example"}}]"#)?
+        assert saved.len() == 1 && saved[0].pk is .Integer(42)
+        assert db_rows(mut db,"SELECT code,data FROM custom_key",[])? == [["42","example"]]
+    }
+}
+
+test "fixture DEFAULT VALUES returns generated keys without any scalar fields" {
+    provide { std.sys.Host } {
+        let db = serial_test_database(false)?
+        defer bsqlite.Database.close(move db)
+        let codec = serial_test_codec()?
+        let saved = codec.load(mut db,r#"[{"model":"serializers.article","fields":{}}]"#)?
+        assert saved.len() == 1 && saved[0].pk is .Integer(1)
+        assert db_rows(mut db,"SELECT id FROM article",[])? == [["1"]]
+    }
+}
+
+test "ignored generated insert never reuses a previous key or replaces another object's links" {
+    provide { std.sys.Host } {
+        let db = serial_test_database()?
+        defer bsqlite.Database.close(move db)
+        let codec = serial_test_codec()?
+        let _ = db.exec("CREATE TRIGGER skip_article BEFORE INSERT ON article BEGIN SELECT RAISE(IGNORE); END;")?
+        let _ = db.exec("CREATE TABLE prior(id INTEGER PRIMARY KEY); INSERT INTO prior VALUES (1)")?
+        assert db.last_insert_rowid() == 1
+        let source = r#"[{"model":"serializers.article","fields":{"headline":"ignored","categories":[2]}}]"#
+        let failed: Option<Vec<FixtureRecord>> = try codec.load(mut db,source)
+        assert failed.is_none()
+        assert db_rows(mut db,"SELECT item_id FROM article_category WHERE owner_id=1 ORDER BY item_id",[])? == [["1"],["3"]]
+        assert db_rows(mut db,"SELECT id FROM article ORDER BY id",[])? == [["1"],["2"]]
+    }
+}
+
+test "ignored explicit inserts roll back the savepoint and leave caller changes intact" {
+    provide { std.sys.Host } {
+        let db = serial_test_database(false)?
+        defer bsqlite.Database.close(move db)
+        let codec = serial_test_codec()?
+        let _ = db.exec("CREATE TRIGGER skip_author BEFORE INSERT ON author WHEN NEW.id=2 BEGIN SELECT RAISE(IGNORE); END;")?
+        let _ = db.exec("BEGIN; INSERT INTO author VALUES(9,'outside')")?
+        for force in [false,true] {
+            let rows = [serial_author(1,"A"),serial_author(2,"B")]
+            let failed: Option<Vec<FixtureRecord>> = try codec.save(mut db,rows,force)
+            assert failed.is_none() && db.is_in_transaction()
+            assert db_rows(mut db,"SELECT id,name FROM author",[])? == [["9","outside"]]
+        }
+        let _ = db.exec("COMMIT")?
+        assert db_rows(mut db,"SELECT id,name FROM author",[])? == [["9","outside"]]
+    }
+}
+
+test "ignored parent updates and interrupted link replacements roll back as a unit" {
+    provide { std.sys.Host } {
+        for event in ["UPDATE ON article","DELETE ON article_category","INSERT ON article_category"] {
+            let db = serial_test_database()?
+            defer bsqlite.Database.close(move db)
+            let codec = serial_test_codec()?
+            let _ = db.exec("CREATE TRIGGER skip_change BEFORE $event BEGIN SELECT RAISE(IGNORE); END;")?
+            let source = r#"[{"model":"serializers.article","pk":1,"fields":{"headline":"changed","categories":[2]}}]"#
+            let failed: Option<Vec<FixtureRecord>> = try codec.load(mut db,source)
+            assert failed.is_none() && !db.is_in_transaction()
+            assert db_rows(mut db,"SELECT headline FROM article WHERE id=1",[])? == [["Poker has no place on ESPN"]]
+            assert db_rows(mut db,"SELECT item_id FROM article_category WHERE owner_id=1 ORDER BY item_id",[])? == [["1"],["3"]]
+        }
+    }
+}
+
+test "fixture updates reject ambiguous primary columns before selecting multiple rows" {
+    provide { std.sys.Host } {
+        let db = serial_test_database(false)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE ambiguous(code INTEGER,data TEXT); INSERT INTO ambiguous VALUES(1,'A'),(1,'B')")?
+        let model = FixtureModel { label: "custom.entry", table: "ambiguous", primary: "code",
+            fields: [FixtureField { name: "data" }] }
+        let codec = FixtureCodec.new([model])?
+        let source = r#"[{"model":"custom.entry","pk":1,"fields":{"data":"C"}}]"#
+        let failed: Option<Vec<FixtureRecord>> = try codec.load(mut db,source)
+        assert failed.is_none()
+        assert db_rows(mut db,"SELECT data FROM ambiguous ORDER BY data",[])? == [["A"],["B"]]
+    }
+}
+
+test "fixture export closes its snapshot on success or error and reuses an enclosing transaction" {
+    provide { std.sys.Host } {
+        let db = serial_test_database()?
+        defer bsqlite.Database.close(move db)
+        let codec = serial_test_codec()?
+        assert codec.rows(mut db,"serializers.article")?.len() == 2 && !db.is_in_transaction()
+        codec.max_objects = 1
+        let failed: Option<Vec<FixtureRecord>> = try codec.rows(mut db,"serializers.article")
+        assert failed.is_none() && !db.is_in_transaction()
+        let _ = db.exec("BEGIN; UPDATE article SET headline='pending' WHERE id=1")?
+        let failed_again: Option<Vec<FixtureRecord>> = try codec.rows(mut db,"serializers.article")
+        assert failed_again.is_none() && db.is_in_transaction()
+        codec.max_objects = 2
+        let rows = codec.rows(mut db,"serializers.article")?
+        assert rows[0].text("headline") == "pending" && db.is_in_transaction()
+        assert rows[0].get("categories") is .Some(.Ids(ids)) && ids == [1,3]
+        let _ = db.exec("ROLLBACK")?
+        assert db_rows(mut db,"SELECT headline FROM article WHERE id=1",[])? == [["Poker has no place on ESPN"]]
+    }
+}

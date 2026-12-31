@@ -6,12 +6,12 @@ Briar 0.4.0 targets the behavior of Django 5.2.20 LTS. It remains a development 
 
 | Classification | Definitions | Evidence required |
 | --- | ---: | --- |
-| Ported | 7,104 | A named Blood adaptation, passing native tests in both configurations and a successful run of the original method under Python. |
+| Ported | 7,112 | A named Blood adaptation, passing native tests in both configurations and a successful run of the original method under Python. |
 | Partial | 131 | A related Blood test passes in both configurations, but some inputs, outputs, provider behavior or diagnostics differ. |
-| Unreviewed | 9,567 | No accepted test port. This includes cases outside the current generators' capabilities, missing features and methods whose applicability still needs review. |
+| Unreviewed | 9,559 | No accepted test port. This includes cases outside the current generators' capabilities, missing features and methods whose applicability still needs review. |
 | Total | 16,802 | Indexed methods and generated cases across 818 source files in 208 areas. |
 
-**9,698 entries remain unresolved.** There is no defensible count of all *applicable* methods yet. Methods can be inherited by multiple backends or depend on Python's runtime. The inventory includes them. None have been excluded wholesale. In 14 areas, `absolute_url_overrides`, `admin_ordering`, `conditional_processing`, `csrf_tests`, `datetimes`, `flatpages_tests`, `get_earliest_or_latest`, `humanize_tests`, `or_lookups`, `redirects_tests`, `responses`, `sites_tests`, `string_lookup` and `xor_lookups`, every inventoried method has a named case. This says nothing about untested behavior elsewhere.
+**9,690 entries remain unresolved.** There is no defensible count of all *applicable* methods yet. Methods can be inherited by multiple backends or depend on Python's runtime. The inventory includes them. None have been excluded wholesale. In 14 areas, `absolute_url_overrides`, `admin_ordering`, `conditional_processing`, `csrf_tests`, `datetimes`, `flatpages_tests`, `get_earliest_or_latest`, `humanize_tests`, `or_lookups`, `redirects_tests`, `responses`, `sites_tests`, `string_lookup` and `xor_lookups`, every inventoried method has a named case. This says nothing about untested behavior elsewhere.
 
 The label on a native method is a reviewable assertion about its scope. The audit verifies the source mapping and execution. It cannot prove that a translation captures every implication of a Python test. A test of equivalent behavior through a Blood API does not imply compatibility with Python imports, subclassing, third-party packages, exceptions or on-disk formats.
 
@@ -19,13 +19,13 @@ Django on SQLite skips five `queries.test_qs_combinators` methods that order and
 
 ## What ran in Django
 
-The [complete SQLite run](../compatibility/reports/django-runtime.csv) found **14,674 distinct methods with at least one passing Python execution**. Of these, 7,104 have passing named Blood adaptations and **7,570 still need a full port**. This subset provides reproducible starting cases. The other 2,128 entries include expected failures, skips, and definitions that did not have a matched execution. Their applicability remains open.
+The [complete SQLite run](../compatibility/reports/django-runtime.csv) found **14,674 distinct methods with at least one passing Python execution**. Of these, 7,112 have passing named Blood adaptations and **7,562 still need a full port**. This subset provides reproducible starting cases. The other 2,128 entries include expected failures, skips, and definitions that did not have a matched execution. Their applicability remains open.
 
-[Adding the PostgreSQL runs](../compatibility/README.md#compare-sqlite-and-postgresql-test-discovery) identifies **857 more passing definitions**, including 580 in `postgres_tests`. Across SQLite and PostgreSQL, 15,531 definitions passed at least once. **8,427** of these still need a full port. The other 1,271 unresolved definitions include 518 observed only as skips, seven expected failures without a pass, and 746 without a matched execution. All remain part of the 9,698 unresolved definitions. Changing backends does not establish whether an individual test applies to Blood.
+[Adding the PostgreSQL runs](../compatibility/README.md#compare-sqlite-and-postgresql-test-discovery) identifies **857 more passing definitions**, including 580 in `postgres_tests`. Across SQLite and PostgreSQL, 15,531 definitions passed at least once. **8,419** of these still need a full port. The other 1,271 unresolved definitions include 518 observed only as skips, seven expected failures without a pass, and 746 without a matched execution. All remain part of the 9,690 unresolved definitions. Changing backends does not establish whether an individual test applies to Blood.
 
 The original scan found 16,660 definitions beginning with `test_`. The wider unittest prefix added 77 class methods, including names such as `test` and numbered GIS cases. A further 65 generated serializer tests map to the registration calls for JSON, JSONL, Python objects, XML and YAML. These changes increased the inventory by 142. They removed no prior entries.
 
-The [area breakdown](../compatibility/reports/runtime-areas.csv) counts inherited methods once per source. Examples of passing Python cases awaiting a full port include 493 in migrations, 373 in authentication, 54 in forms and 97 in templates. To list exact labels and source links, run `python3 scripts/runtime_report.py --area migrations --missing`.
+The [area breakdown](../compatibility/reports/runtime-areas.csv) counts inherited methods once per source. Examples of passing Python cases awaiting a full port include 485 in migrations, 373 in authentication, 54 in forms and 97 in templates. To list exact labels and source links, run `python3 scripts/runtime_report.py --area migrations --missing`.
 
 ### Areas with native adaptations
 
@@ -87,7 +87,7 @@ These names match the upstream test directories. The [full CSV](../compatibility
 | `messages_tests` | 26 | 6 | 36 | 62 |
 | `middleware` | 104 | 0 | 2 | 106 |
 | `middleware_exceptions` | 18 | 0 | 15 | 33 |
-| `migrations` | 289 | 0 | 495 | 784 |
+| `migrations` | 297 | 0 | 487 | 784 |
 | `model_fields` | 82 | 1 | 320 | 402 |
 | `model_forms` | 96 | 1 | 89 | 185 |
 | `model_formsets` | 45 | 0 | 36 | 81 |
@@ -132,7 +132,7 @@ These names match the upstream test directories. The [full CSV](../compatibility
 | `view_tests` | 47 | 0 | 136 | 183 |
 | `xor_lookups` | 7 | 0 | 0 | 7 |
 
-Of the 7,104 methods, 1,731 come from nine generators for templates, form fields, input formats, widgets, conditional requests, HTTP utilities, migration graphs, operation detection and optimization. The generator-specific [template audit](../compatibility/reports/template-audit.csv) identifies 31 further methods with unsupported fixtures or assertions and 182 outside the selected groups. The audit covers the generator alone. Handwritten tests also cover some of those methods. The [upstream manifest](../compatibility/reports/django-ports.json) identifies 179 source methods run via a concrete subclass. Running one backend does not verify every backend. Separate application comparisons, browser checks, property trials and a second run under AddressSanitizer do not increase the method count.
+Of the 7,112 methods, 1,731 come from nine generators for templates, form fields, input formats, widgets, conditional requests, HTTP utilities, migration graphs, operation detection and optimization. The generator-specific [template audit](../compatibility/reports/template-audit.csv) identifies 31 further methods with unsupported fixtures or assertions and 182 outside the selected groups. The audit covers the generator alone. Handwritten tests also cover some of those methods. The [upstream manifest](../compatibility/reports/django-ports.json) identifies 179 source methods run via a concrete subclass. Running one backend does not verify every backend. Separate application comparisons, browser checks, property trials and a second run under AddressSanitizer do not increase the method count.
 
 ## Reproduce the review
 
@@ -151,7 +151,7 @@ The last command in the example intentionally exits unsuccessfully while any def
 
 ## Remaining work in priority order
 
-1. **Database and migrations.** The migrations area has 495 unresolved definitions. The queries area has 403. Extend schema evolution, historical state, relation loading, inheritance, expression support, multi-database routing and backend-specific behavior. Test rollback, data preservation and failure modes on each supported database.
+1. **Database and migrations.** The migrations area has 487 unresolved definitions. The queries area has 403. Extend schema evolution, historical state, relation loading, inheritance, expression support, multi-database routing and backend-specific behavior. Test rollback, data preservation and failure modes on each supported database.
 2. **Forms, templates and admin.** The forms area has 82 unresolved methods. The admin views area has 430. Extend model formset persistence to many-to-many relations and additional backends. Expand widgets, loaders, translation and timezone behavior, action handling, inlines and admin history retention. Reuse browser and database comparisons where output crosses several APIs.
 3. **Authentication and web behavior.** The authentication area has 388 unresolved methods. Expand authentication backends, recovery for custom user models, session storage, streaming, async behavior, validators and authorization tests. Include failure cases and review security boundaries independently.
 4. **Remaining packages and test applicability.** Review each unassigned source method, including the PostgreSQL, GIS, localization, utility and backend suites. For Python-specific mechanics, state which public invariant can be exercised in Blood. Preserve distinct records for genuinely inapplicable tests, unsupported features and incomplete ports. The current strict checker gives no automatic exemptions.

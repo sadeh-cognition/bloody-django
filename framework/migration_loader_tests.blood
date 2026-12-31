@@ -252,3 +252,150 @@ test "Replacement dependency cycles fail without mutating the ledger" {
     let result: Option<LoadedMigrations> = try loader.build()
     assert result.is_none()
 }
+
+test "Partial squash rejects a missing original even when only the squash is referenced" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let a = migration_key("library","0001")
+        let b = migration_key("library","0002")
+        let squash = migration_key("library","squash")
+        let child = migration_key("reviews","0001")
+        let base = Migration { version: 1,models: [] }
+        let history = [
+            NamedMigration { key: a.clone(),schema: base.clone() },
+            NamedMigration { key: squash.clone(),schema: base.clone(),replaces: [a.clone(),b.clone()] },
+            NamedMigration { key: child.clone(),schema: base.clone(),dependencies: [squash.clone()] }]
+        let loader = MigrationLoader.from_history(history)
+        assert loader.load(mut db)?.generate_plan([child.clone()])? == [squash.clone(),child.clone()]
+        MigrationRecorder.record_applied(mut db,a)?
+        let problem = ""
+        let _ = loader.load(mut db) catch {
+            GraphError.Missing(message) => {
+                problem = message.clone()
+                loader.build()?
+            },
+            _ => ?,
+        }
+        assert problem == "Cannot expand partially applied migration library.squash: missing migration library.0002."
+        assert MigrationRecorder.applied_migrations(mut db)? == [a.clone()]
+        MigrationRecorder.record_applied(mut db,b)?
+        let completed = loader.load(mut db)?
+        completed.check_consistent_history()?
+        assert completed.applied == [squash]
+        assert completed.generate_plan([child.clone()],MigrationPlanOptions { outstanding: true })? == [child]
+        assert MigrationRecorder.applied_migrations(mut db)? == [a,b]
+    }
+}
+
+test "Partial squash cannot omit an original without any downstream references" {
+    let a = migration_key("library","0001")
+    let b = migration_key("library","0002")
+    let squash = migration_key("library","squash")
+    let loader = MigrationLoader { sources: [
+        MigrationSource { key: a.clone() },
+        MigrationSource { key: squash.clone(),replaces: [a.clone(),b.clone()] }] }
+    let partial: Option<LoadedMigrations> = try loader.build([a.clone()])
+    assert partial.is_none()
+    loader.replace_migrations = false
+    assert loader.build([a.clone()])?.graph.len() == 2
+}
+
+test "Nested squash keeps original ordering for each ledger prefix and a cross-app child" {
+    let a = migration_key("library","a")
+    let b = migration_key("library","b")
+    let c = migration_key("library","c")
+    let first = migration_key("library","ab")
+    let second = migration_key("library","abc")
+    let child = migration_key("reviews","initial")
+    // Supply the outer replacement first. Its last member refers only to
+    // the inner replacement, never directly to the second original.
+    let loader = MigrationLoader { sources: [
+        MigrationSource { key: second.clone(),replaces: [first.clone(),c.clone()] },
+        MigrationSource { key: c.clone(),dependencies: [first.clone()] },
+        MigrationSource { key: child.clone(),dependencies: [second.clone()] },
+        MigrationSource { key: first.clone(),replaces: [a.clone(),b.clone()] },
+        MigrationSource { key: a.clone() },
+        MigrationSource { key: b.clone(),dependencies: [a.clone()] }] }
+    let options = MigrationPlanOptions { outstanding: true }
+    let target = [child.clone()]
+    let fresh = loader.build()?
+    assert fresh.generate_plan(target,options)? == [second.clone(),child.clone()]
+    let partial = loader.build([a.clone()])?
+    partial.check_consistent_history()?
+    assert !partial.graph.contains(first) && !partial.graph.contains(second)
+    assert partial.graph.parents(child)? == [c.clone()]
+    assert partial.graph.parents(c)? == [b.clone()]
+    assert partial.generate_plan(target,options)? == [b.clone(),c.clone(),child.clone()]
+    let inner_done = loader.build([a.clone(),b.clone()])?
+    inner_done.check_consistent_history()?
+    assert inner_done.applied == [first.clone()]
+    assert inner_done.graph.parents(c)? == [first]
+    assert inner_done.generate_plan(target,options)? == [c.clone(),child.clone()]
+    let all_done = loader.build([a.clone(),b.clone(),c.clone()])?
+    all_done.check_consistent_history()?
+    assert all_done.applied == [second]
+    assert all_done.generate_plan(target,options)? == [child.clone()]
+    assert loader.build([a,b,c,child])?.generate_plan(target,options)?.is_empty()
+}
+
+test "Two nested partial replacements preserve an otherwise hidden parent of the final child" {
+    let a = migration_key("library","a")
+    let b = migration_key("library","b")
+    let first = migration_key("library","first")
+    let second = migration_key("library","second")
+    let last = migration_key("library","last")
+    let child = migration_key("library","child")
+    let loader = MigrationLoader { sources: [
+        MigrationSource { key: a.clone() },
+        MigrationSource { key: b.clone(),dependencies: [a.clone()] },
+        MigrationSource { key: first.clone(),replaces: [a.clone(),b.clone()] },
+        MigrationSource { key: second.clone(),replaces: [first.clone()] },
+        MigrationSource { key: last.clone(),replaces: [second.clone()] },
+        MigrationSource { key: child.clone(),dependencies: [last.clone()] }] }
+    let loaded = loader.build([a.clone()])?
+    assert loaded.graph.forwards_plan(child)? == [a.clone(),b.clone(),child.clone()]
+    assert loaded.generate_plan([child.clone()],MigrationPlanOptions { outstanding: true })? == [b.clone(),child]
+    let inconsistent = loader.build([b])?
+    let rejected = false
+    inconsistent.check_consistent_history() catch {
+        GraphError.Inconsistent(_) => { rejected = true },
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "Overlapping replacement groups cannot schedule an original twice" {
+    let a = migration_key("library","a")
+    let b = migration_key("library","b")
+    let first = migration_key("library","first")
+    let second = migration_key("library","second")
+    let loader = MigrationLoader { sources: [
+        MigrationSource { key: a.clone() },
+        MigrationSource { key: b.clone(),dependencies: [a.clone()] },
+        MigrationSource { key: first.clone(),replaces: [a.clone(),b.clone()] },
+        MigrationSource { key: second.clone(),replaces: [b.clone()] }] }
+    let invalid: Option<LoadedMigrations> = try loader.build()
+    assert invalid.is_none()
+}
+
+test "An applied inner squash can cover retired originals in a partially applied outer group" {
+    let a = migration_key("library","a")
+    let b = migration_key("library","b")
+    let c = migration_key("library","c")
+    let first = migration_key("library","ab")
+    let second = migration_key("library","abc")
+    let child = migration_key("reviews","initial")
+    let loader = MigrationLoader { sources: [
+        MigrationSource { key: first.clone(),replaces: [a.clone(),b.clone()] },
+        MigrationSource { key: c.clone(),dependencies: [first.clone()] },
+        MigrationSource { key: second.clone(),replaces: [first.clone(),c.clone()] },
+        MigrationSource { key: child.clone(),dependencies: [second.clone()] }] }
+    let missing: Option<LoadedMigrations> = try loader.build([a.clone()])
+    assert missing.is_none()
+    let loaded = loader.build([a,b])?
+    loaded.check_consistent_history()?
+    assert loaded.applied == [first.clone()]
+    assert loaded.graph.forwards_plan(child)? == [first,c.clone(),child.clone()]
+    assert loaded.generate_plan([child.clone()],MigrationPlanOptions { outstanding: true })? == [c,child]
+}

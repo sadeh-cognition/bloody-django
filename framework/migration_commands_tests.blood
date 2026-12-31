@@ -562,3 +562,225 @@ test "Migration command-line parsing keeps explicit check, plan and SQL previews
         assert MigrationRecorder.applied_migrations(mut db)?.is_empty()
     }
 }
+
+test "django migrations.test_commands.MigrateTests.test_prune_deleted_squashed_migrations_in_replaces" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let initial = migration_key("migrations","0001_initial")
+        let second = migration_key("migrations","0002_second")
+        let squash = mc_migration("migrations","0001_squashed_0002",1)
+        squash.replaces = [initial.clone(),second.clone()]
+        let catalog = MigrationCommands { apps: [mc_app("migrations")],history: [squash.clone()] }
+        for key in [initial,second,squash.key.clone()] { MigrationRecorder.record_applied(mut db,key)? }
+        let before = MigrationRecorder.applied_migrations(mut db)?
+        let result = catalog.run(mut db,MigrationRequest { apps: ["migrations"],prune: true })?
+        assert result.stdout == "Pruning migrations:\n  Cannot use --prune because the following squashed migrations have their 'replaces' attributes and may not be recorded as applied:\n    migrations.0001_squashed_0002\n  Re-run 'manage.py migrate' if they are not marked as applied, and remove 'replaces' attributes in their Migration classes.\n"
+        assert MigrationRecorder.applied_migrations(mut db)? == before
+        assert MigrationLoader.from_history(catalog.history).sources[0].replaces == squash.replaces
+    }
+}
+
+test "Prune refuses unmigrated apps, missing histories and conflicting heads" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let stale = migration_key("migrations","0000_old")
+        MigrationRecorder.record_applied(mut db,stale)?
+        let req = MigrationRequest { apps: ["migrations"],prune: true }
+        let empty = mc_empty("migrations")
+        assert empty.run(mut db,req)?.code == 1
+        empty.apps[0].migrated = true
+        assert empty.run(mut db,req)?.code == 1
+        let conflict = mc_pair()
+        conflict.history.push(mc_migration("migrations","0002_other",2,[migration_key("migrations","0001_initial")]))
+        assert conflict.run(mut db,req)?.code == 1
+        assert MigrationRecorder.applied_migrations(mut db)? == [stale]
+    }
+}
+
+test "Syncdb protects migration names and checks foreign parents before committing" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let c = mc_empty("legacy")
+        let sync = MigrationRequest { apps: ["legacy"],syncdb: true }
+        let snapshot = mc_pair().history[0].schema.clone()
+        for name in ["Briar_Migrations","BRIAR_NAMED_MIGRATIONS","__Briar_Rebuild"] {
+            snapshot.models[1].table = name.clone()
+            c.apps[0].current = .Some(snapshot.clone())
+            let invalid: Option<CommandResult> = try c.run(mut db,sync)
+            assert invalid.is_none() && table_names(mut db)?.is_empty()
+            snapshot.models[1].table = "legacy_child"
+            snapshot.indexes = [DbIndex { table: "legacy_child",name: name.clone(),fields: ["name"] }]
+            c.apps[0].current = .Some(snapshot.clone())
+            let collision: Option<CommandResult> = try c.run(mut db,sync)
+            assert collision.is_none() && table_names(mut db)?.is_empty()
+            snapshot.indexes = []
+        }
+        snapshot.models[1].fields.push(Field { name: "parent",kind: .Foreign("external_author") })
+        c.apps[0].current = .Some(snapshot.clone())
+        let missing: Option<CommandResult> = try c.run(mut db,sync)
+        assert missing.is_none() && table_names(mut db)?.is_empty()
+        let _ = db.exec("CREATE TABLE external_author (name TEXT PRIMARY KEY)")?
+        let wrong: Option<CommandResult> = try c.run(mut db,sync)
+        assert wrong.is_none() && table_names(mut db)? == ["external_author"]
+        let _ = db.exec("DROP TABLE external_author")?
+        let _ = db.exec("CREATE TABLE external_author (id INTEGER PRIMARY KEY)")?
+        assert c.run(mut db,sync)?.code == 0
+        assert snapshot.matches_schema(mut db)?
+    }
+}
+
+test "SQL preview enforces app ownership and rejects standalone SQLite rebuilds" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let c = mc_pair()
+        let req = MigrationRequest { command: .Sql,apps: ["migrations"],prefix: "0002" }
+        c.history[1].schema.models[0].fields.push(Field { name: "age",kind: .Integer })
+        c.history[1].schema.fills = [FieldFill { table: "migrations_author",column: "age",value: "42" }]
+        let refused = c.run(mut db,req)?
+        assert refused.code == 1 && refused.stdout.is_empty() && refused.stderr.contains("migration executor")
+        let other = mc_migration("other","0001_initial",1,[c.history[0].key.clone()])
+        other.schema.models = [Model { table: "other_author",fields: [Field { name: "name",kind: .Text }] }]
+        other.schema.table_renames = [RenameTable { old: "migrations_author",new: "other_author" }]
+        c.apps.push(mc_app("other"))
+        c.history.push(other)
+        req.apps = ["other"]
+        req.prefix = "0001"
+        let invalid: Option<CommandResult> = try c.run(mut db,req)
+        assert invalid.is_none() && table_names(mut db)?.is_empty()
+    }
+}
+
+test "Rollback plan reverses renames and discards earlier one-time fills" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let c = mc_pair()
+        c.history[1].schema.models[0].fields.push(Field { name: "age",kind: .Integer })
+        c.history[1].schema.fills = [FieldFill { table: "migrations_author",column: "age",value: "42" }]
+        let third = mc_migration("migrations","0003_rename",3,[c.history[1].key.clone()])
+        third.schema.models = c.history[1].schema.models.clone()
+        third.schema.models[0].fields[1].name = "years"
+        third.schema.renames = [RenameField { table: "migrations_author",old: "age",new: "years" }]
+        c.history.push(third)
+        assert c.run(mut db,MigrationRequest {})?.code == 0
+        let report = c.run(mut db,MigrationRequest { apps: ["migrations"],prefix: "0002",plan: true })?
+        assert report.stdout.contains("Rename field years on migrations_author to age")
+        assert !report.stdout.contains("Remove field") && !report.stdout.contains("Add field")
+        assert c.history[2].schema.matches_schema(mut db)?
+    }
+}
+
+priv fn mc_squashed() -> MigrationCommands {
+    let c = mc_pair()
+    let squash = mc_migration("migrations","0001_squashed_0002",1)
+    squash.replaces = [c.history[0].key.clone(),c.history[1].key.clone()]
+    c.history[0].schema.models[0].table = "Author"
+    c.history[0].schema.models[1].table = "Tribble"
+    c.history[1].schema.models[2].table = "Book"
+    squash.schema.models = [c.history[0].schema.models[0].clone(),c.history[1].schema.models[2].clone()]
+    c.history.push(squash)
+    c
+}
+
+test "django migrations.test_commands.MigrateTests.test_sqlmigrate_ambiguous_prefix_squashed_migrations" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let result = mc_squashed().run_from_argv(mut db,["manage","sqlmigrate","migrations","0001"])?
+        assert result.code == 1
+        assert result.stderr == "More than one migration matches '0001' in app 'migrations'. Please be more specific.\n"
+    }
+}
+
+test "django migrations.test_commands.MigrateTests.test_sqlmigrate_squashed_migration" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let result = mc_squashed().run_from_argv(mut db,["manage","sqlmigrate","migrations","0001_squashed_0002"])?
+        assert result.code == 0
+        assert result.stdout.contains("-- Create model Author") && result.stdout.contains("-- Create model Book")
+        assert !result.stdout.contains("Tribble") && table_names(mut db)?.is_empty()
+    }
+}
+
+test "django migrations.test_commands.MigrateTests.test_sqlmigrate_replaced_migration" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let result = mc_squashed().run_from_argv(mut db,["manage","sqlmigrate","migrations","0001_initial"])?
+        assert result.code == 0
+        assert result.stdout.contains("-- Create model Author") && result.stdout.contains("-- Create model Tribble")
+        assert !result.stdout.contains("Book") && table_names(mut db)?.is_empty()
+    }
+}
+
+test "django migrations.test_commands.MigrateTests.test_sqlmigrate_transaction_keywords_not_colorized" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let result = mc_pair().run_from_argv(mut db,["manage","sqlmigrate","migrations","0001","--force-color"])?
+        assert result.code == 0 && result.stdout.starts_with("BEGIN;\n") && result.stdout.ends_with("COMMIT;\n")
+        assert !result.stdout.contains("\x1b")
+    }
+}
+
+test "django migrations.test_commands.MakeMigrationsTests.test_makemigrations_conflict_exit" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let c = mc_pair()
+        c.history.push(mc_migration("migrations","0002_conflicting_second",2,[migration_key("migrations","0001_initial")]))
+        let r = c.run_from_argv(mut db,["manage","makemigrations"])?
+        assert r.code == 1 && r.stderr == "Conflicting migrations detected; multiple leaf nodes in the migration graph: (0002_conflicting_second, 0002_second in migrations).\nTo fix them run 'python manage.py makemigrations --merge'\n"
+    }
+}
+
+test "django migrations.test_commands.MigrateTests.test_regression_22823_unmigrated_fk_to_migrated_model" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let c = mc_pair()
+        let other = mc_migration("migrated_unapplied_app","0001_initial",1)
+        other.schema.models = [Model { table: "library",fields: [Field { name: "name",kind: .Text }] }]
+        c.history.push(other)
+        c.apps.push(mc_app("migrated_unapplied_app"))
+        let outside = Model { table: "silly",fields: [Field { name: "tribble",kind: .Foreign("migrations_tribble") }] }
+        c.apps.push(MigrationApp { label: "unmigrated_app",migrated: false,current: .Some(Migration { version: 1,models: [outside] }) })
+        let result = c.run(mut db,MigrationRequest { apps: ["migrated_unapplied_app"],verbosity: 0 })?
+        assert result.code == 0 && table_names(mut db)? == ["briar_named_migrations","library"]
+    }
+}
+
+test "django migrations.test_commands.MigrateTests.test_showmigrations_plan_squashed" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let c = MigrationCommands { apps: [mc_app("migrations")],history: [] }
+        let parents: Vec<MigrationKey> = []
+        for name in ["1_auto","2_auto","3_auto","4_auto","5_auto","6_auto","7_auto"] {
+            let node = mc_migration("migrations",name,c.history.len()+1,parents)
+            parents = [node.key.clone()]
+            c.history.push(node)
+        }
+        let squash = mc_migration("migrations","3_squashed_5",3,[c.history[1].key.clone()])
+        squash.replaces = [c.history[2].key.clone(),c.history[3].key.clone(),c.history[4].key.clone()]
+        c.history.push(squash)
+        let req = MigrationRequest { command: .Show,plan: true }
+        for state in [" ","X"] {
+            if state == "X" {
+                for node in c.history[0..5] { MigrationRecorder.record_applied(mut db,node.key)? }
+            }
+            req.verbosity = 1
+            assert c.run(mut db,req)?.stdout == "[$state]  migrations.1_auto\n[$state]  migrations.2_auto\n[$state]  migrations.3_squashed_5\n[ ]  migrations.6_auto\n[ ]  migrations.7_auto\n"
+            req.verbosity = 2
+            assert c.run(mut db,req)?.stdout == "[$state]  migrations.1_auto\n[$state]  migrations.2_auto ... (migrations.1_auto)\n[$state]  migrations.3_squashed_5 ... (migrations.2_auto)\n[ ]  migrations.6_auto ... (migrations.3_squashed_5)\n[ ]  migrations.7_auto ... (migrations.6_auto)\n"
+            req.plan = false
+            assert c.run(mut db,req)?.stdout.contains("[$state] 3_squashed_5 (3 squashed migrations)")
+            req.plan = true
+        }
+    }
+}

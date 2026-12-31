@@ -20,7 +20,7 @@ let imported = codec.load(mut db,data)?
 [{"model":"books.author","pk":1,"fields":{"name":"Jane"}}]
 ```
 
-`codec.rows` returns rows in primary-key order. `serialize` follows the field declaration order. Use `FixtureOptions { format: .JsonLines }` for JSON Lines and pass `.JsonLines` to `deserialize` or `load`. In JSON, `indent` can be 0 through 16. `fields: .Some(["name"])` limits the output fields. An omitted field remains distinct from explicit `.Null`. The optional encoder transforms an individual value before emission. `serialize_to` appends to a string and `write_response` writes to a caller-provided `HttpResponse`. Set the response's content type and authorization policy yourself.
+`codec.rows` returns rows in primary-key order. The rows and their many-to-many links share a single read snapshot. For a consistent export across multiple models, call `rows` for every model in the same outer transaction. `serialize` follows the field declaration order. Use `FixtureOptions { format: .JsonLines }` for JSON Lines and pass `.JsonLines` to `deserialize` or `load`. In JSON, `indent` can be 0 through 16. `fields: .Some(["name"])` limits the output fields. An omitted field remains distinct from explicit `.Null`. The optional encoder transforms an individual value before emission. `serialize_to` appends to a string and `write_response` writes to a caller-provided `HttpResponse`. Set the response's content type and authorization policy yourself.
 
 ### Inspect before writing
 
@@ -50,7 +50,7 @@ let categories = FixtureField {
 
 A list of integer IDs replaces the object's join rows. An empty list clears the relation. Omission preserves it. A list of natural keys is also supported for integer-keyed targets. Avoid mixed integer and natural lists. Declare primary keys, foreign keys and uniqueness constraints in SQLite. Join tables with additional required payload columns are outside this adapter.
 
-`codec.save(mut db,records)?` applies a batch, and `load` combines decoding and saving. Both return records in input order with assigned keys. Save validates known fields, runs in a transaction or nested savepoint and binds SQL values. A supplied existing primary key updates only included fields. A new key inserts. An omitted or null numeric key uses SQLite's generated ID. The optional final `force_insert` flag rejects conflicts. Collection writes follow scalar writes. A failed operation rolls back the batch.
+`codec.save(mut db,records)?` applies a batch, and `load` combines decoding and saving. Both return records in input order with assigned keys. Save validates known fields, runs in a transaction or nested savepoint and binds SQL values. A supplied existing primary key updates only included fields. A new key inserts. An omitted or null numeric key uses the actual primary key returned by SQLite. Supplying the same key explicitly in that table and batch aborts the transaction. Repeated explicit keys update in input order by default. A trigger that suppresses a required write also causes rollback. The optional final `force_insert` flag rejects conflicts. Collection writes follow scalar writes. A failed operation rolls back the batch.
 
 Register parent models before children. Records can refer to parents appearing later in the input when the parent model comes first in the codec. The loader keeps order within a model and requires natural-key targets to exist when it resolves a record. It does not infer a dependency graph, handle arbitrary cycles or invoke model forms, permissions or save-time hooks.
 
@@ -60,5 +60,5 @@ The defaults are 16 MiB per encoded document and 10,000 objects. `max_bytes` and
 
 Scalar types include signed 64-bit integers, finite floats, booleans, text, base64 binary and decimal strings backed by `DbDecimal`. Use TEXT storage to preserve exact decimals. `FixtureValue.datetime` formats naive civil times as ISO text at millisecond precision. Decode these strings as text. Validation errors may include model names, primary keys and invalid values. Keep them out of public responses and logs containing private data.
 
-Run `blood test --frozen --engine native serializers_tests.blood serializers_model_tests.blood` from `framework/`. The shared Django cases exercise JSON and JSON Lines. XML, YAML, arbitrary Python model fields, automatic discovery and unbounded streaming are outside this implementation.
+Run `blood test --frozen --engine native serializers_tests.blood serializers_model_tests.blood serializers_db_tests.blood` from `framework/`. The shared Django cases exercise JSON and JSON Lines. XML, YAML, arbitrary Python model fields, automatic discovery and unbounded streaming are outside this implementation.
 

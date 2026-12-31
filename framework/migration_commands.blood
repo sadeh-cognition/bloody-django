@@ -46,7 +46,7 @@ priv fn migration_command_labels(catalog: MigrationCommands, request: MigrationR
     labels
 }
 
-priv fn migration_show(graph: MigrationGraph, labels: [str], request: MigrationRequest, applied: Vec<MigrationKey>)
+priv fn migration_show(graph: MigrationGraph, history: [NamedMigration], labels: [str], request: MigrationRequest, applied: Vec<MigrationKey>)
     -> CommandResult fails { GraphError } {
     let result = CommandResult {}
     let seen: Vec<MigrationKey> = []
@@ -60,7 +60,16 @@ priv fn migration_show(graph: MigrationGraph, labels: [str], request: MigrationR
                 seen.push(key.clone())
                 let mark = if applied.contains(key) { "X" } else { " " }
                 if !request.plan {
-                    result.write(" [$mark] ${key.name}")
+                    let detail = ""
+                    if request.verbosity >= 2 {
+                        for step in history {
+                            if step.key == key && !step.replaces.is_empty() {
+                                detail = " (${step.replaces.len()} squashed migrations)"
+                                break
+                            }
+                        }
+                    }
+                    result.write(" [$mark] ${key.name}$detail")
                     continue
                 }
                 let line = "[$mark]  ${key.label()}"
@@ -77,7 +86,7 @@ priv fn migration_show(graph: MigrationGraph, labels: [str], request: MigrationR
     result
 }
 
-priv fn migration_prune(mut db: bsqlite.Database, graph: MigrationGraph, label: str, verbosity: u8)
+priv fn migration_prune(mut db: bsqlite.Database, graph: MigrationGraph, history: [NamedMigration], label: str, verbosity: u8)
     -> CommandResult needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate(|mut tx: bsqlite.Database| -> CommandResult {
         let reply = CommandResult {}
@@ -89,6 +98,18 @@ priv fn migration_prune(mut db: bsqlite.Database, graph: MigrationGraph, label: 
         if verbosity > 0 {
             reply.write("Pruning migrations:")
             if deleted.is_empty() { reply.write("  No migrations to prune.") }
+        }
+        let blocked: Vec<MigrationKey> = []
+        for step in history {
+            for replaced in step.replaces {
+                if deleted.contains(replaced) { blocked.push(step.key.clone()); break }
+            }
+        }
+        if !blocked.is_empty() {
+            reply.write("  Cannot use --prune because the following squashed migrations have their 'replaces' attributes and may not be recorded as applied:")
+            for key in blocked { reply.write("    ${key.label()}") }
+            reply.write("  Re-run 'manage.py migrate' if they are not marked as applied, and remove 'replaces' attributes in their Migration classes.")
+            return reply
         }
         for key in deleted {
             MigrationRecorder.record_unapplied(mut tx,key)?
@@ -126,17 +147,57 @@ pub fn MigrationCommands.draft(catalog: MigrationCommands, key: MigrationKey, sq
 priv fn migration_sql_preview(catalog: MigrationCommands, graph: MigrationGraph, key: MigrationKey, backwards: bool)
     -> CommandResult fails { GraphError,bsqlite.Error } {
     let path = graph.forwards_plan(key)?
+    // SQL for a replaced step and for its squash can be inspected
+    // independently. Check every ancestor of the selected definition.
+    let chain: Vec<NamedMigration> = []
+    for node in path { chain.push(catalog.history[named_index(catalog.history,node)?].clone()) }
+    named_validate(graph,chain)?
     let step = named_state(catalog.history,path,key)?
     let before = named_state(catalog.history,path[0..path.len()-1],migration_key("",""))?
     let statements = step.plan_after(before,backwards,.SQLite)?
     let out = CommandResult {}
     if statements.is_empty() { out.write("No operations found.",true); return out }
+    // The executor disables foreign keys before acquiring the writer
+    // lock and checks external indexes, triggers and references on rebuild.
+    // Replaying the DROP on its own can cascade into unrelated tables.
+    let shadow = db_name(REBUILD_TABLE)?
+    for sql in statements {
+        if sql.starts_with("ALTER TABLE $shadow RENAME TO ") {
+            return migration_problem("SQLite table rebuild requires the migration executor. Use migrate --plan for a preview.")
+        }
+    }
     out.write("BEGIN;")
+    let prior = catalog.previous(graph,key)?
+    let current = catalog.history[named_index(catalog.history,key)?].schema.clone()
+    let source = if backwards { current.clone() } else { prior.clone() }
+    let destination = if backwards { migration_inverse(current,prior) } else { current.clone() }
+    for op in destination.changes_after(source,key.app)? {
+        let description = op.describe()
+        if description.contains("\n") || description.contains("\r") { fail bsqlite.Error.Usage }
+        out.write("-- $description")
+    }
     for sql in statements {
         if sql.ends_with(";") { out.write(sql) } else { out.write("$sql;") }
     }
     out.write("COMMIT;")
     out
+}
+
+// Undo the current step's renames, including the table on which a
+// column lives. Prior forward-only fills never belong to a rollback.
+priv fn migration_inverse(step: Migration, prior: Migration) -> Migration {
+    let inverse = Migration { version: prior.version,models: prior.models.clone(),indexes: prior.indexes.clone() }
+    for table in step.table_renames {
+        inverse.table_renames.push(RenameTable { old: table.new.clone(),new: table.old.clone() })
+    }
+    for field in step.renames {
+        let table = field.table.clone()
+        for change in step.table_renames {
+            if field.table == change.new { table = change.old.clone(); break }
+        }
+        inverse.renames.push(RenameField { table,old: field.new.clone(),new: field.old.clone() })
+    }
+    inverse
 }
 
 priv fn migration_make_preview(catalog: MigrationCommands, graph: MigrationGraph, labels: [str], request: MigrationRequest)
@@ -165,6 +226,11 @@ priv fn migration_make_preview(catalog: MigrationCommands, graph: MigrationGraph
     out
 }
 
+priv fn migration_reserved(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower == "briar_named_migrations" || lower == "briar_migrations" || lower == REBUILD_TABLE
+}
+
 priv fn migration_sync(mut db: bsqlite.Database, app: MigrationApp, verbosity: u8)
     -> CommandResult needs { std.sys.Fs } fails { bsqlite.Error } {
     if app.migrated { return migration_problem("Can't use run_syncdb with app '${app.label}' as it has migrations.") }
@@ -172,7 +238,16 @@ priv fn migration_sync(mut db: bsqlite.Database, app: MigrationApp, verbosity: u
     db.transaction_immediate(|mut tx: bsqlite.Database| -> CommandResult {
         let result = CommandResult {}
         if verbosity > 0 { result.write("Synchronize unmigrated app: ${app.label}") }
+        let tables = table_names(mut tx)?
         for model in snapshot.models {
+            if migration_reserved(model.table) { fail bsqlite.Error.Usage }
+            for field in model.fields {
+                if field.kind is .Foreign(parent) {
+                    if db_table_index(snapshot.models,parent).is_some() { continue }
+                    if migration_reserved(parent) || !tables.contains(parent) { fail bsqlite.Error.Usage }
+                    if describe_table(mut tx,parent)?.primary_key_column() != .Some("id") { fail bsqlite.Error.Usage }
+                }
+            }
             let rows = db_rows(mut tx,"SELECT name FROM sqlite_schema WHERE name=? COLLATE NOCASE",[model.table.clone()])?
             if rows.is_empty() {
                 model.create(mut tx)?
@@ -180,6 +255,7 @@ priv fn migration_sync(mut db: bsqlite.Database, app: MigrationApp, verbosity: u
             }
         }
         for index in snapshot.indexes {
+            if migration_reserved(index.name) { fail bsqlite.Error.Usage }
             let rows = db_rows(mut tx,"SELECT name FROM sqlite_schema WHERE name=? COLLATE NOCASE",[index.name.clone()])?
             if rows.is_empty() { let _ = tx.exec(index.create_sql(snapshot.models,.SQLite)?)? }
         }
@@ -211,24 +287,17 @@ pub fn MigrationCommands.run(catalog: MigrationCommands, mut db: bsqlite.Databas
     }
     let kind = request.command
     let selected = migration_command_labels(catalog,request)
-    let graph = named_graph(catalog.history)?
     let applied = MigrationRecorder.applied_migrations(mut db)?
-    if kind == .Show { return migration_show(graph,selected,request,applied)? }
+    if kind == .Show {
+        let loaded = MigrationLoader.from_history(catalog.history).build(applied)?
+        return migration_show(loaded.graph,catalog.history,selected,request,loaded.applied)?
+    }
+    let graph = named_graph(catalog.history)?
     if kind != .Make && request.apps.len() > 1 { return migration_problem("Specify a single app.") }
     let label = request.apps.get_cloned(0) ?? ""
     let prefix = request.prefix.clone()
-    if request.prune || request.syncdb {
-        if kind != .Migrate || request.plan || request.check || !prefix.is_empty() || (request.prune && request.syncdb) {
-            return migration_problem("Use prune or syncdb with migrate and one app label only.")
-        }
-        if request.prune {
-            if label.is_empty() { return migration_problem("Migrations can be pruned only when an app is specified.") }
-            return migration_prune(mut db,graph,label,request.verbosity)?
-        }
-        let app = catalog.lookup(label) ?? return migration_problem("Specify the app to synchronize.")
-        return migration_sync(mut db,app,request.verbosity)?
-    }
-    for name in selected {
+    let checked = if kind == .Migrate { labels.clone() } else { selected.clone() }
+    for name in checked {
         let leaves = graph.leaf_nodes(name)
         if leaves.len() > 1 && (kind == .Migrate || kind == .Make) {
             let names: Vec<str> = []
@@ -236,6 +305,18 @@ pub fn MigrationCommands.run(catalog: MigrationCommands, mut db: bsqlite.Databas
             let joined = std.text.join(names,", ")
             return migration_problem("Conflicting migrations detected; multiple leaf nodes in the migration graph: ($joined in $name).\nTo fix them run 'python manage.py makemigrations --merge'")
         }
+    }
+    if request.prune || request.syncdb {
+        if kind != .Migrate || request.plan || request.check || !prefix.is_empty() || (request.prune && request.syncdb) {
+            return migration_problem("Use prune or syncdb with migrate and one app label only.")
+        }
+        if request.prune {
+            if label.is_empty() { return migration_problem("Migrations can be pruned only when an app is specified.") }
+            if graph.leaf_nodes(label).is_empty() { return migration_problem("App '$label' does not have migrations.") }
+            return migration_prune(mut db,graph,catalog.history,label,request.verbosity)?
+        }
+        let app = catalog.lookup(label) ?? return migration_problem("Specify the app to synchronize.")
+        return migration_sync(mut db,app,request.verbosity)?
     }
     if kind == .Make { return migration_make_preview(catalog,graph,selected,request)? }
     if !label.is_empty() && graph.leaf_nodes(label).is_empty() {
@@ -273,14 +354,17 @@ pub fn MigrationCommands.run(catalog: MigrationCommands, mut db: bsqlite.Databas
     if request.verbosity == 0 || (request.check && !request.plan) { return result }
     if request.plan { result.write("Planned operations:") }
     else { result.write("Running migrations:") }
-    if work.is_empty() { result.write("  No migrations to apply.") }
+    if work.is_empty() {
+        if request.plan { result.write("  No planned migration operations.") }
+        else { result.write("  No migrations to apply.") }
+    }
     for item in work {
         let key = item.action.key.clone()
         if request.plan {
             result.write(key.label())
             let step = catalog.history[named_index(catalog.history,key)?].schema.clone()
             let prior = catalog.previous(graph,key)?
-            let changes = if item.action.backwards { prior.changes_after(step,key.app)? } else { step.changes_after(prior,key.app)? }
+            let changes = if item.action.backwards { migration_inverse(step,prior).changes_after(step,key.app)? } else { step.changes_after(prior,key.app)? }
             for change in changes { result.write("    ${change.describe()}") }
         } else {
             let action = if item.action.backwards { "Unapplying" } else { "Applying" }

@@ -19,7 +19,7 @@ Include all referenced models in the snapshots and declare their dependencies. B
 | Request | Behavior |
 | --- | --- |
 | `.Show` | List migrations and applied flags. Set `plan` to include cross-app dependencies, and verbosity 2 to display immediate parents. |
-| `.Sql` | Preview a single migration as a transaction. Set `backwards` to inspect the reverse. Previewing a historical step uses its declared dependencies and does not check the live schema. |
+| `.Sql` | Preview a single migration as a transaction. Set `backwards` to inspect the reverse. SQLite table rebuilds require the executor’s foreign key and trigger checks, so SQL export refuses them. Review a rebuild with `migrate --plan`. Previewing a historical step uses its declared dependencies and does not check the live schema. |
 | `.Make` | Compare each selected app's `current` snapshot to its latest historical state. With `check`, a difference produces exit code 1. |
 | `.Optimize`, `.Squash` | Preview reductions of one step or its same-app history. `catalog.draft(key,true)?` returns the typed operations for review. No files are rewritten. |
 | `.Migrate` | Apply pending steps to the selected targets by default. A unique prefix selects one step. The prefix `zero` reverses the app and its dependent migrations. `plan` and `check` disable writes. |
@@ -30,11 +30,11 @@ For a command-line wrapper, call `catalog.run_from_argv(mut db,["manage","migrat
 
 ## Maintenance requests
 
-Only use `prune: true` with a complete catalog for the named app, after retiring superseded definitions and checking every database. **Pruning deletes ledger records** whose source keys are absent. It does not undo their SQL or translate a ledger to a squashed history. The caller must retain all still-required definitions. `syncdb: true` creates missing tables and indexes for one app marked `migrated: false`, verifies its schema, and rolls back on mismatch. Maintenance modes reject plan, check and prefix arguments.
+Only use `prune: true` with a complete catalog for the named app, after retiring superseded definitions and checking every database. **Pruning deletes ledger records** whose source keys are absent. It does not undo their SQL or translate a ledger to a squashed history. The caller must retain all still-required definitions. Prune rejects unmigrated apps, empty histories and conflicting heads. If a surviving migration still lists a candidate in `NamedMigration.replaces`, the command prints a notice and preserves every record. Review the output even on exit code 0. `syncdb: true` creates missing tables and indexes for one app marked `migrated: false`, verifies its schema, and rolls back on mismatch. The sync operation reserves internal migration names and verifies that external foreign keys point to an existing table with an `id` primary key. Maintenance modes reject plan, check and prefix arguments.
 
 ## Squashed histories
 
-`MigrationLoader` accepts explicit `MigrationSource` entries with dependencies, run-before edges and replacement keys. The loader resolves `__first__` and `__latest__` after linking concrete nodes. `loader.load(mut db)?` reads the ledger, and `loader.build(keys)?` works from an in-memory list. A fully applied replacement is counted as applied. Partly applied histories keep the original nodes. Use `loaded.check_consistent_history()?` and `loaded.generate_plan(targets,MigrationPlanOptions { outstanding: true })?` for inspection. This graph layer does not change the stored definitions used by the SQL executor.
+`MigrationLoader` accepts explicit `MigrationSource` entries with dependencies, run-before edges and replacement keys. `MigrationLoader.from_history(catalog.history)` copies this information from named migrations. `showmigrations` displays the active path and includes the count of replaced migrations in a verbose list. Each replacement group must have unambiguous ownership. A partially applied squash needs all the sources for its active path. The loader resolves `__first__` and `__latest__` after linking concrete nodes. `loader.load(mut db)?` reads the ledger, and `loader.build(keys)?` works from an in-memory list. A fully applied replacement is counted as applied. Partly applied histories keep the original nodes. Use `loaded.check_consistent_history()?` and `loaded.generate_plan(targets,MigrationPlanOptions { outstanding: true })?` for inspection. This graph layer does not change the stored definitions used by the SQL executor.
 
 ## Prompting before a schema change
 
