@@ -1,0 +1,151 @@
+namespace briar
+
+/// Exact fixed-scale storage on top of Briar's text metadata. Validation
+/// also accepts a digits-only or places-only constraint. Storing and
+/// filtering require both limits so all rows use the same representation.
+pub struct DecimalField {
+    pub max_digits: Option<u64> = .None,
+    pub decimal_places: Option<u64> = .None,
+    pub default_value: Option<DbDecimal> = .None,
+}
+
+pub fn DecimalField.new(max_digits: u64, decimal_places: u64) -> DecimalField {
+    DecimalField { max_digits: .Some(max_digits), decimal_places: .Some(decimal_places) }
+}
+
+pub fn DecimalField.get_default(f: DecimalField) -> Option<DbDecimal> { f.default_value.clone() }
+
+pub fn DecimalField.prepare(f: DecimalField, raw: Option<str>) -> Option<DbDecimal> fails { DbDecimalError } {
+    decimal_config(f)?
+    if raw is .Some(text) { return .Some(DbDecimal.parse(text)?) }
+    .None
+}
+
+pub fn DecimalField.from_real(f: DecimalField, value: f64) -> DbDecimal fails { DbDecimalError } {
+    decimal_config(f)?
+    DbDecimal.from_real(value, f.max_digits ?? 15)?
+}
+
+priv fn decimal_config(f: DecimalField) fails { DbDecimalError } {
+    if f.max_digits is .Some(n) && (n == 0 || n > 4096) { fail DbDecimalError.Configuration }
+    if f.decimal_places is .Some(places) && places > (f.max_digits ?? 4096) { fail DbDecimalError.Configuration }
+}
+
+priv fn decimal_dimensions(f: DecimalField) -> (u64, u64) fails { DbDecimalError } {
+    decimal_config(f)?
+    let digits = f.max_digits ?? fail DbDecimalError.Configuration
+    let scale = f.decimal_places ?? fail DbDecimalError.Configuration
+    (digits-scale, scale)
+}
+
+pub fn DecimalField.validate(f: DecimalField, value: DbDecimal) fails { DbDecimalError } {
+    decimal_config(f)?
+    let digits = std.num.max<u64>(value.coefficient.len(), value.scale)
+    if f.max_digits is .Some(n) && digits > n {
+        let noun = if n == 1 { "digit" } else { "digits" }
+        fail DbDecimalError.Invalid("Ensure that there are no more than $n $noun in total.")
+    }
+    if f.decimal_places is .Some(scale) {
+        if value.scale > scale {
+            let noun = if scale == 1 { "place" } else { "places" }
+            fail DbDecimalError.Invalid("Ensure that there are no more than $scale decimal $noun.")
+        }
+        if f.max_digits is .Some(n) && digits-value.scale > n-scale {
+            let width = n-scale
+            let noun = if width == 1 { "digit" } else { "digits" }
+            fail DbDecimalError.Invalid("Ensure that there are no more than $width $noun before the decimal point.")
+        }
+    }
+}
+
+pub fn DecimalField.clean(f: DecimalField, raw: str) -> DbDecimal fails { DbDecimalError } {
+    let value = DbDecimal.parse(raw)?
+    f.validate(value)?
+    value
+}
+
+priv fn decimal_padded(value: DbDecimal, width: u64, scale: u64) -> str {
+    let (a, b) = decimal_parts(value)
+    let sign = if value.negative { "-" } else { "" }
+    let head = if a.len() >= width { a.clone() } else { let zeros = std.text.repeat("0", width-a.len()); "$zeros$a" }
+    let end = b.len()
+    while end > scale && b.byte(end-1) == '0' { end -= 1 }
+    if end == 0 && scale == 0 { return "$sign$head" }
+    let pad = if scale > end { std.text.repeat("0", scale-end) } else { "" }
+    "$sign$head.${b[0..end]}$pad"
+}
+
+/// Validate before writing. Rounding requires an explicit quantize().
+pub fn DecimalField.encode(f: DecimalField, value: DbDecimal) -> str fails { DbDecimalError } {
+    let (width, scale) = decimal_dimensions(f)?
+    f.validate(value)?
+    decimal_padded(value, width, scale)
+}
+
+pub fn DecimalField.encode_text(f: DecimalField, text: str) -> str fails { DbDecimalError } {
+    f.encode(DbDecimal.parse(text)?)?
+}
+
+pub fn DecimalField.column(f: DecimalField, name: str, nullable: bool = false) -> Field fails { DbDecimalError, bsqlite.Error } {
+    let _ = db_name(name)?
+    let _ = decimal_dimensions(f)?
+    let field = Field { name: name.clone(), kind: .Text, nullable }
+    if f.default_value is .Some(value) { field.default_value = .Some(f.encode(value)?) }
+    field
+}
+
+// The padded magnitude is lexicographically ordered among positive numbers
+// and reverse ordered among negatives. Include SQL NULL guards explicitly.
+pub fn DecimalField.predicate(f: DecimalField, column: str, op: Lookup, value: DbDecimal)
+    -> Q fails { DbDecimalError, bsqlite.Error } {
+    let (width, scale) = decimal_dimensions(f)?
+    let _ = db_comparison(op)?
+    let present = Q.compare(column, .IsNull, "0")
+    let negative = Q.compare(column, .StartsWith, "-")
+    let before = op == .Lt || op == .Lte
+    if value.coefficient.len() > width+value.scale && value.coefficient != "0" {
+        if op == .Ne || (op != .Eq && before != value.negative) { return present }
+        return Q.one_of(column, [])
+    }
+    let raw = decimal_padded(value, width, scale)
+    if op == .Eq || op == .Ne { return Q.compare(column, op, raw) }
+    if !value.negative { return Q.compare(column, op, raw) }
+    let reversed = match op { .Lt => Lookup.Gt, .Lte => Lookup.Gte, .Gt => Lookup.Lt, _ => Lookup.Lte }
+    let same_sign = negative.and_q(Q.compare(column, reversed, raw))
+    if before { return same_sign }
+    present.and_q(negative.negate().or_q(same_sign))
+}
+
+pub fn DecimalField.filter(f: DecimalField, mut q: QuerySet, column: str, op: Lookup, raw: str)
+    fails { DbDecimalError, bsqlite.Error } {
+    let definition = q.model.field(column) ?? fail bsqlite.Error.Usage
+    if definition.kind != .Text { fail bsqlite.Error.Mismatch }
+    q.where_q(f.predicate(column, op, DbDecimal.parse(raw)?)?)
+}
+
+
+/// Explicit conversion hook for applications using a custom database
+/// representation. Lookup preparation doesn't enforce storage precision.
+pub fn DecimalField.adapt(f: DecimalField, raw: str, adapter: |DbDecimal, u64, u64| -> str) -> str fails { DbDecimalError } {
+    let (width, scale) = decimal_dimensions(f)?
+    adapter(DbDecimal.parse(raw)?, width+scale, scale)
+}
+
+pub enum DecimalInput { Integer(i64), Number(f64), Text(str), Exact(DbDecimal) }
+
+/// Validate and insert one decimal alongside ordinary model fields.
+/// The conversion runs before any write, even on an empty table.
+pub fn DecimalField.insert(f: DecimalField, mut db: bsqlite.Database, model: Model, column: str, input: DecimalInput,
+    data: [(str, str)] = []) -> i64 needs { std.sys.Fs } fails { bsqlite.Error, DbDecimalError } {
+    let field = model.field(column) ?? fail bsqlite.Error.Usage
+    if field.kind != .Text { fail bsqlite.Error.Mismatch }
+    let value = match input {
+        .Integer(n) => DbDecimal.integer(n),
+        .Number(x) => f.from_real(x)?,
+        .Text(s) => DbDecimal.parse(s)?,
+        .Exact(d) => d.clone(),
+    }
+    let row = data.to_vec()
+    row.push((column.clone(), f.encode(value)?))
+    model.insert(mut db, row)?
+}

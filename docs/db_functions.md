@@ -34,9 +34,9 @@ let changed = missing.update(mut db, [("alias", prefix.apply(.Lower))])?
 
 | Family | `DbFn` variants |
 | --- | --- |
-| Comparison | `Coalesce`, `Greatest`, `Least`, `NullIf`, `Binary`, `NoCase` |
-| Casts | `AsText`, `AsInteger`, `AsReal`, `AsDate`, `AsTime`, `AsDateTime` |
-| Text | `Chr`, `Ord`, `Length`, `Lower`, `Upper`, `Trim`, `LTrim`, `RTrim`, `Concat`, `Replace`, `StrIndex`, `Substr`, `Left`, `Right`, `Repeat`, `LPad`, `RPad` |
+| Comparison | `Coalesce`, `Greatest`, `Least`, `NullIf`, `Binary`, `NoCase`, `RTrimCollation` |
+| Casts | `AsText`, `AsChar`, `AsInteger`, `AsReal`, `AsDate`, `AsTime`, `AsDateTime` |
+| Text | `Chr`, `Ord`, `Length`, `Reverse`, `Lower`, `Upper`, `Trim`, `LTrim`, `RTrim`, `Concat`, `Replace`, `StrIndex`, `Substr`, `Left`, `Right`, `Repeat`, `LPad`, `RPad` |
 | Math | `Abs`, `ACos`, `ASin`, `ATan`, `ATan2`, `Ceil`, `Cos`, `Cot`, `Degrees`, `Exp`, `Floor`, `Ln`, `Log`, `Mod`, `Pi`, `Power`, `Radians`, `Random`, `Round`, `Sign`, `Sin`, `Sqrt`, `Tan` |
 | Arithmetic | `Add`, `Subtract`, `Multiply`, `Divide` |
 
@@ -44,5 +44,53 @@ let changed = missing.update(mut db, [("alias", prefix.apply(.Lower))])?
 
 `AsDate` returns ISO dates. `AsTime` and `AsDateTime` use SQLite millisecond precision and the latter returns UTC RFC 3339 text. `Log` takes the base first. `Divide` uses real arithmetic. Literal negative rounding precision is rejected. `Random` returns a float in [0, 1) for sampling.
 
-This API targets SQLite. Existing model metadata supports integers, booleans, text and foreign keys. `AsReal` provides floating-point operations on existing columns. Native decimal model fields, implicit related joins, custom collations, text reversal, hashing and PostgreSQL function compilation remain outside this API. The [comparison](../framework/db_function_comparison_tests.blood), [math](../framework/db_function_math_tests.blood), [text](../framework/db_function_text_tests.blood) and [string](../framework/db_function_strings_tests.blood) tests show native examples. Transform cases use explicit expressions in place of Python lookup registration.
+## Scoped transforms, casts and text
 
+Register a unary operation on one query with `register_transform`. The optional third argument applies the transformation to the right-hand side too. This includes each member of an `in` lookup. A cloned query gets its own copy of the registrations.
+
+```blood
+let q = authors.objects().functions()
+q.register_transform("upper", .Upper, true)?
+q.lookup_in("name__upper__in", [DbExpr.text("john smith"), DbExpr.text("rhonda")])?
+q.register_transform("length", .Length)?
+q.lookup("name__length__gt", DbExpr.number(5))?
+let names = q.values(mut db, [("name", DbExpr.field("name"))])?
+```
+
+`lookup` accepts a field or named expression, a chain of registered transforms and an optional final comparison (`exact`, `ne`, `lt`, `lte`, `gt` or `gte`). Equality is the default. `lookup_in` requires a final `in`. Pass `true` as the last argument to either lookup to exclude matches. Membership drops literal NULL entries, and an empty set matches nothing. Define an expression alias with `q.expression(name, expr)?` before using it as a lookup source. Model references inside the expression resolve to the original row.
+
+`Reverse` inverts Unicode code points and requires SQLite JSON functions. It preserves empty strings and SQL NULL. The SQL iterator supports text up to 16,384 characters and returns NULL beyond that bound. Use ordinary text without embedded NUL. The [examples](../framework/db_function_reverse_tests.blood) cover reversed projections and predicates. `collate` accepts the built-in SQLite collations `binary`, `nocase` and `rtrim`. `same_as` compares expression structure, including typed literals and cast targets.
+
+`DbExpr.cast` accepts `DbCast` targets including the integer families and foreign keys. These use SQLite INTEGER semantics without checking the target's storage range. The duration target expects integer microseconds. `DbExpr.duration` rejects sub-microsecond precision. `db_duration` converts a row cell to an optional `std.time.Duration` and checks for nanosecond overflow.
+
+## Exact decimal storage and numeric expressions
+
+`DecimalField.new(max_digits, decimal_places)` is an explicit codec over a normal text column. It stores a padded magnitude with a sign for negative values. Use the same dimensions for every read, lookup and write to that column. Changing dimensions requires re-encoding existing data. The ordinary model API sees a text field and cannot enforce this codec on direct writes.
+
+```blood
+let price = DecimalField.new(12, 2)
+let product = Model { table: "product", fields: [
+    Field { name: "name", kind: .Text }, price.column("price")?,
+] }
+product.create(mut db)?
+let id = price.insert(mut db, product, "price", .Text("12.90"), [("name", "Notebook")])?
+let q = product.objects()
+price.filter(mut q, "price", .Gte, "12.89")?
+let rows = q.select(mut db, ["price"])?
+let amount = DbDecimal.read(rows, 0, 0)?
+```
+
+Use `encode` or `encode_text` for other insert and update APIs. `clean` validates total digits, decimal places and whole digits. `DbDecimal.parse` accepts finite decimal strings and exponent notation. The codec bounds coefficient length and scale at 4,096 and input length at 8,192 bytes. `DbDecimal.text()` retains fractional zeros. `equal_value` ignores trailing fractional zeros, while `==` compares representation. Use `quantize(places)` for explicit round-half-even rounding. `DecimalField.filter` implements exact numeric comparisons including negative values and thresholds outside the column domain. Plain text ordering does not order negative amounts numerically.
+
+```blood
+let numeric = product.objects().functions()
+numeric.expression("price", DbExpr.decimal_field("price"))?
+numeric.register_transform("abs", .Abs)?
+numeric.lookup("price__abs__gt", DbExpr.decimal(DbDecimal.parse("5.00")?))?
+let values = numeric.annotate(mut db, [("root", DbExpr.decimal_field("price").apply(.Sqrt))])?
+let root = DbDecimal.read(values, 0, 0)?
+```
+
+`DbExpr.decimal` and `decimal_field` explicitly request SQLite REAL arithmetic. Numeric functions use binary64 precision. `DbDecimal.read` converts REAL results to 15 significant decimal digits with half-even rounding, matching Django's SQLite expression conversion. Use exact storage and `DecimalField.filter` for comparisons requiring all digits. `DbDecimalError.Invalid` carries validation messages and `.Configuration` signals inconsistent field dimensions.
+
+See [decimal functions](../framework/db_function_decimal_tests.blood), [field tests](../framework/db_function_decimal_field_tests.blood), [exact comparisons](../framework/db_function_decimal_edges_tests.blood) and [casts and related expressions](../framework/db_function_cast_tests.blood). The existing [comparison](../framework/db_function_comparison_tests.blood), [math](../framework/db_function_math_tests.blood), [text](../framework/db_function_text_tests.blood) and [string](../framework/db_function_strings_tests.blood) examples use explicit expressions. For related fields use [explicit joins](aggregates.md). Custom collations, text hash functions and PostgreSQL function compilation remain outside this SQLite API.

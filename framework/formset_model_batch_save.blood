@@ -1,0 +1,106 @@
+namespace briar
+
+/// Save a batch as a unit. The draft carries immutable ownership information
+/// plus the server-side snapshots of records selected for deletion.
+pub struct ModelBatchDraft {
+    priv records: Vec<ModelDraft> = [],
+    priv removals: Vec<ModelForm> = [],
+    priv fk: str,
+    priv changes: FormSetChanges = FormSetChanges {},
+    priv written: bool = false,
+    priv linked: bool = false,
+}
+
+pub fn ModelBatchDraft.len(draft: ModelBatchDraft) -> u64 { draft.records.len() }
+pub fn ModelBatchDraft.changes(draft: ModelBatchDraft) -> FormSetChanges { draft.changes.clone() }
+pub fn ModelBatchDraft.value(draft: ModelBatchDraft, index: u64, name: str) -> Option<str> {
+    if index >= draft.len() { return .None }
+    draft.records[index].value(name)
+}
+
+/// Supply an excluded column from trusted application code, never request
+/// pairs. Neither the primary key nor the bound inline owner is assignable.
+pub fn ModelBatchDraft.supply(mut draft: ModelBatchDraft, index: u64, key: str, value: str)
+    fails { ModelFormError } {
+    if draft.written { fail ModelFormError.AlreadySaved }
+    if index >= draft.len() || key == "id" || key == draft.fk {
+        fail ModelFormError.Configuration("Cannot assign the requested field.")
+    }
+    let definition = draft.records[index].definition.clone()
+    if definition.field(key).is_some() || definition.model.field(key).is_none() {
+        fail ModelFormError.Configuration("Only excluded model fields may be supplied.")
+    }
+    if !definition.writable.contains(key) { draft.records[index].definition.writable.push(key.clone()) }
+    draft.records[index].data.set(key,value)
+}
+
+priv fn batch_delete(mut db: bsqlite.Database, form: ModelForm)
+    needs { std.sys.Fs } fails { bsqlite.Error, ModelFormError } {
+    let scope = form.scope.clone() ?? fail ModelFormError.Stale
+    let row = scope.first(mut db)? ?? fail ModelFormError.Stale
+    if row != form.original { fail ModelFormError.Stale }
+    let pk = db_integer(row[0])?
+    for item in form.members {
+        if item.spec.relation.ids(mut db,pk)? != item.snapshot { fail ModelFormError.Stale }
+    }
+    if form.model.delete(mut db,pk)? != 1 { fail ModelFormError.Stale }
+}
+
+pub fn ModelBatchDraft.commit(mut draft: ModelBatchDraft, mut db: bsqlite.Database, save_many: bool = true)
+    -> FormSetChanges needs { std.sys.Fs } fails { bsqlite.Error, ModelFormError } {
+    if draft.written { fail ModelFormError.AlreadySaved }
+    let (records,changes) = db_atomic(mut db, |mut tx: bsqlite.Database| -> (Vec<ModelDraft>,FormSetChanges) {
+        let saved = draft.records.clone()
+        let plan = draft.changes.clone()
+        for deletion in draft.removals { batch_delete(mut tx,deletion)? }
+        for item in mut saved {
+            let new_item = item.id().is_none()
+            let pk = model_commit(mut item,mut tx,save_many)?
+            if new_item { plan.inserted.push(pk) }
+        }
+        (move saved,move plan)
+    })?
+    draft.records = move records
+    draft.changes = move changes
+    draft.written = true
+    draft.linked = save_many
+    draft.changes()
+}
+
+pub fn ModelBatchDraft.save_m2m(mut draft: ModelBatchDraft, mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error, ModelFormError } {
+    if !draft.written { fail ModelFormError.Invalid("Save the instances before their many-to-many fields.") }
+    if draft.linked { fail ModelFormError.AlreadySaved }
+    db_atomic(mut db, |mut tx: bsqlite.Database| {
+        let records = draft.records.clone()
+        for item in mut records { item.save_m2m(mut tx)? }
+    })?
+    draft.linked = true
+}
+
+/// Consume the request state once, including for a deferred draft. Keep a
+/// failed deferred draft to retry or load and bind a fresh request.
+pub fn ModelBatch.save(mut batch: ModelBatch, mut db: bsqlite.Database, commit: bool = true)
+    -> ModelBatchDraft needs { std.sys.Fs } fails { bsqlite.Error, ModelFormError } {
+    if batch.saved { fail ModelFormError.AlreadySaved }
+    if !batch.is_valid() { fail ModelFormError.Invalid("Cannot save an invalid model formset.") }
+    if batch.factory.parent.is_some() && batch.owner.is_none() {
+        fail ModelFormError.Invalid("Save the parent instance before saving inline forms.")
+    }
+    let draft = ModelBatchDraft { fk: batch.factory.fk.clone() }
+    for i in 0..batch.initial {
+        if !batch.rows[i].deleted { continue }
+        let form = batch.rows[i].form.clone()
+        draft.changes.deleted.push(db_integer(form.original[0])?)
+        draft.removals.push(move form)
+    }
+    for row in batch.cleaned_rows() {
+        if !row.changed || (batch.factory.edit_only && !row.initial) { continue }
+        let item = batch.rows[row.index].form.construct_instance()?
+        if item.id() is .Some(id) { draft.changes.updated.push(id) }
+        draft.records.push(move item)
+    }
+    if commit { let _ = draft.commit(mut db)? }
+    batch.saved = true
+    draft
+}

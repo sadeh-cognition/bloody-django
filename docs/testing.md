@@ -127,6 +127,64 @@ assert req.meta.get("SERVER_NAME") == .Some("testserver")
 
 Pass `req.web` to a view directly. `factory.request(method, path, options)` accepts all eight client methods. The factory builds a request without dispatching a route or running middleware. Its cookie inputs are header pairs, without the expiry or scope handling of a browser jar. `TestPayload.new(req.web.body)` supplies a forward-only stream with bounded `read` and `readline`. Writes after reading fail.
 
+### Semantic HTML and XML assertions
+
+Use `assert_html_equal` and `assert_html_not_equal` for complete fragments. Use `assert_in_html` and `assert_not_in_html` for subtrees or sequences of sibling elements. For a substring inside text nodes, use `parse_html(source)?.count_text(needle)`. This skips tag and attribute names. Each assertion fails with `ClientIssue.Assertion` and accepts a final optional message prefix.
+
+```blood
+let snippet = "<input type='checkbox' checked>"
+briar.assert_html_equal(snippet,"<INPUT checked='checked' type='checkbox' />")?
+briar.assert_in_html(snippet,form_html,.Some(1))?
+response.assert_html("<strong>Saved</strong>",.Some(1),200)?
+```
+
+Here `response` is a `ClientResponse`. For a standalone `HttpResponse` use `reply.assert_contains(snippet,.Some(1),200,true)`. The fourth argument selects HTML comparison. Both methods check the status before parsing. Normalization includes element and attribute name casing, class token order, boolean attributes, whitespace, comments and HTML entities. Script and style bodies retain literal character references.
+
+For XML use `assert_xml_equal`, `assert_xml_not_equal` or `parse_xml_fragment`. Element names and attribute names are case-sensitive. Comparison keeps element order, sorts attributes and combines direct text nodes for each parent. It ignores comments, processing instructions and CDATA in the same way as Django’s test helper. The parser recognizes numeric references and the five predefined XML entities, rejects internal DTD subsets and never fetches external resources.
+
+These parsers serve structural comparisons. They implement neither browser layout and error recovery nor complete XML grammar, namespace or schema validation. Keep diagnostic output out of rendered pages. Limits per input are 4 MiB, 100,000 nodes, 128 nested elements and 256 attributes per element. Parsing returns `MarkupError.Syntax(message,line,column)` or `MarkupError.Limit`.
+
+### Form validation assertions
+
+Use `PresentedForm.assert_error` for one message and `assert_errors` for an exact, ordered list including duplicates. Pass `.None` to check non-field errors. On a `PresentedFormSet`, supply the optional row index first. Both arguments must be `.None` to check errors on the formset itself. An unbound form, missing field or invalid row index fails the assertion.
+
+```blood
+form.assert_error(.Some("email"),"Enter a valid email address.")?
+form.assert_errors(.None,[])?
+group.assert_errors(.Some(0),.Some("title"),["This field is required."])?
+group.assert_errors(.None,.None,[])?
+let email = briar.FormField { name: "email", kind: .Email }
+email.assert_output([("a@b.org",.Text("a@b.org"))],[("abc",["Enter a valid email address."])])?
+```
+
+`FormField.assert_output` checks valid input against typed `FormValue` results and invalid input against error lists on both required and optional copies. It checks missing and empty strings separately. The optional empty result defaults to `.Text("")`. Supply `.Null` as the third argument for an integer field.
+
+### Capturing template use
+
+```blood
+let capture = briar.TemplateCapture.new(engine)
+let start = capture.checkpoint()
+let page = capture.render("items.html",context)?
+capture.assert_used("base.html",start,.Some(1))?
+capture.assert_not_used("empty.html",start)?
+```
+
+The capture traces successful renders on a private copy of the engine, including named includes and inherited templates. `names()` returns all captured names in order. Save several checkpoints for nested scopes. Omitting the checkpoint includes all prior renders. Capture is explicit and scoped to `capture.render`. It cannot inspect unrelated client requests.
+
+### Checking database rows
+
+```blood
+let query = model.objects()
+query.order_by("name",false)
+let sample = query.sample(mut db,["name"])?
+sample.assert_flat(["Ada","Ben"])?
+sample.assert_rows([["Ben"],["Ada"]],false)?
+```
+
+A `QuerySample` executes the query once. Omit the projection to include the primary key and all model fields. `ManyToMany.sample(mut db,owner_id)` uses the through table and keeps repeated links. Rows have the same string representation as `QuerySet.values`, including the empty string for SQL NULL. Use `QuerySet.select` directly for assertions that distinguish nulls and empty strings.
+
+`assert_rows` checks all cells. `assert_flat` expects a single column. `assert_transformed(expected,transform)` accepts a `fn([str]) -> str` to project each row. Comparisons default to ordered equality. Expecting more than one ordered result from a query without explicit ordering raises `ClientIssue.Invalid`. Pass `false` after the expected rows or transform to ignore ordering while retaining duplicate counts. Set `sample.max_diff = .None` to see the full diff instead of the default 640-character limit.
+
 ### Verification and limits
 
 From `framework`, run `blood test --frozen --engine native client*tests.blood`. The test ports use actual in-process routes and fixtures adapted from the Django suite. Two 307/308 cases are marked related because the HTTP transport rejects TRACE requests with bodies. A separate CSRF comparison is marked related because automatic token issuance still enforces gateway checks. There is no Python object identity, template signal capture or asynchronous event loop emulation.

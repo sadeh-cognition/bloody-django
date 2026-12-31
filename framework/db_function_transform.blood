@@ -1,0 +1,137 @@
+namespace briar
+
+priv struct DbTransform { name: str, op: DbFn, bilateral: bool }
+priv struct DbValueSet { left: DbExpr, members: Vec<DbExpr>, exclude: bool }
+
+// Use a one-element JSON array to isolate the argument from the position
+// table's own key, value and id columns. Walk Unicode characters, not bytes.
+// Bound work for long inputs as in the other length-sensitive SQL functions.
+priv fn db_reverse_sql(x: str) -> str {
+    let source = "JSON_EACH(JSON_ARRAY($x)) AS \"reverse source\""
+    let indexes = "JSON_EACH('[' || REPLACE(HEX(ZEROBLOB(LENGTH(\"reverse source\".value)-1)), '00', '0,') || '0]') AS \"reverse index\""
+    let chars = "SELECT GROUP_CONCAT(SUBSTR(\"reverse source\".value, -(\"reverse index\".key+1), 1), '') FROM $source CROSS JOIN $indexes"
+    "(CASE WHEN LENGTH($x) = 0 THEN '' WHEN LENGTH($x) <= 16384 THEN ($chars) END)"
+}
+
+priv fn db_transform_lookup(key: str) -> Option<Lookup> {
+    match key {
+        "exact" => .Some(.Eq), "ne" => .Some(.Ne), "gt" => .Some(.Gt),
+        "gte" => .Some(.Gte), "lt" => .Some(.Lt), "lte" => .Some(.Lte),
+        _ => .None,
+    }
+}
+
+/// Register a unary transform on this query only. A bilateral transform
+/// also applies to the bound operand, including each member of IN.
+pub fn DbFunctions.register_transform(mut q: DbFunctions, name: str, op: DbFn, bilateral: bool = false)
+    fails { bsqlite.Error, DbFunctionError } {
+    let _ = db_name(name)?
+    if name.contains("__") || name == "in" || db_transform_lookup(name).is_some() { fail bsqlite.Error.Usage }
+    db_function_arity(op, 1)?
+    for item in q.transforms { if item.name == name { fail bsqlite.Error.Usage } }
+    q.transforms.push(DbTransform { name: name.clone(), op, bilateral })
+}
+
+/// Bind a reusable lookup or ordering expression. Explicit projection
+/// remains separate. Inside the expression fields always refer to the model.
+pub fn DbFunctions.expression(mut q: DbFunctions, name: str, expr: DbExpr) fails { bsqlite.Error, DbFunctionError } {
+    let _ = db_name(name)?
+    if name.contains("__") { fail bsqlite.Error.Usage }
+    for (n, _) in q.expressions { if n == name { fail bsqlite.Error.Usage } }
+    let args: Vec<bsqlite.OwnedVal> = []
+    let _ = db_function_compile(q.base.model, expr, mut args)?
+    q.expressions.push((name.clone(), expr.clone()))
+}
+
+priv fn db_lookup_base(q: DbFunctions, name: str) -> DbExpr fails { bsqlite.Error } {
+    for (n, expr) in q.expressions { if n == name { return expr.clone() } }
+    if q.base.model.field(name).is_none() { fail bsqlite.Error.Usage }
+    DbExpr.field(name)
+}
+
+priv fn db_transform_path(q: DbFunctions, path: str, many: bool)
+    -> (DbExpr, Lookup, Vec<DbFn>) fails { bsqlite.Error } {
+    let parts = path.split("__")
+    if parts.is_empty() || parts.len() > 64 { fail bsqlite.Error.Usage }
+    let expr = db_lookup_base(q, parts[0])?
+    let both: Vec<DbFn> = []
+    let op = Lookup.Eq
+    let end = parts.len()
+    if many {
+        if end < 2 || parts[end-1] != "in" { fail bsqlite.Error.Usage }
+        end -= 1
+    } else if end > 1 && db_transform_lookup(parts[end-1]) is .Some(comparison) {
+        op = comparison
+        end -= 1
+    }
+    for i in 1..end {
+        let found = for transform in q.transforms {
+            if transform.name == parts[i] {
+                expr = expr.apply(transform.op)
+                if transform.bilateral { both.push(transform.op) }
+                break true
+            }
+        } else { false }
+        if !found { fail bsqlite.Error.Usage }
+    }
+    (move expr, op, move both)
+}
+
+priv fn db_transform_rhs(right: DbExpr, transforms: [DbFn]) -> DbExpr {
+    let expr = right.clone()
+    for op in transforms { expr = expr.apply(op) }
+    expr
+}
+
+pub fn DbFunctions.lookup(mut q: DbFunctions, path: str, value: DbExpr, exclude: bool = false)
+    fails { bsqlite.Error } {
+    let (left, op, transforms) = db_transform_path(q, path, false)?
+    let right = db_transform_rhs(value, transforms)
+    if exclude { q.exclude(left, op, right) } else { q.filter(left, op, right) }
+}
+
+pub fn DbFunctions.lookup_in(mut q: DbFunctions, path: str, values: [DbExpr], exclude: bool = false)
+    fails { bsqlite.Error } {
+    let (left, _, transforms) = db_transform_path(q, path, true)?
+    let members: Vec<DbExpr> = []
+    for value in values {
+        if value.steps.len() == 1 && value.steps[0] is .Value(.Null) { continue }
+        members.push(db_transform_rhs(value, transforms))
+    }
+    q.membership.push(DbValueSet { left: move left, members: move members, exclude })
+}
+
+priv fn db_function_sets(q: DbFunctions, mut args: Vec<bsqlite.OwnedVal>, mut sql: str)
+    fails { bsqlite.Error, DbFunctionError } {
+    for condition in q.membership {
+        let term = "0"
+        if !condition.members.is_empty() {
+            let lhs = db_function_compile(q.base.model, condition.left, mut args)?
+            let items: Vec<str> = []
+            for item in condition.members {
+                let part = db_function_compile(q.base.model, item, mut args)?
+                items.push(part.sql.clone())
+            }
+            let values = std.text.join(items, ", ")
+            term = "(${lhs.sql} IN ($values))"
+        }
+        sql.push(if sql.is_empty() { " WHERE " } else { " AND " })
+        if condition.exclude { sql.push("NOT COALESCE($term, 0)") } else { sql.push(term) }
+    }
+}
+
+priv fn db_reverse_expr(value: DbExpr) -> bool {
+    for step in value.steps { if step is .Apply(.Reverse, _) { return true } }
+    false
+}
+
+priv fn db_has_reverse_filter(q: DbFunctions) -> bool {
+    for item in q.conditions {
+        if db_reverse_expr(item.lhs) || db_reverse_expr(item.rhs) { return true }
+    }
+    for item in q.membership {
+        if db_reverse_expr(item.left) { return true }
+        for rhs in item.members { if db_reverse_expr(rhs) { return true } }
+    }
+    false
+}

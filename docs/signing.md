@@ -32,3 +32,9 @@ Use `sign_object(value, compress)?` and `unsign_object<T>(token)?` on a Signer. 
 [CookieSessionStore](../framework/signed_sessions.blood) stores small, anonymous preferences in an authenticated, uncompressed cookie using Briar's typed session format. The default name is `briar_state`, with Secure, HttpOnly and SameSite=Lax. Construct a store with `CookieSessionStore.new(key)?`, call `store.open(req)?`, use the ordinary Session data methods, then call `store.finish(mut visit, move response)?`. The store rejects reserved names and database session IDs. It checks expiry, drops invalid data, preserves Vary and skips writes on server errors. To use [messages](messages.md), call `messages.update(mut visit)` before finishing.
 
 Cookies from this store are independent of Django session encodings and [Briar's server-side store](sessions.md). Clearing a browser cookie does not revoke a previously copied cookie. Use database-backed sessions for authentication or data requiring immediate revocation. Keep credentials and sensitive data off the client. The signing API has not received an independent security audit.
+
+## Checking key configuration
+
+Call `briar.check_secret_key(.Some(primary))` and `briar.check_secret_key_fallbacks(.Some(fallbacks))` before constructing signers from text settings. The first returns a `security.W009` warning when the key is missing, has fewer than 50 characters or five distinct characters, or begins with `django-insecure-`. The second returns `security.W025` with the index of each affected fallback. It also distinguishes a missing collection from an empty list. Each warning exposes `id`, `setting` and `message()`. Diagnostics omit the supplied secrets.
+
+These match Django's configuration checks. They don't measure randomness. The low-level signer accepts arbitrary nonempty byte keys, and these optional warnings don't change key selection or rotation.

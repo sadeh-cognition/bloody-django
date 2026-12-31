@@ -1,0 +1,184 @@
+namespace briar
+
+pub fn ModelBatch.is_valid(batch: ModelBatch) -> bool {
+    if !batch.bound || !batch.errors.is_empty() { return false }
+    for row in batch.rows {
+        if !row.deleted && !row.empty && !row.form.is_valid() { return false }
+    }
+    true
+}
+
+pub fn ModelBatch.cleaned_rows(batch: ModelBatch) -> Vec<FormSetRow> {
+    let output: Vec<FormSetRow> = []
+    if !batch.is_valid() { return output }
+    for i in 0..batch.len() {
+        let row = batch.rows[i]
+        if row.deleted || row.empty { continue }
+        output.push(FormSetRow { index: i, initial: i < batch.initial, changed: row.changed,
+            order: row.order, values: row.form.fields.values() })
+    }
+    if batch.factory.config.can_order {
+        output.sort_by { left, right =>
+            if left.order is .Some(a) {
+                if right.order is .Some(b) {
+                    if a == b { std.Ord.cmp(left.index,right.index) } else { std.Ord.cmp(a,b) }
+                } else { Ordering.Less }
+            } else if right.order.is_some() { Ordering.Greater }
+            else { std.Ord.cmp(left.index,right.index) }
+        }
+    }
+    output
+}
+
+priv fn batch_unique(mut batch: ModelBatch) {
+    let model = batch.scope.model.clone()
+    let fk = batch.factory.fk.clone()
+    for keys in model_constraints(model,batch.factory.template.config) {
+        let labels: Vec<str> = []
+        for key in keys { if key != fk { labels.push(key.clone()) } }
+        if labels.is_empty() { continue }
+        let seen: Set<str> = Set.new()
+        for row in mut batch.rows {
+            if row.deleted || row.empty || !row.form.is_valid() { continue }
+            let data = model_form_values(row.form)
+            let signature = ""
+            let complete = for key in labels {
+                let .Some(value) = data.fields.lookup(key) else { break false }
+                let .Some(field) = model.field(key) else { break false }
+                if value.is_empty() && field.nullable { break false }
+                signature.push("${value.len()}:$value")
+            } else { true }
+            if !complete { continue }
+            if seen.contains(signature) {
+                let names = std.text.join(labels," and ")
+                let suffix = if labels.len() > 1 { ", which must be unique" } else { "" }
+                row.form.fields.add_error("","Please correct the duplicate values below.","duplicate")
+                batch.errors.push("Please correct the duplicate data for $names$suffix.")
+            } else { let _ = seen.insert(move signature) }
+        }
+    }
+}
+
+priv fn batch_field_changed(form: ModelForm, pairs: [(str,str)]) -> bool {
+    for field in form.fields.fields {
+        if field.disabled { continue }
+        if field.kind == .MultipleSelect {
+            let inputs: Vec<str> = []
+            for (key,value) in pairs {
+                if key == field.name && !value.is_empty() { inputs.push(value.clone()) }
+            }
+            if field.changed_many(form.initial_many(field.name),inputs) { return true }
+        } else if field.has_changed(field.initial,formset_input(pairs,field.name)) { return true }
+    }
+    false
+}
+
+priv fn batch_bind_row(mut row: ModelBatchRow, mut db: bsqlite.Database, pairs: [(str,str)],
+    options: FormSetOptions, index: u64, initial: u64)
+    needs { std.sys.Fs } fails { bsqlite.Error, ModelFormError } {
+    row.deleted = formset_allowed_delete(options,index < initial) && form_checked(formset_input(pairs,"DELETE"))
+    row.changed = row.deleted || batch_field_changed(row.form,pairs)
+    row.empty = index >= initial && index >= options.min_num && !row.changed
+    if row.empty || row.deleted {
+        row.form.prepare(mut db)?
+        if row.deleted {
+            // Preserve submitted values for redisplay but don't validate relationships
+            // that will not be written. Identity is checked independently by bind().
+            row.form.fields.bind(pairs)
+            row.form.messages_clear()
+        }
+        return
+    }
+    let prefix = row.form.config.prefix.clone()
+    row.form.config.prefix = ""
+    row.form.bind(mut db,pairs)?
+    row.form.config.prefix = move prefix
+    if options.can_order {
+        let value = row.form.fields.cleaned("ORDER")
+        if !value.is_empty() { row.order = .Some(db_integer(value)?) }
+    }
+}
+
+priv fn ModelForm.messages_clear(mut form: ModelForm) {
+    form.fields.messages = Record.new()
+    form.fields.reported = []
+}
+
+pub fn ModelBatch.bind(mut batch: ModelBatch, mut db: bsqlite.Database, pairs: [(str,str)])
+    needs { std.sys.Fs } fails { bsqlite.Error, ModelFormError } {
+    if batch.saved { fail ModelFormError.AlreadySaved }
+    batch.rows.clear()
+    batch.errors.clear()
+    batch.bound = false
+    batch.initial = 0
+    let opts = batch.factory.config.clone()
+    let prefix = opts.prefix.clone()
+    let initial = formset_count(pairs,"$prefix-INITIAL_FORMS",true) ?? 0
+    let .Some(requested) = formset_total(pairs,prefix,initial) else {
+        batch.errors.push("ManagementForm data is missing or has been tampered with.")
+        return
+    }
+    if requested > opts.absolute_max && !opts.retain_overflow {
+        batch.errors.push(formset_limit(opts,true))
+        return
+    }
+    let count = std.num.min<u64>(requested,opts.absolute_max)
+    let buckets = formset_buckets(pairs,prefix,count)
+    let known: Map<str,u64> = Map.new()
+    let used: Set<str> = Set.new()
+    for i in 0..batch.snapshot.len() { known.insert(batch.snapshot[i][0].clone(),i) }
+    if !batch.copies { batch.initial = std.num.min<u64>(count,initial) }
+    let owner = if batch.owner is .Some(id) { "$id" } else { "" }
+    let surviving: u64 = 0
+    let nonempty: u64 = 0
+    for i in 0..count {
+        let pk = ""
+        let id_count: u64 = 0
+        let fk_count: u64 = 0
+        let incorrect_parent = false
+        let clean: Vec<(str,str)> = []
+        for (key,value) in buckets[i] {
+            if key == "id" {
+                if !batch.copies { pk = value.clone(); id_count += 1 }
+            } else if !batch.factory.fk.is_empty() && key == batch.factory.fk {
+                if !batch.copies {
+                    fk_count += 1
+                    if !value.is_empty() && value != owner { incorrect_parent = true }
+                }
+            } else { clean.push((key.clone(),value.clone())) }
+        }
+        let source: Option<u64> = .None
+        if i < batch.initial && !used.contains(pk) && id_count == 1 {
+            source = known.lookup(pk)
+            let _ = used.insert(pk.clone())
+        }
+        let state = model_batch_row(batch,mut db,i,source,false)?
+        batch_bind_row(mut state,mut db,clean,opts,i,batch.initial)?
+        if (i < batch.initial && source.is_none()) || (i >= batch.initial && (!pk.is_empty() || id_count > 1)) {
+            let message = if pk.is_empty() { "This field is required." }
+                else { "Select a valid choice. That choice is not one of the available choices." }
+            state.form.fields.add_error("id",message)
+            if state.deleted || state.empty { batch.errors.push("Invalid object selected.") }
+        }
+        if incorrect_parent || fk_count > 1 {
+            state.form.fields.add_error(batch.factory.fk,"The inline value did not match the parent instance.","invalid_choice")
+            if state.deleted || state.empty { batch.errors.push("Invalid parent selected.") }
+        }
+        if !state.deleted {
+            surviving += 1
+            if !state.empty { nonempty += 1 }
+        }
+        batch.rows.push(move state)
+    }
+    batch.bound = true
+    if requested > count || (opts.validate_max && surviving > opts.max_num) {
+        batch.errors.push(formset_limit(opts,true))
+    } else if opts.validate_min && nonempty < opts.min_num {
+        batch.errors.push(formset_limit(opts,false))
+    }
+    if batch.is_valid() { batch_unique(mut batch) }
+    if batch.is_valid() && opts.clean is .Some(validate) {
+        let rows = batch.cleaned_rows()
+        if validate(rows) is .Some(issue) { batch.errors.push(issue.clone()) }
+    }
+}

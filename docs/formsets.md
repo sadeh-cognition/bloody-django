@@ -1,5 +1,7 @@
 # Formsets and bulk editing
 
+For typed model forms, inline child editing, copying an existing collection and deferred transactional writes, see [model formsets](model-formsets.md).
+
 [FormSet](../framework/formset.blood) validates repeated forms under a prefix. [ModelFormSet](../framework/formset_model.blood) adds a server-selected queryset, object IDs, uniqueness checks and transactional SQLite persistence. See [field validation](formfields.md) for individual field types.
 
 ## Editing records

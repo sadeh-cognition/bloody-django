@@ -1,0 +1,96 @@
+namespace briar
+
+/// SQLite maps each Django integer family to INTEGER for casts. The
+/// variants describe the intended target, without storage range checks.
+pub enum DbCast {
+    Auto, BigAuto, SmallAuto, Integer, BigInteger, SmallInteger,
+    PositiveInteger, PositiveBigInteger, PositiveSmallInteger,
+    Foreign(Model), Duration, Text, Char, Real, Date, Time, DateTime,
+}
+
+pub fn DbExpr.cast(expr: DbExpr, target: DbCast) -> DbExpr fails { bsqlite.Error } {
+    let op = match target {
+        .Foreign(model) => {
+            let _ = model.create_sql()?
+            DbFn.AsInteger
+        }
+        .Text => DbFn.AsText, .Char => DbFn.AsChar, .Real => DbFn.AsReal,
+        .Date => DbFn.AsDate, .Time => DbFn.AsTime, .DateTime => DbFn.AsDateTime,
+        _ => DbFn.AsInteger,
+    }
+    expr.apply(op)
+}
+
+/// SQLite stores Django durations as integer microseconds.
+pub fn DbExpr.duration(value: std.time.Duration) -> DbExpr fails { bsqlite.Error } {
+    if value.ns % 1000 != 0 { fail bsqlite.Error.Mismatch }
+    DbExpr.number(value.ns / 1000)
+}
+
+pub fn db_duration(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<std.time.Duration> fails { bsqlite.Error } {
+    let cell = rows.cell(row, column) ?? fail bsqlite.Error.Usage
+    if cell is .Null { return .None }
+    let .Int(us) = cell else { fail bsqlite.Error.Mismatch }
+    if us < -9223372036854775 || us > 9223372036854775 { fail bsqlite.Error.IntegerOverflow }
+    .Some(std.time.Duration { ns: us * 1000 })
+}
+
+/// Resolve dynamic configuration to one of SQLite's built-in collations.
+pub fn DbExpr.collate(expr: DbExpr, name: Option<str>) -> DbExpr fails { DbFunctionError } {
+    let value = name ?? fail DbFunctionError.Invalid("Invalid collation name: None.")
+    let op = match std.text.ascii_lower_str(value) {
+        "binary" => DbFn.Binary, "nocase" => DbFn.NoCase, "rtrim" => DbFn.RTrimCollation,
+        _ => fail DbFunctionError.Invalid("Invalid collation name: '$value'."),
+    }
+    expr.apply(op)
+}
+
+priv fn db_literal_equal(a: bsqlite.OwnedVal, b: bsqlite.OwnedVal) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Int(x) => b is .Int(y) && x == y,
+        .Real(x) => b is .Real(y) && x.to_bits() == y.to_bits(),
+        .Text(x) => b is .Text(y) && x == y,
+        .Blob(x) => b is .Blob(y) && x == y,
+    }
+}
+
+/// Structural comparison preserves operand order, literal types and casts.
+pub fn DbExpr.same_as(expr: DbExpr, other: DbExpr) -> bool {
+    if expr.steps.len() != other.steps.len() { return false }
+    for i in 0..expr.steps.len() {
+        let step = other.steps[i].clone()
+        let same = match expr.steps[i] {
+            .Column(name) => step is .Column(n) && name == n,
+            .Value(v) => step is .Value(x) && db_literal_equal(v, x),
+            .Apply(op, count) => step is .Apply(f, n) && op == f && count == n,
+        }
+        if !same { return false }
+    }
+    true
+}
+
+pub fn DbExpr.node_count(expr: DbExpr) -> u64 { expr.steps.len() }
+
+/// Explicitly replace each NULL operand of an existing CONCAT with the
+/// empty string while preserving nested calls and the input expression.
+pub fn DbExpr.coalesce_concat(expr: DbExpr) -> DbExpr fails { bsqlite.Error } {
+    let stack: Vec<DbExpr> = []
+    for i in 0..expr.steps.len() {
+        let step = expr.steps[i].clone()
+        if step is .Apply(op, count) {
+            if count > stack.len() { fail bsqlite.Error.Usage }
+            let start = stack.len()-count
+            if i+1 == expr.steps.len() {
+                if op != .Concat || start != 0 || count < 2 { fail bsqlite.Error.Usage }
+                for j in 0..count { stack[j] = stack[j].pair(.Coalesce, DbExpr.text("")) }
+                return DbExpr.call(.Concat, stack)
+            }
+            let operand = DbExpr.call(op, stack[start..stack.len()])
+            for _ in 0..count { let _ = stack.pop() ?? fail bsqlite.Error.Usage }
+            stack.push(move operand)
+        } else { stack.push(DbExpr { steps: [step.clone()] }) }
+    }
+    fail bsqlite.Error.Usage
+}
+

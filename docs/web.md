@@ -42,6 +42,12 @@ For an HTML form, place `req.csrf_token` in the context under `csrf_token`, rend
 
 Set `Settings.csrf_header` to replace the default header name. `Settings.trusted_origins` takes origins including scheme and any explicit port. A pattern like `https://*.example.com` trusts the base domain and its subdomains. Keep it empty unless those applications share the same trust boundary. The gateway accepts legacy masked cookies. [Token comparison](../framework/csrf.blood) uses [libsodium](https://doc.libsodium.org/helpers) through `briar.PasswordEngine`. Provide this service alongside `std.sys.Host` at the program or test root, including for the test client.
 
+## Host validation
+
+The live gateway validates the Host header against `Settings.allowed_hosts`. Use lowercase or uppercase DNS names, IPv4, or bracketed IPv6 addresses. A pattern like `.shop.test` matches the domain and its subdomains. A single trailing dot on an incoming DNS name is ignored for comparison. Ports must be decimal and in the range 1 through 65535. `*` allows any syntactically valid host. Keep a specific allowlist for applications that build absolute links. The default remains localhost and 127.0.0.1.
+
+`split_domain_port` returns the normalized domain and port, or two empty strings on invalid input. A `RequestAuthority` adapter resolves the server name and port if Host is absent. Its `get_host(allowed_hosts, debug)` validates and returns the original spelling, with a local-only fallback when the list is empty and debug is true. Both forwarded options default to false. Only populate them with values supplied by a trusted proxy. The live gateway ignores forwarded host and port headers. `proxy_settings` continues to require the exact configured HTTPS authority.
+
 ## Reading the request body
 
 `WebRequest` already contains the buffered body, immutable POST values and uploads. The gateway checks size and field limits and rejects malformed forms before calling a view. For tests or other transports, `RequestBody` provides lazy form parsing over an existing byte buffer. Both paths use the same [form decoder](../framework/request_body.blood).
@@ -60,6 +66,12 @@ assert tags == ["a","b"]
 - Call `body()` first to cache the entire payload before a partial read. Reading first makes `body()` fail with `.RawPostData` and leaves the form empty. URL-encoded POST parsing caches the body automatically.
 - Reading multipart fields through `post()`, `files()` or `get_files(name)` consumes the uncached stream. Request the body first if you also need the raw bytes. Non-form content stays available.
 - `RequestBody.new` accepts a fourth argument for content length followed by maximum field and byte counts. Defaults are the supplied length, 1,000 fields and 1 MiB. It copies at most the allowed bytes. This API has no socket reader or disk spool.
+
+### Separate form and file limits
+
+`Settings.request_limits` accepts a `RequestLimits` value. The defaults are 1,000 fields, 100 files and 2,621,440 bytes of form data. Setting one budget to `.None` turns off just that check. The separate hard caps of 1 MiB per body and 1,000 total parts still apply by default, including to files. Repeated names count individually.
+
+For multipart POST, the memory budget counts each text field's original byte length, the number of characters in its name and two delimiter bytes. Explicitly requesting the raw body charges its declared length, including files. The gateway returns 400 for excess field or file counts and 413 for a body above the memory limit. `limits.query(raw)` checks the field count on query strings. The final parameter to `RequestBody.new` accepts the same budgets. `RequestBody.from_environ(method,content_type,bytes,length,limits)` also accepts a decimal string length, using a zero-length stream for an empty length.
 
 For [multipart uploads](../framework/upload.blood), the gateway permits binary, 8bit and MIME base64 transfer encodings. Each part's headers including the blank line must fit in 1 KiB. A malformed base64 file returns HTTP 400. A malformed base64 text field keeps its original value. UTF-8 extended names and filenames are accepted in quoted or unquoted form. Store uploads under server-selected keys.
 

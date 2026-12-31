@@ -1,0 +1,218 @@
+namespace briar
+
+/// Reusable form definition. The request-specific owner and authorized child
+/// queryset belong to open(), never to a hidden value in a submitted form.
+pub struct ModelFormSetFactory {
+    priv template: ModelForm,
+    priv config: FormSetOptions,
+    priv parent: Option<Model> = .None,
+    priv fk: str = "",
+    priv edit_only: bool,
+}
+
+pub fn ModelFormSetFactory.form(factory: ModelFormSetFactory) -> ModelForm { factory.template.clone() }
+pub fn ModelFormSetFactory.options(factory: ModelFormSetFactory) -> FormSetOptions { factory.config.clone() }
+pub fn ModelFormSetFactory.foreign_key(factory: ModelFormSetFactory) -> str { factory.fk.clone() }
+
+pub fn modelformset_factory(model: Model, fields: ModelFormOptions = ModelFormOptions {},
+    options: FormSetOptions = FormSetOptions {}, edit_only: bool = false) -> ModelFormSetFactory
+    fails { ModelFormError } {
+    if fields.fields == .Unspecified && fields.exclude.is_none() {
+        fail ModelFormError.Configuration("Calling modelformset_factory without defining 'fields' or 'exclude' explicitly is prohibited.")
+    }
+    let template = ModelForm.new(model,fields)?
+    if (try FormSet.new(template.fields,options)).is_err() || template.field("id").is_some() {
+        fail ModelFormError.Configuration("Invalid model formset options or reserved field name.")
+    }
+    ModelFormSetFactory { template: move template, config: options.clone(), edit_only }
+}
+
+priv fn inline_key(parent: Model, child: Model, fk_name: str, app_label: str) -> Field fails { ModelFormError } {
+    let prefix = if app_label.is_empty() { "" } else { "$app_label." }
+    let target = "$prefix${modelset_title(parent.table)}"
+    let source = "$prefix${modelset_title(child.table)}"
+    let matches: Vec<Field> = []
+    for field in child.fields {
+        if !fk_name.is_empty() && field.name != fk_name { continue }
+        if field.kind == .Foreign(parent.table.clone()) { matches.push(field.clone()) }
+        else if !fk_name.is_empty() { fail ModelFormError.Configuration("fk_name '$fk_name' is not a ForeignKey to '$target'.") }
+    }
+    if matches.len() == 1 { return matches[0].clone() }
+    if !fk_name.is_empty() { fail ModelFormError.Configuration("'$source' has no field named '$fk_name'.") }
+    if matches.is_empty() { fail ModelFormError.Configuration("'$source' has no ForeignKey to '$target'.") }
+    fail ModelFormError.Configuration("'$source' has more than one ForeignKey to '$target'.")
+}
+
+pub fn inlineformset_factory(parent: Model, child: Model, fields: ModelFormOptions = ModelFormOptions {},
+    options: FormSetOptions = FormSetOptions { extra: 3, can_delete: true }, fk_name: str = "",
+    edit_only: bool = false, app_label: str = "") -> ModelFormSetFactory fails { ModelFormError } {
+    let field = inline_key(parent,child,fk_name,app_label)?
+    let config = options.clone()
+    if config.prefix == "form" { config.prefix = "${child.table}_set" }
+    if field.unique {
+        config.max_num = 1
+        config.validate_max = true
+    }
+    let factory = modelformset_factory(child,fields,config,edit_only)?
+    factory.parent = .Some(parent.clone())
+    factory.fk = field.name.clone()
+    factory
+}
+
+priv struct ModelBatchRow {
+    priv form: ModelForm,
+    priv changed: bool = false,
+    priv empty: bool = false,
+    priv deleted: bool = false,
+    priv order: Option<i64> = .None,
+}
+
+pub struct ModelBatch {
+    priv factory: ModelFormSetFactory,
+    priv scope: QuerySet,
+    priv snapshot: Vec<Vec<str>>,
+    priv owner: Option<i64>,
+    priv extra: Vec<Vec<(str,str)>>,
+    priv copies: bool,
+    priv rows: Vec<ModelBatchRow> = [],
+    priv initial: u64 = 0,
+    priv errors: Vec<str> = [],
+    priv bound: bool = false,
+    priv saved: bool = false,
+}
+
+priv fn model_batch_row(batch: ModelBatch, mut db: bsqlite.Database, index: u64, source: Option<u64>,
+    preparing: bool) -> ModelBatchRow needs { std.sys.Fs } fails { bsqlite.Error } {
+    let form = batch.factory.form()
+    let fk = batch.factory.fk.clone()
+    let options = batch.factory.config.clone()
+    let id = ""
+    if source is .Some(pos) {
+        let row = batch.snapshot[pos].clone()
+        id = row[0].clone()
+        let scope = batch.scope.clone()
+        scope.filter("id",.Eq,id)
+        form.scope = .Some(move scope)
+        for i in 0..form.model.fields.len() {
+            let key = form.model.fields[i].name.clone()
+            if form.writable.contains(key) { form.fields.initial([(move key,row[i+1].clone())]) }
+        }
+        for item in mut form.members { model_many_initial(mut db,mut item,.Some(db_integer(id)?))? }
+        form.original = move row
+    } else if index >= batch.initial && index-batch.initial < batch.extra.len() {
+        form.fields.initial(batch.extra[index-batch.initial])
+    }
+    if !fk.is_empty() {
+        // Remove the ordinary select, including any user-supplied widget.
+        let shown: Vec<FormField> = []
+        let writable: Vec<str> = []
+        for field in form.fields.fields { if field.name != fk { shown.push(field.clone()) } }
+        for key in form.writable { if key != fk { writable.push(key.clone()) } }
+        let parent = ""
+        if batch.owner is .Some(pk) { parent = "$pk"; writable.push(fk.clone()) }
+        shown.push(FormField { name: fk.clone(), kind: .Hidden, required: false, initial: parent.clone(), disabled: true })
+        form.fields.fields = move shown
+        form.writable = move writable
+    }
+    form.fields.add(FormField { name: "id", kind: .Hidden, required: false, initial: move id, disabled: true })
+    if options.can_order {
+        let value = if index < batch.initial { "${index+1}" } else { "" }
+        form.fields.add(FormField { name: "ORDER", kind: .Integer, signed_64: true, label: "Order", required: false, initial: move value })
+    }
+    if formset_allowed_delete(options,index < batch.initial) {
+        form.fields.add(FormField { name: "DELETE", kind: .Boolean, label: "Delete", required: false })
+    }
+    form.config.prefix = "${options.prefix}-$index"
+    if preparing { form.prepare(mut db)? }
+    ModelBatchRow { form: move form }
+}
+
+/// A missing owner displays empty extras and never selects orphans. Pass the
+/// saved owner to a fresh open + bind before committing any child records.
+pub fn ModelFormSetFactory.open(factory: ModelFormSetFactory, mut db: bsqlite.Database,
+    parent_id: Option<i64> = .None, queryset: Option<QuerySet> = .None,
+    initial: [Vec<(str,str)>] = [], save_as_new: bool = false) -> ModelBatch
+    needs { std.sys.Fs } fails { bsqlite.Error, FormSetError } {
+    let model = factory.template.model.clone()
+    let scope = queryset.clone() ?? model.objects()
+    if scope.model != model || scope.skip_rows != 0 || scope.max_rows.is_some() { fail bsqlite.Error.Usage }
+    let options = factory.config.clone()
+    let read = true
+    if factory.parent is .Some(parent) {
+        if parent_id is .Some(id) {
+            if parent.get(mut db,id)?.is_none() { fail bsqlite.Error.NotFound }
+            scope.filter(factory.fk,.Eq,"$id")
+        } else { read = false }
+    } else if parent_id.is_some() || save_as_new { fail bsqlite.Error.Usage }
+    if scope.ordering.is_empty() { scope.order_by("id",false) }
+    let snapshot: Vec<Vec<str>> = []
+    if read && !save_as_new {
+        let query = scope.clone()
+        query.limit(options.absolute_max+1)
+        snapshot = query.all(mut db)?
+        if snapshot.len() > options.absolute_max { fail FormSetError.TooManyInitial }
+    }
+    if initial.len > options.absolute_max { fail FormSetError.TooManyInitial }
+    let existing = snapshot.len()
+    let batch = ModelBatch { factory: factory.clone(), scope: move scope, snapshot: move snapshot,
+        owner: parent_id, extra: initial.to_vec(), copies: save_as_new, initial: existing }
+    let required = std.num.max<u64>(existing,options.min_num)
+    let available = options.max_num - std.num.min<u64>(options.max_num,required)
+    let count = required + std.num.min<u64>(options.extra,available)
+    for i in 0..count {
+        let source: Option<u64> = if i < existing { .Some(i) } else { .None }
+        let item = model_batch_row(batch,mut db,i,source,true)?
+        batch.rows.push(move item)
+    }
+    batch
+}
+
+pub fn ModelBatch.records(batch: ModelBatch) -> Vec<Vec<str>> { batch.snapshot.clone() }
+pub fn ModelBatch.len(batch: ModelBatch) -> u64 { batch.rows.len() }
+pub fn ModelBatch.initial_count(batch: ModelBatch) -> u64 { batch.initial }
+pub fn ModelBatch.non_form_errors(batch: ModelBatch) -> Vec<str> { batch.errors.clone() }
+pub fn ModelBatch.row(batch: ModelBatch, index: u64) -> Option<ModelForm> {
+    if index >= batch.rows.len() { return .None }
+    .Some(batch.rows[index].form.clone())
+}
+
+pub fn ModelBatch.present(batch: ModelBatch, index: u64) -> PresentedForm fails { FormSetViewError } {
+    let form = batch.row(index) ?? fail FormSetViewError.BadIndex
+    let fields = form.bound_fields()
+    for field in mut fields {
+        field.use_required = false
+        if field.field.name == "id" || field.field.name == batch.factory.fk {
+            if field.field.name == batch.factory.fk { field.widget = Widget { kind: .Hidden } }
+            field.field.disabled = false
+            field.value = .Text(field.field.initial.clone())
+        }
+    }
+    PresentedForm { name: form.config.name.clone(), prefix: form.config.prefix.clone(), fields: move fields,
+        uploads: Map.new(), cleaned: Map.new(), bound: form.fields.bound, non_field_errors: form.fields.error_list("") }
+}
+
+pub fn ModelBatch.management_form(batch: ModelBatch) -> str {
+    let options = batch.factory.config.clone()
+    let prefix = options.prefix.clone()
+    let out = formset_hidden(prefix,"TOTAL_FORMS",batch.len())
+    out.push(formset_hidden(prefix,"INITIAL_FORMS",batch.initial))
+    out.push(formset_hidden(prefix,"MIN_NUM_FORMS",options.min_num))
+    out.push(formset_hidden(prefix,"MAX_NUM_FORMS",options.max_num))
+    out
+}
+
+pub fn ModelBatch.render(batch: ModelBatch, layout: BoundLayout = .Div) -> str fails { FormSetViewError } {
+    let out = batch.management_form()
+    out.push(form_error_list(batch.errors,"nonform"))
+    for index in 0..batch.len() { out.push(batch.present(index)?.render(layout)) }
+    out
+}
+
+/// Only model field names, excluding management controls. Inline ownership
+/// participates in validation even when omitted from the editable column list.
+pub fn ModelFormSetFactory.fields(factory: ModelFormSetFactory) -> Vec<str> {
+    let names = factory.template.writable.clone()
+    for link in factory.template.members { names.push(link.spec.name.clone()) }
+    if !factory.fk.is_empty() && !names.contains(factory.fk) { names.push(factory.fk.clone()) }
+    names
+}
