@@ -1,0 +1,203 @@
+namespace briar
+
+/// Source authoring for one app. The caller supplies the typed history and
+/// current CreateModel definitions. The formatter is an optional trusted
+/// executable path and is never read from command-line user input.
+pub struct MigrationAuthor {
+    pub app: str,
+    pub directory: str,
+    pub history: Vec<MigrationProgram> = [],
+    pub models: Vec<SchemaChange> = [],
+    pub disabled: bool = false,
+    pub formatter: Option<str> = .None,
+    pub history_probe: Option<fn(str) -> Option<str>> = .None,
+    pub autodetector: Option<fn([SchemaChange],[SchemaChange],Detection) -> Vec<SchemaChange>> = .None,
+}
+
+priv fn source_find(author: MigrationAuthor,key: MigrationKey) -> MigrationProgram fails { GraphError } {
+    for entry in author.history { if entry.key == key { return entry.clone() } }
+    fail GraphError.Missing(key.label())
+}
+
+priv fn source_graph(author: MigrationAuthor) -> MigrationGraph fails { GraphError } {
+    if !source_identifier(author.app) { fail GraphError.Invalid(author.app.clone()) }
+    let graph = MigrationGraph.new()
+    for entry in author.history {
+        if entry.key.app != author.app || !source_identifier(entry.key.name,true) || !entry.replaces.is_empty() {
+            fail GraphError.Invalid("Expected one unsquashed source history.")
+        }
+        graph.add_node(entry.key)?
+    }
+    for entry in author.history {
+        for parent in entry.dependencies {
+            if parent.app == author.app { graph.add_dependency(entry.key,parent)? }
+        }
+    }
+    graph.ensure_not_cyclic()?
+    graph
+}
+
+priv fn source_apply(mut state: ProjectState,app: str,steps: [SchemaChange]) fails { GraphError } {
+    for step in steps {
+        if step.kind == .Barrier { continue }
+        state.apply(app,step) ?? fail GraphError.Invalid("Cannot apply ${step.describe()} to $app.")
+    }
+}
+
+/// Derive historical state from ordered operations. Data-only callback
+/// barriers are intentionally never executed by the source editor.
+pub fn MigrationAuthor.state(author: MigrationAuthor,target: MigrationKey) -> ProjectState fails { GraphError } {
+    let graph = source_graph(author)?
+    let state = ProjectState {}
+    for key in graph.forwards_plan(target)? {
+        source_apply(mut state,author.app,source_find(author,key)?.operations)?
+    }
+    state
+}
+
+priv fn source_number(n: u64) -> str {
+    let digits = "$n"
+    if digits.len() >= 4 { return digits }
+    let prefix = std.text.repeat("0",4-digits.len())
+    "$prefix$digits"
+}
+
+priv fn source_next(leaves: [MigrationKey]) -> str fails { GraphError } {
+    let number = 0u64
+    for key in leaves {
+        let n = migration_number(key.name) ?? fail GraphError.Invalid(key.name.clone())
+        if n > number { number = n }
+    }
+    let next = number.checked_add(1) ?? fail GraphError.Invalid("Migration number overflow.")
+    source_number(next)
+}
+
+priv fn source_format(author: MigrationAuthor,path: str,mut out: CommandResult) needs { std.sys.Process } {
+    let executable = author.formatter.clone() ?? return
+    let cmd = std.sys.command(executable)
+    cmd.args = ["--",path.clone()]
+    cmd.timeout_ns = 30000000000
+    let status = try std.sys.Process.run_status(cmd)
+    if status is .Ok(result) && !result.timed_out && result.status is .Code { code } {
+        if code != 0 { out.write("Formatter returned exit code $code for $path.",true) }
+    } else {
+        out.write("Formatters failed to launch: $executable",true)
+    }
+}
+
+priv fn source_manual(mut out: CommandResult,operation: str) {
+    out.write("Manual porting required")
+    out.write("  Your migrations contained functions that must be manually copied over,")
+    out.write("  as we could not safely copy their implementation.")
+    out.write("  See the comment at the top of the $operation migration for details.")
+}
+
+priv fn source_overwrite(before: MigrationProgram,next: MigrationProgram,directory: str) -> str
+    needs { std.sys.Fs } fails { GraphError } {
+    let path = before.path(directory)?
+    let previous = before.render()?
+    let text = next.render()?
+    let lock = std.path.join(directory,".briar-author.lock")
+    let replaced = std.sys.Fs.with_lock(lock,.Exclusive,|| -> bool {
+        let current = std.sys.Fs.read_regular_bounded_nofollow(path,16777216) ?? return false
+        let actual = current.to_str() ?? return false
+        if actual != previous { return false }
+        std.sys.Fs.write_atomic(path,std.bytes.of_str(text)) ?? return false
+        true
+    }) ?? fail GraphError.Invalid("Cannot lock migration directory.")
+    if !replaced { fail GraphError.Inconsistent("Cannot overwrite a missing or edited migration: $path") }
+    path
+}
+
+/// Check mode reports a nonzero command exit status without modifying
+/// files. A data callback always forces a new replacement file.
+pub fn MigrationAuthor.optimize(author: MigrationAuthor,prefix: str,check: bool = false,verbosity: u8 = 1)
+    -> CommandResult needs { std.sys.Fs,std.sys.Process } fails { GraphError } {
+    let graph = source_graph(author)?
+    let key = graph.by_prefix(author.app,prefix)?
+    let entry = source_find(author,key)?
+    let out = CommandResult {}
+    let ops = optimize_changes(entry.operations,.Some(author.app.clone()))?.operations
+    let n = entry.operations.len()
+    let reduced = ops.len()
+    if reduced >= n {
+        if verbosity > 0 { out.write("No optimizations possible.") }
+        return out
+    }
+    if verbosity > 0 { out.write("Optimizing from $n operations to $reduced operations.") }
+    if check { out.code = 1; return out }
+    let goal = author.state(key)?
+    let state = ProjectState {}
+    for prior in graph.forwards_plan(key)? {
+        if prior != key { source_apply(mut state,author.app,source_find(author,prior)?.operations)? }
+    }
+    source_apply(mut state,author.app,ops)?
+    if !state.equivalent(goal) { fail GraphError.Inconsistent("Optimization changes historical model state.") }
+    let next = entry.clone()
+    next.operations = move ops
+    let path = ""
+    if next.manual() {
+        next.key.name = "${key.name}_optimized"
+        next.replaces = [key.clone()]
+        path = next.publish(author.directory)?
+        if verbosity > 0 { source_manual(mut out,"optimized") }
+    } else { path = source_overwrite(entry,next,author.directory)? }
+    source_format(author,path,mut out)
+    if verbosity > 0 { out.write("Optimized migration $path") }
+    out.value = .Some(move path)
+    out
+}
+
+/// Only a contiguous in-app ancestor chain can be replaced. The new
+/// module records its originals and preserves external dependencies.
+pub fn MigrationAuthor.squash(author: MigrationAuthor,prefix: str,no_optimize: bool = false,verbosity: u8 = 1)
+    -> CommandResult needs { std.sys.Fs,std.sys.Process } fails { GraphError } {
+    let graph = source_graph(author)?
+    let key = graph.by_prefix(author.app,prefix)?
+    let ordered = graph.forwards_plan(key)?
+    if ordered.len() < 2 { fail GraphError.Invalid("At least two migrations are required.") }
+    let first = source_find(author,ordered[0])?
+    let start = migration_number(first.key.name) ?? fail GraphError.Invalid(first.key.name.clone())
+    let name = "${source_number(start)}_squashed_${key.name}"
+    let next = MigrationProgram { key: migration_key(author.app,name),initial: first.initial,replaces: ordered.clone() }
+    let out = CommandResult {}
+    if verbosity > 0 { out.write("Will squash the following migrations:") }
+    for i in 0..ordered.len() {
+        let item = source_find(author,ordered[i])?
+        if i > 0 && (graph.parents(item.key)?.len() != 1 || !item.dependencies.contains(ordered[i-1])) {
+            fail GraphError.Invalid("Cannot squash a branched history.")
+        }
+        if i+1 < ordered.len() && graph.children(item.key)?.len() != 1 { fail GraphError.Invalid("Branch still needs an intermediate migration.") }
+        for dep in item.dependencies {
+            if dep.app != author.app && !next.dependencies.contains(dep) { next.dependencies.push(dep.clone()) }
+        }
+        if verbosity > 0 { out.write(" - ${item.key.name}") }
+        next.operations.append_cloned(item.operations)
+    }
+    let before = next.operations.len()
+    if no_optimize {
+        if verbosity > 0 { out.write("Skipping optimization.") }
+    } else {
+        if verbosity > 0 { out.write("Optimizing...") }
+        next.operations = optimize_changes(next.operations,.Some(author.app.clone()))?.operations
+        if verbosity > 0 {
+            if next.operations.len() == before { out.write("  No optimizations possible.") }
+            else { out.write("  Optimized from $before operations to ${next.operations.len()} operations.") }
+        }
+    }
+    let projected = ProjectState {}
+    source_apply(mut projected,author.app,next.operations)?
+    if !projected.equivalent(author.state(key)?) { fail GraphError.Inconsistent("Squash changes historical model state.") }
+    let path = next.publish(author.directory)?
+    if verbosity > 0 {
+        out.write("Created new squashed migration $path")
+        out.write("  You should commit this migration but leave the old ones in place;")
+        out.write("  the new migration will be used for new installs. Once you are sure")
+        out.write("  all instances of the codebase have applied the migrations you squashed,")
+        out.write("  you can delete them.")
+        if next.manual() { source_manual(mut out,"squashed") }
+    }
+    source_format(author,path,mut out)
+    out.value = .Some(move path)
+    out
+}

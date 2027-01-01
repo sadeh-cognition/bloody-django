@@ -1,0 +1,177 @@
+namespace briar
+
+priv fn source_common_parent(graph: MigrationGraph,leaves: [MigrationKey]) -> bool fails { GraphError } {
+    if leaves.len < 2 { return false }
+    let candidates = graph.forwards_plan(leaves[0])?
+    for i in 1..leaves.len {
+        let path = graph.forwards_plan(leaves[i])?
+        let shared: Vec<MigrationKey> = []
+        for key in candidates { if path.contains(key) { shared.push(key.clone()) } }
+        if shared.is_empty() { return false }
+        candidates = move shared
+    }
+    true
+}
+
+priv fn source_merge(author: MigrationAuthor,graph: MigrationGraph,leaves: [MigrationKey],
+    args: CommandArguments,mut q: MigrationQuestioner) -> CommandResult
+    needs { std.sys.Fs,std.sys.Process } fails { GraphError } {
+    let verbose = args.number("verbosity",1) > 0
+    if leaves.len < 2 {
+        if verbose { q.output.write("No conflicts detected to merge.") }
+        return q.output.clone()
+    }
+    if !source_common_parent(graph,leaves)? { fail GraphError.Invalid("Could not find common ancestor of migrations.") }
+    if verbose {
+        q.output.write("Merging ${author.app}")
+        for key in leaves { q.output.write("  Branch ${key.name}") }
+    }
+    if q.interactive && !args.flag("dry_run") && !args.flag("check") {
+        let merge = q.boolean_input("Merging will only work if the operations do not conflict. Merge these migration branches? [y/N]",.Some(false)) ?? false
+        if !merge { return q.output.clone() }
+    }
+    let number = source_next(leaves)?
+    let name = args.text("name","merge")
+    let entry = MigrationProgram { key: migration_key(author.app,"${number}_$name"),dependencies: leaves.to_vec() }
+    let path = entry.path(author.directory)?
+    if args.flag("check") { q.output.code = 1 }
+    else if !args.flag("dry_run") {
+        let _ = entry.publish(author.directory)?
+        source_format(author,path,mut q.output)
+        q.output.value = .Some(path.clone())
+    }
+    if verbose { q.output.write("Created new merge migration $path") }
+    q.output.clone()
+}
+
+priv fn source_make(author: MigrationAuthor,args: CommandArguments,answers: [str])
+    -> CommandResult needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { GraphError } {
+    let app = author.app.clone()
+    if author.disabled {
+        fail GraphError.Invalid("Django can't create migrations for app '$app' because migrations have been disabled via the MIGRATION_MODULES setting.")
+    }
+    let q = MigrationQuestioner { interactive: !args.flag("noinput"),answers: answers.to_vec(),specified: args.labels.clone() }
+    if author.history_probe is .Some(probe) {
+        if probe("default") is .Some(reason) {
+            q.output.write("Got an error checking a consistent migration history performed for database connection 'default': $reason",true)
+        }
+    }
+    let graph = source_graph(author)?
+    let leaves = graph.leaf_nodes(app)
+    let preview = args.flag("dry_run") || args.flag("check")
+    let verbose = args.number("verbosity",1) > 0
+    let custom = args.text("name")
+    if !custom.is_empty() && !source_identifier(custom) { fail GraphError.Invalid("The migration name must be a valid Python identifier.") }
+    if args.flag("merge") {
+        if args.flag("empty") { fail GraphError.Invalid("Cannot use --empty and --merge together.") }
+        return source_merge(author,graph,leaves,args,mut q)?
+    }
+    if leaves.len() > 1 { fail GraphError.Inconsistent("Conflicting migrations detected. Use --merge.") }
+    let state = ProjectState {}
+    if !leaves.is_empty() { state = author.state(leaves[0])? }
+    let prior = state.snapshot(app)
+    let ops: Vec<SchemaChange> = []
+    if !args.flag("empty") {
+        ops = source_changes(author,prior,mut q,preview)?
+        if q.output.code != 0 { return q.output.clone() }
+        if ops.is_empty() {
+            if verbose { q.output.write("No changes detected in app '$app'") }
+            return q.output.clone()
+        }
+        if !preview {
+            for i in 0..ops.len() {
+                source_field_question(mut q,prior,mut ops[i])
+                if q.output.code != 0 { return q.output.clone() }
+            }
+        }
+        source_apply(mut state,app,ops)?
+    }
+    let suffix = if custom.is_empty() { suggest_migration_name(ops,leaves.is_empty(),std.sys.Clock.wall()) } else { custom.clone() }
+    let number = source_next(leaves)?
+    let module = MigrationProgram { key: migration_key(app,"${number}_$suffix"),initial: leaves.is_empty(),
+        dependencies: leaves.clone(),operations: ops.clone() }
+    let path = module.path(author.directory)?
+    if verbose {
+        q.output.write("Migrations for '$app':")
+        q.output.write("  $path")
+        for op in ops { q.output.write("    ${op.formatted_description()}") }
+    }
+    if preview {
+        if args.flag("check") { q.output.code = 1 }
+        if args.number("verbosity",1) >= 3 { q.output.write(module.render()?) }
+        return q.output.clone()
+    }
+    let _ = module.publish(author.directory)?
+    source_format(author,path,mut q.output)
+    q.output.value = .Some(move path)
+    q.output.clone()
+}
+
+/// Run a source command in a configured app directory. argv includes the
+/// program name. Omit --noinput to supply a sequence of interactive answers.
+/// No file is written if an answer is missing or the user cancels.
+pub fn MigrationAuthor.run_from_argv(author: MigrationAuthor,argv: [str],answers: [str] = [])
+    -> CommandResult needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { GraphError } {
+    if argv.len < 2 { return migration_problem("Expected a migration command.") }
+    let command = argv[1].clone()
+    let options: Vec<CommandOption> = match command {
+        "makemigrations" => [migration_switch("merge"),migration_switch("empty"),migration_switch("dry-run"),
+            migration_switch("noinput"),migration_switch("check"),CommandOption { name: "name",short: "n" }],
+        "optimizemigration" => [migration_switch("check")],
+        "squashmigrations" => [migration_switch("no-optimize"),migration_switch("noinput")],
+        _ => return migration_problem("Unknown command: '$command'"),
+    }
+    let cmd = ManagementCommand { name: command.clone(),handle: external_command,positionals: .Many,options,system_checks: false }
+    let words = argv[2..argv.len].to_vec()
+    if words.contains("--help") || words.contains("-h") { return CommandResult { stdout: cmd.help(argv[0]) } }
+    let args = command_parse(cmd,words,[],true) catch { error => return command_failure(error,argv[0],cmd) }
+    if args.get("settings") != .Missing || args.get("pythonpath") != .Missing {
+        return migration_problem("Migration source paths are fixed by the caller.")
+    }
+    if !args.labels.is_empty() && args.labels[0] != author.app { return migration_problem("Unknown application.") }
+    if command == "makemigrations" {
+        if args.labels.len() > 1 { return migration_problem("Expected a single application.") }
+        return source_make(author,args,answers)?
+    }
+    if args.labels.len() != 2 || args.labels[1].is_empty() { return migration_problem("Specify an app and a migration name.") }
+    let verbosity = args.number("verbosity",1).to_u8()
+    if command == "optimizemigration" { return author.optimize(args.labels[1],args.flag("check"),verbosity)? }
+    if !args.flag("noinput") {
+        let q = MigrationQuestioner { interactive: true,answers: answers.to_vec() }
+        let accepted = q.boolean_input("Proceed with squashing these migrations? [y/N]",.Some(false)) ?? false
+        if !accepted { return q.output.clone() }
+    }
+    author.squash(args.labels[1],args.flag("no_optimize"),verbosity)?
+}
+
+/// Migrate using the existing database executor, then inspect the applied
+/// model state with the same change detector as source generation.
+pub fn MigrationAuthor.migrate(author: MigrationAuthor,catalog: MigrationCommands,mut db: bsqlite.Database,argv: [str])
+    -> CommandResult needs { std.sys.Fs } fails { GraphError,bsqlite.Error } {
+    if argv.len < 2 || argv[1] != "migrate" { return migration_problem("Expected the migrate command.") }
+    if catalog.apps.len() != 1 || catalog.apps[0].label != author.app {
+        return migration_problem("The command and source catalogs must refer to the same single application.")
+    }
+    let out = catalog.run_from_argv(mut db,argv)?
+    if out.code != 0 || !out.stdout.starts_with("Running migrations:") { return out }
+    let q = MigrationQuestioner {}
+    let state = named_applied_state(mut db,catalog.history)?
+    let applied = MigrationRecorder.applied_migrations(mut db)?
+    let before = migration_definitions(state)?
+    // Prefer the typed model names and field metadata when the recorded
+    // head corresponds to a source definition. SQL tables may be prefixed.
+    if !applied.is_empty() && !author.history.is_empty() {
+        let head = applied[applied.len()-1]
+        for module in author.history {
+            if module.key == head { before = author.state(head)?.snapshot(author.app); break }
+        }
+    }
+    let changes = source_changes(author,before,mut q,true)?
+    if argv.len == 2 || argv[2].starts_with("-") {
+        out.stdout = "Operations to perform:\n  Apply all migrations: ${author.app}\n${out.stdout}"
+    }
+    if !changes.is_empty() {
+        out.write("  Your models in app(s): '${author.app}' have changes that are not yet reflected in a migration, and so won't be applied.")
+    }
+    out
+}

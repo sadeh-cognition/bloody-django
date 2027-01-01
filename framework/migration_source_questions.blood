@@ -1,0 +1,121 @@
+namespace briar
+
+// Prompt wording follows django.db.migrations.questioner, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Interpret the small literal subset supported by MigrationQuestioner.
+/// No input is interpolated as an expression and Python is never invoked.
+priv fn source_one_off(mut q: MigrationQuestioner,automatic: bool) -> Option<str> {
+    q.output.write("Please enter the default value as valid Python.")
+    if automatic {
+        q.output.write("Accept the default 'timezone.now' by pressing 'Enter' or provide another value.")
+    }
+    q.output.write("The datetime and django.utils.timezone modules are available, so it is possible to provide e.g. timezone.now as a value.")
+    q.output.write("Type 'exit' to exit this prompt")
+    q.output.write("Supported input: integer, Boolean or quoted text. Automatic date fields also accept timezone.now.")
+    while q.offset < q.answers.len() {
+        let prompt = if automatic { "[default: timezone.now] >>> " } else { ">>> " }
+        q.output.write(prompt,false,"","")
+        let answer = q.answers[q.offset].trim().clone()
+        q.offset += 1
+        if answer == "exit" { q.output.code = 1; return .None }
+        if automatic && (answer.is_empty() || answer == "timezone.now") { return .Some("timezone.now") }
+        if migration_default_literal(answer) is .Some(literal) {
+            match literal {
+                .Boolean(b) => return .Some(if b { "True" } else { "False" }),
+                .Integer(n) => return .Some("$n"),
+                .Text(text) => return .Some(text.clone()),
+                _ => {},
+            }
+        }
+        q.output.write("Unsupported literal. Please enter another value.")
+    }
+    q.output.code = 1
+    q.output.write("\nCancelled.")
+    .None
+}
+
+priv fn source_missing_default(mut q: MigrationQuestioner,mut op: SchemaChange,automatic: bool) {
+    let model = op.model.clone()
+    let field = op.name.clone()
+    let alter = op.kind == .AlterField
+    if !q.interactive {
+        if alter {
+            q.output.write("Field '$field' on model '$model' given a default of NOT PROVIDED and must be corrected.")
+            return
+        }
+        let description = if automatic { "a field with 'auto_now_add=True'" } else { "a non-nullable field" }
+        q.output.write("Field '$field' on model '$model' not migrated: it is impossible to add $description without specifying a default.")
+        q.output.code = 3
+        return
+    }
+    let question = ""
+    let choices: Vec<str> = []
+    if automatic {
+        question = "It is impossible to add the field '$field' with 'auto_now_add=True' to $model without providing a default. This is because the database needs something to populate existing rows."
+        choices.push("Provide a one-off default now which will be set on all existing rows")
+    } else {
+        let action = if alter { "change a nullable field '$field' on $model to non-nullable without providing a default" }
+            else { "add a non-nullable field '$field' to $model without specifying a default" }
+        question = "It is impossible to $action. This is because the database needs something to populate existing rows.\nPlease select a fix:"
+        choices.push("Provide a one-off default now (will be set on all existing rows with a null value for this column)")
+        if alter {
+            choices.push("Ignore for now. Existing rows that contain NULL values will have to be handled manually, for example with a RunPython or RunSQL operation.")
+        }
+    }
+    choices.push("Quit and manually define a default value in models.py.")
+    let selection = q.choice_input(question,choices) ?? return
+    if selection == choices.len() { q.output.code = 3; return }
+    if selection != 1 { return }
+    let value = source_one_off(mut q,automatic) ?? return
+    op.fields[0].column.default_value = .Some(move value)
+    op.preserve_default = false
+}
+
+priv fn source_field_question(mut q: MigrationQuestioner,before: [SchemaChange],mut op: SchemaChange) {
+    if op.kind != .AddField && op.kind != .AlterField { return }
+    if op.fields.len() != 1 { q.output.code = 1; q.output.write("Invalid field operation.",true); return }
+    let field = op.fields[0].clone()
+    let column = field.column
+    if field.attributes == "timezone.now" {
+        // This is a persistent callable default, unlike the one-off fills
+        // prompted for nullable transitions and auto_now_add.
+        op.preserve_default = true
+        if op.kind == .AddField && column.unique && q.interactive {
+            let question = "Callable default on unique field ${op.model}.${op.name} will not generate unique values upon migrating.\nPlease choose how to proceed:"
+            let selection = q.choice_input(question,[
+                "Continue making this migration as the first step in writing a manual migration to generate unique values described here: https://docs.djangoproject.com/en/5.2/howto/writing-migrations/#migrations-that-add-unique-fields.",
+                "Quit and edit field options in models.py.",
+            ]) ?? return
+            if selection == 2 { q.output.code = 3 }
+        }
+        return
+    }
+    if column.nullable || column.default_value.is_some() || field.db_default || field.primary_key { return }
+    if op.kind == .AddField {
+        if !op.preserve_default { source_missing_default(mut q,mut op,field.attributes == "auto_now_add") }
+        return
+    }
+    let m = definition_at(before,op.model) ?? return
+    let i = definition_column(before[m].fields,op.name) ?? return
+    if before[m].fields[i].column.nullable { source_missing_default(mut q,mut op,false) }
+}
+
+priv fn source_changes(author: MigrationAuthor,before: [SchemaChange],mut q: MigrationQuestioner,preview: bool)
+    -> Vec<SchemaChange> fails { GraphError } {
+    let config = Detection { app: author.app.clone() }
+    if author.autodetector is .Some(detect) { return detect(before,author.models,config).clone() }
+    if q.interactive && !preview {
+        let suggest = Detection { app: author.app.clone(),rename_fields: true }
+        let proposals = detect_changes(before,author.models,suggest) ?? []
+        for candidate in proposals {
+            if candidate.kind != .RenameField { continue }
+            let question = "Was ${candidate.model}.${candidate.name} renamed to ${candidate.target}? [y/N]"
+            let yes = q.boolean_input(question,.Some(false)) ?? return []
+            if yes {
+                config.columns.push(RenameField { table: candidate.model.clone(),old: candidate.name.clone(),new: candidate.target.clone() })
+            }
+        }
+    }
+    detect_changes(before,author.models,config)?
+}

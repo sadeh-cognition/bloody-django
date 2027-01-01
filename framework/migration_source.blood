@@ -1,0 +1,212 @@
+namespace briar
+
+/// A typed Django migration module. Unreviewed Python files are never
+/// imported or evaluated. This representation preserves operation order.
+pub struct MigrationProgram {
+    pub key: MigrationKey,
+    pub initial: bool = false,
+    pub dependencies: Vec<MigrationKey> = [],
+    pub replaces: Vec<MigrationKey> = [],
+    pub operations: Vec<SchemaChange> = [],
+}
+
+priv fn source_identifier(name: str,numbered: bool = false) -> bool {
+    if name.is_empty() || name.len() > 200 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '_' && !std.text.is_ascii_alpha(c) && !((numbered || i != 0) && std.text.is_ascii_digit(c)) { return false }
+    }
+    true
+}
+
+priv fn source_string(value: str) -> str {
+    let escaped = value.replace("\\","\\\\").replace("'","\\'").replace("\n","\\n").replace("\r","\\r").replace("\0","\\x00")
+    "'$escaped'"
+}
+
+priv fn source_together(groups: [Vec<str>]) -> str {
+    let parts: Vec<str> = []
+    for group in groups {
+        let fields: Vec<str> = []
+        for field in group { fields.push(source_string(field)) }
+        let joined = std.text.join(fields,", ")
+        parts.push("($joined,)")
+    }
+    let body = std.text.join(parts,", ")
+    "[$body]"
+}
+
+priv fn source_default(field: MigrationField,value: str) -> str fails { GraphError } {
+    if value == "timezone.now" && (field.attributes == "auto_now_add" || field.attributes == "timezone.now") {
+        return "timezone.now"
+    }
+    match field.column.kind {
+        .Integer | .Foreign(_) => {
+            let n = std.num.parse_i64(value) ?? fail GraphError.Invalid("Invalid integer default.")
+            "$n"
+        },
+        .Boolean => match value {
+            "True" | "1" => "True",
+            "False" | "0" => "False",
+            _ => fail GraphError.Invalid("Invalid Boolean default."),
+        },
+        .Text => source_string(value),
+    }
+}
+
+/// attributes carries only two structured flags for this exporter. All other
+/// opaque model expressions are rejected rather than emitted as Python code.
+priv fn source_field(field: MigrationField) -> str fails { GraphError } {
+    let column = field.column
+    if !source_identifier(column.name) || !field.through.is_empty() || !field.through_fields.is_empty() ||
+        !field.from_fields.is_empty() || !field.to_fields.is_empty() || field.db_default {
+        fail GraphError.Invalid("Unsupported field metadata: ${column.name}")
+    }
+    let kind = field.field_type.clone()
+    if kind.is_empty() {
+        kind = match column.kind {
+            .Text => if column.max_length > 0 { "CharField" } else { "TextField" },
+            .Integer => "IntegerField",.Boolean => "BooleanField",.Foreign(_) => "ForeignKey",
+        }
+    }
+    let kwargs: Vec<str> = []
+    match kind {
+        "AutoField" | "BigAutoField" | "CharField" | "TextField" | "IntegerField" | "BooleanField" |
+        "PositiveIntegerField" | "SlugField" | "DateField" | "DateTimeField" | "FloatField" => {},
+        "ForeignKey" => {
+            let .Foreign(to) = column.kind else { fail GraphError.Invalid("Missing foreign key target.") }
+            kwargs.push(source_string(to))
+            if column.nullable { kwargs.push("on_delete=models.SET_NULL") }
+            else { kwargs.push("on_delete=models.CASCADE") }
+        },
+        _ => fail GraphError.Invalid("Unsupported field type: $kind"),
+    }
+    if column.max_length > 0 { kwargs.push("max_length=${column.max_length}") }
+    if field.primary_key { kwargs.push("primary_key=True") }
+    if field.blank { kwargs.push("blank=True") }
+    if column.nullable { kwargs.push("null=True") }
+    if column.unique { kwargs.push("unique=True") }
+    if !field.related_name.is_empty() { kwargs.push("related_name=${source_string(field.related_name)}") }
+    if !field.db_column.is_empty() { kwargs.push("db_column=${source_string(field.db_column)}") }
+    match field.attributes {
+        "auto_now_add" => kwargs.push("auto_now_add=True"),
+        "timezone.now" => {
+            if column.default_value.is_none() { kwargs.push("default=timezone.now") }
+        },
+        "" => {},
+        _ => fail GraphError.Invalid("Unsupported field attributes: ${field.attributes}"),
+    }
+    if column.default_value is .Some(value) { kwargs.push("default=${source_default(field,value)?}") }
+    let args = std.text.join(kwargs,", ")
+    "models.$kind($args)"
+}
+
+priv fn source_operation(op: SchemaChange) -> str fails { GraphError } {
+    let model = source_string(op.model)
+    let name = source_string(op.name)
+    let target = source_string(op.target)
+    if op.kind != .Barrier && !source_identifier(op.model) { fail GraphError.Invalid(op.model.clone()) }
+    match op.kind {
+        .CreateModel => {
+            let fields: Vec<str> = []
+            let explicit = false
+            for field in op.fields {
+                if field.primary_key { explicit = true }
+            }
+            if !explicit && definition_column(op.fields,"id").is_none() {
+                fields.push("('id', models.AutoField(primary_key=True))")
+            }
+            for field in op.fields {
+                fields.push("(${source_string(field.column.name)}, ${source_field(field)?})")
+            }
+            let options = op.options.clone()
+            let flags: Vec<str> = []
+            if !options.together.is_empty() { flags.push("'unique_together': ${source_together(options.together)}") }
+            if !options.table.is_empty() { flags.push("'db_table': ${source_string(options.table)}") }
+            if !options.table_comment.is_empty() { flags.push("'db_table_comment': ${source_string(options.table_comment)}") }
+            if !options.order_field.is_empty() { flags.push("'order_with_respect_to': ${source_string(options.order_field)}") }
+            if !options.bases.is_empty() || !options.indexes.is_empty() || !options.constraints.is_empty() ||
+                !options.index_together.is_empty() || !options.managers.is_empty() || !options.metadata.is_empty() {
+                fail GraphError.Invalid("Unsupported model options: ${op.model}")
+            }
+            let cols = std.text.join(fields,", ")
+            let opts = std.text.join(flags,", ")
+            "migrations.CreateModel(name=$model, fields=[$cols], options={$opts})"
+        },
+        .DeleteModel => "migrations.DeleteModel(name=$model)",
+        .RenameModel => "migrations.RenameModel(old_name=$model, new_name=$target)",
+        .AddField | .AlterField => {
+            if op.fields.len() != 1 || op.fields[0].column.name != op.name { fail GraphError.Invalid(op.name.clone()) }
+            let method = if op.kind == .AddField { "AddField" } else { "AlterField" }
+            let keep = if op.preserve_default { "" } else { ", preserve_default=False" }
+            let column = source_field(op.fields[0])?
+            "migrations.$method(model_name=$model, name=$name, field=$column$keep)"
+        },
+        .RemoveField => "migrations.RemoveField(model_name=$model, name=$name)",
+        .RenameField => "migrations.RenameField(model_name=$model, old_name=$name, new_name=$target)",
+        .AlterUniqueTogether => "migrations.AlterUniqueTogether(name=$model, unique_together=${source_together(op.options.together)})",
+        .Barrier => {
+            if !source_identifier(op.name) { fail GraphError.Invalid("A data migration requires a callback name.") }
+            "migrations.RunPython(_port_${op.name}, migrations.RunPython.noop)"
+        },
+        _ => fail GraphError.Invalid("Unsupported source operation: ${op.describe()}"),
+    }
+}
+
+priv fn source_keys(keys: [MigrationKey]) -> str fails { GraphError } {
+    let parts: Vec<str> = []
+    for key in keys {
+        if !source_identifier(key.app) || !source_identifier(key.name,true) { fail GraphError.Invalid(key.label()) }
+        parts.push(key.text())
+    }
+    let body = std.text.join(parts,", ")
+    "[$body]"
+}
+
+pub fn MigrationProgram.manual(program: MigrationProgram) -> bool {
+    for step in program.operations { if step.kind == .Barrier { return true } }
+    false
+}
+
+pub fn MigrationProgram.render(program: MigrationProgram) -> str fails { GraphError } {
+    if !source_identifier(program.key.app) || !source_identifier(program.key.name,true) {
+        fail GraphError.Invalid("Invalid migration module name.")
+    }
+    let body = "from django.db import migrations, models\nfrom django.utils import timezone\n"
+    let seen: Vec<str> = []
+    for op in program.operations {
+        if op.kind != .Barrier { continue }
+        if !source_identifier(op.name) || seen.contains(op.name) { fail GraphError.Invalid("Ambiguous callback name.") }
+        seen.push(op.name.clone())
+        body.push("\n# Manual porting required. Copy the original ${op.name} callback here before applying.\n")
+        body.push("def _port_${op.name}(apps, schema_editor):\n    raise NotImplementedError('Manual porting required')\n")
+    }
+    body.push("\n\nclass Migration(migrations.Migration):\n")
+    if program.initial { body.push("    initial = True\n") }
+    if !program.replaces.is_empty() { body.push("    replaces = ${source_keys(program.replaces)?}\n") }
+    body.push("    dependencies = ${source_keys(program.dependencies)?}\n    operations = [\n")
+    for op in program.operations { body.push("        ${source_operation(op)?},\n") }
+    body.push("    ]\n")
+    body
+}
+
+pub fn MigrationProgram.path(program: MigrationProgram,directory: str) -> str fails { GraphError } {
+    if directory.is_empty() || directory.contains("\0") || !source_identifier(program.key.name,true) ||
+        program.key.name == "__init__" { fail GraphError.Invalid("Invalid migration path.") }
+    std.path.join(directory,"${program.key.name}.py")
+}
+
+/// Exclusive creation through a staged file. A stale generated module
+/// can never silently replace a manually edited or unrelated migration.
+pub fn MigrationProgram.publish(program: MigrationProgram,directory: str) -> str
+    needs { std.sys.Fs } fails { GraphError } {
+    let destination = program.path(directory)?
+    let body = program.render()?
+    std.sys.Fs.make_dir_all(directory) ?? fail GraphError.Invalid("Cannot create $directory.")
+    let init = std.path.join(directory,"__init__.py")
+    if !(std.sys.Fs.exists(init) ?? fail GraphError.Invalid(init.clone())) {
+        snapshot_publish(init,"") ?? fail GraphError.Invalid("Cannot create $init.")
+    }
+    snapshot_publish(destination,body) ?? fail GraphError.Invalid("Cannot publish $destination.")
+    destination
+}
