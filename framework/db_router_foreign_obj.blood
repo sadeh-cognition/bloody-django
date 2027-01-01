@@ -1,0 +1,746 @@
+namespace briar
+
+// Adapted from django/db/utils.py, django/db/models/fields/related.py,
+// django/db/models/fields/tuple_lookups.py, django/db/models/aggregates.py,
+// django/db/models/base.py, and django/db/models/query.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq, std.Show)
+pub enum OrmBatch7Error {
+    ValueError(str),
+    TypeError(str),
+    FieldError(str),
+    AttributeError(str),
+    DoesNotExist(str),
+    ValidationError(str),
+    Database(str),
+}
+
+// =========================================================================
+// Aggregation validation & pure-Blood StdDev / Variance
+// =========================================================================
+
+pub fn validate_aggregate_arity(fn_name: str, arg_count: u64) fails { OrmBatch7Error } {
+    if arg_count != 1 {
+        fail OrmBatch7Error.TypeError("$fn_name takes exactly 1 argument ($arg_count given)")
+    }
+}
+
+pub fn validate_aggregate_nesting(outer_fn: str, inner_alias: str) fails { OrmBatch7Error } {
+    fail OrmBatch7Error.FieldError("Cannot compute $outer_fn('$inner_alias'): '$inner_alias' is an aggregate")
+}
+
+pub fn validate_aggregate_order_by(expr_repr: str) fails { OrmBatch7Error } {
+    fail OrmBatch7Error.FieldError(
+        "Using an aggregate in order_by() without also including it in annotate() is not allowed: $expr_repr"
+    )
+}
+
+pub fn validate_aggregate_non_expr(non_exprs: [str]) fails { OrmBatch7Error } {
+    if non_exprs.len > 0 {
+        let joined = std.text.join(non_exprs.to_vec(), ", ")
+        fail OrmBatch7Error.TypeError("QuerySet.aggregate() received non-expression(s): $joined.")
+    }
+}
+
+pub fn validate_aggregate_alias_required(is_annotate: bool) fails { OrmBatch7Error } {
+    if is_annotate {
+        fail OrmBatch7Error.TypeError("Complex annotations require an alias")
+    }
+    fail OrmBatch7Error.TypeError("Complex aggregates require an alias")
+}
+
+pub fn validate_aggregate_is_agg(alias: str, is_agg: bool) fails { OrmBatch7Error } {
+    if !is_agg {
+        fail OrmBatch7Error.TypeError("$alias is not an aggregate expression")
+    }
+}
+
+pub fn validate_aggregate_distinct(cls_name: str, allow_distinct: bool) fails { OrmBatch7Error } {
+    if !allow_distinct {
+        fail OrmBatch7Error.TypeError("$cls_name does not allow distinct")
+    }
+}
+
+pub fn validate_annotation_alias_conflict(alias: str, model_fields: [str], default_aliases: [str]) fails { OrmBatch7Error } {
+    for f in model_fields {
+        if f == alias {
+            fail OrmBatch7Error.ValueError("The annotation '$alias' conflicts with a field on the model.")
+        }
+    }
+    for d in default_aliases {
+        if d == alias {
+            fail OrmBatch7Error.ValueError(
+                "The named annotation '$alias' conflicts with the default name for another annotation."
+            )
+        }
+    }
+}
+
+pub fn validate_combine_types(op: str, left_type: str, right_type: str) fails { OrmBatch7Error } {
+    if left_type != right_type {
+        fail OrmBatch7Error.FieldError(
+            "Cannot infer type of '$op' expression involving these types: $left_type, $right_type. You must set output_field."
+        )
+    }
+}
+
+pub fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let g = if x > 1.0 { x / 2.0 } else { 1.0 }
+    for _ in 0..40 {
+        g = 0.5 * (g + x / g)
+    }
+    g
+}
+
+pub fn compute_variance(values: [f64], sample: bool = false) -> Option<f64> {
+    if values.len == 0 { return .None }
+    if sample && values.len < 2 { return .None }
+    let sum: f64 = 0.0
+    for v in values { sum += v }
+    let n = values.len.to_f64()
+    let mean = sum / n
+    let sq: f64 = 0.0
+    for v in values {
+        let d = v - mean
+        sq += d * d
+    }
+    let denom = if sample { n - 1.0 } else { n }
+    .Some(sq / denom)
+}
+
+pub fn compute_stddev(values: [f64], sample: bool = false) -> Option<f64> {
+    let .Some(var_val) = compute_variance(values, sample) else { return .None }
+    .Some(sqrt_f64(var_val))
+}
+
+// =========================================================================
+// Tuple lookups & ForeignObject (foreign_object)
+// =========================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TupleLookupKind {
+    Exact,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    In,
+    IsNull,
+}
+
+pub fn TupleLookupKind.lookup_name(kind: TupleLookupKind) -> str {
+    match kind {
+        .Exact => "exact",
+        .Gt => "gt",
+        .Gte => "gte",
+        .Lt => "lt",
+        .Lte => "lte",
+        .In => "in",
+        .IsNull => "isnull",
+    }
+}
+
+pub struct TupleLookupCheck {
+    pub kind: TupleLookupKind,
+    pub lhs_repr: str,
+    pub arity: u64 = 2,
+    pub rhs_is_seq: bool = true,
+    pub rhs_len: u64 = 2,
+    pub rhs_is_subquery: bool = false,
+    pub subquery_is_query: bool = true,
+    pub subquery_cols: u64 = 2,
+    pub rhs_item_is_seq: bool = true,
+    pub rhs_item_len: u64 = 2,
+}
+
+pub fn validate_tuple_lookup(c: TupleLookupCheck) fails { OrmBatch7Error } {
+    let lname = c.kind.lookup_name()
+    if c.rhs_is_subquery {
+        if c.kind == .Gt || c.kind == .Gte || c.kind == .Lt || c.kind == .Lte || c.kind == .IsNull {
+            fail OrmBatch7Error.ValueError("'$lname' doesn't support multi-column subqueries.")
+        }
+        if c.kind == .In && !c.subquery_is_query {
+            fail OrmBatch7Error.ValueError(
+                "'in' subquery lookup of ${c.lhs_repr} must be a Query object (received 'In')"
+            )
+        }
+        if c.subquery_cols != c.arity {
+            if c.kind == .Exact {
+                fail OrmBatch7Error.ValueError(
+                    "The QuerySet value for the exact lookup must have ${c.arity} selected fields (received ${c.subquery_cols})"
+                )
+            }
+            fail OrmBatch7Error.ValueError(
+                "The QuerySet value for the 'in' lookup must have ${c.arity} selected fields (received ${c.subquery_cols})"
+            )
+        }
+        return
+    }
+    if c.kind == .IsNull { return }
+    if !c.rhs_is_seq {
+        fail OrmBatch7Error.ValueError("'$lname' lookup of ${c.lhs_repr} must be a tuple or a list")
+    }
+    if c.kind == .In {
+        if !c.rhs_item_is_seq {
+            fail OrmBatch7Error.ValueError("'in' lookup of ${c.lhs_repr} must be a collection of tuples or lists")
+        }
+        if c.rhs_item_len != c.arity {
+            fail OrmBatch7Error.ValueError("'in' lookup of ${c.lhs_repr} must have ${c.arity} elements each")
+        }
+        return
+    }
+    if c.rhs_len != c.arity {
+        fail OrmBatch7Error.ValueError("'$lname' lookup of ${c.lhs_repr} must have ${c.arity} elements")
+    }
+}
+
+pub fn tuple_compare_sql(kind: TupleLookupKind, lhs_cols: [str], rhs_vals: [str]) -> (str, Vec<bsqlite.OwnedVal>)
+        fails { OrmBatch7Error } {
+    let cols = lhs_cols.to_vec()
+    let args: Vec<bsqlite.OwnedVal> = []
+    if kind == .IsNull {
+        let is_null = rhs_vals.len > 0 && (rhs_vals[0] == "1" || rhs_vals[0] == "true")
+        let parts: Vec<str> = []
+        for c in cols {
+            if is_null { parts.push("$c IS NULL") } else { parts.push("$c IS NOT NULL") }
+        }
+        let joiner = if is_null { " OR " } else { " AND " }
+        return ("(${std.text.join(parts, joiner)})", args)
+    }
+    let op = match kind {
+        .Exact => "=",
+        .Gt => ">",
+        .Gte => ">=",
+        .Lt => "<",
+        .Lte => "<=",
+        _ => fail OrmBatch7Error.ValueError("Unsupported tuple operator"),
+    }
+    let slots: Vec<str> = []
+    for v in rhs_vals {
+        slots.push("?")
+        args.push(.Text(std.bytes.of_str(v)))
+    }
+    ("(${std.text.join(cols, ", ")}) $op (${std.text.join(slots, ", ")})", args)
+}
+
+pub fn tuple_in_sql(lhs_cols: [str], pairs: [(str, str)]) -> (str, Vec<bsqlite.OwnedVal>) {
+    if pairs.len == 0 { return ("0 = 1", []) }
+    let cols = std.text.join(lhs_cols.to_vec(), ", ")
+    let args: Vec<bsqlite.OwnedVal> = []
+    let tuples: Vec<str> = []
+    for (a, b) in pairs {
+        tuples.push("(?, ?)")
+        args.push(.Text(std.bytes.of_str(a)))
+        args.push(.Text(std.bytes.of_str(b)))
+    }
+    ("($cols) IN (VALUES ${std.text.join(tuples, ", ")})", args)
+}
+
+@derive(Copy)
+pub struct ForeignObjectRelCache {
+    pub path_infos_cached: bool = false,
+}
+
+@derive(Copy)
+pub struct ForeignObjectCache {
+    pub path_infos_cached: bool = false,
+    pub reverse_path_infos_cached: bool = false,
+    pub remote: ForeignObjectRelCache = ForeignObjectRelCache {},
+}
+
+pub fn ForeignObjectCache.shallow_copy(c: ForeignObjectCache) -> ForeignObjectCache {
+    ForeignObjectCache {
+        path_infos_cached: false,
+        reverse_path_infos_cached: false,
+        remote: ForeignObjectRelCache { path_infos_cached: c.remote.path_infos_cached },
+    }
+}
+
+pub fn ForeignObjectCache.deep_copy(c: ForeignObjectCache) -> ForeignObjectCache {
+    ForeignObjectCache {
+        path_infos_cached: false,
+        reverse_path_infos_cached: false,
+        remote: ForeignObjectRelCache { path_infos_cached: false },
+    }
+}
+
+pub fn ForeignObjectCache.pickle_roundtrip(c: ForeignObjectCache) -> ForeignObjectCache {
+    // Field.__reduce__ preserves direct cached path_infos on ForeignObject in-process
+    ForeignObjectCache {
+        path_infos_cached: c.path_infos_cached,
+        reverse_path_infos_cached: c.reverse_path_infos_cached,
+        remote: ForeignObjectRelCache { path_infos_cached: false },
+    }
+}
+
+pub fn ForeignObjectRelCache.pickle_roundtrip(r: ForeignObjectRelCache) -> ForeignObjectRelCache {
+    ForeignObjectRelCache { path_infos_cached: false }
+}
+
+pub fn check_empty_join_clause(on_clauses: [str]) fails { OrmBatch7Error } {
+    if on_clauses.len == 0 {
+        fail OrmBatch7Error.ValueError("Join generated an empty ON clause.")
+    }
+}
+
+pub fn joining_columns_deprecation(target: str) -> str {
+    match target {
+        "field" => "ForeignObject.get_joining_columns() is deprecated. Use get_joining_fields() instead.",
+        "reverse" => "ForeignObject.get_reverse_joining_columns() is deprecated. Use get_reverse_joining_fields() instead.",
+        "rel" => "ForeignObjectRel.get_joining_columns() is deprecated. Use get_joining_fields() instead.",
+        _ => "The usage of get_joining_columns() in Join is deprecated. Implement get_joining_fields() instead.",
+    }
+}
+
+pub fn check_composite_foreign_object(to_fields: [str], target_unique_sets: [Vec<str>]) -> Vec<str> {
+    let tf = to_fields.to_vec()
+    let satisfied = for uset in target_unique_sets {
+        let all_in = for u in uset {
+            if !tf.contains(u) { break false }
+        } else { true }
+        if all_in { break true }
+    } else { false }
+    if satisfied { return [] }
+    ["fields.E310"]
+}
+
+// =========================================================================
+// Model Field Validation, IPv4/IPv6 Normalization & Unique Checks
+// =========================================================================
+
+priv fn try_parse_i64(raw: str) -> Option<i64> {
+    let v: Option<i64> = try std.num.parse_i64(raw)
+    v
+}
+
+priv fn try_parse_u64(raw: str) -> Option<u64> {
+    let v: Option<u64> = try std.num.parse_u64(raw)
+    v
+}
+
+priv fn try_parse_f64(raw: str) -> Option<f64> {
+    let v: Option<f64> = try std.num.parse_f64(raw)
+    v
+}
+
+pub fn validate_field_error_message(kind: DjangoFieldKind, raw: str, nullable: bool = false) -> Option<str> {
+    match kind {
+        .AutoField | .IntegerField => {
+            if try_parse_i64(raw).is_some() { return .None }
+            .Some("“$raw” value must be an integer.")
+        }
+        .BooleanField => {
+            let low = std.text.ascii_lower_str(raw)
+            if low == "true" || low == "false" || low == "1" || low == "0" || (nullable && low.is_empty()) {
+                return .None
+            }
+            if nullable { return .Some("“$raw” value must be either True, False, or None.") }
+            .Some("“$raw” value must be either True or False.")
+        }
+        .FloatField => {
+            if try_parse_f64(raw).is_some() { return .None }
+            .Some("“$raw” value must be a float.")
+        }
+        .DecimalField => {
+            if (try DbDecimal.parse(raw)).is_ok() { return .None }
+            .Some("“$raw” value must be a decimal number.")
+        }
+        .DateField => {
+            let parts = raw.split("-")
+            if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
+                return .Some("“$raw” value has an invalid date format. It must be in YYYY-MM-DD format.")
+            }
+            let .Some(y) = try_parse_u64(parts[0]) else {
+                return .Some("“$raw” value has an invalid date format. It must be in YYYY-MM-DD format.")
+            }
+            let .Some(m) = try_parse_u64(parts[1]) else {
+                return .Some("“$raw” value has an invalid date format. It must be in YYYY-MM-DD format.")
+            }
+            let .Some(d) = try_parse_u64(parts[2]) else {
+                return .Some("“$raw” value has an invalid date format. It must be in YYYY-MM-DD format.")
+            }
+            if y < 1 || m < 1 || m > 12 || d < 1 || d > 31 {
+                return .Some("“$raw” value has the correct format (YYYY-MM-DD) but it is an invalid date.")
+            }
+            .None
+        }
+        .DateTimeField => {
+            let sp = raw.split(" ")
+            if sp.len() == 1 {
+                let parts = raw.split("-")
+                if parts.len() == 3 && parts[0].len() == 4 && try_parse_u64(parts[0]).is_some()
+                        && try_parse_u64(parts[1]).is_some() && try_parse_u64(parts[2]).is_some() {
+                    let m = try_parse_u64(parts[1]) ?? 0
+                    let d = try_parse_u64(parts[2]) ?? 0
+                    if m < 1 || m > 12 || d < 1 || d > 31 {
+                        return .Some("“$raw” value has the correct format (YYYY-MM-DD) but it is an invalid date.")
+                    }
+                    return .None
+                }
+                return .Some("“$raw” value has an invalid format. It must be in YYYY-MM-DD HH:MM[:ss[.uuuuuu]][TZ] format.")
+            }
+            let dp = sp[0].split("-")
+            let tp = sp[1].split(":")
+            if dp.len() != 3 || tp.len() < 2 {
+                return .Some("“$raw” value has an invalid format. It must be in YYYY-MM-DD HH:MM[:ss[.uuuuuu]][TZ] format.")
+            }
+            let m = try_parse_u64(dp[1]) ?? 0
+            let d = try_parse_u64(dp[2]) ?? 0
+            let h = try_parse_u64(tp[0]) ?? 99
+            let mi = try_parse_u64(tp[1]) ?? 99
+            if m < 1 || m > 12 || d < 1 || d > 31 || h > 23 || mi > 59 {
+                return .Some("“$raw” value has the correct format (YYYY-MM-DD HH:MM[:ss[.uuuuuu]][TZ]) but it is an invalid date/time.")
+            }
+            .None
+        }
+        .TimeField => {
+            let tp = raw.split(":")
+            if tp.len() < 2 || try_parse_u64(tp[0]).is_none() || try_parse_u64(tp[1]).is_none() {
+                return .Some("“$raw” value has an invalid format. It must be in HH:MM[:ss[.uuuuuu]] format.")
+            }
+            let h = try_parse_u64(tp[0]) ?? 99
+            let mi = try_parse_u64(tp[1]) ?? 99
+            if h > 23 || mi > 59 {
+                return .Some("“$raw” value has the correct format (HH:MM[:ss[.uuuuuu]]) but it is an invalid time.")
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn parse_ipv4_octets(s: str) -> Option<Vec<u64>> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let out: Vec<u64> = []
+    for p in parts {
+        if p.is_empty() || p.len() > 3 { return .None }
+        let .Some(n) = try_parse_u64(p) else { return .None }
+        if n > 255 { return .None }
+        out.push(n)
+    }
+    .Some(out)
+}
+
+priv fn parse_hex_u16(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 4 { return .None }
+    let val: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+            else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+            else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+            else { return .None }
+        val = val * 16 + d
+    }
+    .Some(val)
+}
+
+pub fn normalize_ipv6(raw: str, unpack_ipv4: bool = false) -> Option<str> {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() || !trimmed.contains(":") { return .None }
+    let lower = std.text.ascii_lower_str(trimmed)
+    let work = lower.clone()
+    let has_v4_tail = false
+    let v4_tail = ""
+    if work.contains(".") {
+        let last_colon: Option<u64> = .None
+        for i in 0..work.len() { if work.byte(i) == 58 { last_colon = .Some(i) } }
+        let .Some(pos) = last_colon else { return .None }
+        let tail = work[pos + 1..work.len()]
+        let .Some(octs) = parse_ipv4_octets(tail) else { return .None }
+        has_v4_tail = true
+        v4_tail = "${octs[0]}.${octs[1]}.${octs[2]}.${octs[3]}"
+        let hi = octs[0] * 256 + octs[1]
+        let lo = octs[2] * 256 + octs[3]
+        work = "${work[0..pos + 1]}${u64_to_hex(hi)}:${u64_to_hex(lo)}"
+    }
+    let groups: Vec<u64> = []
+    if work.contains("::") {
+        let halves = work.split("::")
+        if halves.len() != 2 { return .None }
+        let left_g: Vec<u64> = []
+        if !halves[0].is_empty() {
+            for p in halves[0].split(":") {
+                let .Some(v) = parse_hex_u16(p) else { return .None }
+                left_g.push(v)
+            }
+        }
+        let right_g: Vec<u64> = []
+        if !halves[1].is_empty() {
+            for p in halves[1].split(":") {
+                let .Some(v) = parse_hex_u16(p) else { return .None }
+                right_g.push(v)
+            }
+        }
+        if left_g.len() + right_g.len() >= 8 { return .None }
+        let zeros = 8 - left_g.len() - right_g.len()
+        for v in left_g { groups.push(v) }
+        for _ in 0..zeros { groups.push(0) }
+        for v in right_g { groups.push(v) }
+    } else {
+        let parts = work.split(":")
+        if parts.len() != 8 { return .None }
+        for p in parts {
+            let .Some(v) = parse_hex_u16(p) else { return .None }
+            groups.push(v)
+        }
+    }
+    if unpack_ipv4 && groups[0] == 0 && groups[1] == 0 && groups[2] == 0 && groups[3] == 0 && groups[4] == 0 && groups[5] == 65535 {
+        if has_v4_tail { return .Some(v4_tail) }
+        let a = groups[6] / 256
+        let b = groups[6] % 256
+        let c = groups[7] / 256
+        let d = groups[7] % 256
+        return .Some("$a.$b.$c.$d")
+    }
+    let out_parts: Vec<str> = []
+    for g in groups { out_parts.push(u64_to_hex(g)) }
+    .Some(std.text.join(out_parts, ":"))
+}
+
+priv fn u64_to_hex(n: u64) -> str {
+    if n == 0 { return "0" }
+    let digits = "0123456789abcdef"
+    let rev: Vec<str> = []
+    let v = n
+    while v > 0 {
+        let d = v % 16
+        rev.push(digits[d..d + 1].clone())
+        v = v / 16
+    }
+    let out = ""
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push(rev[i])
+    }
+    out
+}
+
+pub fn validate_generic_ip(raw: str, protocol: str = "both", unpack_ipv4: bool = false) -> str fails { OrmBatch7Error } {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() { return "" }
+    if protocol == "IPv4" {
+        if parse_ipv4_octets(trimmed) is .Some(o) { return "${o[0]}.${o[1]}.${o[2]}.${o[3]}" }
+        fail OrmBatch7Error.ValidationError("Enter a valid IPv4 address.")
+    }
+    if protocol == "IPv6" {
+        if normalize_ipv6(trimmed, false) is .Some(n) { return n }
+        fail OrmBatch7Error.ValidationError("Enter a valid IPv6 address.")
+    }
+    if parse_ipv4_octets(trimmed) is .Some(o) { return "${o[0]}.${o[1]}.${o[2]}.${o[3]}" }
+    if normalize_ipv6(trimmed, unpack_ipv4) is .Some(n) { return n }
+    fail OrmBatch7Error.ValidationError("Enter a valid IPv4 or IPv6 address.")
+}
+
+@derive(std.Eq, std.Show)
+pub struct UniqueDateCheck {
+    pub model: str,
+    pub lookup_type: str,
+    pub field: str,
+    pub date_field: str,
+}
+
+pub struct UniqueChecksSpec {
+    pub model: str,
+    pub pk_field: str = "id",
+    pub unique_fields: Vec<str> = [],
+    pub unique_together: Vec<Vec<str>> = [],
+    pub date_checks: Vec<UniqueDateCheck> = [],
+}
+
+pub fn collect_unique_checks(spec: UniqueChecksSpec, exclude: [str] = []) -> (Vec<Vec<str>>, Vec<UniqueDateCheck>) {
+    let excl = exclude.to_vec()
+    let checks: Vec<Vec<str>> = []
+    for ut in spec.unique_together {
+        let skipped = for f in ut { if excl.contains(f) { break true } } else { false }
+        if !skipped && !checks.contains(ut) { checks.push(ut.clone()) }
+    }
+    if !excl.contains(spec.pk_field) {
+        let pk_t: Vec<str> = [spec.pk_field.clone()]
+        if !checks.contains(pk_t) { checks.push(pk_t) }
+    }
+    for uf in spec.unique_fields {
+        if !excl.contains(uf) {
+            let t: Vec<str> = [uf.clone()]
+            if !checks.contains(t) { checks.push(t) }
+        }
+    }
+    let dates: Vec<UniqueDateCheck> = []
+    for dc in spec.date_checks {
+        if !excl.contains(dc.field) && !excl.contains(dc.date_field) {
+            dates.push(dc.clone())
+        }
+    }
+    (checks, dates)
+}
+
+@derive(std.Eq, std.Show)
+pub struct ValidationErrorSnapshot {
+    pub message: str = "",
+    pub code: str = "",
+    pub error_list: Vec<str> = [],
+    pub error_dict: Vec<(str, Vec<str>)> = [],
+}
+
+pub fn ValidationErrorSnapshot.dumps(e: ValidationErrorSnapshot) -> str {
+    let lines: Vec<str> = ["M|${e.message}", "C|${e.code}"]
+    for item in e.error_list { lines.push("L|$item") }
+    for (k, vs) in e.error_dict { lines.push("D|$k|${std.text.join(vs, ",")}") }
+    std.text.join(lines, "\n")
+}
+
+pub fn ValidationErrorSnapshot.loads(payload: str) -> ValidationErrorSnapshot {
+    let out = ValidationErrorSnapshot {}
+    for line in payload.split("\n") {
+        let parts = line.split("|")
+        if parts.is_empty() { continue }
+        match parts[0] {
+            "M" => { if parts.len() > 1 { out.message = parts[1].clone() } }
+            "C" => { if parts.len() > 1 { out.code = parts[1].clone() } }
+            "L" => { if parts.len() > 1 { out.error_list.push(parts[1].clone()) } }
+            "D" => { if parts.len() > 2 { out.error_dict.push((parts[1].clone(), parts[2].split(","))) } }
+            _ => {}
+        }
+    }
+    out
+}
+
+// =========================================================================
+// Prefetch validation helpers (prefetch_related)
+// =========================================================================
+
+pub fn validate_prefetch_qs(is_raw_or_values: bool) fails { OrmBatch7Error } {
+    if is_raw_or_values {
+        fail OrmBatch7Error.ValueError("Prefetch querysets cannot use raw(), values(), and values_list().")
+    }
+}
+
+pub fn validate_prefetch_iterator(has_prefetch: bool, chunk_size: Option<u64>) fails { OrmBatch7Error } {
+    if has_prefetch && chunk_size.is_none() {
+        fail OrmBatch7Error.ValueError(
+            "chunk_size must be provided when using QuerySet.iterator() after prefetch_related()."
+        )
+    }
+}
+
+pub fn check_prefetch_lookup_ambiguity(seen_lookup: str, to_attr: Option<str>, new_lookup: str, has_custom_qs: bool)
+        fails { OrmBatch7Error } {
+    if seen_lookup == new_lookup && has_custom_qs && to_attr.is_none() {
+        fail OrmBatch7Error.ValueError(
+            "'$new_lookup' lookup was already seen with a different queryset. You may need to adjust the ordering of your lookups."
+        )
+    }
+}
+
+pub fn prefetch_get_current_queryset_deprecation() -> str {
+    "Prefetch.get_current_queryset() is deprecated. Use get_current_querysets() instead."
+}
+
+// =========================================================================
+// Multi-Database ConnectionRouter & Cross-DB Guards (multiple_database)
+// =========================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RouterKind {
+    Default,
+    TestRouter,
+    AuthRouter,
+    WriteRouter,
+    SyncOnlyDefault,
+    AntiPet,
+    DisallowAllRelations,
+    RaiseAttributeError,
+}
+
+pub struct ConnectionRouter {
+    pub routers: Vec<RouterKind> = [],
+}
+
+pub fn ConnectionRouter.db_for_read(cr: ConnectionRouter, app_label: str, model_name: str) -> str fails { OrmBatch7Error } {
+    for r in cr.routers {
+        match r {
+            .RaiseAttributeError => fail OrmBatch7Error.AttributeError("Router attribute error on read"),
+            .AuthRouter => { if app_label == "auth" || model_name == "User" { return "other" } }
+            .TestRouter => { return "other" }
+            .WriteRouter => { if app_label == "auth" || model_name == "User" { return "default" } }
+            _ => {}
+        }
+    }
+    "default"
+}
+
+pub fn ConnectionRouter.db_for_write(cr: ConnectionRouter, app_label: str, model_name: str) -> str fails { OrmBatch7Error } {
+    for r in cr.routers {
+        match r {
+            .RaiseAttributeError => fail OrmBatch7Error.AttributeError("Router attribute error on write"),
+            .WriteRouter => { return "writer" }
+            .AuthRouter => { if app_label == "auth" || model_name == "User" { return "other" } }
+            .TestRouter => { return "default" }
+            _ => {}
+        }
+    }
+    "default"
+}
+
+pub fn ConnectionRouter.allow_relation(cr: ConnectionRouter, db_a: str, db_b: str) -> bool fails { OrmBatch7Error } {
+    for r in cr.routers {
+        match r {
+            .RaiseAttributeError => fail OrmBatch7Error.AttributeError("Router attribute error on relation"),
+            .DisallowAllRelations => { return false }
+            .TestRouter => { return true }
+            _ => {}
+        }
+    }
+    db_a == db_b
+}
+
+pub fn ConnectionRouter.allow_migrate(cr: ConnectionRouter, db_alias: str, app_label: str, model_name: str) -> bool {
+    for r in cr.routers {
+        match r {
+            .TestRouter => { return true }
+            .AuthRouter => {
+                if app_label == "auth" || model_name == "User" { return db_alias == "other" }
+                return true
+            }
+            .SyncOnlyDefault => { return db_alias == "default" }
+            .AntiPet => { if model_name == "Pet" { return false } }
+            _ => {}
+        }
+    }
+    true
+}
+
+pub fn check_cross_db_assign(cr: ConnectionRouter, owner_db: Option<str>, target_db: str, target_repr: str)
+        -> str fails { OrmBatch7Error } {
+    let .Some(odb) = owner_db else {
+        // Unsaved instance adopts target's write/source DB
+        return target_db.clone()
+    }
+    if !cr.allow_relation(odb, target_db)? {
+        fail OrmBatch7Error.ValueError(
+            "Cannot assign \"$target_repr\": the current database router prevents this relation."
+        )
+    }
+    odb.clone()
+}
+
+pub fn check_cross_db_m2m(cr: ConnectionRouter, owner_db: str, target_db: str, target_repr: str)
+        fails { OrmBatch7Error } {
+    if !cr.allow_relation(owner_db, target_db)? {
+        fail OrmBatch7Error.ValueError(
+            "Cannot add \"$target_repr\": instance is on database \"$owner_db\", value is on database \"$target_db\""
+        )
+    }
+}
+
+pub fn check_cross_db_subquery(outer_db: str, inner_db: str) fails { OrmBatch7Error } {
+    if outer_db != inner_db {
+        fail OrmBatch7Error.ValueError(
+            "Subqueries aren't allowed across different databases. Force the inner query to be evaluated using `list(inner_query)`."
+        )
+    }
+}

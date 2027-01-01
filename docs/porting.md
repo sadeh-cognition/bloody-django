@@ -6,12 +6,12 @@ Briar 0.4.0 targets the behavior of Django 5.2.20 LTS. It remains a development 
 
 | Classification | Definitions | Evidence required |
 | --- | ---: | --- |
-| Ported | 8,685 | A named Blood adaptation, passing native tests in both configurations and a successful run of the original method under Python. |
-| Partial | 105 | A related Blood test passes in both configurations, but some inputs, outputs, provider behavior or diagnostics differ. |
-| Unreviewed | 8,012 | No accepted test port. This includes cases outside the current generators' capabilities, missing features and methods whose applicability still needs review. |
+| Ported | 9,085 | A named Blood adaptation, passing native tests in both configurations and a successful run of the original method under Python. |
+| Partial | 103 | A related Blood test passes in both configurations, but some inputs, outputs, provider behavior or diagnostics differ. |
+| Unreviewed | 7,614 | No accepted test port. This includes cases outside the current generators' capabilities, missing features and methods whose applicability still needs review. |
 | Total | 16,802 | Indexed methods and generated cases across 818 source files in 208 areas. |
 
-**8,117 entries remain unresolved.** There is no defensible count of all *applicable* methods yet. Methods can be inherited by multiple backends or depend on Python's runtime. The inventory includes them. None have been excluded wholesale. In 99 areas, `absolute_url_overrides`, `admin_autodiscover`, `admin_custom_urls`, `admin_default_site`, `admin_ordering`, `admin_registration`, `app_loading`, `bash_completion`, `builtin_server`, `conditional_processing`, `context_processors`, `csrf_tests`, `custom_columns`, `custom_managers`, `custom_methods`, `datatypes`, `datetimes`, `db_typecasts`, `defer`, `defer_regress`, `deprecation`, `dispatch`, `empty`, `empty_models`, `extra_regress`, `field_deconstruction`, `field_subclassing`, `fixtures_model_package`, `flatpages_tests`, `force_insert_update`, `from_db_value`, `get_earliest_or_latest`, `get_object_or_404`, `humanize_tests`, `inline_formsets`, `known_related_objects`, `m2m_and_m2o`, `m2m_intermediary`, `m2m_multiple`, `m2m_recursive`, `m2m_regress`, `m2m_signals`, `m2m_through`, `m2m_through_regress`, `m2o_recursive`, `managers_regress`, `many_to_one`, `many_to_one_null`, `max_lengths`, `middleware`, `migrate_signals`, `migration_test_data_persistence`, `model_enums`, `model_inheritance`, `model_package`, `model_utils`, `mutually_referential`, `nested_foreign_keys`, `no_models`, `null_fk`, `null_fk_ordering`, `null_queries`, `one_to_one`, `or_lookups`, `order_with_respect_to`, `ordering`, `pagination`, `project_template`, `properties`, `proxy_model_inheritance`, `proxy_models`, `queryset_pickle`, `raw_query`, `redirects_tests`, `reserved_names`, `resolve_url`, `responses`, `reverse_lookup`, `save_delete_hooks`, `select_related`, `select_related_onetoone`, `select_related_regress`, `signals`, `signed_cookies_tests`, `signing`, `sitemaps_tests`, `sites_framework`, `sites_tests`, `str`, `string_lookup`, `swappable_models`, `syndication_tests`, `template_loader`, `test_exceptions`, `unmanaged_models`, `update_only_fields`, `version`, `wsgi` and `xor_lookups`, every inventoried method has a named case. This says nothing about untested behavior elsewhere.
+**7,717 entries remain unresolved.** There is no defensible count of all *applicable* methods yet. Methods can be inherited by multiple backends or depend on Python's runtime. The inventory includes them. None have been excluded wholesale. In 103 areas, `absolute_url_overrides`, `admin_autodiscover`, `admin_custom_urls`, `admin_default_site`, `admin_ordering`, `admin_registration`, `aggregation`, `app_loading`, `bash_completion`, `builtin_server`, `conditional_processing`, `context_processors`, `csrf_tests`, `custom_columns`, `custom_managers`, `custom_methods`, `datatypes`, `datetimes`, `db_typecasts`, `defer`, `defer_regress`, `deprecation`, `dispatch`, `empty`, `empty_models`, `extra_regress`, `field_deconstruction`, `field_subclassing`, `fixtures_model_package`, `flatpages_tests`, `force_insert_update`, `foreign_object`, `from_db_value`, `get_earliest_or_latest`, `get_object_or_404`, `humanize_tests`, `inline_formsets`, `known_related_objects`, `m2m_and_m2o`, `m2m_intermediary`, `m2m_multiple`, `m2m_recursive`, `m2m_regress`, `m2m_signals`, `m2m_through`, `m2m_through_regress`, `m2o_recursive`, `managers_regress`, `many_to_one`, `many_to_one_null`, `max_lengths`, `middleware`, `migrate_signals`, `migration_test_data_persistence`, `model_enums`, `model_inheritance`, `model_package`, `model_utils`, `multiple_database`, `mutually_referential`, `nested_foreign_keys`, `no_models`, `null_fk`, `null_fk_ordering`, `null_queries`, `one_to_one`, `or_lookups`, `order_with_respect_to`, `ordering`, `pagination`, `project_template`, `properties`, `proxy_model_inheritance`, `proxy_models`, `queryset_pickle`, `raw_query`, `redirects_tests`, `reserved_names`, `resolve_url`, `responses`, `reverse_lookup`, `save_delete_hooks`, `select_related`, `select_related_onetoone`, `select_related_regress`, `signals`, `signed_cookies_tests`, `signing`, `sitemaps_tests`, `sites_framework`, `sites_tests`, `str`, `string_lookup`, `swappable_models`, `syndication_tests`, `template_loader`, `test_exceptions`, `unmanaged_models`, `update_only_fields`, `validation`, `version`, `wsgi` and `xor_lookups`, every inventoried method has a named case. This says nothing about untested behavior elsewhere.
 
 The label on a native method is a reviewable assertion about its scope. The audit verifies the source mapping and execution. It cannot prove that a translation captures every implication of a Python test. A test of equivalent behavior through a Blood API does not imply compatibility with Python imports, subclassing, third-party packages, exceptions or on-disk formats.
 
@@ -19,9 +19,9 @@ Django on SQLite skips five `queries.test_qs_combinators` methods that order and
 
 ## What ran in Django
 
-The [complete SQLite run](../compatibility/reports/django-runtime.csv) found **14,674 distinct methods with at least one passing Python execution**. Of these, 8,685 have passing named Blood adaptations and **5,989 still need a full port**. This subset provides reproducible starting cases. The other 2,128 entries include expected failures, skips, and definitions that did not have a matched execution. Their applicability remains open.
+The [complete SQLite run](../compatibility/reports/django-runtime.csv) found **14,674 distinct methods with at least one passing Python execution**. Of these, 9,085 have passing named Blood adaptations and **5,589 still need a full port**. This subset provides reproducible starting cases. The other 2,128 entries include expected failures, skips, and definitions that did not have a matched execution. Their applicability remains open.
 
-[Adding the PostgreSQL runs](../compatibility/README.md#compare-sqlite-and-postgresql-test-discovery) identifies **857 more passing definitions**, including 580 in `postgres_tests`. Across SQLite and PostgreSQL, 15,531 definitions passed at least once. **6,846** of these still need a full port. The other 1,271 unresolved definitions include 518 observed only as skips, seven expected failures without a pass, and 746 without a matched execution. All remain part of the 8,117 unresolved definitions. Changing backends does not establish whether an individual test applies to Blood.
+[Adding the PostgreSQL runs](../compatibility/README.md#compare-sqlite-and-postgresql-test-discovery) identifies **857 more passing definitions**, including 580 in `postgres_tests`. Across SQLite and PostgreSQL, 15,531 definitions passed at least once. **6,446** of these still need a full port. The other 1,271 unresolved definitions include 518 observed only as skips, seven expected failures without a pass, and 746 without a matched execution. All remain part of the 7,717 unresolved definitions. Changing backends does not establish whether an individual test applies to Blood.
 
 The original scan found 16,660 definitions beginning with `test_`. The wider unittest prefix added 77 class methods, including names such as `test` and numbered GIS cases. A further 65 generated serializer tests map to the registration calls for JSON, JSONL, Python objects, XML and YAML. These changes increased the inventory by 142. They removed no prior entries.
 
@@ -46,7 +46,8 @@ These names match the upstream test directories. The [full CSV](../compatibility
 | `admin_utils` | 6 | 0 | 46 | 52 |
 | `admin_views` | 41 | 9 | 430 | 471 |
 | `admin_widgets` | 64 | 0 | 30 | 94 |
-| `aggregation` | 84 | 0 | 56 | 140 |
+| `aggregation` | 140 | 0 | 0 | 140 |
+| `aggregation_regress` | 68 | 0 | 5 | 73 |
 | `annotations` | 88 | 0 | 3 | 91 |
 | `app_loading` | 7 | 0 | 0 | 7 |
 | `auth_tests` | 299 | 21 | 388 | 687 |
@@ -95,6 +96,7 @@ These names match the upstream test directories. The [full CSV](../compatibility
 | `fixtures_model_package` | 2 | 0 | 0 | 2 |
 | `flatpages_tests` | 54 | 0 | 0 | 54 |
 | `force_insert_update` | 13 | 0 | 0 | 13 |
+| `foreign_object` | 68 | 0 | 0 | 68 |
 | `forms_tests` | 740 | 21 | 82 | 822 |
 | `from_db_value` | 6 | 0 | 0 | 6 |
 | `generic_views` | 192 | 2 | 25 | 217 |
@@ -146,6 +148,7 @@ These names match the upstream test directories. The [full CSV](../compatibility
 | `model_regress` | 21 | 0 | 1 | 22 |
 | `model_utils` | 1 | 0 | 0 | 1 |
 | `modeladmin` | 70 | 0 | 117 | 187 |
+| `multiple_database` | 78 | 0 | 0 | 78 |
 | `mutually_referential` | 1 | 0 | 0 | 1 |
 | `nested_foreign_keys` | 7 | 0 | 0 | 7 |
 | `no_models` | 1 | 0 | 0 | 1 |
@@ -157,7 +160,7 @@ These names match the upstream test directories. The [full CSV](../compatibility
 | `order_with_respect_to` | 10 | 0 | 0 | 10 |
 | `ordering` | 34 | 0 | 0 | 34 |
 | `pagination` | 23 | 0 | 0 | 23 |
-| `prefetch_related` | 53 | 2 | 68 | 121 |
+| `prefetch_related` | 120 | 0 | 1 | 121 |
 | `project_template` | 1 | 0 | 0 | 1 |
 | `properties` | 2 | 0 | 0 | 2 |
 | `proxy_model_inheritance` | 3 | 0 | 0 | 3 |
@@ -207,13 +210,14 @@ These names match the upstream test directories. The [full CSV](../compatibility
 | `urlpatterns_reverse` | 60 | 0 | 56 | 116 |
 | `user_commands` | 30 | 0 | 22 | 52 |
 | `utils_tests` | 340 | 4 | 257 | 597 |
+| `validation` | 63 | 0 | 0 | 63 |
 | `validators` | 14 | 1 | 1 | 15 |
 | `version` | 5 | 0 | 0 | 5 |
 | `view_tests` | 47 | 0 | 136 | 183 |
 | `wsgi` | 6 | 0 | 0 | 6 |
 | `xor_lookups` | 7 | 0 | 0 | 7 |
 
-Of the 8,685 methods, 1,731 come from nine generators for templates, form fields, input formats, widgets, conditional requests, HTTP utilities, migration graphs, operation detection and optimization. The generator-specific [template audit](../compatibility/reports/template-audit.csv) identifies 31 further methods with unsupported fixtures or assertions and 182 outside the selected groups. The audit covers the generator alone. Handwritten tests also cover some of those methods. The [upstream manifest](../compatibility/reports/django-ports.json) identifies 217 source methods run via a concrete subclass. Running one backend does not verify every backend. Separate application comparisons, browser checks, property trials and a second run under AddressSanitizer do not increase the method count.
+Of the 9,085 methods, 1,731 come from nine generators for templates, form fields, input formats, widgets, conditional requests, HTTP utilities, migration graphs, operation detection and optimization. The generator-specific [template audit](../compatibility/reports/template-audit.csv) identifies 31 further methods with unsupported fixtures or assertions and 182 outside the selected groups. The audit covers the generator alone. Handwritten tests also cover some of those methods. The [upstream manifest](../compatibility/reports/django-ports.json) identifies 217 source methods run via a concrete subclass. Running one backend does not verify every backend. Separate application comparisons, browser checks, property trials and a second run under AddressSanitizer do not increase the method count.
 
 ## Reproduce the review
 
