@@ -1,0 +1,79 @@
+namespace briar
+
+/// Trace actual owner-filter compilation, independently of SQL execution.
+/// This records how often an owner filter is added and the number of keys
+/// it covers, without exposing keys or user-supplied query parameters.
+pub struct PrefetchFilterTrace {
+    priv added: Vec<(str,u64)> = [],
+    pub on_add: Option<fn(str,u64)> = .None,
+}
+
+pub fn PrefetchFilterTrace.calls(trace: PrefetchFilterTrace) -> Vec<(str,u64)> { trace.added.clone() }
+
+priv struct RelatedFilter {
+    keys: Vec<i64>,
+    step: PrefetchStep,
+}
+
+/// The pending predicate holds the complete, deduplicated key set.
+priv fn PrefetchFilterTrace.add_filter(mut trace: PrefetchFilterTrace,step: PrefetchStep,move keys: Vec<i64>)
+    -> RelatedFilter {
+    trace.added.push((step.path.clone(),keys.len()))
+    if trace.on_add is .Some(callback) { callback(step.path,keys.len()) }
+    RelatedFilter { step: step.clone(),keys: move keys }
+}
+
+priv fn RelatedFilter.apply(filter: RelatedFilter,mut db: bsqlite.Database,size: u64,
+        mut cache: PrefetchLevel,mut statements: Vec<PrefetchStatement>)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let step = filter.step
+    let params: Vec<bsqlite.OwnedVal> = []
+    let _ = prefetch_related_source(step,mut params)?
+    let reserve = params.len() + if prefetch_sliced(step) { 2u64 } else { 0u64 }
+    if reserve >= 32766 || size == 0 { fail bsqlite.Error.ResourceLimit }
+    let batch = std.num.min<u64>(size,32766-reserve)
+    let offset = 0u64
+    while offset < filter.keys.len() {
+        let end = offset + std.num.min<u64>(batch,filter.keys.len()-offset)
+        let (sql,args) = prefetch_related_sql(step,filter.keys[offset..end])?
+        let raw = prefetch_execute(mut db,mut statements,step.path,sql,args)?
+        let rows = db_strings(raw)?
+        for i in 0..rows.len() {
+            let key = db_integer(rows[i][0])?
+            let target = prefetch_row(step.relation.target,raw,rows[i],i,1)?
+            prefetch_attach(mut cache,key,move target)
+        }
+        offset = end
+    }
+}
+
+/// Compile an owner predicate only after discovering eligible parent rows.
+/// One logical filter can require several parameter-limited statements.
+pub fn PrefetchQuery.fetch_deferred(plan: PrefetchQuery,mut db: bsqlite.Database,mut trace: PrefetchFilterTrace)
+    -> Prefetched needs { std.sys.Fs } fails { bsqlite.Error,PrefetchError } {
+    let steps = prefetch_plan(plan)?
+    let result = Prefetched {}
+    for step in steps { result.levels.push(prefetch_level(step)) }
+    prefetch_root(mut db,plan,steps,mut result)?
+    for i in 0..steps.len() {
+        let step = steps[i]
+        if step.joined { continue }
+        let owners = if step.parent is .Some(parent) { result.levels[parent].targets.clone() } else { result.rows.clone() }
+        let cache = prefetch_level(step)
+        let keys: Vec<i64> = []
+        for owner in owners {
+            let key = prefetch_owner_key(step.relation.edge,owner)?
+            cache.owner_keys.insert(owner.id,key)
+            if key is .Some(id) && !cache.groups.contains(id) {
+                cache.groups.insert(id,[])
+                keys.push(id)
+            }
+        }
+        if !keys.is_empty() && step.query.max_rows != .Some(0) && (!prefetch_single(step.relation) || step.query.skip_rows == 0) {
+            let filter = trace.add_filter(step,move keys)
+            filter.apply(mut db,plan.batch_size,mut cache,mut result.statements)?
+        }
+        result.levels[i] = move cache
+    }
+    result
+}

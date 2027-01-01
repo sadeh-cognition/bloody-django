@@ -1,0 +1,147 @@
+namespace briar
+
+/// A remote key can be inspected before attaching the field to a model.
+pub struct RemoteModelKey {
+    pub target: Model,
+    pub to_field: str = "id",
+    pub on_delete: RelationDelete = .Cascade,
+}
+
+pub fn RemoteModelKey.get_related_field(key: RemoteModelKey) -> Field fails { InstanceError } {
+    let field = key.target.field(key.to_field) ?? fail InstanceError.Missing(key.to_field.clone())
+    if field.name != "id" && !field.unique { fail InstanceError.Invalid("The reference must identify a unique row.") }
+    field
+}
+
+@derive(std.Eq)
+pub struct ForeignPathInfo {
+    pub source: Model,
+    pub destination: Model,
+    pub name: str,
+    pub columns: Vec<(str,str)>,
+    pub direct: bool,
+    pub multiple: bool,
+}
+
+/// Bind a virtual multi-column relation to both physical models. The two
+/// directions have independent, request-local path caches.
+pub struct ForeignPath {
+    priv owner: Model,
+    priv target: Model,
+    priv spec: ModelForeignObject,
+    priv direct: Option<ForeignPathInfo> = .None,
+    priv reverse: Option<ForeignPathInfo> = .None,
+}
+
+pub fn ModelForeignObject.bind(spec: ModelForeignObject,owner: Model,target: Model) -> ForeignPath
+    fails { bsqlite.Error } {
+    prefetch_name(spec.field)?
+    if spec.target != target.table || spec.from_fields.is_empty() || spec.from_fields.len() != spec.to_fields.len() {
+        fail bsqlite.Error.Usage
+    }
+    for i in 0..spec.from_fields.len() {
+        let local = owner.field(spec.from_fields[i]) ?? fail bsqlite.Error.Usage
+        let remote = target.field(spec.to_fields[i]) ?? fail bsqlite.Error.Usage
+        let left_integer = local.kind == .Integer || local.kind is .Foreign(_)
+        let right_integer = remote.kind == .Integer || remote.kind is .Foreign(_)
+        if local.kind != remote.kind && !(left_integer && right_integer) { fail bsqlite.Error.Mismatch }
+    }
+    ForeignPath { owner: owner.clone(),target: target.clone(),spec: spec.clone() }
+}
+
+pub fn ForeignPath.get_path_info(path: ForeignPath,reverse: bool = false) -> ForeignPathInfo {
+    let pairs: Vec<(str,str)> = []
+    let unique = false
+    for i in 0..path.spec.from_fields.len() {
+        let source = path.spec.from_fields[i].clone()
+        let target = path.spec.to_fields[i].clone()
+        if path.owner.field(source) is .Some(field) && (field.unique || field.name == "id") { unique = true }
+        if reverse { pairs.push((move target,move source)) } else { pairs.push((move source,move target)) }
+    }
+    let backward = path.spec.related_name.clone() ?? "${path.owner.table}_set"
+    ForeignPathInfo { source: if reverse { path.target.clone() } else { path.owner.clone() },
+        destination: if reverse { path.owner.clone() } else { path.target.clone() },
+        name: if reverse { move backward } else { path.spec.field.clone() },columns: move pairs,
+        direct: !reverse,multiple: reverse && !unique }
+}
+
+pub fn ForeignPath.path_info(mut path: ForeignPath,reverse: bool = false) -> ForeignPathInfo {
+    if reverse && path.reverse is .Some(cached) { return cached.clone() }
+    if !reverse && path.direct is .Some(cached) { return cached.clone() }
+    let result = path.get_path_info(reverse)
+    if reverse { path.reverse = .Some(result.clone()) } else { path.direct = .Some(result.clone()) }
+    result
+}
+
+pub struct RelatedSubquery {
+    priv outer: QuerySet,
+    priv inner: QuerySet,
+    priv path: ForeignPathInfo,
+}
+
+pub fn QuerySet.related_in(q: QuerySet,path: ForeignPathInfo,inner: QuerySet) -> RelatedSubquery
+    fails { bsqlite.Error } {
+    if path.source != q.model || path.destination != inner.model || path.columns.is_empty() { fail bsqlite.Error.Mismatch }
+    RelatedSubquery { outer: q.clone(),inner: inner.clone(),path: path.clone() }
+}
+
+/// Construct a row-value IN predicate on a fresh copy. Projection and
+/// ordering of the nested queryset are never rewritten on its owner.
+pub fn RelatedSubquery.compile(plan: RelatedSubquery) -> QuerySet fails { bsqlite.Error } {
+    let result = plan.outer.clone()
+    let target = plan.inner.clone()
+    if target.max_rows.is_none() && target.skip_rows == 0 { target.ordering = [] }
+    let left: Vec<str> = []
+    let right: Vec<str> = []
+    for (local,remote) in plan.path.columns {
+        left.push(result.model.column(local)?)
+        right.push(remote.clone())
+    }
+    let tuple = std.text.join(left,", ")
+    let (a,values) = db_select_sql(target,right,.SQLite)?
+    let (b,_) = db_select_sql(target,right,.PostgreSQL)?
+    result.subqueries.push(SubqueryPart { sqlite: "($tuple) IN ($a)",postgres: "($tuple) IN ($b)",args: move values })
+    result
+}
+
+@derive(std.Eq,std.Show)
+pub enum MissingRelation { DoesNotExist(str,str) }
+
+/// Attach declared single-valued relations to a newly constructed row.
+pub fn InstancePlan.unsaved(plan: InstancePlan,values: [(str,str)] = []) -> DbInstance
+    fails { InstanceError,bsqlite.Error } {
+    let row = plan.base.model.instance(values)?
+    row.links = plan.relations.clone()
+    row.state.scope = plan.base.clone()
+    row
+}
+
+pub fn DbInstance.require_related(mut row: DbInstance,mut db: bsqlite.Database,name: str)
+    -> DbInstance needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,MissingRelation } {
+    let edge = for link in row.links {
+        if link.name == name { break link.clone() }
+    } else { fail InstanceError.Invalid("Unknown relation '$name'.") }
+    if !prefetch_single(edge) { fail InstanceError.Invalid("Use a collection accessor for '$name'.") }
+    let problem = MissingRelation.DoesNotExist(edge.target.table.clone(),"${edge.owner.table} has no $name.")
+    if edge.edge is .Reverse(_,_) && row.pk().is_none() { fail problem }
+    row.related(mut db,name)? ?? fail problem
+}
+
+/// A nullable descriptor may be initialized before column-level constraints
+/// are enforced. A later write is still subject to the model's null policy.
+pub fn GenericBinding.instance(binding: GenericBinding,target: Option<DbInstance> = .None,values: [(str,str)] = [])
+    -> GenericObject fails { InstanceError,bsqlite.Error,ContentLinkError } {
+    let (ct,fk) = content_columns(binding)?
+    let data = values.to_vec()
+    let nulls: Vec<str> = []
+    if target is .Some(row) {
+        let kind = binding.get_content_type(.Some(row.state.scope.model.clone()))?
+        let pk = row.pk() ?? fail InstanceError.NotFound
+        data.push((ct.clone(),"${kind.id}"))
+        data.push((fk.clone(),"$pk"))
+    } else { nulls = [ct.clone(),fk.clone()] }
+    let result = binding.bind(binding.owner.instance(data,[],nulls)?)?
+    let key = (instance_cell(result.instance.state,ct)?,instance_cell(result.instance.state,fk)?)
+    generic_cache_row(mut result,key,target)
+    result
+}
