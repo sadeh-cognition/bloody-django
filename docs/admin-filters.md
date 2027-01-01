@@ -92,3 +92,42 @@ at most 100 parts. Use `AdminListFilter.separator` to change the default
 comma. Special filter overrides and application-defined callbacks are
 available through the programmatic API. A generated admin page uses the
 automatic local field classes from its registered model.
+
+## Relationship filters
+
+For custom lists, pass `AdminRelationFilter` values after the local and
+simple filters. The relationship path comes from application code. Only
+the requested lookup values come from the query string.
+
+```blood
+let author_email = AdminRelationFilter {
+    field: "author",kind: .AllValues,value_field: "email",
+    path: [.Forward("author",authors,"id")],
+}
+let participants = AdminRelationFilter {
+    field: "contributors",kind: .RelatedOnly,path: [.Through(contributions)],
+}
+let page = site.filtered_change_list(mut db,user,books.objects(),params,
+    [],[],[author_email,participants])?
+```
+
+Here `contributions` is a `ManyToMany` from books to contributors. Use
+`contributions.reverse()` for a contributors page. Example inputs include
+`author__email=reader%40example.org` and `contributors__id__exact=7`.
+
+| Step | Relationship |
+| --- | --- |
+| `.Forward("author",authors,"id")` | Foreign key on the current model |
+| `.Forward("department",departments,"code")` | Local value matching a unique target column |
+| `.Reverse(books,"author")` | Target records referencing the current model |
+| `.Through(contributions)` | Either direction of a many-to-many link |
+| `.Generic(tags,"object_id","content_type","1")` | Generic reference constrained to the configured content type |
+
+Every target must be registered and viewable by the requesting user.
+An inaccessible target raises `AdminFilterError.PermissionDenied`.
+Explicit paths accept up to eight steps. Database joins use nested
+subqueries to keep each owner in the results at most once. Choose
+`.RelatedOnly` to restrict the menu to targets reachable from the original
+scope or `.Empty` to test for records having no related objects.
+A unique non-primary target column must have the same type as the local
+value. Define the corresponding foreign key in the database schema.

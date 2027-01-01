@@ -1,0 +1,196 @@
+namespace briar
+
+/// Explicit relationship metadata. Forward and Reverse name the database
+/// column on the owner and target, respectively. A named target key must
+/// be unique. Generic links also constrain the content-type discriminator.
+pub enum AdminRelationStep {
+    Forward(str,Model,str),
+    Reverse(Model,str),
+    Through(ManyToMany),
+    Generic(Model,str,str,str),
+}
+
+pub struct AdminRelationFilter {
+    pub field: str,
+    pub path: Vec<AdminRelationStep>,
+    pub title: str = "",
+    pub kind: AdminListFilterKind = .Related,
+    pub value_field: str = "",
+    pub empty_label: str = "-",
+}
+
+priv struct AdminFilterEdge {
+    local: str,
+    target: Model,
+    remote: str,
+    restriction: Q = Q.empty(),
+    lookup: str = "id",
+    optional: bool = true,
+}
+
+priv fn admin_filter_path(site: AdminSite, mut db: bsqlite.Database, user: User, model: Model,
+    spec: AdminRelationFilter) -> Vec<AdminFilterEdge>
+    needs { std.sys.Fs } fails { bsqlite.Error, AdminFilterError } {
+    if spec.field.is_empty() || spec.path.is_empty() || spec.path.len() > 8 {
+        fail AdminFilterError.ImproperlyConfigured("Expected a named filter path with one to eight relationships.")
+    }
+    let edges: Vec<AdminFilterEdge> = []
+    let current = model.clone()
+    for step in spec.path {
+        let edge = match step {
+            .Forward(column,target,key) => {
+                let left = current.field(column) ?? fail bsqlite.Error.Usage
+                let right = target.field(key) ?? fail bsqlite.Error.Usage
+                let primary = key == "id" && left.kind == .Foreign(target.table.clone())
+                if !primary && !(right.unique && left.kind == right.kind) { fail bsqlite.Error.Usage }
+                AdminFilterEdge { local: column.clone(),target: target.clone(),remote: key.clone(),
+                    lookup: key.clone(), optional: left.nullable }
+            },
+            .Reverse(target,column) => {
+                let right = target.field(column) ?? fail bsqlite.Error.Usage
+                if right.kind != .Foreign(current.table.clone()) { fail bsqlite.Error.Usage }
+                AdminFilterEdge { local: "id",target: target.clone(),remote: column.clone() }
+            },
+            .Through(link) => {
+                if current != link.owner { fail bsqlite.Error.Usage }
+                edges.push(AdminFilterEdge { local: "id",target: link.through(),remote: link.local.clone() })
+                AdminFilterEdge { local: link.remote.clone(),target: link.target.clone(),remote: "id" }
+            },
+            .Generic(target,object_id,content_type,discriminator) => {
+                let id = target.field(object_id) ?? fail bsqlite.Error.Usage
+                let tag = target.field(content_type) ?? fail bsqlite.Error.Usage
+                if id.kind != .Integer || content_type == object_id { fail bsqlite.Error.Usage }
+                let _ = db_bound(tag.kind,discriminator)?
+                AdminFilterEdge { local: "id",target: target.clone(),remote: object_id.clone(),
+                    restriction: Q.compare(content_type,.Eq,discriminator) }
+            },
+        }
+        let registered = admin_lookup(site,edge.target.table) ?? fail bsqlite.Error.Usage
+        if registered.model != edge.target { fail bsqlite.Error.Usage }
+        if !admin_allowed(mut db,user,edge.target,.View)? { fail AdminFilterError.PermissionDenied }
+        current = edge.target.clone()
+        edges.push(move edge)
+    }
+    edges
+}
+
+// Build the authorized set of possible choices in the direction of the
+// relationship. The related-only class walks the caller's original scope.
+priv fn admin_relation_scope(base: QuerySet, path: [AdminFilterEdge], only: bool)
+    -> QuerySet fails { bsqlite.Error } {
+    let source = base.clone()
+    for edge in path {
+        let target = edge.target.objects()
+        target.where_q(edge.restriction)
+        if only { target.filter_query(edge.remote,.In,source,edge.local)? }
+        source = move target
+    }
+    source
+}
+
+// Walk back from a target predicate using IN subqueries. An empty relation
+// must match null foreign keys too. Never let a nullable target key poison
+// NOT IN, and never multiply the source rows for a many-valued relation.
+priv fn admin_relation_condition(base: Model, path: [AdminFilterEdge], predicate: Q, exclude: bool)
+    -> SubqueryPart fails { bsqlite.Error } {
+    let index = path.len()
+    let inner = path[index-1].target.objects()
+    inner.where_q(predicate)
+    while index > 0 {
+        index -= 1
+        let edge = path[index]
+        inner.where_q(edge.restriction)
+        inner.filter(edge.remote,.IsNull,"0")
+        let outer = if index == 0 { base.objects() } else { path[index-1].target.objects() }
+        outer.filter_query(edge.local,.In,inner,edge.remote)?
+        if index == 0 {
+            let part = outer.subqueries.pop() ?? fail bsqlite.Error.Usage
+            if exclude {
+                let column = base.column(edge.local)?
+                part.sqlite = "($column IS NULL OR NOT (${part.sqlite}))"
+                part.postgres = "($column IS NULL OR NOT (${part.postgres}))"
+            }
+            return part
+        }
+        inner = move outer
+    }
+    fail bsqlite.Error.Usage
+}
+
+priv fn admin_relation_menu(site: AdminSite, mut db: bsqlite.Database, user: User, base: QuerySet,
+    params: QueryDict, spec: AdminRelationFilter, mut plan: AdminCustomFilters)
+    needs { std.sys.Fs } fails { bsqlite.Error, AdminFilterError } {
+    let path = admin_filter_path(site,mut db,user,base.model,spec)?
+    let end = path[path.len()-1]
+    let name = spec.field.clone()
+    let title = if spec.title.is_empty() { name.replace("_"," ") } else { spec.title.clone() }
+    let column = if spec.kind == .AllValues { spec.value_field.clone() } else { end.lookup.clone() }
+    let target = end.target.field(column) ?? fail bsqlite.Error.Usage
+    let field = if spec.kind == .AllValues { "${name}__$column" } else { name.clone() }
+    let key = if spec.kind == .AllValues { field.clone() } else { "${field}__${column}__exact" }
+    let null_key = "${field}__isnull"
+    let blank = "${field}__isempty"
+    let keys: Vec<str> = if spec.kind == .Empty { [blank.clone()] } else { [key.clone(),null_key.clone()] }
+    for parameter in keys {
+        if plan.reserved.contains(parameter) {
+            fail AdminFilterError.ImproperlyConfigured("The parameter '$parameter' is already used by the changelist.")
+        }
+        plan.reserved.push(parameter.clone())
+    }
+    let state = admin_menu_state(params,keys,"")
+    let menu = AdminFilterMenu { field: field.clone(),title }
+    menu.choices.push(admin_menu_choice(state,"All"))
+    if spec.kind == .Empty {
+        menu.choices.push(admin_menu_choice(state,"Empty",[(blank.clone(),"1")]))
+        menu.choices.push(admin_menu_choice(state,"Not empty",[(blank.clone(),"0")]))
+        if params.get(blank) is .Some(value) {
+            if value != "1" && value != "0" { fail AdminFilterError.IncorrectLookupParameters }
+            plan.subqueries.push(admin_relation_condition(base.model,path,Q.empty(),value == "1")?)
+            plan.active.push(blank.clone())
+        }
+        plan.menus.push(move menu)
+        return
+    }
+    if spec.kind != .Related && spec.kind != .RelatedOnly && spec.kind != .AllValues {
+        fail AdminFilterError.ImproperlyConfigured("Unsupported related filter '$name'.")
+    }
+    let scope = admin_relation_scope(base,path,spec.kind == .RelatedOnly)?
+    let nulls = end.optional
+    if spec.kind == .AllValues {
+        menu.field = column.clone()
+        nulls = admin_distinct_choices(mut db,scope,mut menu)?
+        menu.field = field.clone()
+    } else {
+        let registration = admin_lookup(site,end.target.table) ?? fail bsqlite.Error.Usage
+        let query = admin_ordered_scope(registration,user,scope)?
+        if query.ordering.is_empty() { query.order_by("id",false) }
+        let label = registration.options.object_label.clone()
+        if label.is_empty() { label = "__str__" }
+        query.limit(201)
+        for row in query.all(mut db)? {
+            if menu.lookup_choices.len() == 200 { menu.truncated = true; break }
+            menu.lookup_choices.push((admin_value(end.target,row,column),admin_value(end.target,row,label)))
+        }
+    }
+    for (value,label) in menu.lookup_choices {
+        menu.choices.push(admin_menu_choice(state,label,[(key.clone(),value.clone())]))
+    }
+    if nulls { menu.choices.push(admin_menu_choice(state,spec.empty_label,[(null_key.clone(),"True")])) }
+    if params.contains(key) {
+        let selected = params.getlist(key)
+        if selected.len() > 100 { fail bsqlite.Error.ResourceLimit }
+        for item in selected {
+            let _ = db_bound(target.kind,item) ?? fail AdminFilterError.IncorrectLookupParameters
+        }
+        let predicate = Q.one_of(column,selected)
+        plan.subqueries.push(admin_relation_condition(base.model,path,predicate,false)?)
+        plan.active.push(key.clone())
+    }
+    if params.get(null_key) is .Some(value) {
+        let absent = !value.is_empty() && value != "0" && std.text.lower(value) != "false"
+        let exists = Q.compare(column,.IsNull,"0")
+        plan.subqueries.push(admin_relation_condition(base.model,path,exists,absent)?)
+        plan.active.push(null_key.clone())
+    }
+    if menu.choices.len() > 2 || spec.kind == .AllValues { plan.menus.push(move menu) }
+}
