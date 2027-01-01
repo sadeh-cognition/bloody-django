@@ -1,0 +1,1292 @@
+namespace briar
+
+// Django 5.2.20, tests/postgres_tests/test_aggregates.py.
+// Temporary tables belong to one backend connection per scenario. Neither
+// setup nor teardown reads or drops any preexisting application relation.
+@derive(Copy, std.Eq)
+priv enum PgAggregateFixture { General, Distinct, Statistics }
+
+priv fn pg_metric_pool() -> sql.pg.Pool needs { std.sys.Env } fails { sql.Error } {
+    let url = std.sys.Env.var("BRIAR_PG_TEST_URL") ?? ""
+    assert url.starts_with("postgres://postgres:")
+    assert url.contains("@127.0.0.1:")
+    sql.pg.Pool.open_url(url)?
+}
+
+priv fn pg_metric_model() -> Model {
+    Model { table: "agg_parent", fields: [
+        Field { name: "boolean_field", kind: .Boolean, nullable: true },
+        Field { name: "integer_field", kind: .Integer, nullable: true },
+        Field { name: "char_field", kind: .Text, nullable: true },
+        Field { name: "text_field", kind: .Text, nullable: true },
+        Field { name: "json_field", kind: .Text, nullable: true },
+    ] }
+}
+
+priv fn pg_metric_setup(fixture: PgAggregateFixture) -> QuerySet needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("CREATE TEMP TABLE agg_parent (id bigserial PRIMARY KEY, boolean_field bigint, integer_field bigint, char_field text, text_field text, json_field jsonb) ON COMMIT DROP", [])?
+    let model = pg_metric_model()
+    if fixture == .Statistics {
+        let _ = sql.exec("CREATE TEMP TABLE agg_pair (id bigserial PRIMARY KEY, int1 bigint, int2 bigint, related_field bigint REFERENCES pg_temp.agg_parent(id)) ON COMMIT DROP", [])?
+        let _ = sql.exec("INSERT INTO pg_temp.agg_parent(integer_field) VALUES (0),(1),(2)", [])?
+        let _ = sql.exec("INSERT INTO pg_temp.agg_pair(int1,int2,related_field) VALUES (1,3,1),(2,2,2),(3,1,3)", [])?
+        let pairs = Model { table: "agg_pair", fields: [
+            Field { name: "int1", kind: .Integer }, Field { name: "int2", kind: .Integer },
+            Field { name: "related_field", kind: .Foreign("agg_parent") },
+        ] }
+        return pairs.objects()
+    }
+    if fixture == .Distinct {
+        let _ = sql.exec("INSERT INTO pg_temp.agg_parent(char_field) VALUES ('Foo'),('Foo'),('Bar')", [])?
+    } else {
+        let _ = sql.exec("INSERT INTO pg_temp.agg_parent(boolean_field,char_field,text_field,integer_field,json_field) VALUES (1,'Foo1','Text1',0,NULL), (0,'Foo2','Text2',1,CAST(? AS jsonb)), (0,'Foo4','Text4',2,CAST(? AS jsonb)), (1,'Foo3','Text3',0,CAST(? AS jsonb))",
+            [.Text("{\"lang\":\"pl\"}"), .Text("{\"lang\":\"en\"}"), .Text("{\"breed\":\"collie\"}")])?
+    }
+    model.objects()
+}
+
+priv fn pg_metric_result(q: QuerySet, alias: str, metric: PgMetric) -> str needs { sql.Db } fails { sql.Error } {
+    let result = q.pg_measure(alias, metric)?
+    assert result.alias == alias
+    result.value ?? fail sql.Error.Decode
+}
+
+priv service PgQueryCount { fn observed() -> u64 }
+
+// An actual Db layer counts driver calls and forwards them to the transaction.
+priv layer PgCountDb: sql.Db, PgQueryCount needs { sql.Db } {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64)
+    fn observed() -> u64 { count.with(|mut n: u64| -> u64 { n }) }
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(scope: sql.TxScope, kind: sql.BatchKind, statement: str, params: [sql.Val], id: u64)
+        -> sql.BatchOut fails { sql.Error } {
+        count.with(|mut n: u64| { n += 1 })
+        sql.Db.run(scope, kind, statement, params, id)?
+    }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(id: u64) fails { sql.Error } { sql.Db.commit(id)? }
+    fn rollback(id: u64) fails { sql.Error } { sql.Db.rollback(id)? }
+}
+
+priv fn pg_metric_empty(q: QuerySet, metric: PgMetric, expected: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let result = PgSummary { alias: "aggregation", value: expected.clone() }
+    provide { PgCountDb } {
+        assert q.none().pg_measure("aggregation", metric)? == result
+        assert PgQueryCount.observed() == 0
+        assert q.pg_measure("aggregation", metric)? == result
+        assert PgQueryCount.observed() == 1
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_array_agg_charfield" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .ArrayAgg, source: .Field("char_field") }
+                    let data = pg_metric_result(q, "arrayagg", metric)?
+                    let items = std.json.decode<Vec<str>>(data) ?? fail sql.Error.Decode
+                    assert items == ["Foo1", "Foo2", "Foo4", "Foo3"]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_array_agg_integerfield" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .ArrayAgg, source: .Field("integer_field") }
+                    let data = pg_metric_result(q, "arrayagg", metric)?
+                    let items = std.json.decode<Vec<i64>>(data) ?? fail sql.Error.Decode
+                    assert items == [0, 1, 2, 0]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_array_agg_booleanfield" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .ArrayAgg, source: .Field("boolean_field") }
+                    let data = pg_metric_result(q, "arrayagg", metric)?
+                    let items = std.json.decode<Vec<bool>>(data) ?? fail sql.Error.Decode
+                    assert items == [true, false, false, true]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_jsonb_agg" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .JsonbAgg, source: .Field("char_field") }
+                    let data = pg_metric_result(q, "jsonbagg", metric)?
+                    let items = std.json.decode<Vec<str>>(data) ?? fail sql.Error.Decode
+                    assert items == ["Foo1", "Foo2", "Foo4", "Foo3"]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_array_agg_charfield_order_by" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let checks: Vec<(Vec<PgOrder>, Vec<str>)> = [
+                        ([PgOrder { source: .Field("char_field"), descending: true }], ["Foo4", "Foo3", "Foo2", "Foo1"]),
+                        ([PgOrder { source: .Field("char_field"), descending: false }], ["Foo1", "Foo2", "Foo3", "Foo4"]),
+                        ([PgOrder { source: .Field("char_field") }], ["Foo1", "Foo2", "Foo3", "Foo4"]),
+                        ([PgOrder { source: .Field("boolean_field") }, PgOrder { source: .Field("char_field"), descending: true }], ["Foo4", "Foo2", "Foo3", "Foo1"]),
+                        (PgOrder.pair((PgOrder { source: .Field("boolean_field") }, PgOrder { source: .Field("char_field"), descending: true })), ["Foo4", "Foo2", "Foo3", "Foo1"]),
+                        ([PgOrder.by("char_field")], ["Foo1", "Foo2", "Foo3", "Foo4"]),
+                        ([PgOrder.by("-char_field")], ["Foo4", "Foo3", "Foo2", "Foo1"]),
+                        ([PgOrder { source: .Concat("char_field", "@") }], ["Foo1", "Foo2", "Foo3", "Foo4"]),
+                        ([PgOrder { source: .Concat("char_field", "@"), descending: true }], ["Foo4", "Foo3", "Foo2", "Foo1"]),
+                        ([PgOrder { source: .Substr("char_field", 1, 1) }, PgOrder.by("integer_field"), PgOrder { source: .Substr("char_field", 4, 1), descending: true }], ["Foo3", "Foo1", "Foo2", "Foo4"]),
+                    ]
+                    for (ordering, expected) in checks {
+                        let metric = PgMetric { op: .ArrayAgg, source: .Field("char_field"), order_by: ordering.clone() }
+                        let data = pg_metric_result(q, "arrayagg", metric)?
+                        let items = std.json.decode<Vec<str>>(data) ?? fail sql.Error.Decode
+                        assert items == expected
+                    }
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_array_agg_integerfield_order_by" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .ArrayAgg, source: .Field("integer_field"), order_by: [PgOrder { source: .Field("integer_field"), descending: true }] }
+                    let data = pg_metric_result(q, "arrayagg", metric)?
+                    let items = std.json.decode<Vec<i64>>(data) ?? fail sql.Error.Decode
+                    assert items == [2, 1, 0, 0]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_array_agg_booleanfield_order_by" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let checks: Vec<(Vec<PgOrder>, Vec<bool>)> = [
+                        ([PgOrder { source: .Field("boolean_field"), descending: false }], [false, false, true, true]),
+                        ([PgOrder { source: .Field("boolean_field"), descending: true }], [true, true, false, false]),
+                        ([PgOrder { source: .Field("boolean_field") }], [false, false, true, true]),
+                    ]
+                    for (ordering, expected) in checks {
+                        let metric = PgMetric { op: .ArrayAgg, source: .Field("boolean_field"), order_by: ordering.clone() }
+                        let data = pg_metric_result(q, "arrayagg", metric)?
+                        let items = std.json.decode<Vec<bool>>(data) ?? fail sql.Error.Decode
+                        assert items == expected
+                    }
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_array_agg_jsonfield" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .ArrayAgg, source: .Key("json_field", "lang"), filter: .Some(.KeyPresent("json_field", "lang")) }
+                    let data = pg_metric_result(q, "arrayagg", metric)?
+                    let items = std.json.decode<Vec<str>>(data) ?? fail sql.Error.Decode
+                    assert items == ["pl", "en"]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_array_agg_jsonfield_order_by" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .ArrayAgg, source: .Key("json_field", "lang"), filter: .Some(.KeyPresent("json_field", "lang")), order_by: [PgOrder { source: .Key("json_field", "lang") }] }
+                    let data = pg_metric_result(q, "arrayagg", metric)?
+                    let items = std.json.decode<Vec<str>>(data) ?? fail sql.Error.Decode
+                    assert items == ["en", "pl"]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestAggregateDistinct.test_array_agg_distinct_false" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Distinct)?
+                    let metric = PgMetric { op: .ArrayAgg, source: .Field("char_field"), distinct: false }
+                    let data = pg_metric_result(q, "arrayagg", metric)?
+                    let items = std.json.decode<Vec<str>>(data) ?? fail sql.Error.Decode
+                    items.sort()
+                    assert items == ["Bar", "Foo", "Foo"]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestAggregateDistinct.test_array_agg_distinct_true" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Distinct)?
+                    let metric = PgMetric { op: .ArrayAgg, source: .Field("char_field"), distinct: true }
+                    let data = pg_metric_result(q, "arrayagg", metric)?
+                    let items = std.json.decode<Vec<str>>(data) ?? fail sql.Error.Decode
+                    items.sort()
+                    assert items == ["Bar", "Foo"]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_jsonb_agg_charfield_order_by" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let checks: Vec<(Vec<PgOrder>, Vec<str>)> = [
+                        ([PgOrder { source: .Field("char_field"), descending: true }], ["Foo4", "Foo3", "Foo2", "Foo1"]),
+                        ([PgOrder { source: .Field("char_field"), descending: false }], ["Foo1", "Foo2", "Foo3", "Foo4"]),
+                        ([PgOrder { source: .Field("char_field") }], ["Foo1", "Foo2", "Foo3", "Foo4"]),
+                        ([PgOrder.by("char_field")], ["Foo1", "Foo2", "Foo3", "Foo4"]),
+                        ([PgOrder.by("-char_field")], ["Foo4", "Foo3", "Foo2", "Foo1"]),
+                        ([PgOrder { source: .Concat("char_field", "@") }], ["Foo1", "Foo2", "Foo3", "Foo4"]),
+                        ([PgOrder { source: .Concat("char_field", "@"), descending: true }], ["Foo4", "Foo3", "Foo2", "Foo1"]),
+                    ]
+                    for (ordering, expected) in checks {
+                        let metric = PgMetric { op: .JsonbAgg, source: .Field("char_field"), order_by: ordering.clone() }
+                        let data = pg_metric_result(q, "jsonbagg", metric)?
+                        let items = std.json.decode<Vec<str>>(data) ?? fail sql.Error.Decode
+                        assert items == expected
+                    }
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_jsonb_agg_integerfield_order_by" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .JsonbAgg, source: .Field("integer_field"), order_by: [PgOrder { source: .Field("integer_field"), descending: true }] }
+                    let data = pg_metric_result(q, "jsonbagg", metric)?
+                    let items = std.json.decode<Vec<i64>>(data) ?? fail sql.Error.Decode
+                    assert items == [2, 1, 0, 0]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_jsonb_agg_booleanfield_order_by" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let checks: Vec<(Vec<PgOrder>, Vec<bool>)> = [
+                        ([PgOrder { source: .Field("boolean_field"), descending: false }], [false, false, true, true]),
+                        ([PgOrder { source: .Field("boolean_field"), descending: true }], [true, true, false, false]),
+                        ([PgOrder { source: .Field("boolean_field") }], [false, false, true, true]),
+                    ]
+                    for (ordering, expected) in checks {
+                        let metric = PgMetric { op: .JsonbAgg, source: .Field("boolean_field"), order_by: ordering.clone() }
+                        let data = pg_metric_result(q, "jsonbagg", metric)?
+                        let items = std.json.decode<Vec<bool>>(data) ?? fail sql.Error.Decode
+                        assert items == expected
+                    }
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_jsonb_agg_jsonfield_order_by" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .JsonbAgg, source: .Key("json_field", "lang"), filter: .Some(.KeyPresent("json_field", "lang")), order_by: [PgOrder { source: .Key("json_field", "lang") }] }
+                    let data = pg_metric_result(q, "jsonbagg", metric)?
+                    let items = std.json.decode<Vec<str>>(data) ?? fail sql.Error.Decode
+                    assert items == ["en", "pl"]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestAggregateDistinct.test_jsonb_agg_distinct_false" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Distinct)?
+                    let metric = PgMetric { op: .JsonbAgg, source: .Field("char_field"), distinct: false }
+                    let data = pg_metric_result(q, "jsonbagg", metric)?
+                    let items = std.json.decode<Vec<str>>(data) ?? fail sql.Error.Decode
+                    items.sort()
+                    assert items == ["Bar", "Foo", "Foo"]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestAggregateDistinct.test_jsonb_agg_distinct_true" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Distinct)?
+                    let metric = PgMetric { op: .JsonbAgg, source: .Field("char_field"), distinct: true }
+                    let data = pg_metric_result(q, "jsonbagg", metric)?
+                    let items = std.json.decode<Vec<str>>(data) ?? fail sql.Error.Decode
+                    items.sort()
+                    assert items == ["Bar", "Foo"]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_string_agg_charfield_order_by" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let checks: Vec<(Vec<PgOrder>, str)> = [
+                        ([PgOrder { source: .Field("char_field"), descending: true }], "Foo4;Foo3;Foo2;Foo1"),
+                        ([PgOrder { source: .Field("char_field"), descending: false }], "Foo1;Foo2;Foo3;Foo4"),
+                        ([PgOrder { source: .Field("char_field") }], "Foo1;Foo2;Foo3;Foo4"),
+                        ([PgOrder.by("char_field")], "Foo1;Foo2;Foo3;Foo4"),
+                        ([PgOrder.by("-char_field")], "Foo4;Foo3;Foo2;Foo1"),
+                        ([PgOrder { source: .Concat("char_field", "@") }], "Foo1;Foo2;Foo3;Foo4"),
+                        ([PgOrder { source: .Concat("char_field", "@"), descending: true }], "Foo4;Foo3;Foo2;Foo1"),
+                    ]
+                    for (ordering, expected) in checks {
+                        let metric = PgMetric { op: .StringAgg, source: .Field("char_field"), delimiter: .Some(";"), order_by: ordering.clone() }
+                        let data = pg_metric_result(q, "stringagg", metric)?
+                        assert data == expected
+                    }
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_string_agg_jsonfield_order_by" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .StringAgg, source: .KeyText("json_field", "lang"), delimiter: .Some(";"), order_by: [PgOrder { source: .KeyText("json_field", "lang") }] }
+                    let data = pg_metric_result(q, "stringagg", metric)?
+                    assert data == "en;pl"
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestAggregateDistinct.test_string_agg_distinct_false" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Distinct)?
+                    let metric = PgMetric { op: .StringAgg, source: .Field("char_field"), delimiter: .Some(" "), distinct: false }
+                    let data = pg_metric_result(q, "stringagg", metric)?
+                    let parts = data.split(" ")
+                    let foo = 0u64
+                    let bar = 0u64
+                    for item in parts {
+                        if item == "Foo" { foo += 1 }
+                        if item == "Bar" { bar += 1 }
+                    }
+                    assert foo == 2
+                    assert bar == 1
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestAggregateDistinct.test_string_agg_distinct_true" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Distinct)?
+                    let metric = PgMetric { op: .StringAgg, source: .Field("char_field"), delimiter: .Some(" "), distinct: true }
+                    let data = pg_metric_result(q, "stringagg", metric)?
+                    let parts = data.split(" ")
+                    let foo = 0u64
+                    let bar = 0u64
+                    for item in parts {
+                        if item == "Foo" { foo += 1 }
+                        if item == "Bar" { bar += 1 }
+                    }
+                    assert foo == 1
+                    assert bar == 1
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_array_agg_filter_and_order_by_params" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .ArrayAgg, source: .Field("char_field"), filter: .Some(.HasKey("json_field", "lang")), order_by: [PgOrder { source: .LPad("integer_field", 2, "0") }] }
+                    let data = pg_metric_result(q, "arrayagg", metric)?
+                    let items = std.json.decode<Vec<str>>(data) ?? fail sql.Error.Decode
+                    assert items == ["Foo2", "Foo4"]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_array_agg_filter" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .ArrayAgg, source: .Field("integer_field"), filter: .Some(.Predicate(Q.compare("integer_field", .Gt, "0"))) }
+                    let data = pg_metric_result(q, "arrayagg", metric)?
+                    let items = std.json.decode<Vec<i64>>(data) ?? fail sql.Error.Decode
+                    assert items == [1, 2]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_bit_and_general" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    q.where_q(Q.one_of("integer_field", ["0", "1"]))
+                    let metric = PgMetric { op: .BitAnd, source: .Field("integer_field") }
+                    let data = pg_metric_result(q, "bitand", metric)?
+                    let observed = std.num.parse_i64(data) ?? fail sql.Error.Decode
+                    assert observed == 0
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_bit_and_on_only_false_values" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    q.filter("integer_field", .Eq, "0")
+                    let metric = PgMetric { op: .BitAnd, source: .Field("integer_field") }
+                    let data = pg_metric_result(q, "bitand", metric)?
+                    let observed = std.num.parse_i64(data) ?? fail sql.Error.Decode
+                    assert observed == 0
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_bit_and_on_only_true_values" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    q.filter("integer_field", .Eq, "1")
+                    let metric = PgMetric { op: .BitAnd, source: .Field("integer_field") }
+                    let data = pg_metric_result(q, "bitand", metric)?
+                    let observed = std.num.parse_i64(data) ?? fail sql.Error.Decode
+                    assert observed == 1
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_bit_or_general" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    q.where_q(Q.one_of("integer_field", ["0", "1"]))
+                    let metric = PgMetric { op: .BitOr, source: .Field("integer_field") }
+                    let data = pg_metric_result(q, "bitor", metric)?
+                    let observed = std.num.parse_i64(data) ?? fail sql.Error.Decode
+                    assert observed == 1
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_bit_or_on_only_false_values" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    q.filter("integer_field", .Eq, "0")
+                    let metric = PgMetric { op: .BitOr, source: .Field("integer_field") }
+                    let data = pg_metric_result(q, "bitor", metric)?
+                    let observed = std.num.parse_i64(data) ?? fail sql.Error.Decode
+                    assert observed == 0
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_bit_or_on_only_true_values" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    q.filter("integer_field", .Eq, "1")
+                    let metric = PgMetric { op: .BitOr, source: .Field("integer_field") }
+                    let data = pg_metric_result(q, "bitor", metric)?
+                    let observed = std.num.parse_i64(data) ?? fail sql.Error.Decode
+                    assert observed == 1
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_bit_xor_general" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let _ = q.model.pg_insert([("integer_field", "3")])?
+                    q.where_q(Q.one_of("integer_field", ["1", "3"]))
+                    let metric = PgMetric { op: .BitXor, source: .Field("integer_field") }
+                    let data = pg_metric_result(q, "bitxor", metric)?
+                    let observed = std.num.parse_i64(data) ?? fail sql.Error.Decode
+                    assert observed == 2
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_bit_xor_on_only_false_values" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    q.filter("integer_field", .Eq, "0")
+                    let metric = PgMetric { op: .BitXor, source: .Field("integer_field") }
+                    let data = pg_metric_result(q, "bitxor", metric)?
+                    let observed = std.num.parse_i64(data) ?? fail sql.Error.Decode
+                    assert observed == 0
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_bit_xor_on_only_true_values" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    q.filter("integer_field", .Eq, "1")
+                    let metric = PgMetric { op: .BitXor, source: .Field("integer_field") }
+                    let data = pg_metric_result(q, "bitxor", metric)?
+                    let observed = std.num.parse_i64(data) ?? fail sql.Error.Decode
+                    assert observed == 1
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_bool_and_general" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .BoolAnd, source: .Field("boolean_field") }
+                    let data = pg_metric_result(q, "booland", metric)?
+                    assert data == "false"
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_bool_and_q_object" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .BoolAnd, source: .Predicate(Q.compare("integer_field", .Gt, "2")) }
+                    let data = pg_metric_result(q, "booland", metric)?
+                    assert data == "false"
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_bool_or_general" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .BoolOr, source: .Field("boolean_field") }
+                    let data = pg_metric_result(q, "boolor", metric)?
+                    assert data == "true"
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_bool_or_q_object" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .BoolOr, source: .Predicate(Q.compare("integer_field", .Gt, "2")) }
+                    let data = pg_metric_result(q, "boolor", metric)?
+                    assert data == "false"
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_string_agg_requires_delimiter" {
+    let metric = PgMetric { op: .StringAgg, source: .Field("char_field") }
+    let failure = try metric.validate("stringagg")
+    assert failure is .Err(.Type(_))
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_string_agg_delimiter_escaping" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .StringAgg, source: .Field("char_field"), delimiter: .Some("'") }
+                    let data = pg_metric_result(q, "stringagg", metric)?
+                    assert data == "Foo1'Foo2'Foo4'Foo3"
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_string_agg_charfield" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .StringAgg, source: .Field("char_field"), delimiter: .Some(";") }
+                    let data = pg_metric_result(q, "stringagg", metric)?
+                    assert data == "Foo1;Foo2;Foo4;Foo3"
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_string_agg_default_output_field" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .StringAgg, source: .Field("text_field"), delimiter: .Some(";") }
+                    let data = pg_metric_result(q, "stringagg", metric)?
+                    assert data == "Text1;Text2;Text4;Text3"
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_string_agg_filter" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .StringAgg, source: .Field("char_field"), delimiter: .Some(";"), filter: .Some(.Predicate(Q.compare("char_field", .EndsWith, "3").or_q(Q.compare("char_field", .EndsWith, "1")))) }
+                    let data = pg_metric_result(q, "stringagg", metric)?
+                    assert data == "Foo1;Foo3"
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_orderable_agg_alternative_fields" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .ArrayAgg, source: .Field("integer_field"), order_by: [PgOrder.by("char_field")] }
+                    let data = pg_metric_result(q, "arrayagg", metric)?
+                    let items = std.json.decode<Vec<i64>>(data) ?? fail sql.Error.Decode
+                    assert items == [0, 1, 0, 2]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_missing_arguments_raises_exception" {
+    let result = try PgMetric.stat(.Corr, .None, .None)
+    assert result.err() == .Some(PgAggregateError.Value("Both y and x must be provided."))
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_correct_source_expressions" {
+    let metric = PgMetric.stat(.Corr, .Some(.Number(13)), .Some(.Field("test")))?
+    assert metric.sources() == [.Number(13), .Field("test")]
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_regr_count_default" {
+    let result = try PgMetric.stat(.RegrCount, .Some(.Field("int2")), .Some(.Field("int1")), .Some("0"))
+    assert result.err() == .Some(PgAggregateError.Type("RegrCount does not allow default."))
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_corr_general" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Statistics)?
+                    let metric = PgMetric.stat(.Corr, .Some(.Field("int2")), .Some(.Field("int1"))) ?? fail sql.Error.Usage
+                    let data = pg_metric_result(q, "corr", metric)?
+                    let observed = std.num.parse_f64(data) ?? fail sql.Error.Decode
+                    assert observed == -1.0
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_covar_pop_general" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Statistics)?
+                    let metric = PgMetric.stat(.CovarPop, .Some(.Field("int2")), .Some(.Field("int1"))) ?? fail sql.Error.Usage
+                    let data = pg_metric_result(q, "covarpop", metric)?
+                    let observed = std.num.parse_f64(data) ?? fail sql.Error.Decode
+                    assert observed > -0.71 && observed < -0.61
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_covar_pop_sample" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Statistics)?
+                    let metric = PgMetric.stat(.CovarSample, .Some(.Field("int2")), .Some(.Field("int1"))) ?? fail sql.Error.Usage
+                    let data = pg_metric_result(q, "covarpop", metric)?
+                    let observed = std.num.parse_f64(data) ?? fail sql.Error.Decode
+                    assert observed == -1.0
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_regr_avgx_general" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Statistics)?
+                    let metric = PgMetric.stat(.RegrAvgX, .Some(.Field("int2")), .Some(.Field("int1"))) ?? fail sql.Error.Usage
+                    let data = pg_metric_result(q, "regravgx", metric)?
+                    let observed = std.num.parse_f64(data) ?? fail sql.Error.Decode
+                    assert observed == 2.0
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_regr_avgy_general" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Statistics)?
+                    let metric = PgMetric.stat(.RegrAvgY, .Some(.Field("int2")), .Some(.Field("int1"))) ?? fail sql.Error.Usage
+                    let data = pg_metric_result(q, "regravgy", metric)?
+                    let observed = std.num.parse_f64(data) ?? fail sql.Error.Decode
+                    assert observed == 2.0
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_regr_count_general" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Statistics)?
+                    let metric = PgMetric.stat(.RegrCount, .Some(.Field("int2")), .Some(.Field("int1"))) ?? fail sql.Error.Usage
+                    let data = pg_metric_result(q, "regrcount", metric)?
+                    let observed = std.num.parse_i64(data) ?? fail sql.Error.Decode
+                    assert observed == 3
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_regr_intercept_general" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Statistics)?
+                    let metric = PgMetric.stat(.RegrIntercept, .Some(.Field("int2")), .Some(.Field("int1"))) ?? fail sql.Error.Usage
+                    let data = pg_metric_result(q, "regrintercept", metric)?
+                    let observed = std.num.parse_f64(data) ?? fail sql.Error.Decode
+                    assert observed == 4.0
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_regr_r2_general" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Statistics)?
+                    let metric = PgMetric.stat(.RegrR2, .Some(.Field("int2")), .Some(.Field("int1"))) ?? fail sql.Error.Usage
+                    let data = pg_metric_result(q, "regrr2", metric)?
+                    let observed = std.num.parse_f64(data) ?? fail sql.Error.Decode
+                    assert observed == 1.0
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_regr_slope_general" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Statistics)?
+                    let metric = PgMetric.stat(.RegrSlope, .Some(.Field("int2")), .Some(.Field("int1"))) ?? fail sql.Error.Usage
+                    let data = pg_metric_result(q, "regrslope", metric)?
+                    let observed = std.num.parse_f64(data) ?? fail sql.Error.Decode
+                    assert observed == -1.0
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_regr_sxx_general" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Statistics)?
+                    let metric = PgMetric.stat(.RegrSxx, .Some(.Field("int2")), .Some(.Field("int1"))) ?? fail sql.Error.Usage
+                    let data = pg_metric_result(q, "regrsxx", metric)?
+                    let observed = std.num.parse_f64(data) ?? fail sql.Error.Decode
+                    assert observed == 2.0
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_regr_sxy_general" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Statistics)?
+                    let metric = PgMetric.stat(.RegrSxy, .Some(.Field("int2")), .Some(.Field("int1"))) ?? fail sql.Error.Usage
+                    let data = pg_metric_result(q, "regrsxy", metric)?
+                    let observed = std.num.parse_f64(data) ?? fail sql.Error.Decode
+                    assert observed == -2.0
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_regr_syy_general" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Statistics)?
+                    let metric = PgMetric.stat(.RegrSyy, .Some(.Field("int2")), .Some(.Field("int1"))) ?? fail sql.Error.Usage
+                    let data = pg_metric_result(q, "regrsyy", metric)?
+                    let observed = std.num.parse_f64(data) ?? fail sql.Error.Decode
+                    assert observed == 2.0
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_regr_avgx_with_related_obj_and_number_as_argument" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Statistics)?
+                    let linked = PgInput.Related("related_field", pg_metric_model(), "integer_field")
+                    let metric = PgMetric.stat(.RegrAvgX, .Some(.Number(5)), .Some(linked)) ?? fail sql.Error.Usage
+                    let data = pg_metric_result(q, "complex_regravgx", metric)?
+                    let observed = std.num.parse_f64(data) ?? fail sql.Error.Decode
+                    assert observed == 1.0
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_empty_result_set" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let _ = sql.exec("DELETE FROM pg_temp.agg_parent", [])?
+                    let metrics = [
+                        PgMetric { op: .ArrayAgg, source: .Field("char_field") },
+                        PgMetric { op: .ArrayAgg, source: .Field("integer_field") },
+                        PgMetric { op: .ArrayAgg, source: .Field("boolean_field") },
+                        PgMetric { op: .BitAnd, source: .Field("integer_field") },
+                        PgMetric { op: .BitOr, source: .Field("integer_field") },
+                        PgMetric { op: .BoolAnd, source: .Field("boolean_field") },
+                        PgMetric { op: .BoolOr, source: .Field("boolean_field") },
+                        PgMetric { op: .JsonbAgg, source: .Field("integer_field") },
+                        PgMetric { op: .StringAgg, source: .Field("char_field"), delimiter: .Some(";") },
+                        PgMetric { op: .BitXor, source: .Field("integer_field") },
+                    ]
+                    for metric in metrics { pg_metric_empty(q, metric, .None)? }
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_empty_result_set" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Statistics)?
+                    let _ = sql.exec("DELETE FROM pg_temp.agg_pair", [])?
+                    let ops: Vec<PgMeasure> = [.Corr, .CovarPop, .CovarSample, .RegrAvgX, .RegrAvgY, .RegrCount, .RegrIntercept, .RegrR2, .RegrSlope, .RegrSxx, .RegrSxy, .RegrSyy]
+                    for op in ops {
+                        let metric = PgMetric.stat(op, .Some(.Field("int2")), .Some(.Field("int1")), .None) ?? fail sql.Error.Usage
+                        let expected: Option<str> = if op == .RegrCount { Option.Some("0") } else { Option.None }
+                        pg_metric_empty(q, metric, expected)?
+                    }
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestStatisticsAggregate.test_default_argument" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.Statistics)?
+                    let _ = sql.exec("DELETE FROM pg_temp.agg_pair", [])?
+                    let ops: Vec<PgMeasure> = [.Corr, .CovarPop, .CovarSample, .RegrAvgX, .RegrAvgY, .RegrIntercept, .RegrR2, .RegrSlope, .RegrSxx, .RegrSxy, .RegrSyy]
+                    for op in ops {
+                        let metric = PgMetric.stat(op, .Some(.Field("int2")), .Some(.Field("int1")), .Some("0")) ?? fail sql.Error.Usage
+                        let expected: Option<str> = .Some("0")
+                        pg_metric_empty(q, metric, expected)?
+                    }
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_values_list" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let ops: Vec<PgMeasure> = [.ArrayAgg, .JsonbAgg]
+                    for op in ops {
+                        let metric = PgMetric { op, source: .Field("integer_field") }
+                        let rows = q.pg_annotate_metric("id", metric, .ByPrimaryKey)?
+                        let seen: Vec<i64> = []
+                        for row in rows {
+                            let data = row.aggregate ?? fail sql.Error.Decode
+                            let items = std.json.decode<Vec<i64>>(data) ?? fail sql.Error.Decode
+                            assert items.len() == 1
+                            seen.push(items[0])
+                        }
+                        seen.sort()
+                        assert seen == [0, 0, 1, 2]
+                    }
+                }
+            })?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_window" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let metric = PgMetric { op: .ArrayAgg, source: .Field("char_field") }
+                    let rows = q.pg_annotate_metric("char_field", metric, .Partition("integer_field"))?
+                    let pairs: Vec<(str,Vec<str>)> = []
+                    for row in rows {
+                        let data = row.aggregate ?? fail sql.Error.Decode
+                        let items = std.json.decode<Vec<str>>(data) ?? fail sql.Error.Decode
+                        let name = row.source ?? fail sql.Error.Decode
+                        pairs.push((name.clone(), items.clone()))
+                    }
+                    assert pairs == [
+                        ("Foo1", ["Foo1", "Foo3"]), ("Foo2", ["Foo2"]),
+                        ("Foo4", ["Foo4"]), ("Foo3", ["Foo1", "Foo3"]),
+                    ]
+                }
+            })?
+        }
+    }
+}
+
+test "pg aggregate binding and validation guards" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let q = pg_metric_setup(.General)?
+                    let bad = PgMetric { op: .ArrayAgg, source: .Field("char_field;invalid") }
+                    assert (try q.pg_measure("bad", bad)) is .Err(.Usage)
+                    let metric = PgMetric { op: .StringAgg, source: .Field("char_field"), delimiter: .Some("'?"), default_value: .Some("none") }
+                    q.filter("integer_field", .Eq, "0")
+                    q.order_by("char_field", true)
+                    assert pg_metric_result(q, "names", metric)? == "Foo3'?Foo1"
+                    q.limit(1)
+                    assert pg_metric_result(q, "names", metric)? == "Foo3"
+                    assert pg_metric_result(q.none(), "names", metric)? == "none"
+                    q.filter("integer_field", .Eq, "1")
+                    assert pg_metric_result(q, "names", metric)? == "none"
+                }
+            })?
+        }
+    }
+}

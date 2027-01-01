@@ -1,0 +1,299 @@
+namespace briar
+
+/// PostgreSQL aggregate inputs. Field names are checked against the
+/// QuerySet's model. JSON transforms accept either JSONB or JSON text.
+@derive(std.Eq)
+pub enum PgInput {
+    Field(str), Number(i64), Predicate(Q), Key(str, str), KeyText(str, str),
+    HasKey(str, str), KeyPresent(str, str), Concat(str, str), Substr(str, i64, i64),
+    LPad(str, i64, str), Related(str, Model, str),
+}
+
+@derive(Copy, std.Eq)
+pub enum PgMeasure {
+    ArrayAgg, JsonbAgg, StringAgg, BoolAnd, BoolOr, BitAnd, BitOr, BitXor,
+    Corr, CovarPop, CovarSample, RegrAvgX, RegrAvgY, RegrCount, RegrIntercept,
+    RegrR2, RegrSlope, RegrSxx, RegrSxy, RegrSyy,
+}
+
+priv fn PgMeasure.function(op: PgMeasure) -> str {
+    match op {
+        .ArrayAgg => "array_agg", .JsonbAgg => "jsonb_agg", .StringAgg => "string_agg",
+        .BoolAnd => "bool_and", .BoolOr => "bool_or", .BitAnd => "bit_and",
+        .BitOr => "bit_or", .BitXor => "bit_xor", .Corr => "corr",
+        .CovarPop => "covar_pop", .CovarSample => "covar_samp",
+        .RegrAvgX => "regr_avgx", .RegrAvgY => "regr_avgy", .RegrCount => "regr_count",
+        .RegrIntercept => "regr_intercept", .RegrR2 => "regr_r2", .RegrSlope => "regr_slope",
+        .RegrSxx => "regr_sxx", .RegrSxy => "regr_sxy", .RegrSyy => "regr_syy",
+    }
+}
+
+pub struct PgOrder {
+    pub source: PgInput,
+    pub descending: bool = false,
+}
+
+pub fn PgOrder.by(name: str) -> PgOrder {
+    if name.starts_with("-") {
+        return PgOrder { source: .Field(name[1..name.len()].clone()), descending: true }
+    }
+    PgOrder { source: .Field(name.clone()) }
+}
+
+pub fn PgOrder.pair(orders: (PgOrder, PgOrder)) -> Vec<PgOrder> {
+    let (first, second) = orders
+    [first.clone(), second.clone()]
+}
+
+@derive(std.Eq, std.Show)
+pub enum PgAggregateError { Type(str), Value(str) }
+
+pub struct PgMetric {
+    pub op: PgMeasure,
+    pub source: PgInput,
+    pub x: Option<PgInput> = .None,
+    pub delimiter: Option<str> = .None,
+    pub distinct: bool = false,
+    pub order_by: Vec<PgOrder> = [],
+    pub filter: Option<PgInput> = .None,
+    pub default_value: Option<str> = .None,
+}
+
+pub fn PgMetric.stat(op: PgMeasure, y: Option<PgInput>, x: Option<PgInput>, default_value: Option<str> = .None)
+    -> PgMetric fails { PgAggregateError } {
+    let .Some(source) = y else { fail PgAggregateError.Value("Both y and x must be provided.") }
+    let metric = PgMetric { op, source: source.clone(), x: x.clone(), default_value: default_value.clone() }
+    metric.validate("stat")?
+    metric
+}
+
+pub fn PgMetric.sources(metric: PgMetric) -> Vec<PgInput> {
+    let fields = [metric.source.clone()]
+    if metric.x is .Some(x) { fields.push(x.clone()) }
+    fields
+}
+
+pub fn PgMetric.validate(metric: PgMetric, alias: str) fails { PgAggregateError } {
+    if alias.is_empty() { fail PgAggregateError.Type("Complex aggregates require an alias") }
+    let op = metric.op
+    let orderable = op == .ArrayAgg || op == .StringAgg || op == .JsonbAgg
+    if !orderable && (!metric.order_by.is_empty() || metric.distinct) {
+        fail PgAggregateError.Type("Aggregate does not support ordering or distinct.")
+    }
+    let binary = !orderable && op != .BoolAnd && op != .BoolOr && op != .BitAnd && op != .BitOr && op != .BitXor
+    if binary && metric.x.is_none() { fail PgAggregateError.Value("Both y and x must be provided.") }
+    if !binary && metric.x.is_some() { fail PgAggregateError.Type("Expected a single expression.") }
+    if op == .RegrCount && metric.default_value.is_some() {
+        fail PgAggregateError.Type("RegrCount does not allow default.")
+    }
+    if (op == .StringAgg) != metric.delimiter.is_some() {
+        fail PgAggregateError.Type("Only StringAgg requires a delimiter.")
+    }
+}
+
+priv fn pg_metric_column(m: Model, name: str) -> str fails { sql.Error } {
+    if name.len() > 63 { fail sql.Error.Usage }
+    let col = m.column(name) ?? fail sql.Error.Usage
+    let .Some(field) = m.field(name) else { fail sql.Error.Usage }
+    if field.kind == .Boolean { return "(b.$col <> 0)" }
+    "b.$col"
+}
+
+priv fn PgInput.render(source: PgInput, m: Model, mut params: Vec<sql.Val>, mut joins: Vec<str>) -> str fails { sql.Error } {
+    match source {
+        .Field(name) => pg_metric_column(m, name)?,
+        .Number(value) => {
+            params.push(.Int(value))
+            "CAST(? AS bigint)"
+        }
+        .Predicate(q) => {
+            let args: Vec<bsqlite.OwnedVal> = []
+            let predicate = db_compile_q(m, q, .PostgreSQL, mut args) ?? fail sql.Error.Usage
+            for v in pg_args(args)? { params.push(v.clone()) }
+            "($predicate)"
+        }
+        .Key(name, key) => {
+            let col = pg_metric_column(m, name)?
+            params.push(.Text(key.clone()))
+            "(CAST($col AS jsonb) -> CAST(? AS text))"
+        }
+        .KeyText(name, key) => {
+            let col = pg_metric_column(m, name)?
+            params.push(.Text(key.clone()))
+            "(CAST($col AS jsonb) ->> CAST(? AS text))"
+        }
+        .KeyPresent(name, key) => {
+            let expr = PgInput.Key(name.clone(), key.clone()).render(m, mut params, mut joins)?
+            "($expr IS NOT NULL)"
+        }
+        .HasKey(name, key) => {
+            let col = pg_metric_column(m, name)?
+            params.push(.Text(key.clone()))
+            "jsonb_exists(CAST($col AS jsonb), CAST(? AS text))"
+        }
+        .Concat(name, suffix) => {
+            let col = pg_metric_column(m, name)?
+            params.push(.Text(suffix.clone()))
+            "concat($col, CAST(? AS text))"
+        }
+        .Substr(name, start, count) => {
+            let col = pg_metric_column(m, name)?
+            params.push(.Int(start))
+            params.push(.Int(count))
+            "substr($col, CAST(? AS int), CAST(? AS int))"
+        }
+        .LPad(name, length, pad) => {
+            let col = pg_metric_column(m, name)?
+            params.push(.Int(length))
+            params.push(.Text(pad.clone()))
+            "lpad(CAST($col AS text), CAST(? AS int), CAST(? AS text))"
+        }
+        .Related(fk, target, name) => {
+            let .Some(field) = m.field(fk) else { fail sql.Error.Usage }
+            if field.kind != .Foreign(target.table.clone()) || target.table.len() > 63 || name.len() > 63 {
+                fail sql.Error.Usage
+            }
+            let col = pg_metric_column(m, fk)?
+            let table = db_name(target.table) ?? fail sql.Error.Usage
+            let value = target.column(name) ?? fail sql.Error.Usage
+            let .Some(f) = target.field(name) else { fail sql.Error.Usage }
+            // Keep the joined projection out of the model's identifier
+            // namespace so a Q predicate on id remains unambiguous.
+            let index = joins.len()
+            let relation = "link$index"
+            let projection = "SELECT id AS \"relation key\", $value AS \"metric value\" FROM $table"
+            joins.push(" LEFT JOIN ($projection) AS $relation ON $relation.\"relation key\" = $col")
+            let selected = "$relation.\"metric value\""
+            if f.kind == .Boolean { "($selected <> 0)" } else { selected.clone() }
+        }
+    }
+}
+
+priv fn PgMetric.expression(metric: PgMetric, m: Model, mut args: Vec<sql.Val>, mut joins: Vec<str>) -> str fails { sql.Error } {
+    let name = metric.op.function()
+    let distinct = if metric.distinct { "DISTINCT " } else { "" }
+    let inputs: Vec<str> = []
+    for source in metric.sources() { inputs.push(source.render(m, mut args, mut joins)?) }
+    if metric.delimiter is .Some(delimiter) {
+        inputs.push("CAST(? AS text)")
+        args.push(.Text(delimiter.clone()))
+    }
+    let content = std.text.join(inputs, ", ")
+    let ordering: Vec<str> = []
+    for order in metric.order_by {
+        let term = order.source.render(m, mut args, mut joins)?
+        ordering.push(if order.descending { "$term DESC" } else { "$term ASC" })
+    }
+    let order_sql = std.text.join(ordering, ", ")
+    let suffix = if ordering.is_empty() { "" } else { " ORDER BY $order_sql" }
+    let call = "$name($distinct$content$suffix)"
+    if metric.filter is .Some(condition) {
+        let predicate = condition.render(m, mut args, mut joins)?
+        return "$call FILTER (WHERE $predicate)"
+    }
+    call
+}
+
+/// Scalar values are PostgreSQL text, arrays use JSON, SQL NULL is None.
+@derive(std.Eq, std.Show)
+pub struct PgSummary {
+    pub alias: str,
+    pub value: Option<str>,
+}
+
+priv fn pg_metric_inner(q: QuerySet) -> (str, Vec<bsqlite.OwnedVal>) fails { sql.Error } {
+    if pg_metric_name_too_long(q.model) { fail sql.Error.Usage }
+    let names: Vec<str> = ["id"]
+    for field in q.model.fields { names.push(field.name.clone()) }
+    db_select_sql(q, names, .PostgreSQL) ?? fail sql.Error.Usage
+}
+
+priv fn pg_metric_name_too_long(m: Model) -> bool {
+    if m.table.len() > 63 { return true }
+    for field in m.fields { if field.name.len() > 63 { return true } }
+    false
+}
+
+priv fn PgMetric.output(metric: PgMetric, call: str, mut args: Vec<sql.Val>) -> str {
+    let output = if metric.op == .ArrayAgg { "array_to_json($call)" } else { call.clone() }
+    let expr = "CAST($output AS text)"
+    if metric.default_value is .Some(value) {
+        expr = "coalesce($expr, CAST(? AS text))"
+        args.push(.Text(value.clone()))
+    }
+    expr
+}
+
+priv fn pg_metric_decode(value: sql.Val) -> Option<str> fails { sql.Error } {
+    match value {
+        .Null => .None,
+        .Text(s) => .Some(s.clone()),
+        _ => fail sql.Error.Decode,
+    }
+}
+
+priv fn pg_metric_none(q: QuerySet) -> bool {
+    q.max_rows == .Some(0) || q.condition == Q.one_of("id", [])
+}
+
+pub fn QuerySet.pg_measure(q: QuerySet, alias: str, metric: PgMetric) -> PgSummary
+    needs { sql.Db } fails { sql.Error } {
+    metric.validate(alias) ?? fail sql.Error.Usage
+    let (inner, bindings) = pg_metric_inner(q)?
+    let args: Vec<sql.Val> = []
+    let joins: Vec<str> = []
+    let call = metric.expression(q.model, mut args, mut joins)?
+    let linked = std.text.join(joins, "")
+    if pg_metric_none(q) {
+        let value: Option<str> = if metric.op == .RegrCount { .Some("0") } else { metric.default_value.clone() }
+        return PgSummary { alias: alias.clone(), value }
+    }
+    let expr = metric.output(call, mut args)
+    for v in pg_args(bindings)? { args.push(v.clone()) }
+    let rows = pg_read(.Query, "SELECT $expr FROM ($inner) AS b$linked", args)?
+    if rows.items.len() != 1 || rows.items[0].vals.len() != 1 { fail sql.Error.Decode }
+    PgSummary { alias: alias.clone(), value: pg_metric_decode(rows.items[0].vals[0])? }
+}
+
+pub enum PgGrouping { ByPrimaryKey, Partition(str) }
+
+@derive(std.Eq, std.Show)
+pub struct PgAnnotatedValue {
+    pub source: Option<str>,
+    pub aggregate: Option<str>,
+}
+
+/// Project one model column alongside either a per-row aggregate or
+/// a window partition. Source filtering and slicing precede aggregation.
+pub fn QuerySet.pg_annotate_metric(q: QuerySet, column: str, metric: PgMetric, grouping: PgGrouping)
+    -> Vec<PgAnnotatedValue> needs { sql.Db } fails { sql.Error } {
+    metric.validate("aggregate") ?? fail sql.Error.Usage
+    let (inner, bindings) = pg_metric_inner(q)?
+    let args: Vec<sql.Val> = []
+    let joins: Vec<str> = []
+    let call = metric.expression(q.model, mut args, mut joins)?
+    let linked = std.text.join(joins, "")
+    let source = pg_metric_column(q.model, column)?
+    let group = ""
+    match grouping {
+        .ByPrimaryKey => { group = " GROUP BY b.id, $source" }
+        .Partition(name) => {
+            if metric.distinct || !metric.order_by.is_empty() { fail sql.Error.Usage }
+            let partition = pg_metric_column(q.model, name)?
+            call = "$call OVER (PARTITION BY $partition)"
+        }
+    }
+    if pg_metric_none(q) { return [] }
+    let expr = metric.output(call, mut args)
+    for v in pg_args(bindings)? { args.push(v.clone()) }
+    let statement = "SELECT CAST($source AS text), $expr FROM ($inner) AS b$linked$group ORDER BY b.id"
+    let rows = pg_read(.Query, statement, args)?
+    let result: Vec<PgAnnotatedValue> = []
+    for row in rows.items {
+        if row.vals.len() != 2 { fail sql.Error.Decode }
+        result.push(PgAnnotatedValue {
+            source: pg_metric_decode(row.vals[0])?, aggregate: pg_metric_decode(row.vals[1])?,
+        })
+    }
+    result
+}
