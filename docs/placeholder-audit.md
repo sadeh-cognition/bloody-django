@@ -6,6 +6,21 @@ and verification outcomes. The two audit lists describe different reviews.
 Use the [combined open list](../compatibility/reports/combined-outstanding.csv)
 for the number of unresolved methods across the whole project.
 
+The verified checkpoint with 13,805 core, 852 PostgreSQL and 148 GIS
+methods has **14,805 named adaptations out of 16,802**. Of the 1,997
+outstanding definitions, 874 passed in at least one original database run.
+The other 1,123 still need an applicability decision or another reference
+environment. The strict gate fails while any definition is unresolved.
+
+| Review | Adapted | Open |
+| --- | ---: | ---: |
+| 1,929 original placeholders | 1,273 | 656 |
+| 1,843 repeated checks | 1,158 | 685 |
+
+The open counts already contribute to the combined list. A replacement
+means the framework has a named test and paired results. Review its source
+and the linked Django assertions before inferring behavioral equivalence.
+
 At [d1a88c3](https://github.com/sadeh-cognition/bloody-django/commit/d1a88c3),
 **481 of the original 1,929 findings** had executable adaptations and
 **1,448 remained pending**. The second group of replacements added 78
