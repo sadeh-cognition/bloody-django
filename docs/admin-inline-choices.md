@@ -7,11 +7,11 @@ let query = band.objects()
 query.order_by("name",false)
 query.limit(100)
 let field = AdminFieldSpec { name: "opening_band",kind: .Foreign,blank: true }
-let control = admin.related_choices(mut db,field,query,"name",true,true)?
+let control = admin.related_choices(mut db,field,query,"name",.Horizontal)?
 let html = control.render("opening_band",.Text(""))
 ```
 
-The two flags select a radio group and horizontal layout. For static choices, use `ModelAdmin.choice_widget` with the same flags and an `AdminFieldSpec` containing the choices. Required radio groups have no empty option. Optional radio groups include "None". The regular select defaults to a dashed placeholder. Independently validate each submitted choice against the permitted queryset.
+Choose an AdminChoiceLayout of .Select, .Vertical or .Horizontal. For static choices, use `ModelAdmin.choice_widget` with the same layout and an `AdminFieldSpec` containing the choices. Required radio groups have no empty option. Optional radio groups include "None". The regular select defaults to a dashed placeholder. Independently validate each submitted choice against the permitted queryset.
 
 ## Inline presentation
 
@@ -19,4 +19,4 @@ The two flags select a radio group and horizontal layout. For static choices, us
 
 ## Deletion previews
 
-`AdminSite.review_deletion` uses the existing SQLite collector and its model permissions. An optional callback taking the actor, table name and integer key can veto deletion for a collected object. A blocked review must stop confirmation. The returned object labels are plain text. Escape them before including them in HTML. Summary labels use simple English plurals. This API does not write or authorize a later deletion. Recheck permissions and dependencies in the save path.
+`AdminSite.review_deletion` uses the existing SQLite collector and its model permissions. An optional callback taking the actor ID, table name and integer key can veto deletion for a collected object. A blocked review must stop confirmation. The returned object labels are plain text. Escape them before including them in HTML. Summary labels use simple English plurals. This API does not write or authorize a later deletion. Recheck permissions and dependencies in the save path.
