@@ -1,0 +1,218 @@
+namespace briar
+
+/// Construct PATH_INFO from raw request bytes. Escape malformed sequences
+/// before decoding and quote the resulting path again for a 404 context.
+pub fn handler_path_info(path: [u8]) -> str {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < path.len {
+        if path[i] == '%' && i+2 < path.len {
+            if uri_hex_digit(path[i+1]) is .Some(a) && uri_hex_digit(path[i+2]) is .Some(b) {
+                bytes.push(a*16+b)
+                i += 3
+                continue
+            }
+        }
+        bytes.push(path[i])
+        i += 1
+    }
+    let text = repercent_broken_unicode(bytes)
+    // WSGI builds path as script_name + "/" plus PATH_INFO with its
+    // first slash removed. For a relative URL that slash may be internal.
+    let first = text.find("/") ?? return "/$text"
+    "/${text[0..first]}${text[first+1..text.len()]}"
+}
+
+pub fn handler_script_name(script_url: str,path_info: str = "",forced: Option<str> = .None) -> str {
+    if forced is .Some(prefix) { return prefix.clone() }
+    let path = script_url.clone()
+    while path.contains("//") { path = path.replace("//","/") }
+    if !path_info.is_empty() && path.ends_with(path_info) { return path[0..path.len()-path_info.len()].clone() }
+    path
+}
+
+pub fn handler_query_string(raw: [u8]) -> QueryDict {
+    let text = std.text.from_utf8_slice(raw) ?? response_unlatin1(raw)
+    QueryDict.parse(text)
+}
+
+pub fn handler_cookies(raw: [u8]) -> Map<str,str> {
+    parse_cookie(std.text.from_utf8_lossy(raw))
+}
+
+pub struct GatewayRequest {
+    pub request: WebRequest,
+    pub script_name: str,
+}
+
+pub fn GatewayRequest.get(target: str,root: str = "",forced: Option<str> = .None)
+    -> GatewayRequest fails { ClientIssue } {
+    let end = target.find("?") ?? target.len()
+    let path = handler_path_info(std.bytes.of_str(target[0..end]))
+    let query = target[end..target.len()].clone()
+    let safe = escape_uri_path(path)
+    let request = RequestFactory.new().get("$safe$query")?.web
+    let prefix = forced ?? root.clone()
+    let info = path.clone()
+    if prefix != "" && path.starts_with(prefix) {
+        let suffix = path[prefix.len()..path.len()].clone()
+        if suffix == "" || suffix.starts_with("/") { info = suffix }
+    }
+    request.path = path.clone()
+    request.path_info = .Some(info.clone())
+    GatewayRequest { request: move request, script_name: prefix.clone() }
+}
+
+@derive(Copy,std.Eq)
+pub enum GatewayStatus { Ok, Created, Accepted, NoContent, BadRequest, Forbidden, NotFound, InternalServerError }
+
+pub fn GatewayStatus.code(status: GatewayStatus) -> u16 {
+    match status {
+        .Ok => 200, .Created => 201, .Accepted => 202, .NoContent => 204,
+        .BadRequest => 400, .Forbidden => 403, .NotFound => 404, .InternalServerError => 500,
+    }
+}
+
+/// A returned task is a programming error unless the dispatch adapter
+/// explicitly awaited the handler. Keep this distinct from a missing reply.
+pub enum GatewayReply {
+    Response(HttpResponse),
+    Status(GatewayStatus),
+    Stream(HttpResponse,str),
+    Error(MiddlewareFault),
+    Missing,
+    Awaitable,
+}
+
+/// Only owned, portable replies cross the task boundary. A streaming
+/// producer is identified by its application-issued handle and index.
+pub shareable service GatewayApplication {
+    fn invoke(name: str,request: WebRequest) -> GatewayReply
+    fn chunk(handle: str,index: u64) -> Option<Vec<u8>>
+}
+
+pub struct GatewayRoute {
+    pub path: str,
+    pub name: str,
+    pub task: bool = false,
+}
+
+pub struct RequestHandler {
+    pub signal: Option<fn(str,WebRequest,mut Record)> = .None,
+    pub chain: MiddlewareChain,
+    pub routes: Vec<GatewayRoute>,
+    pub task: bool = false,
+}
+
+pub struct GatewayResult {
+    pub response: HttpResponse,
+    pub request: WebRequest,
+    pub request_path: str,
+    pub observer: Record = Record.new(),
+    priv signal: Option<fn(str,WebRequest,mut Record)> = .None,
+    pub warning: Option<str> = .None,
+    priv stream: Option<str> = .None,
+    priv task_stream: bool = false,
+    priv task_consumer: bool = false,
+}
+
+pub fn GatewayResult.status_line(result: GatewayResult) -> str {
+    "${result.response.status_code()} ${result.response.reason_phrase()}"
+}
+
+pub fn GatewayResult.close(mut result: GatewayResult) {
+    if result.stream.is_some() {
+        result.stream = .None
+        if result.signal is .Some(notify) { notify("finished",result.request,mut result.observer) }
+    }
+}
+
+priv fn handler_chunk(handle: str,index: u64,scheduled: bool) -> Option<Vec<u8>>
+    needs { GatewayApplication,std.tasks.Tasks } {
+    if !scheduled { return GatewayApplication.chunk(handle,index) }
+    scope {
+        let job = fork { GatewayApplication.chunk(handle,index) }
+        job.join_ok()
+    }
+}
+
+pub fn GatewayResult.content(mut result: GatewayResult,limit: u64 = 8388608)
+    -> Vec<u8> needs { GatewayApplication,std.tasks.Tasks } fails { StreamError } {
+    let handle = result.stream.clone() ?? return result.response.content()
+    if result.task_stream != result.task_consumer {
+        result.warning = if result.task_consumer {
+            .Some("StreamingHttpResponse must consume synchronous iterators in order to serve them asynchronously. Use an asynchronous iterator instead.")
+        } else {
+            .Some("StreamingHttpResponse must consume asynchronous iterators in order to serve them synchronously. Use a synchronous iterator instead.")
+        }
+    }
+    defer { result.close() }
+    let bytes: Vec<u8> = []
+    for i in 0..65537 {
+        let chunk = handler_chunk(handle,i,result.task_stream) ?? return bytes
+        if i == 65536 || chunk.len() > limit-bytes.len() { fail StreamError.Limit }
+        bytes.append_move(move chunk)
+    }
+    fail StreamError.Limit
+}
+
+pub fn RequestHandler.new(routes: [GatewayRoute],hooks: [MiddlewareHook] = [],task: bool = false)
+    -> RequestHandler fails { MiddlewareError } {
+    RequestHandler { chain: MiddlewareChain.load(hooks)?, routes: routes.to_vec(), task }
+}
+
+priv fn handler_invoke(name: str,req: WebRequest,scheduled: bool)
+    -> GatewayReply needs { GatewayApplication,std.tasks.Tasks } {
+    if !scheduled { return GatewayApplication.invoke(name,req) }
+    scope {
+        let job = fork { GatewayApplication.invoke(name,req) }
+        job.join_ok()
+    }
+}
+
+pub fn RequestHandler.dispatch(handler: RequestHandler,req: WebRequest)
+    -> GatewayResult needs { GatewayApplication,std.tasks.Tasks } fails { MiddlewareError } {
+    let request = req.clone()
+    let url = request.path_info ?? request.path.clone()
+    let selected: Option<GatewayRoute> = .None
+    for route in handler.routes {
+        if route.path != url { continue }
+        request.match_info.name = route.name.clone()
+        selected = .Some(route.clone())
+        break
+    }
+    let observer = Record.new()
+    if handler.signal is .Some(notify) { notify("started",request,mut observer) }
+    errdefer {
+        if handler.signal is .Some(notify) { notify("finished",request,mut observer) }
+    }
+    let call = handler.chain.begin(request)
+    let outcome = MiddlewareReply.Error(.NotFound)
+    let stream: Option<str> = .None
+    let scheduled = false
+    let invalid_boundary = request.method == .Post &&
+        std.text.ascii_lower_str(request.content_type).starts_with("multipart/form-data") &&
+        (try upload_boundary(request.content_type)).is_err()
+    if invalid_boundary {
+        outcome = .Error(.BadRequest)
+    } else if call.needs_view() && selected is .Some(route) {
+        scheduled = route.task
+        let dispatched = handler_invoke(route.name,call.state.request,handler.task || route.task)
+        match dispatched {
+            .Response(reply) => { outcome = .Ready(reply.clone()) },
+            .Status(code) => { outcome = .Ready(HttpResponse { status: code.code() }) },
+            .Error(fault) => { outcome = .Error(fault) },
+            .Missing => { outcome = .Missing },
+            .Stream(head,handle) => { stream = .Some(handle.clone()); outcome = .Ready(head.clone()) },
+            .Awaitable => {
+                let name = route.name
+                fail MiddlewareError.MissingResponse("The view $name didn't return an HttpResponse object. It returned an unawaited coroutine instead. You may need to add an 'await' into your view.")
+            },
+        }
+    }
+    let resolved = MiddlewareCall.finish(move call,move outcome)?
+    if stream.is_none() && handler.signal is .Some(notify) { notify("finished",request,mut observer) }
+    let path = escape_uri_path(request.path)
+    GatewayResult { response: move resolved.response, request: move resolved.state.request, request_path: move path,
+        stream: move stream, task_stream: scheduled, task_consumer: handler.task, observer: move observer, signal: handler.signal }
+}
