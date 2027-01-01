@@ -86,3 +86,11 @@ blood test --frozen --engine native utils_text*_tests.blood utils_html*_tests.bl
 ```
 
 The test files port 66 named Django 5.2.20 methods. The slugify case is marked as related because it also checks Python-specific string interning upstream. Three extra native tests exercise formatting failures, escaping boundaries and role overrides.
+
+## URL, feed and compression helpers
+
+For redirect destinations use `redirect_target_allowed`. The Django utility `url_has_allowed_host_and_scheme` accepts a URL containing user information only if the entire authority, including the user information, matches an explicit list entry. Authentication and language redirects use the stricter function.
+
+`FeedStylesheet.lazy` accepts a `LazyObject` that returns the stylesheet URL. Rendering resolves it once and derives the media type from the resolved URL. An empty feed's `latest_post_date` uses UTC, including when a frozen `ZoneContext` has `use_tz` disabled.
+
+`compress_sequence` batches small inputs in 64 KiB blocks. It returns a sequence of gzip members. Use `GzipSequence.feed` followed by `finish` for streaming. Receivers must support concatenated members. Existing HTTP compression policies are unchanged.

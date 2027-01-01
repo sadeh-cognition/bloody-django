@@ -38,3 +38,9 @@ Cookies from this store are independent of Django session encodings and [Briar's
 Call `briar.check_secret_key(.Some(primary))` and `briar.check_secret_key_fallbacks(.Some(fallbacks))` before constructing signers from text settings. The first returns a `security.W009` warning when the key is missing, has fewer than 50 characters or five distinct characters, or begins with `django-insecure-`. The second returns `security.W025` with the index of each affected fallback. It also distinguishes a missing collection from an empty list. Each warning exposes `id`, `setting` and `message()`. Diagnostics omit the supplied secrets.
 
 These match Django's configuration checks. They don't measure randomness. The low-level signer accepts arbitrary nonempty byte keys, and these optional warnings don't change key selection or rotation.
+
+## Django utility compatibility
+
+The separate `DjangoCrypto` service uses the system OpenSSL 3 library. `pbkdf2` takes byte strings for the password and salt, an iteration count and optional output length and digest. Zero length selects the digest width. Output is bounded to 65,536 bytes. Use trusted configuration for the iteration count. `salted_hmac` takes a key salt, message, explicit secret and optional algorithm and returns raw bytes. These utilities support SHA-1 for existing Django formats, SHA-256, SHA-512 and BLAKE2b-512. They do not change the default signing or account password format.
+
+`constant_time_compare_bytes` now accepts byte slices, including strings, and requires `PasswordEngine` for the system libsodium comparison. Existing direct callers must provide this service.
