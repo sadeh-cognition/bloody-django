@@ -61,11 +61,27 @@ pub fn ResetLetterTemplates.outbox(config: ResetLetterTemplates,engine: Template
     outbox
 }
 
-/// The operator configures a constant diagnostic for a failed submit. Never
-/// log a transport's raw exception, recipient address or reset link.
+/// Transports may return a deliberately public diagnostic. Never use raw
+/// recipient data or an exception dump as a public summary. Ordinary
+/// transport errors expose their category only.
+pub enum RecoveryDeliveryError { Transport(EmailError), Public(LogException) }
+
+priv fn delivery_diagnostic(error: RecoveryDeliveryError) -> LogException {
+    match error {
+        .Public(info) => {
+            let text = "${info.kind} ${info.summary}"
+            if text.len() <= 240 && !text.contains("@") && !text.contains("/") &&
+                !text.contains("\r") && !text.contains("\n") { return info.clone() }
+        },
+        .Transport(.Storage) => return LogException { kind: "StorageError",summary: "Mail storage failed." },
+        .Transport(.TooLarge) => return LogException { kind: "SizeError",summary: "Message exceeds the backend limit." },
+        _ => {},
+    }
+    LogException { kind: "DeliveryError",summary: "Backend submission failed." }
+}
+
 pub struct RecoveryTransport {
-    pub submit: fn(mut MailOutbox,EmailMessage) -> Result<u64,EmailError>,
-    pub failure: LogException = LogException { kind: "DeliveryError",summary: "Backend submission failed." },
+    pub submit: fn(mut MailOutbox,EmailMessage) -> Result<u64,RecoveryDeliveryError>,
 }
 
 pub fn PasswordResetForm.send_logged(form: PasswordResetForm,mut db: bsqlite.Database,tokens: PasswordResetTokens,
@@ -78,9 +94,9 @@ pub fn PasswordResetForm.send_logged(form: PasswordResetForm,mut db: bsqlite.Dat
         let segments = email.body.split("/")
         if segments.len() != 7 { fail EmailError.InvalidContent }
         let id = std.num.parse_i64(segments[4]) ?? fail EmailError.InvalidContent
-        if submit(mut outbox,email) is .Err(_) {
+        if submit(mut outbox,email) is .Err(reason) {
             logger.emit(LogRecord { logger: "django.contrib.auth",level: .Error,
-                message: "Failed to send password reset email to $id",exception: .Some(backend.failure.clone()) })?
+                message: "Failed to send password reset email to $id",exception: .Some(delivery_diagnostic(reason)) })?
         }
     }
 }
@@ -96,4 +112,28 @@ pub fn AuthUserSchema.enroll_verified_contact(spec: AuthUserSchema,mut db: bsqli
     if current.id != user.id { fail RecoveryError.InvalidEmail }
     let id = std.num.parse_i64(current.id) ?? fail bsqlite.Error.Corrupt
     set_verified_recovery_email(mut db,id,record.get(field))?
+}
+
+/// Bind template context before the view handles a request. Preview output
+/// stays inside the local mailbox. Normal rendering is always TLS-only.
+pub struct ResetLetterView {
+    pub view: PasswordResetViews,
+    pub templates: ResetLetterTemplates,
+    pub preview_http: bool = false,
+}
+
+pub fn ResetLetterView.dispatch(options: ResetLetterView,req: WebRequest,mut db: bsqlite.Database,
+    tokens: PasswordResetTokens,engine: Templates,mut box: MailOutbox,routes: [Route] = []) -> http.Response
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,SignatureProvider,PasswordEngine }
+    fails { bsqlite.Error,SigningError,ResetViewError,AuthFormError,RecoveryError,BackendError,EmailError,TemplateError } {
+    let domain = options.view.mail.domain.clone()
+    if options.preview_http && domain != "example.com" && !domain.ends_with(".example.com") {
+        fail EmailError.InvalidContent
+    }
+    let result = options.view.dispatch(req,mut db,tokens,routes)?
+    for message in result.messages {
+        let letter = render_reset_letter(options.templates,engine,domain,message,options.preview_http)?
+        let _ = box.send(letter)?
+    }
+    result.response
 }
