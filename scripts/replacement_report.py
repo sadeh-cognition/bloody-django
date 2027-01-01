@@ -1,4 +1,4 @@
-"""Trace both historical placeholder reviews through the current verification run."""
+"""Trace the historical placeholder reviews through the current verification run."""
 
 import csv
 import hashlib
@@ -8,6 +8,7 @@ from collections import Counter
 REVIEWS = {
     "placeholders-d2b0845": (1929, "adc46a37f265b4c310c4442fbc888d217d52bccda8f628df002821e9be8dc055"),
     "repetitions-060d3ae": (1843, "d3afa374d5242967946a5a3747459ae3381e7e1138a931dca86ff2f23537b04e"),
+    "literals-3faacd3": (176, "2fef604f3e212f8d6e85abd8ad3c658df1d5b4a5eb772c8c10d3adf27b5bc94c"),
 }
 
 

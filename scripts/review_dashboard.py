@@ -51,7 +51,7 @@ def render(out, revision, remaining, historical, repeated, named):
         rows.append([0, r["method"], r["status"], "framework/" + r["blood_file"], r["line"],
                      r["upstream"], r["django_sqlite"], r["django_postgres"], ""])
     for r in historical:
-        tab = 1 if r["review"].startswith("placeholders") else 2
+        tab = {"placeholders": 1, "repetitions": 2, "literals": 5}[r["review"].split("-", 1)[0]]
         rows.append([tab, r["method"], r["status"], r["source"], r["line"], r["upstream"],
                      r["finding"], r["implementation"], r["previous_source"]])
     for r in repeated:
@@ -118,7 +118,7 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:10px 
 <p>COUNTS. A named adaptation links a passing Blood test to a Django method. It does not establish full behavior or production readiness.</p>
 <p>OPENDETAILS <b>STRICTSTATUS</b></p>
 <p><a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
-<nav aria-label="Report"><button>Open methods</button><button>Original placeholders</button><button>Repeated helpers</button><button>Current body review</button><button>Named adaptations</button></nav>
+<nav aria-label="Report"><button>Open methods</button><button>Original placeholders</button><button>Repeated helpers</button><button>Current body review</button><button>Named adaptations</button><button>Literal checks</button></nav>
 <p id="info"></p>
 <div class="line"><input type="search" id="search" aria-label="Search methods" placeholder="Search a test name or Blood file">
 <select id="area" aria-label="Test area"></select><select id="state" aria-label="Filter results"></select><button id="reset">Reset</button></div>
@@ -138,7 +138,7 @@ function show(){
   q('prev').disabled=!page;q('next').disabled=end>=filtered.length;
   for(let r of filtered.slice(start,end)){
    const tr=q('results').insertRow(),a=tr.insertCell(),b=tr.insertCell(),c=tr.insertCell(),d=tr.insertCell();
-   a.append(link(r[1],r[5]));if(which===1||which===2)b.append(link(r[6],r[8]));else b.textContent=r[6];
+   a.append(link(r[1],r[5]));if(which===1||which===2||which===5)b.append(link(r[6],r[8]));else b.textContent=r[6];
    c.textContent=r[7]||(which?'Pending':'Unobserved');
    const target=link(which===3?'Inspect':r[2]==='ported'?'Adapted':r[2]==='partial'?'Partial':'Open','https://github.com/sadeh-cognition/bloody-django/blob/REV/'+r[3]+'#L'+r[4]);
    target.title=r[3]+' line '+r[4];target.className=r[2]==='ported'&&r[7]!=='Repeated body'?'good':'pending';d.append(target)
@@ -157,8 +157,8 @@ function choose(index){
  else{state.add(new Option('Passed in Django','observed'));state.add(new Option('No passing run','absent'))}
  q('col1').textContent=index===4?'Implementation':index===3?'Body digest':index?'Previous check':'SQLite';q('col2').textContent=index===4?'Body review':index===3?'Uses':index?'Implementation':'PostgreSQL';
  q('download').href=index===4?'named-adaptations.csv':index===3?'repeated-bodies.csv':index?'replacement-status.csv':'combined-outstanding.csv';
- q('download').textContent=index===4?'Download named tests':index===3?'Download review CSV':index?'Download both audits':'Download open methods';
- q('info').textContent=index===4?'Follow the Django method and Blood source links to compare individual assertions. The body review only detects repeated text.':index===3?'Credited cases that share a test body. Search for a digest to compare its uses. These methods are separate from the open list.':index?'Historical audit with current results. Follow a previous check to its original source. Both audits overlap the open list.':'The database columns show the original Django results. Each Blood link opens the current marker or test at the verified commit.';
+ q('download').textContent=index===4?'Download named tests':index===3?'Download review CSV':index?'Download audits':'Download open methods';
+ q('info').textContent=index===4?'Follow the Django method and Blood source links to compare individual assertions. The body review only detects repeated text.':index===3?'Credited cases that share a test body. Search for a digest to compare its uses. These methods are separate from the open list.':index?'Historical audit with current results. Follow a previous check to its original source. Audit findings can overlap each other and the open list.':'The database columns show the original Django results. Each Blood link opens the current marker or test at the verified commit.';
  filter()
 }
 tabs.forEach((b,i)=>b.onclick=()=>choose(i));q('reset').onclick=()=>choose(which);

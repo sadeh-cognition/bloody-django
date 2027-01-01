@@ -21,6 +21,18 @@ class TestReview(unittest.TestCase):
             "framework/core_tests.blood", "gis/geo_tests.blood", "postgres/pg_tests.blood"])
         self.assertEqual(names[2][-1], "Repeated body")
 
+    def test_literal_audit_has_own_tab_and_source(self):
+        item = {"review": "literals-3faacd3", "method": "a.b", "status": "unreviewed",
+                "source": "framework/f.blood", "line": "15", "upstream": "django",
+                "finding": "literal-only check", "implementation": "", "previous_source": "prior"}
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            dashboard.render(root, "1afcdef", [], [item], [], [])
+            html = (root / "index.html").read_text(encoding="utf-8")
+            self.assertIn("<button>Literal checks</button>", html)
+            self.assertIn('[5,"a.b","unreviewed","framework/f.blood","15","django",'
+                          '"literal-only check","","prior"]', html)
+
     def test_rejects_missing_or_double_credit(self):
         for pg, pending, flagged in (({}, [], []), ({"x": ("test", 2)}, [{"method": "x"}], []),
                                      ({}, [{"method": "x"}], [{"method": "x"}])):
