@@ -24,3 +24,9 @@ Return `result.page.response` to the client. A successful result exposes the sel
 * The default change link uses the numeric record ID. A non-null unique `key_field` can link to an application handler for an alternate key. Set `change_url` to false for an unlinked list.
 
 This API handles read-only lists. Action controls represent available actions and affect column positions. Bulk submission, custom URL resolution for alternate keys, inline editing and arbitrary SQL expressions require separate application support. The tests exercise a customized submit-line fragment for the change form delete link.
+
+## Login and permissions
+
+Mount `AdminPortal.account` on the site's login and logout routes behind the same host and CSRF checks used by `AuthViews.dispatch`. Keep `AdminPortal.read` for read-only pages. Use `AdminPortal.guard` to protect another view at a local path. It returns a redirect or an error response when access is denied. Account creation, per-object authorization and validation of writes remain the responsibility of the selected handler.
+
+The default policy requires an active staff account. A site may explicitly set `entry_permission` to admit active users holding a designated permission. Site admission leaves individual model grants in effect. The portal checks the current database record on every visit and rechecks the verified credential before opening a session. The optional model callback `module_visible` controls the module listing.

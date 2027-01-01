@@ -1,0 +1,108 @@
+namespace briar
+
+// Adapted from django/contrib/admin/sites.py and forms.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+pub fn AdminPortal.permits(portal: AdminPortal,user: User,mut db: bsqlite.Database)
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db_rows(mut db,"SELECT is_active,is_staff FROM auth_user WHERE id=?",[user.id.clone()])?
+    if rows.len() != 1 || rows[0][0] != "1" { return false }
+    if rows[0][1] == "1" { return true }
+    let code = portal.entry_permission.clone() ?? return false
+    user.can(mut db,code)?
+}
+
+/// Use on trusted server paths after Gateway has checked host and request data.
+/// A missing or revoked session must be reauthenticated before invoking the view.
+pub fn AdminPortal.guard(portal: AdminPortal,req: WebRequest,mut db: bsqlite.Database)
+    -> Option<http.Response> needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let user = session_user(mut db,req.cookie("sessionid") ?? "")?
+    if user is .Some(actor) && portal.permits(actor,mut db)? { return .None }
+    let path = iri_to_uri(req.path)
+    if !local_location(path) || !local_location(portal.root) { return .Some(http.Response.status(400)) }
+    let target = if req.query.pairs.is_empty() { path.clone() } else { "$path?${req.query.urlencode()}" }
+    let next = QueryDict.from_pairs([("next",target)]).urlencode("/")
+    .Some(redirect_to("${portal.root}login/?$next"))
+}
+
+priv fn portal_new_session(portal: AdminPortal,form: AuthForm,mut db: bsqlite.Database,key: str)
+    -> str needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error,AuthFormError } {
+    if portal.entry_permission.is_none() { return auth_start_verified(form,mut db,key,true)? }
+    let actor = form.user() ?? fail AuthFormError.Invalid
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> str {
+        let (current,password) = auth_form_principal(mut tx,actor)?
+        if password != form.prior_hash || !portal.permits(current,mut tx)? { fail AuthFormError.Stale }
+        start_session(mut tx,current,key)?
+    })?
+}
+
+priv fn portal_access_denied(mut form: AuthForm,message: str) {
+    // Replace both inactive and invalid credential diagnostics. Do not retain
+    // the authenticated user or its password record on an unsuccessful form.
+    form.fields.messages = Record.new()
+    form.fields.reported = []
+    form.fields.add_error("",message,"invalid_login")
+    form.verified = .None
+    form.prior_hash = ""
+    form.ready = false
+}
+
+priv fn portal_login_page(portal: AdminPortal,req: WebRequest,mut db: bsqlite.Database,key: str)
+    -> AuthPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error,AuthFormError } {
+    let actor = session_user(mut db,key)?
+    if req.method != .Post && actor is .Some(user) && portal.permits(user,mut db)? {
+        return AuthPage { response: redirect_to(portal.root) }
+    }
+    let next = auth_next(AuthViews {},req)
+    if next.is_empty() { next = portal.root.clone() }
+    let form = AuthForm.login()
+    if req.method == .Post {
+        form.bind(mut db,req.post.entries())?
+        let message = "Please enter the correct username and password for a staff account. Note that both fields may be case-sensitive."
+        if form.user() is .Some(user) {
+            if portal.permits(user,mut db)? {
+                let csrf = random_token() ?? fail bsqlite.Error.Io
+                let session = portal_new_session(portal,form,mut db,key)?
+                let response = session_response(http.Response.empty(302).with_header("Location",next),session,req.secure)
+                return AuthPage { response: add_csrf_cookie(move response,csrf,req.secure) }
+            }
+            if portal.entry_permission.is_some() { message = "permission denied" }
+            portal_access_denied(mut form,message)
+        } else if !form.errors().is_empty() {
+            portal_access_denied(mut form,message)
+        }
+    }
+    let title = html_escape(portal.site_header)
+    let html = "<h1>$title</h1>"
+    if actor is .Some(user) && !portal.permits(user,mut db)? {
+        html.push("<p>You are authenticated as ${html_escape(user.username)}, but are not authorized to access this page. Would you like to login to a different account?</p>")
+    }
+    let fields = "${form.render()}<input type=\"hidden\" name=\"next\" value=\"${html_escape(next)}\">"
+    html.push(post_form(req,fields,"Log in").replace("<form method=","<form id=\"login-form\" method="))
+    let response = add_csrf_cookie(page(200,move html),req.csrf_secret,req.secure)
+    AuthPage { response: move response,next: next.clone(),form: .Some(move form) }
+}
+
+/// Mount behind the same request and CSRF middleware as AuthViews.dispatch.
+/// Only the configured login and logout paths are accepted.
+pub fn AdminPortal.account(portal: AdminPortal,req: WebRequest,mut db: bsqlite.Database)
+    -> AuthPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AuthFormError,AuthViewError } {
+    if !local_location(portal.root) || !portal.root.ends_with("/") || portal.root.contains("?") || portal.root.contains("#") {
+        fail AuthViewError.InvalidLocation
+    }
+    let key = req.cookie("sessionid") ?? ""
+    let path = req.path_info.clone() ?? req.path.clone()
+    let result = if path == "${portal.root}logout/" {
+        let views = AuthViews { logout_redirect: .Some(.Path(portal.root.clone())) }
+        auth_logout(views,req,mut db,[],key)?
+    } else if path != "${portal.root}login/" {
+        AuthPage { response: http.Response.status(404) }
+    } else if req.method != .Get && req.method != .Head && req.method != .Post {
+        AuthPage { response: http.Response.wrong_method("GET, HEAD, POST") }
+    } else { portal_login_page(portal,req,mut db,key)? }
+    result.site = auth_host(req)
+    result.site_name = portal.site_header.clone()
+    result.response = result.response.with_header("Cache-Control","private, no-store, max-age=0")
+    result
+}

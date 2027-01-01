@@ -1,0 +1,307 @@
+namespace briar
+
+// Adapted from tests/admin_views/tests.py and custom_has_permission_admin.py,
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+priv fn staff_db() -> bsqlite.Database needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    let db = open_database(":memory:")?
+    errdefer bsqlite.Database.close(move db)
+    db_migrate(mut db,[Migration { version: 1,models: auth_models() }],1)?
+    let encoded = hash_password("secret") ?? fail bsqlite.Error.Io
+    let _ = db_exec(mut db,"ALTER TABLE auth_user ADD COLUMN email TEXT NOT NULL DEFAULT ''",[])?
+    for name in ["super","viewuser","adduser","changeuser","deleteuser","joepublic","nostaff"] {
+        let staff = if name == "joepublic" || name == "nostaff" { "0" } else { "1" }
+        let admin = if name == "super" { "1" } else { "0" }
+        let uid = user_model().insert(mut db,[("username",name.clone()),("password",encoded.clone()),
+            ("is_staff",staff),("is_superuser",admin)])?
+        if name.ends_with("user") {
+            let code = name[0..name.len()-4]
+            let _ = grant_user(mut db,uid,"article.$code")?
+        }
+        if name == "nostaff" { let _ = grant_user(mut db,uid,"article.change")? }
+    }
+    let _ = db_exec(mut db,"UPDATE auth_user SET email=? WHERE username=?",["super@example.com","super"])?
+    move db
+}
+
+priv fn staff_hidden(_actor: User) -> bool { false }
+
+priv fn staff_portal(hide: bool = false) -> AdminPortal fails { AdminError } {
+    let p = AdminPortal.new()?
+    let article = AdminPortalModel { app_label: "admin_views",object_name: "Article",
+        model: Model { table: "article",fields: [Field { name: "name",kind: .Text }] },
+        options: ModelAdmin { list_display: ["name"],object_label: "name" } }
+    if hide { article.module_visible = .Some(staff_hidden) }
+    p.register(article)?
+    move p
+}
+
+priv fn staff_request(path: str,key: str = "",post: [(str,str)] = [],query: str = "") -> WebRequest {
+    let req = WebRequest { method: if post.is_empty() { .Get } else { .Post },path: path.clone(),
+        match_info: Resolution { name: "",args: QueryDict {},methods: [.Get,.Post] },
+        query: QueryDict.parse(query),post: QueryDict.from_pairs(post),secure: true,
+        csrf_secret: "abcdefghijklmnopqrstuvwxyz012345",csrf_token: "abcdefghijklmnopqrstuvwxyz012345",
+        cookies: if key.is_empty() { "" } else { "sessionid=$key" },
+        content_type: "application/x-www-form-urlencoded",body: [],language: "en" }
+    req.origin = "https://testserver"
+    move req
+}
+
+priv fn staff_signin(p: AdminPortal,mut db: bsqlite.Database,name: str,key: str = "",password: str = "secret",
+    query: str = "") -> AuthPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AuthFormError,AuthViewError } {
+    let request = staff_request("${p.root}login/",key,[("username",name.clone()),("password",password.clone())],query)
+    p.account(request,mut db)?
+}
+
+priv fn staff_redirect(result: AuthPage,target: str) -> str {
+    assert result.response.status == 302 && result.form.is_none()
+    assert result.response.header("Location") == .Some(target.clone())
+    let prefix = "Set-Cookie: sessionid="
+    for header in result.response.headers.split("\r\n") {
+        if header.starts_with(prefix) { return header[prefix.len()..header.find(";") ?? header.len()].clone() }
+    }
+    ""
+}
+
+priv fn staff_rejected(result: AuthPage) {
+    let text = std.text.from_utf8_lossy(result.response.body.as_bytes())
+    assert result.response.status == 200
+    assert text.contains("Please enter the correct username and password for a staff account. Note that both fields may be case-sensitive.")
+    assert result.form is .Some(form) && form.user().is_none()
+    assert !result.response.headers.contains("sessionid=")
+}
+
+priv fn staff_logout(p: AdminPortal,mut db: bsqlite.Database,key: str)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AuthFormError,AuthViewError } {
+    let result = p.account(staff_request("${p.root}logout/",key,[("next",p.root.clone())]),mut db)?
+    assert result.response.status == 302 && session_user(mut db,key)?.is_none()
+}
+
+test "django admin_views.tests.AdminViewPermissionsTest.test_login" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = staff_db()?
+        defer bsqlite.Database.close(move db)
+        let p = staff_portal()?
+        for name in ["super","viewuser","adduser","changeuser","deleteuser"] {
+            let denied = p.guard(staff_request(p.root),mut db)? ?? fail bsqlite.Error.Usage
+            assert denied.status == 302 && denied.header("Location") == .Some("/admin/login/?next=/admin/")
+            let result = staff_signin(p,mut db,name,"","secret","next=/admin/")?
+            let key = staff_redirect(result,p.root)
+            assert session_user(mut db,key)? is .Some(u) && u.username == name
+            staff_logout(p,mut db,key)?
+        }
+        staff_rejected(staff_signin(p,mut db,"super@example.com")?)
+        staff_rejected(staff_signin(p,mut db,"super@example.com","","wrong")?)
+        let _ = db_exec(mut db,"INSERT INTO auth_user(username,password,email) VALUES(?,?,?)",
+            ["jondoe","!","super@example.com"])?
+        staff_rejected(staff_signin(p,mut db,"super@example.com")?)
+        staff_rejected(staff_signin(p,mut db,"joepublic")?)
+        let missing = p.account(staff_request("/admin/login/","",[("password","secret")]),mut db)?
+        assert missing.response.status == 200
+        assert missing.form is .Some(form) && form.errors("username") == ["This field is required."]
+    }
+}
+
+test "django admin_views.tests.AdminViewPermissionsTest.test_login_redirect_for_direct_get" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = staff_db()?
+        defer bsqlite.Database.close(move db)
+        let p = staff_portal()?
+        let result = p.account(staff_request("/admin/login/"),mut db)?
+        assert result.response.status == 200 && result.next == "/admin/"
+        assert std.text.from_utf8_lossy(result.response.body.as_bytes()).contains("name=\"next\" value=\"/admin/\"")
+    }
+}
+
+test "django admin_views.tests.AdminViewPermissionsTest.test_login_successfully_redirects_to_original_URL" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = staff_db()?
+        defer bsqlite.Database.close(move db)
+        let p = staff_portal()?
+        let gate = p.guard(staff_request(p.root,"",[],"the-answer=42"),mut db)? ?? fail bsqlite.Error.Usage
+        assert gate.status == 302
+        let location = gate.header("Location") ?? fail bsqlite.Error.Usage
+        let q = location.split("?")[1].clone()
+        let key = staff_redirect(staff_signin(p,mut db,"super","","secret",q)?,"/admin/?the-answer=42")
+        assert session_user(mut db,key)?.is_some()
+    }
+}
+
+test "django admin_views.tests.AdminViewPermissionsTest.test_login_has_permission" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = staff_db()?
+        defer bsqlite.Database.close(move db)
+        let p = AdminPortal.new("/test_admin/has_permission_admin/")?
+        p.entry_permission = .Some("article.change")
+        let guest = staff_signin(p,mut db,"joepublic")?
+        assert guest.response.status == 200
+        assert std.text.from_utf8_lossy(guest.response.body.as_bytes()).contains("permission denied")
+        for name in ["nostaff","deleteuser"] {
+            assert p.read(staff_request(p.root),mut db)?.response.status == 302
+            let key = staff_redirect(staff_signin(p,mut db,name)?,p.root)
+            let request = staff_request(p.root,key)
+            assert p.read(request,mut db)?.response.status == 200
+            if name == "nostaff" {
+                let ordinary = staff_portal()?
+                assert ordinary.read(staff_request(ordinary.root,key),mut db)?.response.status == 302
+            }
+            staff_logout(p,mut db,key)?
+        }
+    }
+}
+
+test "django admin_views.tests.AdminViewPermissionsTest.test_double_login_is_not_allowed" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = staff_db()?
+        defer bsqlite.Database.close(move db)
+        let p = staff_portal()?
+        assert p.read(staff_request(p.root),mut db)?.response.status == 302
+        let first = staff_redirect(staff_signin(p,mut db,"super")?,p.root)
+        staff_rejected(staff_signin(p,mut db,"joepublic",first)?)
+        assert session_user(mut db,first)? is .Some(u) && u.username == "super"
+        let second = staff_redirect(staff_signin(p,mut db,"super",first)?,p.root)
+        let third = staff_redirect(staff_signin(p,mut db,"super",second)?,p.root)
+        assert first != second && second != third
+        assert session_user(mut db,first)?.is_none() && session_user(mut db,second)?.is_none()
+        staff_logout(p,mut db,third)?
+    }
+}
+
+test "django admin_views.tests.AdminViewPermissionsTest.test_login_page_notice_for_non_staff_users" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = staff_db()?
+        defer bsqlite.Database.close(move db)
+        let p = staff_portal()?
+        let user = find_user(mut db,"nostaff")? ?? fail bsqlite.Error.Usage
+        for present in [false,true] {
+            let key = if present { start_session(mut db,user,"")? } else { "" }
+            let gate = p.read(staff_request(p.root,key),mut db)?
+            assert gate.response.status == 302
+            let location = gate.response.header("Location") ?? fail bsqlite.Error.Usage
+            let request = staff_request(location.split("?")[0],key,[],location.split("?")[1])
+            let result = p.account(request,mut db)?
+            let html = std.text.from_utf8_lossy(result.response.body.as_bytes())
+            assert result.response.status == 200 && html.contains("login-form")
+            if present { assert html.contains("You are authenticated as nostaff") }
+            else { assert !html.contains("You are authenticated as") }
+        }
+    }
+}
+
+test "django admin_views.tests.AdminViewPermissionsTest.test_disabled_permissions_when_logged_in" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = staff_db()?
+        defer bsqlite.Database.close(move db)
+        let p = staff_portal()?
+        let key = staff_redirect(staff_signin(p,mut db,"super")?,p.root)
+        let protected = staff_request("/secure_view/",key)
+        assert p.guard(protected,mut db)?.is_none()
+        let _ = db_exec(mut db,"UPDATE auth_user SET is_active=0 WHERE username=?",["super"])?
+        for path in [p.root.clone(),"/secure_view/"] {
+            let denied = p.guard(staff_request(path,key),mut db)? ?? fail bsqlite.Error.Usage
+            let location = denied.header("Location") ?? fail bsqlite.Error.Usage
+            assert denied.status == 302 && location.starts_with("/admin/login/?next=")
+            let page = p.account(staff_request("/admin/login/",key,[],location.split("?")[1]),mut db)?
+            let html = std.text.from_utf8_lossy(page.response.body.as_bytes())
+            assert html.contains("id=\"login-form\"") && !html.contains("Log out")
+            assert page.next == path
+        }
+        assert p.read(staff_request(p.root,key),mut db)?.response.status == 302
+        assert session_user(mut db,key)?.is_none()
+    }
+}
+
+test "django admin_views.tests.AdminViewPermissionsTest.test_disabled_staff_permissions_when_logged_in" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = staff_db()?
+        defer bsqlite.Database.close(move db)
+        let p = staff_portal()?
+        let key = staff_redirect(staff_signin(p,mut db,"super")?,p.root)
+        let protected = staff_request("/secure_view/",key)
+        assert p.guard(protected,mut db)?.is_none()
+        let _ = db_exec(mut db,"UPDATE auth_user SET is_staff=0 WHERE username=?",["super"])?
+        for path in [p.root.clone(),"/secure_view/"] {
+            let denied = p.guard(staff_request(path,key),mut db)? ?? fail bsqlite.Error.Usage
+            let location = denied.header("Location") ?? fail bsqlite.Error.Usage
+            assert denied.status == 302 && location.starts_with("/admin/login/?next=")
+            let page = p.account(staff_request("/admin/login/",key,[],location.split("?")[1]),mut db)?
+            let html = std.text.from_utf8_lossy(page.response.body.as_bytes())
+            assert html.contains("id=\"login-form\"") && !html.contains("Log out")
+            assert page.next == path
+        }
+        assert p.read(staff_request(p.root,key),mut db)?.response.status == 302
+        assert session_user(mut db,key)? is .Some(current) && !current.staff
+    }
+}
+
+test "django admin_views.tests.AdminViewPermissionsTest.test_app_list_permissions" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = staff_db()?
+        defer bsqlite.Database.close(move db)
+        let p = staff_portal()?
+        let user = find_user(mut db,"changeuser")? ?? fail bsqlite.Error.Usage
+        let id = std.num.parse_i64(user.id) ?? fail bsqlite.Error.Usage
+        let key = start_session(mut db,user,"")?
+        let req = staff_request("/admin/admin_views/",key)
+        assert revoke_user(mut db,id,"article.change")?
+        assert p.read(req,mut db)?.response.status == 404
+        assert grant_user(mut db,id,"article.change")?
+        assert p.read(req,mut db)?.response.status == 200
+    }
+}
+
+test "django admin_views.tests.AdminViewPermissionsTest.test_has_module_permission" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = staff_db()?
+        defer bsqlite.Database.close(move db)
+        let p = staff_portal()?
+        for actor in ["super","viewuser","adduser","changeuser","deleteuser"] {
+            let user = find_user(mut db,actor)? ?? fail bsqlite.Error.Usage
+            let key = start_session(mut db,user,"")?
+            let result = p.read(staff_request(p.root,key),mut db)?
+            assert result.response.status == 200
+            assert result.html().contains("admin_views") && result.html().contains("Articles")
+            end_session(mut db,key)?
+        }
+    }
+}
+
+test "django admin_views.tests.AdminViewPermissionsTest.test_overriding_has_module_permission" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = staff_db()?
+        defer bsqlite.Database.close(move db)
+        let p = staff_portal(true)?
+        p.register(AdminPortalModel { app_label: "admin_views",object_name: "Section",
+            model: Model { table: "section",fields: [Field { name: "name",kind: .Text }] },
+            options: ModelAdmin { list_display: ["name"],object_label: "name" } })?
+        for actor in ["super","viewuser","adduser","changeuser","deleteuser"] {
+            let user = find_user(mut db,actor)? ?? fail bsqlite.Error.Usage
+            let key = start_session(mut db,user,"")?
+            let result = p.read(staff_request(p.root,key),mut db)?
+            assert result.response.status == 200 && !result.html().contains("Articles")
+            if actor == "super" {
+                let app = p.read(staff_request("/admin/admin_views/",key),mut db)?
+                assert app.html().contains("Sections") && !app.html().contains("Articles")
+            } else { assert !result.html().contains("admin_views") }
+            end_session(mut db,key)?
+        }
+    }
+}
+
+test "admin account guards foreign next values and clears permissions on logout" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = staff_db()?
+        defer bsqlite.Database.close(move db)
+        let p = staff_portal()?
+        let key = staff_redirect(staff_signin(p,mut db,"super","","secret","next=https://other.example/")?,p.root)
+        let result = p.account(staff_request("/admin/login/",key),mut db)?
+        assert result.response.status == 302 && result.response.header("Location") == .Some(p.root.clone())
+        assert p.account(staff_request("/admin/logout/",key),mut db)?.response.status == 405
+        assert session_user(mut db,key)?.is_some()
+        staff_logout(p,mut db,key)?
+        assert p.guard(staff_request(p.root,key),mut db)?.is_some()
+    }
+}
