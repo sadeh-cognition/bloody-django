@@ -1,0 +1,340 @@
+namespace briar
+
+// Adapted from tests/backends/postgresql/tests.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn pg_session_url() -> str needs { std.sys.Env } {
+    let url = std.sys.Env.var("BRIAR_PG_TEST_URL") ?? ""
+    assert url.starts_with("postgres://postgres:") && url.contains("@127.0.0.1:")
+    url
+}
+
+priv fn pg_choose_zone(backend: PgBackend,mut session: PgSession) -> str needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots } fails { PgSessionFailure } {
+    let _ = backend.query(mut session,"RESET TIMEZONE")?
+    let zone = backend.query(mut session,"SHOW TIMEZONE")?.scalar()?
+    if zone == "UTC" { "Europe/Paris" } else { "UTC" }
+}
+
+priv fn pg_default_isolation() -> str needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,std.sys.Env } fails { PgSessionFailure } {
+    let backend = PgBackend.open(pg_session_url())?
+    defer PgBackend.close(move backend)
+    let session = backend.session()
+    defer backend.finish(move session)
+    assert backend.config.isolation_level.is_none()
+    backend.query(mut session,"SHOW transaction_isolation")?.scalar()?
+}
+
+priv fn pg_cursor_custom(pid: u32) -> PgSessionCursor {
+    PgSessionCursor { backend_pid: pid,factory: "MyCursor" }
+}
+
+priv fn pg_probe_never(_pid: u32) -> bool { assert false; false }
+priv fn pg_probe_fail(_pid: u32) -> bool { false }
+
+priv fn pg_before_rollback() -> str needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,std.sys.Env } fails { PgSessionFailure } {
+    let backend = PgBackend.open(pg_session_url())?
+    defer PgBackend.close(move backend)
+    let session = backend.session()
+    defer backend.finish(move session)
+    pg_choose_zone(backend,mut session)?
+}
+
+test "postgres backends.postgresql.tests.Tests.test_connect_and_rollback" {
+    provide { std.sys.Host } {
+        let zone = pg_before_rollback()?
+        let backend = PgBackend.open(pg_session_url(), PgSessionSettings { timezone: .Some(zone.clone()) })?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        backend.set_autocommit(mut session,false)?
+        let _ = backend.query(mut session,"SELECT 1")?
+        assert session.in_transaction()
+        backend.rollback(mut session)?
+        assert !session.in_transaction()
+        assert backend.query(mut session,"SHOW TIMEZONE")?.scalar()? == zone
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_connect_non_autocommit" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url(), PgSessionSettings { autocommit: false })?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        let cursor = backend.cursor(mut session)?
+        defer { cursor.close() }
+        assert !session.autocommit()
+        assert backend.execute(mut session,cursor,"SELECT 1")?.scalar()? == "1"
+        assert session.in_transaction()
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_connect_pool" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url(), PgSessionSettings { pool: .Some(PgPoolSettings { min_idle: 0,max_size: 2,timeout_ms: 5000 }) })?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        assert backend.pooled()
+        backend.connect(mut session)?
+        let pid = session.backend_pid()
+        let other = backend.session()
+        defer backend.finish(move other)
+        backend.connect(mut other)?
+        assert pid.is_some() && other.backend_pid() != pid
+        let third = backend.session()
+        defer backend.finish(move third)
+        assert (try backend.connect(mut third)) is .Err(.Database(.Timeout))
+        backend.request_finished(mut session)
+        assert session.backend_pid().is_none()
+        backend.connect(mut third)?
+        assert third.backend_pid() == pid
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_connect_pool_set_to_true" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url(), PgSessionSettings { pool: .Some(PgPoolSettings {}) })?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        assert backend.pooled()
+        assert backend.query(mut session,"SELECT 1")?.scalar()? == "1"
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_connect_pool_with_timezone" {
+    provide { std.sys.Host } {
+        let ordinary = PgBackend.open(pg_session_url())?
+        defer PgBackend.close(move ordinary)
+        let first = ordinary.session()
+        defer ordinary.finish(move first)
+        assert ordinary.query(mut first,"SHOW TIMEZONE")?.scalar()? != "Africa/Nairobi"
+        let backend = PgBackend.open(pg_session_url(), PgSessionSettings { pool: .Some(PgPoolSettings {}), timezone: .Some("Africa/Nairobi") })?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        assert backend.query(mut session,"SHOW TIMEZONE")?.scalar()? == "Africa/Nairobi"
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_pooling_health_checks" {
+    provide { std.sys.Host } {
+        for active in [false,true] {
+            let options = PgSessionSettings { pool: .Some(PgPoolSettings {}), health_checks: active }
+            let backend = PgBackend.open(pg_session_url(),options)?
+            defer PgBackend.close(move backend)
+            assert backend.check_on_checkout() == active
+            let first = backend.session()
+            defer backend.finish(move first)
+            assert backend.query(mut first,"SELECT 42")?.scalar()? == "42"
+            let pid = first.backend_pid()
+            backend.request_finished(mut first)
+            assert backend.query(mut first,"SELECT 43")?.scalar()? == "43"
+            assert first.backend_pid() == pid
+        }
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_cannot_open_new_connection_in_atomic_block" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url(), PgSessionSettings { pool: .Some(PgPoolSettings {}) })?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        session.in_atomic_block = true
+        session.closed_in_transaction = true
+        assert (try backend.ensure(mut session)) is .Err(.Programming("Cannot open a new connection in an atomic block."))
+        assert session.backend_pid().is_none()
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_pooling_not_support_persistent_connections" {
+    provide { std.sys.Host } {
+        let settings = PgSessionSettings { pool: .Some(PgPoolSettings {}),max_age_seconds: .Some(10) }
+        match move (try PgBackend.open(pg_session_url(),settings)) {
+            .Err(reason) => assert reason == .Configuration("Pooling doesn't support persistent connections."),
+            .Ok(backend) => { PgBackend.close(move backend); fail sql.Error.Usage },
+        }
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_connect_isolation_level" {
+    provide { std.sys.Host } {
+        assert pg_default_isolation()? == "read committed"
+        let backend = PgBackend.open(pg_session_url(), PgSessionSettings { isolation_level: .Some(4) })?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        backend.set_autocommit(mut session,false)?
+        assert session.in_transaction()
+        assert backend.query(mut session,"SHOW transaction_isolation")?.scalar()? == "serializable"
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_connect_invalid_isolation_level" {
+    provide { std.sys.Host } {
+        assert pg_default_isolation()? == "read committed"
+        let backend = PgBackend.open(pg_session_url(), PgSessionSettings { isolation_level: .Some(-1) })?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        let message = "Invalid transaction isolation level -1 specified. Use one of the psycopg.IsolationLevel values."
+        assert (try backend.ensure(mut session)).err() == .Some(.Configuration(message))
+        assert session.backend_pid().is_none()
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_connect_role" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url(), PgSessionSettings { assume_role: .Some("django_nonexistent_role") })?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        assert (try backend.connect(mut session)) is .Err(.Server("22023","role \"django_nonexistent_role\" does not exist"))
+        assert session.backend_pid().is_none()
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_connect_server_side_binding" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url(), PgSessionSettings { server_side_binding: true })?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        backend.connect(mut session)?
+        let cursor = backend.cursor(mut session)?
+        defer { cursor.close() }
+        assert cursor.factory == "ServerBindingCursor"
+        assert backend.execute(mut session,cursor,"SELECT $1::text",["driver's value"])?.scalar()? == "driver's value"
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_connect_custom_cursor_factory" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url(), PgSessionSettings { cursor_factory: .Some(pg_cursor_custom) })?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        backend.connect(mut session)?
+        let cursor = backend.cursor(mut session)?
+        defer { cursor.close() }
+        assert cursor.factory == "MyCursor"
+        assert backend.execute(mut session,cursor,"SELECT $1::text",["driver's value"])?.scalar()? == "driver's value"
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_connect_no_is_usable_checks" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url())?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        session.check = .Some(pg_probe_never)
+        backend.connect(mut session)?
+        assert session.backend_pid().is_some() && session.checks == 0
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_client_encoding_utf8_enforce" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url(), PgSessionSettings { client_encoding: "iso-8859-2" })?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        backend.connect(mut session)?
+        assert session.parameter("client_encoding") == .Some("UTF8")
+        assert backend.query(mut session,"SHOW client_encoding")?.scalar()? == "UTF8"
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_select_ascii_array" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url())?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        let value = ["awef"]
+        let parameter = pg_text_array_parameter(value)?
+        let raw = backend.query(mut session,"SELECT array_to_json($1::text[])::text",[parameter])?.scalar()?
+        let returned = std.json.decode<Vec<str>>(raw)?
+        assert value[0] == returned[0]
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_select_unicode_array" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url())?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        let value = ["ᄲawef"]
+        let parameter = pg_text_array_parameter(value)?
+        let raw = backend.query(mut session,"SELECT array_to_json($1::text[])::text",[parameter])?.scalar()?
+        let returned = std.json.decode<Vec<str>>(raw)?
+        assert value[0] == returned[0]
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_correct_extraction_psycopg_version" {
+    assert pg_psycopg_version("4.2.1 (dt dec pq3 ext lo64)")? == [4u64,2u64,1u64]
+    assert pg_psycopg_version("4.2b0.dev1 (dt dec pq3 ext lo64)")? == [4u64,2u64]
+}
+
+test "postgres backends.postgresql.tests.Tests.test_copy_cursors" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url(), PgSessionSettings { log_queries: true })?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        let _ = backend.query(mut session,"CREATE TEMPORARY TABLE django_session(session_key text)")?
+        let _ = backend.query(mut session,"INSERT INTO django_session VALUES ('a'), ('b')")?
+        session.reset_queries()
+        let statement = "COPY django_session TO STDOUT (FORMAT CSV, HEADER)"
+        let cursor = backend.cursor(mut session)?
+        defer { cursor.close() }
+        let lines = ""
+        for chunk in backend.copy_out(mut session,cursor,statement)? { lines.push(std.text.from_utf8_lossy(chunk)) }
+        assert lines == "session_key\na\nb\n"
+        assert session.query_log().statements == [statement.clone()]
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_compose_sql_when_no_connection" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url())?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        assert session.backend_pid().is_none()
+        assert pg_compose_sql("SELECT %s",["test"])? == "SELECT 'test'"
+        assert session.backend_pid().is_none()
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_bypass_timezone_configuration" {
+    provide { std.sys.Host } {
+        for enabled in [true,false] {
+            let backend = PgBackend.open(pg_session_url())?
+            defer PgBackend.close(move backend)
+            let session = backend.session()
+            defer backend.finish(move session)
+            let zone = pg_choose_zone(backend,mut session)?
+            let conf = PgSessionSettings { timezone: .Some(zone.clone()) }
+            assert backend.configure(mut session,conf,PgSetupPolicy { timezone: enabled })? == enabled
+            assert (backend.query(mut session,"SHOW TIMEZONE")?.scalar()? == zone) == enabled
+        }
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_bypass_role_configuration" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url())?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        backend.connect(mut session)?
+        let config = PgSessionSettings { assume_role: .Some("django_nonexistent_role") }
+        assert !backend.configure(mut session,config,PgSetupPolicy { role: false })?
+    }
+}

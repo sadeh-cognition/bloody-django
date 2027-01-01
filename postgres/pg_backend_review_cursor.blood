@@ -1,0 +1,151 @@
+namespace briar
+
+pub fn PgBackend.cursor(backend: PgBackend,mut session: PgSession) -> PgSessionCursor
+    needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots } fails { PgSessionFailure } {
+    backend.ensure(mut session)?
+    let pid = session.backend_pid() ?? fail PgSessionFailure.Closed
+    if backend.config.cursor_factory is .Some(create) {
+        let custom = create(pid)
+        if custom.closed || custom.backend_pid != pid { fail PgSessionFailure.Closed }
+        custom.checkout = session.checkout
+        return custom
+    }
+    let factory = if backend.config.server_side_binding { "ServerBindingCursor" } else { "Cursor" }
+    PgSessionCursor { backend_pid: pid,factory,checkout: session.checkout }
+}
+
+/// Scope a cursor independent of the lifetime of the physical session.
+@inline
+pub fn PgSessionCursor.use(mut cursor: PgSessionCursor, body: |PgSessionCursor| -> () from { body } fails E)
+    fails { E } {
+    defer { cursor.close() }
+    body(cursor)?
+}
+
+priv fn pg_record_query(backend: PgBackend,mut session: PgSession,source: str) -> str {
+    let sql_text = if session.wrapper is .Some(wrap) { wrap(source).clone() } else { source.clone() }
+    if backend.config.log_queries && session.limit != 0 {
+        if session.queries.len() >= session.limit {
+            let recent: Vec<str> = []
+            for i in 1..session.queries.len() { recent.push(session.queries[i].clone()) }
+            session.queries = move recent
+        }
+        session.queries.push(sql_text.clone())
+    }
+    sql_text
+}
+
+pub struct PgQueryLog {
+    pub statements: Vec<str>,
+    pub warning: Option<str> = .None,
+    pub source: str = "",
+}
+
+pub fn PgSession.query_log(session: PgSession,source: str = "") -> PgQueryLog {
+    let n = session.limit
+    let history = PgQueryLog { statements: session.queries.clone() }
+    if n > 0 && session.queries.len() == n {
+        history.warning = .Some("Limit for query logging exceeded, only the last $n queries will be returned.")
+        history.source = source.clone()
+    }
+    history
+}
+
+pub fn PgSession.reset_queries(mut session: PgSession) { session.queries = [] }
+
+priv fn pg_cursor_begin(backend: PgBackend,mut session: PgSession, cursor: PgSessionCursor,source: str)
+    -> str needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { PgSessionFailure } {
+    if backend.id != session.owner || cursor.checkout != session.checkout || cursor.closed || session.backend_pid() != .Some(cursor.backend_pid) {
+        fail PgSessionFailure.Closed
+    }
+    if !session.automatic && !session.in_transaction() {
+        let _ = pg_session_send(backend,mut session,"BEGIN")?
+    }
+    pg_record_query(backend,mut session,source)
+}
+
+/// A trusted single PostgreSQL statement with positional $1 through $4
+/// parameters. Text parameters always use the extended query protocol.
+pub fn PgBackend.execute(backend: PgBackend,mut session: PgSession, cursor: PgSessionCursor, statement: str, params: [str] = [])
+    -> PgSessionResult needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { PgSessionFailure } {
+    let actual = pg_cursor_begin(backend,mut session,cursor,statement)?
+    pg_session_send(backend,mut session,actual,params)?
+}
+
+pub fn PgBackend.query(backend: PgBackend,mut session: PgSession,statement: str,params: [str] = [])
+    -> PgSessionResult needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots } fails { PgSessionFailure } {
+    let cursor = backend.cursor(mut session)?
+    defer { cursor.close() }
+    backend.execute(mut session,cursor,statement,params)?
+}
+
+/// COPY TO STDOUT collects wire chunks. Callers must bound the size of
+/// exported data. The query log contains one entry for the entire COPY.
+pub fn PgBackend.copy_out(backend: PgBackend,mut session: PgSession,cursor: PgSessionCursor,statement: str)
+    -> Vec<Vec<u8>> needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { PgSessionFailure } {
+    let actual = pg_cursor_begin(backend,mut session,cursor,statement)?
+    let old = std.mem.replace<Option<sql.pg.Lease>>(mut session.lease,.None)
+    let .Some(handle) = move old else { fail PgSessionFailure.Closed }
+    defer { pg_session_keep(backend,mut session,move handle) }
+    errdefer { session.errors_occurred = true }
+    handle.conn.copy_out_chunks(actual) catch {
+        error => {
+            if error is .Server(info) { fail PgSessionFailure.Server(info.code.clone(),info.message.clone()) }
+            fail PgSessionFailure.Database(.Connection)
+        },
+    }
+}
+
+/// Encode one-dimensional non-null text values as one array parameter.
+pub fn pg_text_array_parameter(values: [str]) -> str fails { PgSessionFailure } {
+    let fields: Vec<str> = []
+    for value in values {
+        if value.contains("\0") { fail PgSessionFailure.Decode }
+        let escaped = value.replace("\\","\\\\").replace("\"","\\\"")
+        fields.push("\"$escaped\"")
+    }
+    "{${std.text.join(fields,",")}}"
+}
+
+/// Diagnostic SQL for Django-style positional placeholders. Use execute()
+/// with bound parameters for execution. Never use this for identifiers.
+pub fn pg_compose_sql(source: str,values: [str]) -> str fails { PgSessionFailure } {
+    let pieces: Vec<str> = []
+    let at = 0u64
+    let used = 0u64
+    while at < source.len() {
+        let marker = source[at..source.len()].find("%") ?? break
+        let end = at + marker
+        pieces.push(source[at..end].clone())
+        if end+1 >= source.len() { fail PgSessionFailure.Decode }
+        if source.byte(end+1) == '%' { pieces.push("%") }
+        else if source.byte(end+1) == 's' && used < values.len {
+            if values[used].contains("\0") { fail PgSessionFailure.Decode }
+            let quoted = values[used].replace("'","''")
+            if quoted.contains("\\") {
+                let escaped = quoted.replace("\\","\\\\")
+                pieces.push("E'$escaped'")
+            } else { pieces.push("'$quoted'") }
+            used += 1
+        } else { fail PgSessionFailure.Decode }
+        at = end+2
+    }
+    if used != values.len { fail PgSessionFailure.Decode }
+    pieces.push(source[at..source.len()].clone())
+    std.text.join(pieces,"")
+}
+
+pub fn pg_psycopg_version(version: str) -> Vec<u64> fails { PgSessionFailure } {
+    let parts: Vec<u64> = []
+    let start = 0u64
+    while start < version.len() {
+        let at = start
+        while at < version.len() && std.text.is_ascii_digit(version.byte(at)) { at += 1 }
+        if at == start { break }
+        parts.push(std.num.parse_u64(version[start..at]) ?? fail PgSessionFailure.Decode)
+        if at == version.len() || version.byte(at) != '.' { break }
+        start = at+1
+    }
+    if parts.is_empty() { fail PgSessionFailure.Decode }
+    parts
+}

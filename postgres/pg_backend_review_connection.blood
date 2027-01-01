@@ -1,0 +1,152 @@
+namespace briar
+
+@derive(Copy)
+pub struct PgSetupPolicy {
+    pub timezone: bool = true,
+    pub role: bool = true,
+}
+
+priv fn pg_session_configure(mut handle: sql.pg.Lease, conf: PgSessionSettings, policy: PgSetupPolicy)
+    -> bool needs { std.sys.Net,std.sys.Poll } fails { PgSessionFailure } {
+    let changed = false
+    if policy.timezone && conf.timezone is .Some(zone) {
+        let current = pg_wire_query(mut handle,"SHOW TIME ZONE",[])?.scalar()?
+        if current != zone {
+            let _ = pg_wire_query(mut handle,"SELECT set_config('TimeZone',$1,false)",[zone.clone()])?
+            changed = true
+        }
+    }
+    if policy.role && conf.assume_role is .Some(name) {
+        if name.is_empty() || name.contains("\0") || name.len() > 63 { fail PgSessionFailure.Configuration("Invalid role name.") }
+        let role = name.replace("\"","\"\"")
+        let _ = pg_wire_query(mut handle,"SET ROLE \"$role\"",[])?
+        changed = true
+    }
+    changed
+}
+
+pub fn PgBackend.configure(backend: PgBackend,mut session: PgSession, settings: PgSessionSettings,policy: PgSetupPolicy = PgSetupPolicy {})
+    -> bool needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { PgSessionFailure } {
+    if session.owner != backend.id || session.in_transaction() { fail PgSessionFailure.Programming("Configure only an idle connection.") }
+    let old = std.mem.replace<Option<sql.pg.Lease>>(mut session.lease,.None)
+    let .Some(handle) = move old else { fail PgSessionFailure.Closed }
+    defer { pg_session_keep(backend,mut session,move handle) }
+    pg_session_configure(mut handle,settings,policy)?
+}
+
+priv fn pg_session_keep(backend: PgBackend,mut session: PgSession,move handle: sql.pg.Lease)
+    needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
+    let previous = std.mem.replace<Option<sql.pg.Lease>>(mut session.lease,.Some(move handle))
+    if move previous is .Some(old) { backend.pool.discard(move old) }
+}
+
+pub fn PgBackend.connect(backend: PgBackend,mut session: PgSession)
+    needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots } fails { PgSessionFailure } {
+    if session.owner != backend.id { fail PgSessionFailure.Closed }
+    if session.backend_pid().is_some() { return }
+    if session.in_atomic_block && session.closed_in_transaction {
+        fail PgSessionFailure.Programming("Cannot open a new connection in an atomic block.")
+    }
+    let isolation = ""
+    if backend.config.isolation_level is .Some(level) {
+        isolation = match PgIsolation.parse(level)? {
+            .ReadUncommitted => "READ UNCOMMITTED",
+            .ReadCommitted => "READ COMMITTED",
+            .RepeatableRead => "REPEATABLE READ",
+            .Serializable => "SERIALIZABLE",
+        }
+    }
+    let handle = backend.pool.acquire() catch { e => fail PgSessionFailure.Database(e) }
+    errdefer backend.pool.discard(move handle)
+    // Configuration happens outside the first transaction. A later
+    // ROLLBACK cannot roll back the role, time zone or isolation setting.
+    let _ = pg_wire_query(mut handle,"SET client_encoding TO 'UTF8'",[])?
+    let _ = pg_session_configure(mut handle,backend.config,PgSetupPolicy {})?
+    if !isolation.is_empty() {
+        let _ = pg_wire_query(mut handle,"SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL $isolation",[])?
+    }
+    session.checkout = std.sync.next_unique_id()
+    session.opened = std.sys.Clock.now()
+    session.pending_health = false
+    session.errors_occurred = false
+    session.closed_in_transaction = false
+    session.automatic = backend.config.autocommit
+    if session.on_created is .Some(signal) { signal(handle.conn.backend_pid(),mut session.notifications) }
+    pg_session_keep(backend,mut session,move handle)
+}
+
+pub fn PgBackend.is_usable(backend: PgBackend,mut session: PgSession)
+    -> bool needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
+    if session.owner != backend.id { return false }
+    let old = std.mem.replace<Option<sql.pg.Lease>>(mut session.lease,.None)
+    let .Some(handle) = move old else { return false }
+    defer { pg_session_keep(backend,mut session,move handle) }
+    session.checks += 1
+    if session.check is .Some(verify) { return verify(handle.conn.backend_pid()) }
+    (try pg_wire_query(mut handle,"SELECT 1",[])) is .Ok(_)
+}
+
+pub fn PgBackend.request_finished(backend: PgBackend,mut session: PgSession) needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
+    assert backend.id == session.owner
+    if session.backend_pid().is_none() { return }
+    session.pending_health = backend.config.health_checks
+    if session.in_transaction() || session.automatic != backend.config.autocommit {
+        backend.disconnect(mut session)
+        return
+    }
+    if session.errors_occurred {
+        if !backend.is_usable(mut session) { backend.disconnect(mut session); return }
+        session.errors_occurred = false
+        session.pending_health = false
+    }
+    if backend.config.max_age_seconds is .Some(age) && (std.sys.Clock.now()-session.opened)/1000000000 >= age {
+        let old = std.mem.replace<Option<sql.pg.Lease>>(mut session.lease,.None)
+        if move old is .Some(handle) { pg_return_session(backend,move handle) }
+    }
+}
+
+pub fn PgBackend.ensure(backend: PgBackend,mut session: PgSession) needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots } fails { PgSessionFailure } {
+    if session.owner != backend.id { fail PgSessionFailure.Closed }
+    if session.pending_health && session.backend_pid().is_some() {
+        session.pending_health = false
+        if !backend.is_usable(mut session) { backend.disconnect(mut session) }
+    }
+    backend.connect(mut session)?
+}
+
+priv fn pg_session_send(backend: PgBackend,mut session: PgSession,statement: str,params: [str] = [])
+    -> PgSessionResult needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { PgSessionFailure } {
+    let old = std.mem.replace<Option<sql.pg.Lease>>(mut session.lease,.None)
+    let .Some(handle) = move old else { fail PgSessionFailure.Closed }
+    defer { pg_session_keep(backend,mut session,move handle) }
+    errdefer { session.errors_occurred = true }
+    pg_wire_query(mut handle,statement,params)?
+}
+
+pub fn PgBackend.set_autocommit(backend: PgBackend,mut session: PgSession,enabled: bool)
+    needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots } fails { PgSessionFailure } {
+    backend.ensure(mut session)?
+    if enabled && session.in_transaction() {
+        fail PgSessionFailure.Programming("Commit or roll back before enabling autocommit.")
+    }
+    if !enabled && !session.in_transaction() {
+        let _ = pg_session_send(backend,mut session,"BEGIN")?
+    }
+    session.automatic = enabled
+}
+
+pub fn PgBackend.commit(backend: PgBackend,mut session: PgSession)
+    needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { PgSessionFailure } {
+    if session.owner != backend.id { fail PgSessionFailure.Closed }
+    if session.in_transaction() {
+        if session.lease is .Some(handle) && handle.conn.tx_status() is .Failed { fail PgSessionFailure.Database(.Transaction) }
+        let _ = pg_session_send(backend,mut session,"COMMIT")?
+    }
+}
+
+pub fn PgBackend.rollback(backend: PgBackend,mut session: PgSession)
+    needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { PgSessionFailure } {
+    if session.owner != backend.id { fail PgSessionFailure.Closed }
+    if session.in_transaction() { let _ = pg_session_send(backend,mut session,"ROLLBACK")? }
+    session.errors_occurred = false
+}

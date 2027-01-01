@@ -1,0 +1,194 @@
+namespace briar
+
+/// Connection lifecycle separate from the query builder. A session owns
+/// exactly one pinned physical connection until release or disconnection.
+/// Open a backend once, create a session per user of it, and defer
+/// backend.finish(move session) before PgBackend.close(move backend).
+@derive(std.Eq,std.Show)
+pub enum PgSessionFailure {
+    Configuration(str), Programming(str), Database(sql.Error), Server(str,str), Closed, Decode,
+}
+
+@derive(Copy,std.Eq,std.Show)
+pub enum PgIsolation { ReadUncommitted, ReadCommitted, RepeatableRead, Serializable }
+
+pub fn PgIsolation.parse(level: i64) -> PgIsolation fails { PgSessionFailure } {
+    match level {
+        1 => .ReadUncommitted,
+        2 => .ReadCommitted,
+        3 => .RepeatableRead,
+        4 => .Serializable,
+        _ => fail PgSessionFailure.Configuration("Invalid transaction isolation level $level specified. Use one of the psycopg.IsolationLevel values."),
+    }
+}
+
+@derive(Copy)
+pub struct PgPoolSettings {
+    pub max_size: u64 = 10,
+    pub min_idle: u64 = 0,
+    pub timeout_ms: u64 = 5000,
+}
+
+pub struct PgSessionSettings {
+    pub database: Option<str> = .None,
+    pub timezone: Option<str> = .Some("UTC"),
+    pub assume_role: Option<str> = .None,
+    pub isolation_level: Option<i64> = .None,
+    pub autocommit: bool = true,
+    pub client_encoding: str = "UTF8",
+    pub health_checks: bool = false,
+    pub pool: Option<PgPoolSettings> = .None,
+    pub max_age_seconds: Option<u64> = .Some(0),
+    pub server_side_binding: bool = false,
+    pub cursor_factory: Option<fn(u32) -> PgSessionCursor> = .None,
+    pub log_queries: bool = false,
+    pub queries_limit: u64 = 9000,
+}
+
+pub struct PgBackend {
+    priv pool: sql.pg.Pool,
+    priv config: PgSessionSettings,
+    priv id: u64,
+    priv check_on_checkout: bool,
+}
+
+pub fn PgBackend.open(url: str,settings: PgSessionSettings = PgSessionSettings {}) -> PgBackend fails { PgSessionFailure } {
+    let conf = try { sql.pg.PoolConfig.from_pg(.from_url(url)?) } catch {
+        _ => fail PgSessionFailure.Configuration("Invalid PostgreSQL connection URL."),
+    }
+    if settings.database is .Some(name) { conf.pg.database = name.clone() }
+    if settings.pool is .Some(options) {
+        if settings.max_age_seconds != .Some(0) {
+            fail PgSessionFailure.Configuration("Pooling doesn't support persistent connections.")
+        }
+        conf.min_idle = options.min_idle
+        conf.max_size = options.max_size
+        conf.acquire_timeout_ms = options.timeout_ms
+        conf.test_on_checkout = settings.health_checks
+    }
+    // A pooled session must be able to DISCARD ALL without invalidating
+    // the driver's statement cache for its next owner.
+    conf.stmt_cache = .Off
+    let pool = sql.pg.Pool.open(conf) catch { e => fail PgSessionFailure.Database(e) }
+    PgBackend { pool: move pool, config: settings.clone(), id: std.sync.next_unique_id(), check_on_checkout: conf.test_on_checkout }
+}
+
+pub fn PgBackend.pooled(backend: PgBackend) -> bool { backend.config.pool.is_some() }
+
+pub fn PgBackend.check_on_checkout(backend: PgBackend) -> bool { backend.check_on_checkout }
+
+pub fn PgBackend.close(move backend: PgBackend) needs { std.sys.Net,std.sys.Poll } {
+    let PgBackend { pool, .. } = move backend
+    sql.pg.Pool.close(move pool)
+}
+
+pub struct PgSessionCursor {
+    priv checkout: u64 = 0,
+    pub factory: str = "Cursor",
+    pub backend_pid: u32,
+    pub closed: bool = false,
+}
+
+pub fn PgSessionCursor.close(mut cursor: PgSessionCursor) { cursor.closed = true }
+
+pub struct PgSessionResult {
+    pub rows: Vec<Vec<Option<str>>> = [],
+    pub affected: i64 = 0,
+}
+
+pub fn PgSessionResult.scalar(value: PgSessionResult) -> str fails { PgSessionFailure } {
+    if value.rows.len() != 1 || value.rows[0].len() != 1 { fail PgSessionFailure.Decode }
+    value.rows[0][0].clone() ?? fail PgSessionFailure.Decode
+}
+
+pub linear struct PgSession {
+    priv owner: u64,
+    priv lease: Option<sql.pg.Lease> = .None,
+    priv opened: u64 = 0,
+    priv pending_health: bool = false,
+    priv checkout: u64 = 0,
+    priv queries: Vec<str> = [],
+    priv limit: u64,
+    priv automatic: bool,
+    pub errors_occurred: bool = false,
+    pub in_atomic_block: bool = false,
+    pub closed_in_transaction: bool = false,
+    pub checks: u64 = 0,
+    pub check: Option<fn(u32) -> bool> = .None,
+    pub wrapper: Option<fn(str) -> str> = .None,
+    pub on_created: Option<fn(u32,mut Vec<u32>) -> ()> = .None,
+    pub notifications: Vec<u32> = [],
+}
+
+pub fn PgBackend.session(backend: PgBackend) -> PgSession {
+    PgSession { owner: backend.id,limit: backend.config.queries_limit,automatic: backend.config.autocommit }
+}
+
+pub fn PgSession.backend_pid(session: PgSession) -> Option<u32> {
+    if session.lease is .Some(lease) { return .Some(lease.conn.backend_pid()) }
+    .None
+}
+
+pub fn PgSession.autocommit(session: PgSession) -> bool { session.automatic }
+
+pub fn PgSession.in_transaction(session: PgSession) -> bool {
+    if session.lease is .Some(lease) { return !(lease.conn.tx_status() is .Idle) }
+    false
+}
+
+pub fn PgSession.parameter(session: PgSession,key: str) -> Option<str> {
+    if session.lease is .Some(lease) { return lease.conn.server_param(key) }
+    .None
+}
+
+priv fn pg_return_session(backend: PgBackend,move lease: sql.pg.Lease) needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
+    if !backend.pooled() || lease.conn.is_closed() { backend.pool.discard(move lease); return }
+    if !(lease.conn.tx_status() is .Idle) && (try lease.conn.simple_query("ROLLBACK")) is .Err(_) {
+        backend.pool.discard(move lease)
+        return
+    }
+    if (try lease.conn.simple_query("DISCARD ALL")) is .Err(_) { backend.pool.discard(move lease); return }
+    backend.pool.release(move lease)
+}
+
+pub fn PgBackend.finish(backend: PgBackend, move session: PgSession) needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
+    let PgSession { owner,lease,.. } = move session
+    assert owner == backend.id
+    if move lease is .Some(handle) { pg_return_session(backend,move handle) }
+}
+
+pub fn PgBackend.disconnect(backend: PgBackend,mut session: PgSession) needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
+    assert session.owner == backend.id
+    let old = std.mem.replace<Option<sql.pg.Lease>>(mut session.lease,.None)
+    if move old is .Some(handle) { backend.pool.discard(move handle) }
+    if session.in_atomic_block { session.closed_in_transaction = true }
+}
+
+priv fn pg_wire_query(mut lease: sql.pg.Lease, statement: str, params: [str])
+    -> PgSessionResult needs { std.sys.Net,std.sys.Poll } fails { PgSessionFailure } {
+    let attempt = match params.len {
+        0 => try lease.conn.query(statement,[],0,.None),
+        1 => try lease.conn.query(statement,[.text(params[0])],0,.None),
+        2 => try lease.conn.query(statement,[.text(params[0]),.text(params[1])],0,.None),
+        3 => try lease.conn.query(statement,[.text(params[0]),.text(params[1]),.text(params[2])],0,.None),
+        4 => try lease.conn.query(statement,[.text(params[0]),.text(params[1]),.text(params[2]),.text(params[3])],0,.None),
+        _ => fail PgSessionFailure.Configuration("The session cursor supports at most four bound text parameters."),
+    }
+    let raw = match move attempt {
+        .Err(reason) => {
+            if reason is .Server(info) { fail PgSessionFailure.Server(info.code.clone(),info.message.clone()) }
+            fail PgSessionFailure.Database(.Connection)
+        },
+        .Ok(result) => move result,
+    }
+    let out = PgSessionResult { affected: raw.rows_affected }
+    for record in raw.rows {
+        let row: Vec<Option<str>> = []
+        for field in record {
+            if field is .Some(bytes) { row.push(.Some(std.text.from_utf8_slice(bytes) ?? fail PgSessionFailure.Decode)) }
+            else { row.push(.None) }
+        }
+        out.rows.push(move row)
+    }
+    out
+}
