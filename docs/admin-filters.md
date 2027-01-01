@@ -131,3 +131,39 @@ subqueries to keep each owner in the results at most once. Choose
 scope or `.Empty` to test for records having no related objects.
 A unique non-primary target column must have the same type as the local
 value. Define the corresponding foreign key in the database schema.
+
+## Facet counts
+
+The generated admin offers Show counts and Hide counts. Adding
+`?_facets` displays how many rows would match each choice if the user
+selected it. On a custom list, set `show_facets` to `.Allow` to honor the `_facets`
+query flag, `.Always` to show counts by default, or `.Never` to disable
+them. The default is `.Allow` for `filtered_change_list`.
+
+```blood
+let display = AdminFilterPresentation {
+    show_facets: .Always,
+    order: ["author","period","category","category__isempty"],
+    count_limit: 100,
+}
+let page = site.filtered_change_list(mut db,user,books.objects(),params,
+    filters,[period],[],display)?
+```
+
+The optional order lists menu keys. Unspecified menus follow in declaration
+order. A field may have a separate empty filter alongside its ordinary filter.
+The empty menu key ends in `__isempty`.
+
+Counts apply the other active filters and search to the original authorized
+queryset. They use SQL filtered aggregates in batches of up to 64 choices.
+The response-wide limit defaults to 500 counts. Exceeding it raises
+`bsqlite.Error.ResourceLimit`. Each populated `AdminFilterChoice.count`
+also appears in its display label. A simple choice without a predicate shows
+`(-)`. An `AdminFacetsMixin` callback on the simple filter can supply an
+alternative list of lookup values and count predicates. Its inputs are the
+primary key name and the queryset without that filter's current selection.
+
+Use `AdminSite.checked_change_list` to pass a single fallible predicate
+callback returning `Result<Q,E>`. It preserves the application's error type
+in the result. This entry point resolves the current choice once and disables
+speculative counts for other choices.

@@ -1,0 +1,146 @@
+namespace briar
+
+@derive(Copy,std.Eq)
+pub enum AdminShowFacets { Allow, Always, Never }
+
+pub struct AdminFilterPresentation {
+    pub show_facets: AdminShowFacets = .Allow,
+    // Use each menu's key. Unspecified menus follow in declaration order.
+    pub order: Vec<str> = [],
+    // Per response, before any count queries are issued.
+    pub count_limit: u64 = 500,
+}
+
+/// Optional replacement facet predicates for a simple list filter. A callback
+/// receives the primary-key name and a scope with the filter itself removed.
+/// The returned pairs associate lookup values with their count predicates.
+@derive(Copy)
+pub struct AdminFacetsMixin {
+    pub counts: Option<fn(Option<str>,Option<QuerySet>) -> Vec<(str,Q)>> = .None,
+}
+
+pub fn AdminFacetsMixin.get_facet_counts(provider: AdminFacetsMixin, primary: Option<str>,
+    filtered: Option<QuerySet>) -> Vec<(str,Q)> fails { AdminFilterError } {
+    let count = provider.counts ?? fail AdminFilterError.NotImplemented("subclasses of FacetsMixin must provide a get_facet_counts() method.")
+    count(primary,filtered).clone()
+}
+
+pub fn AdminFilterMenu.key(menu: AdminFilterMenu) -> str {
+    if menu.empty_filter { "${menu.field}__isempty" } else { menu.field.clone() }
+}
+
+priv fn admin_menu_order(mut list: AdminChangeList, order: [str]) {
+    if order.is_empty() { return }
+    let ordered: Vec<AdminFilterMenu> = []
+    let used: Vec<str> = []
+    for key in order {
+        if used.contains(key) { continue }
+        for menu in list.filters { if menu.key() == key { ordered.push(menu.clone()) } }
+        used.push(key.clone())
+    }
+    for menu in list.filters { if !used.contains(menu.key()) { ordered.push(menu.clone()) } }
+    list.filters = move ordered
+}
+
+priv struct AdminFacetScope {
+    base: QuerySet,
+    searched: QuerySet,
+    fields: Vec<str>,
+    specs: Vec<AdminListFilter>,
+    custom: Vec<AdminSimpleListFilter>,
+    paths: Vec<AdminFacetPath>,
+}
+
+// Resolve the hypothetical selection exactly as the next GET would, using
+// the authorized base with search applied but no current list filters.
+priv fn admin_facet_query(mut db: bsqlite.Database, scope: AdminFacetScope, choice: AdminFilterChoice)
+    -> QuerySet needs { std.sys.Fs } fails { bsqlite.Error, AdminFilterError } {
+    let raw = choice.query_string.clone()
+    let params = QueryDict.parse(raw[1..raw.len()])
+    let q = scope.searched.clone()
+    let _ = admin_apply_filters(mut q,scope.fields,params,scope.specs)?
+    let plan = admin_simple_filters(mut db,scope.base,params,scope.fields,scope.custom)?
+    for route in scope.paths { admin_match_relation(mut plan,scope.base,params,route)? }
+    q.where_q(plan.condition)
+    q.subqueries.append_cloned(plan.subqueries)
+    q
+}
+
+priv fn admin_facet_provider(scope: AdminFacetScope, menu: AdminFilterMenu) -> Option<AdminFacetsMixin> {
+    for spec in scope.custom { if spec.parameter_name == menu.field { return spec.facets } }
+    .None
+}
+
+// COUNT(*) FILTER (WHERE ...) gives one scan per menu. Bound values stay
+// in the same order as the predicates. Large menus are split into batches.
+priv fn admin_count_menu(mut db: bsqlite.Database, scope: AdminFacetScope, mut menu: AdminFilterMenu)
+    needs { std.sys.Fs } fails { bsqlite.Error, AdminFilterError } {
+    let table = db_name(scope.base.model.table)?
+    let custom = admin_facet_provider(scope,menu)
+    let overrides: Vec<(str,Q)> = []
+    let filtered = scope.searched.clone()
+    if custom is .Some(provider) {
+        filtered = admin_facet_query(mut db,scope,menu.choices[0])?
+        overrides = provider.get_facet_counts(.Some("id"),.Some(filtered.clone()))?
+    }
+    let i: u64 = if menu.count_all { 0 } else { 1 }
+    while i < menu.choices.len() {
+        let expressions: Vec<str> = []
+        let positions: Vec<u64> = []
+        let args: Vec<bsqlite.OwnedVal> = []
+        while i < menu.choices.len() && expressions.len() < 64 && args.len() < 512 {
+            let item = menu.choices[i].clone()
+            let query = if custom.is_some() {
+                let (code,_) = menu.lookup_choices[i-1]
+                let q = filtered.clone()
+                let rule: Option<Q> = for (value,predicate) in overrides {
+                    if code == value { break .Some(predicate.clone()) }
+                } else { .None }
+                if rule is .Some(condition) { q.where_q(condition); item.unavailable = false }
+                else { item.unavailable = true }
+                move q
+            } else { admin_facet_query(mut db,scope,item)? }
+            if item.unavailable {
+                menu.choices[i].display = "${item.display} (-)"
+            } else {
+                let suffix = db_conditions(query,.SQLite,mut args)?
+                expressions.push(if suffix.is_empty() { "COUNT(*)" } else { "COUNT(*) FILTER ($suffix)" })
+                positions.push(i)
+            }
+            i += 1
+        }
+        if expressions.is_empty() { continue }
+        let projection = std.text.join(expressions,", ")
+        let rows = db.query_params("SELECT $projection FROM $table",args)?
+        for j in 0..positions.len() {
+            let .Some(.Int(n)) = rows.cell(0,j) else { fail bsqlite.Error.Corrupt }
+            let at = positions[j]
+            let text = menu.choices[at].display.clone()
+            menu.choices[at].count = .Some(n.to_u64())
+            menu.choices[at].display = "$text ($n)"
+        }
+    }
+}
+
+priv fn admin_present_filters(site: AdminSite, mut db: bsqlite.Database, user: User, entry: AdminRegistration,
+    base: QuerySet, params: QueryDict, specs: [AdminListFilter], custom: [AdminSimpleListFilter],
+    plan: AdminCustomFilters, presentation: AdminFilterPresentation, mut list: AdminChangeList)
+    needs { std.sys.Fs } fails { bsqlite.Error, AdminFilterError } {
+    admin_menu_order(mut list,presentation.order)
+    if presentation.show_facets == .Never ||
+        (presentation.show_facets == .Allow && !params.contains("_facets")) { return }
+    let needed: u64 = 0
+    for menu in list.filters {
+        needed += menu.choices.len()
+        if !menu.count_all { needed -= 1 }
+        if needed > presentation.count_limit { fail bsqlite.Error.ResourceLimit }
+    }
+    let searched = base.clone()
+    let search = params.get("q") ?? ""
+    if !search.contains("\0") { admin_apply_search(site,entry,mut db,user,mut searched,search)? }
+    let scope = AdminFacetScope { base: base.clone(),searched,fields: entry.options.list_filter.clone(),
+        specs: [],custom: [],paths: plan.paths.clone() }
+    for spec in specs { scope.specs.push(spec.clone()) }
+    for spec in custom { scope.custom.push(spec.clone()) }
+    for i in 0..list.filters.len() { admin_count_menu(mut db,scope,mut list.filters[i])? }
+}
