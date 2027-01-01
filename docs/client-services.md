@@ -78,3 +78,9 @@ Implement `FallibleClientViews` and provide `CaptureClientFailures` with `Client
 Call `client.snapshot(response)` immediately after a visit. `snapshot.duplicate()` copies the response while sharing an immutable handle to the browser snapshot, request and resolver match. Close each handle once using `defer ClientSnapshot.close(move snapshot)`. To read parsed JSON repeatedly, use `response.document()?` and borrow its single decoded value with `document.json()`. `ClientOptions.encode_json` accepts a typed encoder for JSON and vendor JSON requests.
 
 The redirect tests exercise HTTP 307 and 308 for all eight methods. Blood's HTTP transport disallows TRACE bodies. The TRACE cases check form data in request preparation and redirect handling, then use a bodyless request on the transport. This is a known difference from Django's test transport.
+
+## Gateway input and stream adapters
+
+`WsgiRequest.new` accepts WSGI metadata including the Latin-1 representation of PATH_INFO and an optional forced script prefix. Copies share the original environment. Close each copy. Use `GatewayInput` to read a declared number of bytes via a bounded reader. Transport failures surface as `InputReadError.UnreadablePost`. Invalid lengths and malformed form content are separate errors.
+
+Provide `ResponseChunks` and a task pool for `TaskStream.anext`. When a synchronous consumer needs a task stream, `as_sync` collects it first. In the opposite direction `StreamingHttpResponse.as_task_stream` buffers synchronous input. Both adapters enforce byte and chunk limits and expose the conversion warning in the stream's `warning` field. The caller retains responsibility for closing the original source. Prefer matching the consumer to the producer to avoid buffering.
