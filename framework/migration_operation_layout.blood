@@ -1,0 +1,190 @@
+namespace briar
+
+@derive(std.Eq)
+priv struct OperationColumn {
+    field: str,
+    name: str,
+    ddl: str,
+    affinity: str,
+    automatic: bool = false,
+    primary: bool = false,
+}
+
+priv struct OperationTable {
+    table: str,
+    fields: Vec<OperationColumn> = [],
+    indexes: Vec<(str,str)> = [],
+}
+
+priv fn operation_column(field: MigrationField) -> str {
+    if !field.db_column.is_empty() { return field.db_column.clone() }
+    let name = field.column.name.clone()
+    if field.column.kind is .Foreign(_) { return "${name}_id" }
+    name
+}
+
+priv fn operation_primary(model: HistoricalModel) -> MigrationField fails { StateError } {
+    let result: Option<MigrationField> = .None
+    for field in model.definition.fields {
+        if !field.primary_key && field.field_type != "AutoField" { continue }
+        if result.is_some() { fail StateError.Duplicate("Multiple primary keys in ${model.key()}") }
+        result = .Some(field.clone())
+    }
+    if result is .Some(field) { return field.clone() }
+    MigrationField { field_type: "AutoField",column: Field { name: "id",kind: .Integer } }
+}
+
+priv fn operation_type(field: MigrationField) -> str fails { StateError } {
+    let kind = field.column.kind
+    let name = field.field_type
+    if name == "FloatField" { return "REAL" }
+    if kind == .Text && (name.is_empty() || name == "CharField" || name == "TextField") { return "TEXT" }
+    if kind == .Integer && (name.is_empty() || name == "AutoField" || name == "IntegerField" ||
+        name == "BigIntegerField" || name == "PositiveIntegerField") { return "INTEGER" }
+    if kind == .Boolean && (name.is_empty() || name == "BooleanField") { return "INTEGER" }
+    fail StateError.Unsupported(name.clone())
+}
+
+priv fn operation_default(field: MigrationField,affinity: str) -> str fails { bsqlite.Error } {
+    if field.column.default_value.is_none() {
+        if field.db_default { fail bsqlite.Error.Unsupported }
+        return ""
+    }
+    if affinity == "REAL" {
+        let value = field.column.default_value ?? fail bsqlite.Error.Usage
+        let n = std.num.parse_f64(value) ?? fail bsqlite.Error.Mismatch
+        if !n.is_finite() { fail bsqlite.Error.Mismatch }
+        return " DEFAULT $n"
+    }
+    let value = db_field_default_sql(field.column)? ?? fail bsqlite.Error.Mismatch
+    " DEFAULT $value"
+}
+
+priv fn operation_field(state: ProjectState,model: HistoricalModel,field: MigrationField,scope: MigrationScope)
+    -> OperationColumn fails { StateError,bsqlite.Error } {
+    let name = operation_column(field)
+    let column = db_name(name)?
+    if !field.attributes.is_empty() || !field.through.is_empty() || !field.through_fields.is_empty() ||
+        !field.from_fields.is_empty() { fail StateError.Unsupported(name.clone()) }
+    let auto = field.field_type == "AutoField"
+    let primary = auto || field.primary_key
+    if primary && (field.column.nullable || field.column.default_value.is_some()) { fail StateError.Invalid(name.clone()) }
+    let source = field.clone()
+    let constraint = ""
+    if field.column.kind is .Foreign(reference) {
+        if primary || field.to_fields.len() > 1 || field.column.default_value.is_some() ||
+            (!field.field_type.is_empty() && field.field_type != "ForeignKey") { fail StateError.Unsupported(name.clone()) }
+        let target = state_target(model,reference)
+        let parent = state.get(target) ?? fail StateError.Missing(target.clone())
+        if !operation_visible(scope,parent) { fail StateError.Invalid("Foreign key to excluded model $target") }
+        source = if field.to_fields.is_empty() { operation_primary(parent)? }
+            else { parent.get_field(field.to_fields[0]) ?? fail StateError.Missing(field.to_fields[0].clone()) }
+        if !source.primary_key && source.field_type != "AutoField" && !source.column.unique {
+            fail StateError.Invalid("The foreign key target must be unique.")
+        }
+        let table = db_name(historical_table(parent,true))?
+        let key = db_name(operation_column(source))?
+        constraint = " REFERENCES $table($key) ON DELETE CASCADE"
+    } else if !field.to_fields.is_empty() { fail StateError.Invalid(name.clone()) }
+    let affinity = operation_type(source)?
+    let ddl = "$column $affinity"
+    if auto { ddl.push(" PRIMARY KEY AUTOINCREMENT") }
+    else {
+        if !field.column.nullable { ddl.push(" NOT NULL") }
+        if primary { ddl.push(" PRIMARY KEY") } else if field.column.unique { ddl.push(" UNIQUE") }
+        ddl.push(operation_default(field,affinity)?)
+        if source.column.max_length > 0 {
+            if affinity != "TEXT" { fail StateError.Unsupported(name.clone()) }
+            ddl.push(" CHECK (length($column) <= ${source.column.max_length})")
+        }
+        if source.column.kind == .Boolean { ddl.push(" CHECK ($column IN (0,1))") }
+        if source.field_type == "PositiveIntegerField" { ddl.push(" CHECK ($column >= 0)") }
+        ddl.push(constraint)
+    }
+    OperationColumn { field: field.column.name.clone(),name,ddl,affinity,automatic: auto,primary }
+}
+
+priv fn operation_index(mut table: OperationTable,name: str,fields: [str],unique: bool)
+    fails { StateError,bsqlite.Error } {
+    for pair in table.indexes {
+        if migration_eq(pair.0,name) { fail StateError.Duplicate(name.clone()) }
+    }
+    let columns: Vec<str> = []
+    let projection = Model { table: table.table.clone(),fields: [] }
+    for column in table.fields { projection.fields.push(Field { name: column.name.clone(),kind: .Text }) }
+    for field in fields {
+        let desc = field.starts_with("-")
+        let key = if desc { field[1..field.len()].clone() } else { field.clone() }
+        let found = for column in table.fields {
+            if column.field == key { break column.name.clone() }
+        } else { fail StateError.Missing(key.clone()) }
+        if desc { columns.push("-$found") } else { columns.push(found.clone()) }
+    }
+    let index = DbIndex { table: table.table.clone(),name: name.clone(),fields: columns,unique }
+    let sql = index.create_sql([projection],.SQLite)?
+    table.indexes.push((name.clone(),move sql))
+}
+
+priv fn operation_table(state: ProjectState,item: HistoricalModel,scope: MigrationScope)
+    -> OperationTable fails { StateError,bsqlite.Error } {
+    let options = item.definition.options
+    if !options.constraints.is_empty() || !options.bases.is_empty() || !options.table_comment.is_empty() ||
+        !options.order_field.is_empty() { fail StateError.Unsupported(item.key()) }
+    for entry in options.metadata {
+        if entry.0 != "swappable" { fail StateError.Unsupported(entry.0.clone()) }
+    }
+    let name = historical_table(item,true)
+    let lower = std.text.lower(name)
+    if lower == REBUILD_TABLE || lower.starts_with("sqlite_") || lower == "briar_migrations" ||
+        lower == "briar_named_migrations" { fail StateError.Invalid(name.clone()) }
+    let table = OperationTable { table: name.clone() }
+    let primary = operation_primary(item)?
+    if item.get_field(primary.column.name).is_none() {
+        table.fields.push(operation_field(state,item,primary,scope)?)
+    } else if !primary.primary_key && primary.field_type == "AutoField" {
+        let actual = item.get_field(primary.column.name) ?? fail StateError.Missing(primary.column.name.clone())
+        if actual.field_type != "AutoField" { fail StateError.Invalid(item.key()) }
+    }
+    for field in item.definition.fields {
+        if field.field_type == "ForeignObject" {
+            let .Foreign(reference) = field.column.kind else { fail StateError.Invalid(field.column.name.clone()) }
+            let target = state_target(item,reference)
+            let other = state.get(target) ?? fail StateError.Missing(target.clone())
+            if field.from_fields.is_empty() || field.from_fields.len() != field.to_fields.len() {
+                fail StateError.Invalid(field.column.name.clone())
+            }
+            for i in 0..field.from_fields.len() {
+                if item.get_field(field.from_fields[i]).is_none() || other.get_field(field.to_fields[i]).is_none() {
+                    fail StateError.Invalid(field.column.name.clone())
+                }
+            }
+            continue
+        }
+        let col = operation_field(state,item,field,scope)?
+        for prior in table.fields {
+            if migration_eq(prior.name,col.name) { fail StateError.Duplicate(col.name.clone()) }
+        }
+        table.fields.push(move col)
+    }
+    for index in options.indexes {
+        if !index.expression.is_empty() || !index.condition.is_empty() { fail StateError.Unsupported(index.name.clone()) }
+        operation_index(mut table,index.name,index.fields,index.unique)?
+    }
+    for i in 0..options.together.len() { operation_index(mut table,"${name}_unique_$i",options.together[i],true)? }
+    for i in 0..options.index_together.len() { operation_index(mut table,"${name}_index_$i",options.index_together[i],false)? }
+    table
+}
+
+priv fn operation_layout(state: ProjectState,scope: MigrationScope)
+    -> Vec<OperationTable> fails { StateError,bsqlite.Error } {
+    let tables: Vec<OperationTable> = []
+    for item in state.ordered_models()? {
+        if !operation_visible(scope,item) { continue }
+        let table = operation_table(state,item,scope)?
+        for other in tables {
+            if migration_eq(other.table,table.table) { fail StateError.Duplicate(table.table.clone()) }
+        }
+        tables.push(move table)
+    }
+    tables
+}

@@ -1,0 +1,197 @@
+namespace briar
+
+priv struct OperationDDL {
+    statements: Vec<str> = [],
+    before: Vec<OperationTable> = [],
+    unchanged: Vec<OperationTable> = [],
+    rebuilt: Vec<str> = [],
+    checks: Vec<str> = [],
+}
+
+/// A single reversible schema operation, independent of the named
+/// migration ledger. Inspect both directions before changing SQLite.
+pub struct MigrationOperation {
+    pub before: ProjectState,
+    pub after: ProjectState,
+    priv forward: OperationDDL,
+    priv reverse: OperationDDL,
+}
+
+priv fn operation_create(table: OperationTable,name: str) -> str fails { bsqlite.Error } {
+    let quoted = db_name(name)?
+    let declarations: Vec<str> = []
+    for column in table.fields { declarations.push(column.ddl.clone()) }
+    let body = std.text.join(declarations,", ")
+    "CREATE TABLE $quoted ($body)"
+}
+
+priv fn operation_rebuild(mut plan: OperationDDL,prior: OperationTable,next: OperationTable,
+    rename: Option<(str,str)>) fails { bsqlite.Error } {
+    let table = db_name(prior.table)?
+    let shadow = db_name(REBUILD_TABLE)?
+    let columns: Vec<str> = []
+    let values: Vec<str> = []
+    let auto = false
+    for target in next.fields {
+        let field = target.field.clone()
+        if rename is .Some(pair) && pair.1 == field { field = pair.0.clone() }
+        let existing: Option<OperationColumn> = for column in prior.fields {
+            if column.field == field { break Option.Some(column.clone()) }
+        } else { .None }
+        let .Some(source) = existing else {
+            if target.primary { fail bsqlite.Error.Unsupported }
+            continue
+        }
+        if target.primary != source.primary || source.automatic != target.automatic { fail bsqlite.Error.Unsupported }
+        if target.automatic { auto = true }
+        let from = db_name(source.name)?
+        columns.push(db_name(target.name)?)
+        if source.affinity == target.affinity { values.push(from.clone()) }
+        else if source.affinity == "INTEGER" && target.affinity == "TEXT" {
+            values.push("CAST($from AS TEXT)")
+        } else if source.affinity == "TEXT" && target.affinity == "INTEGER" {
+            plan.checks.push("SELECT 1 FROM $table WHERE $from IS NOT NULL AND CAST(CAST($from AS INTEGER) AS TEXT) != $from LIMIT 1")
+            values.push("CAST($from AS INTEGER)")
+        } else { fail bsqlite.Error.Unsupported }
+    }
+    if columns.is_empty() { fail bsqlite.Error.Unsupported }
+    let targets = std.text.join(columns,", ")
+    let copy = std.text.join(values,", ")
+    plan.rebuilt.push(prior.table.clone())
+    plan.statements.push(operation_create(next,REBUILD_TABLE)?)
+    if auto {
+        plan.statements.push("INSERT INTO sqlite_sequence (name, seq) SELECT '$REBUILD_TABLE', seq FROM sqlite_sequence WHERE name='${prior.table}'")
+    }
+    plan.statements.push("INSERT INTO $shadow ($targets) SELECT $copy FROM $table")
+    plan.statements.push("DROP TABLE $table")
+    plan.statements.push("ALTER TABLE $shadow RENAME TO $table")
+}
+
+priv fn operation_lookup(tables: [OperationTable],name: str) -> Option<OperationTable> {
+    for table in tables { if table.table == name { return .Some(table.clone()) } }
+    .None
+}
+
+priv fn operation_ddl(source: [OperationTable],destination: [OperationTable],change: SchemaChange,
+    owner: str,reverse: bool) -> OperationDDL fails { bsqlite.Error } {
+    let plan = OperationDDL {}
+    for prior in source {
+        let next = operation_lookup(destination,prior.table)
+        if next is .Some(target) && prior.fields == target.fields && prior.indexes == target.indexes {
+            plan.unchanged.push(prior.clone())
+            continue
+        }
+        plan.before.push(prior.clone())
+        let rebuild = if next is .Some(target) { prior.fields != target.fields } else { true }
+        for index in prior.indexes {
+            if !rebuild && next is .Some(target) && target.indexes.contains(index) { continue }
+            let name = db_name(index.0)?
+            plan.statements.push("DROP INDEX $name")
+        }
+        let .Some(target) = next else {
+            if change.kind != .DeleteModel && change.kind != .CreateModel { fail bsqlite.Error.Unsupported }
+            let name = db_name(prior.table)?
+            plan.rebuilt.push(prior.table.clone())
+            plan.statements.push("DROP TABLE $name")
+            continue
+        }
+        if rebuild {
+            let rename: Option<(str,str)> = .None
+            if change.kind == .RenameField && prior.table == owner {
+                rename = if reverse { .Some((change.target.clone(),change.name.clone())) }
+                    else { .Some((change.name.clone(),change.target.clone())) }
+            }
+            operation_rebuild(mut plan,prior,target,rename)?
+        }
+        for index in target.indexes {
+            if rebuild || !prior.indexes.contains(index) { plan.statements.push(index.1.clone()) }
+        }
+    }
+    for table in destination {
+        if operation_lookup(source,table.table).is_some() { continue }
+        if change.kind != .CreateModel && change.kind != .DeleteModel { fail bsqlite.Error.Unsupported }
+        plan.statements.push(operation_create(table,table.table)?)
+        for index in table.indexes { plan.statements.push(index.1.clone()) }
+    }
+    plan
+}
+
+pub fn ProjectState.operation(state: ProjectState,app: str,change: SchemaChange,
+    scope: MigrationScope = MigrationScope {}) -> MigrationOperation fails { StateError,bsqlite.Error } {
+    let prior = state.get("$app.${std.text.lower(change.model)}")
+    // Removing an absent index is a state-only no-op on a swapped
+    // model. Keep the missing-index diagnostic for real database tables.
+    if change.kind == .RemoveIndex && prior is .Some(model) && !operation_visible(scope,model) {
+        let exists = for index in model.definition.options.indexes { if index.name == change.name { break true } } else { false }
+        if !exists {
+            return MigrationOperation { before: state.clone(),after: state.clone(),forward: OperationDDL {},reverse: OperationDDL {} }
+        }
+    }
+    let next = state.project(app,[change.clone()])?
+    let source = operation_layout(state,scope)?
+    let target = operation_layout(next,scope)?
+    let owner = if prior is .Some(model) { historical_table(model,true) } else { "" }
+    let forward = operation_ddl(source,target,change,owner,false)?
+    let reverse = operation_ddl(target,source,change,owner,true)?
+    MigrationOperation { before: state.clone(),after: move next,forward,reverse }
+}
+
+pub fn MigrationOperation.sql(operation: MigrationOperation,backwards: bool = false) -> Vec<str> {
+    if backwards { operation.reverse.statements.clone() } else { operation.forward.statements.clone() }
+}
+
+priv fn operation_preflight(mut db: bsqlite.Database,plan: OperationDDL)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    for table in plan.before {
+        let rows = db_rows(mut db,"SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",[table.table.clone()])?
+        if rows != [[operation_create(table,table.table)?]] { fail bsqlite.Error.Mismatch }
+        let owned: Vec<str> = []
+        for index in table.indexes {
+            owned.push(index.0.clone())
+            let sql = db_rows(mut db,"SELECT sql FROM sqlite_schema WHERE type='index' AND name=? AND tbl_name=?",[index.0.clone(),table.table.clone()])?
+            if sql != [[index.1.clone()]] { fail bsqlite.Error.Mismatch }
+        }
+        if plan.rebuilt.contains(table.table) {
+            for item in db_rows(mut db,"SELECT name FROM sqlite_schema WHERE tbl_name=? AND type IN ('trigger','index') AND sql IS NOT NULL",[table.table.clone()])? {
+                if !owned.contains(item[0]) { fail bsqlite.Error.Unsupported }
+            }
+        }
+    }
+    if !plan.rebuilt.is_empty() {
+        for table in table_names(mut db)? {
+            if migration_eq(table,REBUILD_TABLE) { fail bsqlite.Error.Unsupported }
+            let name = table.replace("\"","\"\"")
+            for key in db_rows(mut db,"PRAGMA foreign_key_list(\"$name\")",[])? {
+                if migration_eq(key[2],REBUILD_TABLE) { fail bsqlite.Error.Unsupported }
+                if plan.rebuilt.contains(table) { continue }
+                for target in plan.rebuilt {
+                    if !migration_eq(key[2],target) { continue }
+                    // An unchanged known child can reference a rebuilt
+                    // parent whose referenced column is unchanged.
+                    let child = operation_lookup(plan.unchanged,table) ?? fail bsqlite.Error.Unsupported
+                    let sql = db_rows(mut db,"SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",[table.clone()])?
+                    if sql != [[operation_create(child,table)?]] { fail bsqlite.Error.Mismatch }
+                }
+            }
+        }
+    }
+    for sql in plan.checks { if !db_rows(mut db,sql,[])?.is_empty() { fail bsqlite.Error.Mismatch } }
+}
+
+/// A state-only operation issues no SQL, including ledger and schema reads.
+/// Real changes need a private connection outside an existing transaction.
+pub fn MigrationOperation.execute(operation: MigrationOperation,mut db: bsqlite.Database,backwards: bool = false)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let plan = if backwards { operation.reverse.clone() } else { operation.forward.clone() }
+    if plan.statements.is_empty() { return }
+    if db.is_in_transaction() { fail bsqlite.Error.Usage }
+    let suspend = !plan.rebuilt.is_empty() && db_rows(mut db,"PRAGMA foreign_keys",[])? == [["1"]]
+    if suspend { let _ = db.exec("PRAGMA foreign_keys=OFF")? }
+    errdefer { if suspend { let _ = try db.exec("PRAGMA foreign_keys=ON") } }
+    if suspend && db_rows(mut db,"PRAGMA foreign_keys",[])? != [["0"]] { fail bsqlite.Error.Unsupported }
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        operation_preflight(mut tx,plan)?
+        db_run_plan(mut tx,plan.statements,true)?
+    })?
+    if suspend { let _ = db.exec("PRAGMA foreign_keys=ON")? }
+}
