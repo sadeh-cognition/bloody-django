@@ -1,0 +1,419 @@
+namespace briar
+
+// Adapted from django/conf/__init__.py, django/http/request.py and
+// django/test/utils.py. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+@derive(std.Eq, std.Show)
+pub enum SettingsError {
+    Attribute(str), Type(str), Runtime(str), ImproperlyConfigured(str), Value(str), Receiver(str),
+}
+
+/// A module supplied by the embedding application. Dynamic entries are
+/// evaluated lazily once, after static entries, on first successful setup.
+pub struct SettingsSource {
+    pub name: str,
+    pub values: Vec<(str,DataValue)> = [],
+    pub dynamic: Option<fn() -> Vec<(str,DataValue)>> = .None,
+    pub defaults: Vec<(str,DataValue)> = [],
+    pub zoneinfo_root: str = "/usr/share/zoneinfo",
+}
+
+pub struct SettingChange {
+    pub name: str,
+    pub value: DataValue,
+    pub enter: bool,
+}
+
+/// The receiver owns its state. Failed callbacks leave that state unchanged.
+/// State and connections survive restoration of the settings layer.
+pub struct SettingReceiver {
+    pub id: str,
+    pub handle: fn(DataValue,SettingChange) -> Result<DataValue,SettingsError>,
+    pub state: DataValue = .Null,
+}
+
+priv struct SettingValues {
+    values: Map<str,DataValue> = Map.new(),
+    explicit: Vec<str> = [],
+}
+
+priv struct SettingsFrame {
+    prior: SettingValues,
+    names: Vec<str>,
+    token: u64,
+}
+
+/// A local instance, never a process-wide singleton. Each nested override
+/// saves its immediate parent at entry, including assignments and deletions.
+pub struct LazySettings {
+    priv source: SettingsSource = SettingsSource { name: "" },
+    priv ready: bool = false,
+    priv manual: bool = false,
+    priv current: SettingValues = SettingValues {},
+    priv frames: Vec<SettingsFrame> = [],
+    priv serial: u64 = 0,
+    priv prefix: str = "/",
+    priv receivers: Vec<SettingReceiver> = [],
+}
+
+pub fn LazySettings.new() -> LazySettings { LazySettings {} }
+
+pub fn LazySettings.from_module(source: SettingsSource) -> LazySettings {
+    LazySettings { source: source.clone() }
+}
+
+pub fn LazySettings.configured(s: LazySettings) -> bool { s.ready }
+
+pub fn LazySettings.repr(s: LazySettings) -> str {
+    if !s.ready { return "<LazySettings [Unevaluated]>" }
+    let label = if s.manual || !s.frames.is_empty() { "None" } else { s.source.name.clone() }
+    "<LazySettings \"$label\">"
+}
+
+pub fn LazySettings.wrapped_repr(s: LazySettings) -> str {
+    if !s.ready { return "<empty>" }
+    if s.manual || !s.frames.is_empty() { return "<UserSettingsHolder>" }
+    "<Settings \"${s.source.name}\">"
+}
+
+priv fn setting_uppercase(name: str) -> bool {
+    std.text.upper(name) == name && std.text.lower(name) != name
+}
+
+priv fn SettingValues.assign(mut data: SettingValues, name: str, value: DataValue) {
+    let _ = data.values.insert(name.clone(),value.clone())
+    if !data.explicit.contains(name) { data.explicit.push(name.clone()) }
+}
+
+priv fn settings_base(defaults: [(str,DataValue)], include_builtin: bool = true) -> SettingValues {
+    let data = SettingValues {}
+    let builtin: Vec<(str,DataValue)> = [
+        ("SECRET_KEY",.Text("")), ("SECRET_KEY_FALLBACKS",.List([])),
+        ("DEBUG",.Bool(false)), ("ALLOWED_HOSTS",.List([])),
+        ("INSTALLED_APPS",.List([])), ("LOCALE_PATHS",.List([])),
+        ("USE_TZ",.Bool(true)), ("TIME_ZONE",.Text("America/Chicago")),
+        ("USE_I18N",.Bool(true)), ("APPEND_SLASH",.Bool(true)),
+        ("STATIC_URL",.Null), ("MEDIA_URL",.Text("")),
+        ("SECURE_PROXY_SSL_HEADER",.Null), ("SETTINGS_MODULE",.Null),
+    ]
+    if include_builtin {
+        for (name,value) in builtin { let _ = data.values.insert(name.clone(),value.clone()) }
+    }
+    for (name,value) in defaults {
+        if setting_uppercase(name) { let _ = data.values.insert(name.clone(),value.clone()) }
+    }
+    data
+}
+
+/// Apply explicit settings atomically. Custom defaults are separate from
+/// explicit options and do not count as overrides.
+pub fn LazySettings.configure(mut s: LazySettings, values: [(str,DataValue)] = [], defaults: Option<Vec<(str,DataValue)>> = .None)
+    fails { SettingsError } {
+    if s.ready { fail SettingsError.Runtime("Settings already configured.") }
+    let data = match defaults {
+        .Some(entries) => settings_base(entries,false),
+        .None => settings_base([]),
+    }
+    let _ = data.values.insert("SETTINGS_MODULE",.Null)
+    for (name,value) in values {
+        if !setting_uppercase(name) { fail SettingsError.Type("Setting '$name' must be uppercase.") }
+        data.assign(name,value)
+    }
+    s.current = move data
+    s.manual = true
+    s.ready = true
+}
+
+priv fn settings_check_zone(root: str, zone: str) needs { std.sys.Fs } fails { SettingsError } {
+    if zone.is_empty() || root.is_empty() || !(std.sys.Fs.exists(root) ?? false) { return }
+    for part in zone.split("/") {
+        if part == ".." || part == "." || part.is_empty() || part.contains("\0") {
+            fail SettingsError.Value("Incorrect timezone setting: $zone")
+        }
+    }
+    if (try std.sys.Fs.stat("$root/$zone")) is .Ok(info) && info.kind == .File { return }
+    fail SettingsError.Value("Incorrect timezone setting: $zone")
+}
+
+/// Resolve a module on demand. No mutation of the host timezone or environment.
+pub fn LazySettings.setup(mut s: LazySettings, requested: str = "") needs { std.sys.Fs } fails { SettingsError } {
+    if s.ready { return }
+    if s.source.name.is_empty() {
+        let desc = if requested.is_empty() { "settings" } else { "setting $requested" }
+        fail SettingsError.ImproperlyConfigured("Requested $desc, but settings are not configured. You must either define the environment variable DJANGO_SETTINGS_MODULE or call settings.configure() before accessing settings.")
+    }
+    let data = settings_base(s.source.defaults)
+    let _ = data.values.insert("SETTINGS_MODULE",.Text(s.source.name.clone()))
+    let options = s.source.values.clone()
+    if s.source.dynamic is .Some(load) { options.append_move(load()) }
+    for (name,value) in options {
+        if !setting_uppercase(name) { continue }
+        match name {
+            "ALLOWED_HOSTS" | "INSTALLED_APPS" | "TEMPLATE_DIRS" | "LOCALE_PATHS" | "SECRET_KEY_FALLBACKS" => {
+                if !(value is .List(_) || value is .Tuple(_)) {
+                    fail SettingsError.ImproperlyConfigured("The $name setting must be a list or a tuple.")
+                }
+            },
+            _ => {},
+        }
+        data.assign(name,value)
+    }
+    if data.values.get_cloned("TIME_ZONE") is .Some(.Text(zone)) { settings_check_zone(s.source.zoneinfo_root,zone)? }
+    s.current = move data
+    s.ready = true
+}
+
+pub fn LazySettings.set_script_prefix(mut s: LazySettings, path: str = "") {
+    s.prefix = if path.ends_with("/") { path.clone() } else { "$path/" }
+}
+
+priv fn setting_empty(value: DataValue) -> bool {
+    match value {
+        .Null => true, .Bool(b) => !b, .Integer(i) => i == 0, .Float(f) => f == 0.0,
+        .Text(t) => t.is_empty(), .Bytes(b) => b.is_empty(),
+        .Tuple(items) | .List(items) | .Frozen(items) | .Set(items) => items.is_empty(),
+        .Mapping(pairs) => pairs.is_empty(), .Unhashable(_) => false,
+    }
+}
+
+priv fn LazySettings.resolve(s: LazySettings, name: str) -> DataValue fails { SettingsError } {
+    let value = s.current.values.get_cloned(name) ?? fail SettingsError.Attribute("'Settings' object has no attribute '$name'")
+    if name == "SECRET_KEY" && setting_empty(value) {
+        fail SettingsError.ImproperlyConfigured("The SECRET_KEY setting must not be empty.")
+    }
+    if (name == "STATIC_URL" || name == "MEDIA_URL") && value is .Text(path) {
+        if !path.starts_with("/") && !path.starts_with("https://") && !path.starts_with("http://") {
+            return .Text("${s.prefix}$path")
+        }
+    }
+    value
+}
+
+pub fn LazySettings.get(mut s: LazySettings, name: str) -> DataValue needs { std.sys.Fs } fails { SettingsError } {
+    s.setup(name)?
+    s.resolve(name)?
+}
+
+pub fn LazySettings.is_overridden(mut s: LazySettings, name: str) -> bool needs { std.sys.Fs } fails { SettingsError } {
+    s.setup(name)?
+    s.current.explicit.contains(name)
+}
+
+pub fn LazySettings.names(mut s: LazySettings) -> Vec<str> needs { std.sys.Fs } fails { SettingsError } {
+    s.setup()?
+    let names = s.current.values.keys()
+    names.sort()
+    names
+}
+
+pub fn LazySettings.set(mut s: LazySettings, name: str, value: DataValue) needs { std.sys.Fs } fails { SettingsError } {
+    s.setup(name)?
+    if s.manual || !s.frames.is_empty() { s.current.assign(name,value) }
+    else { let _ = s.current.values.insert(name.clone(),value.clone()) }
+}
+
+pub fn LazySettings.delete(mut s: LazySettings, name: str) needs { std.sys.Fs } fails { SettingsError } {
+    if name == "_wrapped" { fail SettingsError.Type("can't delete _wrapped.") }
+    s.setup(name)?
+    let removed = s.current.values.remove(name)
+    if s.manual || !s.frames.is_empty() {
+        if !s.current.explicit.contains(name) { s.current.explicit.push(name.clone()) }
+    } else if removed.is_none() {
+        fail SettingsError.Attribute("'Settings' object has no attribute '$name'")
+    }
+}
+
+/// Pass request metadata only from a trusted proxy. A present header always
+/// takes priority over the underlying scheme, even if its value mismatches.
+pub fn LazySettings.is_secure(mut s: LazySettings, metadata: [(str,str)] = [], underlying: str = "http") -> bool
+    needs { std.sys.Fs } fails { SettingsError } {
+    let config = s.get("SECURE_PROXY_SSL_HEADER")?
+    if setting_empty(config) { return underlying == "https" }
+    match config {
+        .Tuple(items) | .List(items) => {
+            if items.len() == 2 && items[0] is .Text(key) && items[1] is .Text(expected) {
+                for (name,value) in metadata {
+                    if name == key {
+                        let end = value.find(",") ?? value.len()
+                        return value[0..end].trim() == expected
+                    }
+                }
+                return underlying == "https"
+            }
+        },
+        _ => {},
+    }
+    fail SettingsError.ImproperlyConfigured("The SECURE_PROXY_SSL_HEADER setting must be a tuple containing two values.")
+}
+
+// Adapted from django/test/utils.py. Copyright Django Software Foundation
+// and contributors. See compatibility/LICENSE.Django.
+
+@derive(Copy,std.Eq)
+pub enum SettingAction { Append, Prepend, Remove }
+
+pub struct SettingEdit {
+    pub name: str,
+    pub action: SettingAction,
+    pub items: DataValue,
+}
+
+/// Reusable description of a settings scope. Values are applied
+/// before list operations. List edits are applied in declaration order.
+pub struct SettingsOverride {
+    pub values: Vec<(str,DataValue)> = [],
+    pub edits: Vec<SettingEdit> = [],
+}
+
+/// Combine parent and subclass declarations without mutating either one.
+/// Child assignments take precedence, then all inherited edits are applied.
+pub fn SettingsOverride.inherit(parent: SettingsOverride, child: SettingsOverride) -> SettingsOverride {
+    let combined = parent.clone()
+    for entry in child.values { combined.values.push(entry.clone()) }
+    for edit in child.edits { combined.edits.push(edit.clone()) }
+    combined
+}
+
+priv fn SettingEdit.apply(edit: SettingEdit, current: DataValue) -> DataValue fails { SettingsError } {
+    let name = edit.name.clone()
+    let old = match current {
+        .List(values) | .Tuple(values) => values.clone(),
+        _ => fail SettingsError.Type("Setting '$name' must be a sequence."),
+    }
+    let changes: Vec<DataValue> = match edit.items {
+        .Text(item) => [.Text(item.clone())],
+        .List(values) | .Tuple(values) => values.clone(),
+        _ => fail SettingsError.Type("List changes for '$name' must be a string, list, or tuple."),
+    }
+    let out: Vec<DataValue> = []
+    if edit.action == .Prepend {
+        for item in changes { if !old.contains(item) { out.push(item.clone()) } }
+    }
+    for item in old {
+        if edit.action != .Remove || !changes.contains(item) { out.push(item.clone()) }
+    }
+    if edit.action == .Append {
+        for item in changes { if !old.contains(item) { out.push(item.clone()) } }
+    }
+    .List(move out)
+}
+
+pub fn LazySettings.connect(mut s: LazySettings, receiver: SettingReceiver) {
+    for active in s.receivers { if active.id == receiver.id { return } }
+    s.receivers.push(receiver.clone())
+}
+
+pub fn LazySettings.disconnect(mut s: LazySettings, id: str) -> bool {
+    let index = 0u64
+    while index < s.receivers.len() {
+        if s.receivers[index].id == id {
+            return (try s.receivers.remove(index)).is_ok()
+        }
+        index += 1
+    }
+    false
+}
+
+pub fn LazySettings.receiver_state(s: LazySettings, id: str) -> Option<DataValue> {
+    for active in s.receivers {
+        if active.id == id { return .Some(active.state.clone()) }
+    }
+    .None
+}
+
+// Stop on the first entry failure. During cleanup notify every receiver of
+// every restored key, retaining only the first failure for the caller.
+priv fn LazySettings.notify(mut s: LazySettings, names: [str], enter: bool) fails { SettingsError } {
+    let first: Option<SettingsError> = .None
+    for name in names {
+        let value = if enter { s.current.values.get_cloned(name) ?? .Null } else { s.resolve(name) ?? .Null }
+        let change = SettingChange { name: name.clone(), value: move value, enter }
+        let index = 0u64
+        while index < s.receivers.len() {
+            let receiver = s.receivers[index].clone()
+            let invoke = receiver.handle
+            match invoke(receiver.state,change) {
+                .Ok(state) => s.receivers[index].state = state.clone(),
+                .Err(err) => {
+                    if enter { fail err.clone() }
+                    if first.is_none() { first = .Some(err.clone()) }
+                },
+            }
+            index += 1
+        }
+    }
+    if first is .Some(error) { fail error.clone() }
+}
+
+pub fn LazySettings.enable(mut s: LazySettings, patch: SettingsOverride) -> u64
+    needs { std.sys.Fs } fails { SettingsError } {
+    s.setup()?
+    let next = s.current.clone()
+    let names: Vec<str> = []
+    for (name,value) in patch.values {
+        next.assign(name,value)
+        if !names.contains(name) { names.push(name.clone()) }
+    }
+    for edit in patch.edits {
+        let value = edit.apply(next.values.get_cloned(edit.name) ?? .List([]))?
+        next.assign(edit.name,value)
+        if !names.contains(edit.name) { names.push(edit.name.clone()) }
+    }
+    s.serial += 1
+    let token = s.serial
+    s.frames.push(SettingsFrame { prior: s.current.clone(), names: names.clone(), token })
+    s.current = move next
+    if (try s.notify(names,true)) is .Err(err) {
+        // A cleanup error must not mask this earlier entry error.
+        s.disable(token) catch { _ => fail err.clone() }
+        fail err.clone()
+    }
+    token
+}
+
+/// Pop exactly the frame opened by enable(), restoring before dispatch.
+pub fn LazySettings.disable(mut s: LazySettings, token: u64) fails { SettingsError } {
+    if s.frames.is_empty() || s.frames[s.frames.len()-1].token != token {
+        fail SettingsError.Runtime("Settings overrides must be disabled in reverse order.")
+    }
+    let frame = s.frames.pop() ?? fail SettingsError.Runtime("No active settings override.")
+    s.current = frame.prior.clone()
+    s.notify(frame.names,false)?
+}
+
+priv fn LazySettings.unwind(mut s: LazySettings, token: u64) fails { SettingsError } {
+    let first: Option<SettingsError> = .None
+    while !s.frames.is_empty() {
+        let top = s.frames[s.frames.len()-1].token
+        if top <= token { break }
+        if (try s.disable(top)) is .Err(error) && first.is_none() { first = .Some(error.clone()) }
+    }
+    if (try s.disable(token)) is .Err(error) && first.is_none() { first = .Some(error.clone()) }
+    if first is .Some(error) { fail error.clone() }
+}
+
+/// Typed counterpart of applying an override_settings decorator. A failing
+/// callback keeps its original error and still unwinds any open inner frames.
+pub fn SettingsOverride.run<T>(patch: SettingsOverride, mut s: LazySettings,
+    body: |mut LazySettings| -> T from { body } fails E) -> T
+    needs { std.sys.Fs } fails { SettingsError, E } {
+    let token = s.enable(patch)?
+    let active = true
+    errdefer { if active { let _ = try s.unwind(token) } }
+    let result = body(mut s)?
+    active = false
+    s.unwind(token)?
+    result
+}
+
+/// Open a fixture before its setup callback and return both the frame token
+/// and fixture data. A failed setup automatically restores the parent scope.
+pub fn SettingsOverride.begin<T>(patch: SettingsOverride, mut s: LazySettings,
+    setup: |mut LazySettings| -> T from { setup } fails E) -> (u64,T)
+    needs { std.sys.Fs } fails { SettingsError, E } {
+    let token = s.enable(patch)?
+    errdefer { let _ = try s.unwind(token) }
+    let fixture = setup(mut s)?
+    (token,move fixture)
+}
