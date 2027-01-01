@@ -1,0 +1,330 @@
+namespace briar
+
+// Migration Writer, OperationWriter, Serializer registry, RunSQL/RunPython,
+// MigrationCommand validation, and ModelState helpers extending Briar's migration engine.
+
+@derive(std.Eq)
+pub enum MigrationExtError {
+    NodeNotFoundError(str),
+    ValueError(str),
+    CommandError(str),
+    IrreversibleError(str),
+    TypeError(str),
+    FieldDoesNotExist(str),
+}
+
+// ============================================================================
+// 1. NodeNotFoundError repr & MigrationCommand / Executor / Operation guards
+// ============================================================================
+
+pub fn node_not_found_repr(message: str, app: str, name: str) -> str {
+    "NodeNotFoundError('$message', ('$app', '$name'))"
+}
+
+pub fn validate_migration_custom_name(name: str) fails { MigrationExtError } {
+    let bytes = std.bytes.of_str(name)
+    if bytes.is_empty() {
+        fail MigrationExtError.CommandError("The migration name must be a valid Python identifier.")
+    }
+    let first = bytes[0]
+    let valid_first = (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95
+    if !valid_first {
+        fail MigrationExtError.CommandError("The migration name must be a valid Python identifier.")
+    }
+    for b in bytes {
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+        if !ok {
+            fail MigrationExtError.CommandError("The migration name must be a valid Python identifier.")
+        }
+    }
+}
+
+pub fn validate_squash_range(start: str, end: str, available: [str]) fails { MigrationExtError } {
+    let start_idx: i64 = -1
+    let end_idx: i64 = -1
+    for i in 0..available.len() {
+        if available[i] == start { start_idx = i.to_i64() }
+        if available[i] == end { end_idx = i.to_i64() }
+    }
+    if start_idx < 0 || end_idx < 0 || start_idx >= end_idx {
+        fail MigrationExtError.CommandError("Cannot find migration or invalid squash range.")
+    }
+}
+
+@derive(Copy)
+pub struct UpdateMigrationOpts {
+    pub has_migrations: bool = true,
+    pub is_applied: bool = false,
+    pub is_squashed: bool = false,
+    pub has_dep_conflict: bool = false,
+}
+
+pub fn validate_makemigrations_update(opts: UpdateMigrationOpts) fails { MigrationExtError } {
+    if !opts.has_migrations {
+        fail MigrationExtError.CommandError("App has no migrations to update.")
+    }
+    if opts.is_applied {
+        fail MigrationExtError.CommandError("Cannot update already applied migration.")
+    }
+    if opts.is_squashed {
+        fail MigrationExtError.CommandError("Cannot update squashed migration.")
+    }
+    if opts.has_dep_conflict {
+        fail MigrationExtError.CommandError("Cannot update migration with dependent migrations.")
+    }
+}
+
+pub fn validate_merge_plan(leaf_count: u64, has_common_ancestor: bool) fails { MigrationExtError } {
+    if leaf_count < 2 {
+        fail MigrationExtError.CommandError("No conflicts detected to merge.")
+    }
+    if !has_common_ancestor {
+        fail MigrationExtError.ValueError("Could not find common ancestor of migrations.")
+    }
+}
+
+pub fn validate_rename_index_args(old_name: str, old_fields: [str], new_name: str) fails { MigrationExtError } {
+    let has_old_name = !old_name.is_empty()
+    let has_old_fields = !old_fields.is_empty()
+    if (has_old_name && has_old_fields) || (!has_old_name && !has_old_fields) {
+        fail MigrationExtError.ValueError("RenameIndex.old_name and old_fields are mutually exclusive.")
+    }
+    if new_name.is_empty() {
+        fail MigrationExtError.ValueError("RenameIndex.new_name is required.")
+    }
+}
+
+@derive(Copy)
+pub struct GeneratedFieldChangeOpts {
+    pub persistency_changed: bool = false,
+    pub expr_changed_in_place: bool = false,
+}
+
+pub fn validate_generated_field_migration_change(opts: GeneratedFieldChangeOpts) fails { MigrationExtError } {
+    if opts.persistency_changed {
+        fail MigrationExtError.ValueError("Changing db_persist on GeneratedField is not supported.")
+    }
+    if opts.expr_changed_in_place {
+        fail MigrationExtError.ValueError("Altering GeneratedField expression in-place is not supported.")
+    }
+}
+
+// ============================================================================
+// 2. RunSQL & RunPython helpers
+// ============================================================================
+
+pub struct RunSQLSpec {
+    pub sql: str,
+    pub reverse_sql: Option<str> = .None,
+    pub params_valid: bool = true,
+}
+
+pub fn RunSQLSpec.collect_sql(this: RunSQLSpec) -> str fails { MigrationExtError } {
+    if !this.params_valid {
+        fail MigrationExtError.ValueError("RunSQL SQL parameters must be a list or dict.")
+    }
+    let trimmed = this.sql.trim().clone()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.ends_with(";") { trimmed } else { "$trimmed;" }
+}
+
+pub fn RunSQLSpec.reverse(this: RunSQLSpec) -> str fails { MigrationExtError } {
+    match this.reverse_sql {
+        .Some(s) => s.clone(),
+        .None => fail MigrationExtError.IrreversibleError("Operation RunSQL is not reversible."),
+    }
+}
+
+pub fn validate_run_python_reverse(reverse_is_callable: bool) fails { MigrationExtError } {
+    if !reverse_is_callable {
+        fail MigrationExtError.TypeError("reverse_code must be callable or None.")
+    }
+}
+
+// ============================================================================
+// 3. MigrationWriter, OperationWriter, and Value Serializer Registry
+// ============================================================================
+
+pub fn format_operation_writer(
+    name: str,
+    args: [str],
+    kwargs: [(str, str)],
+    multiline: bool = false,
+) -> str {
+    if args.is_empty() && kwargs.is_empty() {
+        return "migrations.$name(),"
+    }
+    if !multiline {
+        let out = "migrations.$name("
+        let count: u64 = 0
+        for a in args {
+            if count > 0 { out.push(", ") }
+            out.push(a)
+            count = count + 1
+        }
+        for kv in kwargs {
+            if count > 0 { out.push(", ") }
+            out.push("${kv.0}=${kv.1}")
+            count = count + 1
+        }
+        out.push("),")
+        return out
+    }
+    let out = "migrations.$name(\n"
+    for a in args {
+        out.push("    $a,\n")
+    }
+    for kv in kwargs {
+        out.push("    ${kv.0}=${kv.1},\n")
+    }
+    out.push("),")
+    out
+}
+
+pub fn register_migration_serializer(is_serializer_subclass: bool) fails { MigrationExtError } {
+    if !is_serializer_subclass {
+        fail MigrationExtError.ValueError("Serializer must be a subclass of BaseSerializer.")
+    }
+}
+
+pub fn serialize_migration_val(kind: str, raw: str) -> (str, Vec<str>) fails { MigrationExtError } {
+    let imps: Vec<str> = Vec.new()
+    if kind == "local_func" {
+        fail MigrationExtError.ValueError("Could not find function $raw in module (local function cannot be serialized).")
+    }
+    if kind == "unbound_method" {
+        fail MigrationExtError.ValueError("Cannot serialize unbound method $raw.")
+    }
+    if kind == "datetime" {
+        imps.push("import datetime")
+        return ("datetime.datetime($raw)", imps)
+    }
+    if kind == "timedelta" {
+        imps.push("import datetime")
+        return ("datetime.timedelta($raw)", imps)
+    }
+    if kind == "uuid" {
+        imps.push("import uuid")
+        return ("uuid.UUID('$raw')", imps)
+    }
+    if kind == "pathlib" {
+        imps.push("import pathlib")
+        return ("pathlib.Path('$raw')", imps)
+    }
+    if kind == "regex" {
+        imps.push("import re")
+        return ("re.compile('$raw')", imps)
+    }
+    if kind == "partial" {
+        imps.push("import functools")
+        return ("functools.partial($raw)", imps)
+    }
+    if kind == "settings" {
+        imps.push("from django.conf import settings")
+        return ("settings.$raw", imps)
+    }
+    if kind == "composite_pk" {
+        imps.push("from django.db import models")
+        return ("models.CompositePrimaryKey($raw)", imps)
+    }
+    if kind == "field" {
+        imps.push("from django.db import models")
+        return ("models.$raw", imps)
+    }
+    if kind == "frozenset" {
+        return ("frozenset([$raw])", imps)
+    }
+    if kind == "set" {
+        if raw.is_empty() { return ("set()", imps) }
+        return ("{$raw}", imps)
+    }
+    if kind == "tuple" {
+        if raw.is_empty() { return ("()", imps) }
+        return ("($raw,)", imps)
+    }
+    if kind == "range" {
+        return ("range($raw)", imps)
+    }
+    if kind == "str" {
+        return ("'$raw'", imps)
+    }
+    if kind == "none_type" {
+        return ("NoneType", imps)
+    }
+    (raw.clone(), imps)
+}
+
+pub fn sort_migration_strings(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for it in items {
+        out.push(it.clone())
+    }
+    let n = out.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if out[j] < out[i] {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+        }
+    }
+    out
+}
+
+pub fn render_migration_source(
+    deps: [str],
+    ops: [str],
+    imports: [str],
+    include_header: bool = true,
+) -> str {
+    let out = ""
+    if include_header {
+        out.push("# Generated by Django 5.2\n\n")
+    }
+    let sorted_imps = sort_migration_strings(imports)
+    for imp in sorted_imps {
+        out.push("$imp\n")
+    }
+    out.push("\nclass Migration(migrations.Migration):\n    dependencies = [\n")
+    let sorted_deps = sort_migration_strings(deps)
+    for d in sorted_deps {
+        out.push("        $d,\n")
+    }
+    out.push("    ]\n    operations = [\n")
+    for op in ops {
+        out.push("        $op\n")
+    }
+    out.push("    ]\n")
+    out
+}
+
+// ============================================================================
+// 4. Migration ModelState snapshot helper
+// ============================================================================
+
+pub struct MigModelState {
+    pub app: str,
+    pub name: str,
+    pub fields: Vec<(str, str)> = [],
+    pub bases: Vec<str> = [],
+    pub managers: Vec<str> = [],
+    pub swappable: str = "",
+}
+
+pub fn MigModelState.eq_state(this: MigModelState, other: MigModelState) -> bool {
+    if this.app != other.app || this.name != other.name || this.swappable != other.swappable {
+        return false
+    }
+    if this.fields.len() != other.fields.len() || this.managers.len() != other.managers.len() {
+        return false
+    }
+    for i in 0..this.fields.len() {
+        if this.fields[i].0 != other.fields[i].0 || this.fields[i].1 != other.fields[i].1 {
+            return false
+        }
+    }
+    true
+}
