@@ -1,0 +1,113 @@
+namespace briar
+
+/// A bound upload with separate error and cleaned-data states. Only trusted
+/// model state is used for an existing storage key.
+pub struct BoundUpload {
+    pub name: str,
+    pub cleaned: Option<FileValue> = .None,
+    pub errors: Vec<str> = [],
+}
+
+pub fn FileField.submission(field: FileField,files: Multipart,initial: str = "") -> BoundUpload {
+    match field.bind(files,initial) {
+        .Ok(value) => BoundUpload { name: field.name.clone(),cleaned: .Some(value.clone()) },
+        .Err(reason) => BoundUpload { name: field.name.clone(),errors: [reason.clone()] },
+    }
+}
+
+pub fn BoundUpload.is_valid(upload: BoundUpload) -> bool { upload.errors.is_empty() && upload.cleaned.is_some() }
+
+/// The upload column is explicitly excluded from ordinary HTML pairs.
+/// Only bound multipart files and trusted initial keys can populate it.
+pub struct UploadModelForm {
+    priv form: ModelForm,
+    priv file: FileField,
+    priv directory: str,
+    priv store: FileStorage,
+    priv initial: str = "",
+    priv upload: Option<BoundUpload> = .None,
+    priv saved: bool = false,
+    priv file_callbacks: u64 = 0,
+    priv model_writes: u64 = 0,
+    pub on_file: Option<fn(FileValue) -> bool> = .None,
+}
+
+pub fn UploadModelForm.new(mut db: bsqlite.Database,query: QuerySet,columns: [str],field: FileField,
+    store: FileStorage,directory: str,id: Option<i64> = .None)
+    -> UploadModelForm needs { std.sys.Fs } fails { bsqlite.Error,ModelFormError } {
+    let model = query.model.clone()
+    let definition = model.field(field.name) ?? fail ModelFormError.Configuration("Unknown file column.")
+    if definition.kind != .Text || store.allow_overwrite || columns.to_vec().contains(field.name) || field.disabled ||
+        directory.is_empty() || directory.contains("/") || directory.contains("\\") || directory == "." || directory == ".." {
+        fail ModelFormError.Configuration("Invalid file field configuration.")
+    }
+    let spec = field.clone()
+    if definition.max_length > 0 && (field.max_length == 0 || field.max_length > definition.max_length) {
+        spec.max_length = definition.max_length
+    }
+    let options = ModelFormOptions { fields: .Only(columns.to_vec()) }
+    let form = if id is .Some(pk) { ModelForm.edit(mut db,query,pk,options)? } else { ModelForm.new(model,options)? }
+    let initial = ""
+    if id.is_some() {
+        for i in 0..model.fields.len() {
+            if model.fields[i].name == field.name { initial = form.original[i+1].clone() }
+        }
+    }
+    UploadModelForm { form: move form,file: move spec,directory: directory.clone(),store: store.clone(),initial: move initial }
+}
+
+pub fn UploadModelForm.bind(mut form: UploadModelForm,mut db: bsqlite.Database,values: [(str,str)],
+    files: Option<Vec<UploadedFile>> = .None) needs { std.sys.Fs } fails { bsqlite.Error,ModelFormError } {
+    if form.saved { fail ModelFormError.AlreadySaved }
+    form.upload = .None
+    form.form.bind(mut db,values)?
+    let input = Multipart { pairs: values.to_vec(),files: files.clone() ?? [] }
+    let bound = form.file.submission(input,form.initial)
+    for error in bound.errors { form.form.fields.add_error(form.file.name,error) }
+    form.upload = .Some(move bound)
+}
+
+pub fn UploadModelForm.is_valid(form: UploadModelForm) -> bool {
+    if form.upload is .Some(field) { return field.is_valid() && form.form.is_valid() }
+    false
+}
+
+pub fn UploadModelForm.cleaned_file(form: UploadModelForm) -> Option<FileValue> {
+    if form.upload is .Some(field) { return field.cleaned.clone() }
+    .None
+}
+
+pub fn UploadModelForm.saves(form: UploadModelForm) -> u64 { form.model_writes }
+
+/// Roll back a newly allocated file when a model save fails. Never delete
+/// the original file on replacement. Storage must be non-overwriting.
+pub fn UploadModelForm.save(mut form: UploadModelForm,mut db: bsqlite.Database)
+    -> ModelDraft needs { std.sys.Fs,std.sys.Random } fails { FileError,bsqlite.Error,ModelFormError } {
+    if form.saved { fail ModelFormError.AlreadySaved }
+    if !form.is_valid() { fail ModelFormError.Invalid("The submitted form did not validate.") }
+    let value = form.cleaned_file() ?? fail ModelFormError.Invalid("Unbound file field.")
+    let draft = form.form.save(mut db,false)?
+    if form.on_file is .Some(callback) {
+        form.file_callbacks += 1
+        if !callback(value) { fail ModelFormError.Invalid("File rejected by model field.") }
+    }
+    let fresh: Option<str> = .None
+    errdefer {
+        if fresh is .Some(name) { let _ = try form.store.delete(.Some(name.clone())) }
+    }
+    let key = ""
+    if value is .Existing(original) { key = original.clone() }
+    if value is .Upload(file) {
+        if file.name.contains("/") || file.name.contains("\\") { fail FileError.InvalidName(file.name.clone()) }
+        let content = ContentFile.new(file.data)?
+        let limit = if form.file.max_length == 0 { 4096u64 } else { form.file.max_length }
+        key = form.store.save(.Some("${form.directory}/${file.name}"),content,limit)?
+        fresh = .Some(key.clone())
+    }
+    draft.definition.writable.push(form.file.name.clone())
+    draft.data.set(form.file.name,key)
+    let _ = draft.save_all(mut db)?
+    form.model_writes += 1
+    form.saved = true
+    move draft
+}

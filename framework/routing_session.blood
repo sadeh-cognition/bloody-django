@@ -1,0 +1,133 @@
+namespace briar
+
+// Routing semantics adapted from django/db/utils.py and related_descriptors.py
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+@derive(Copy,std.Eq)
+pub enum RouteMode { Read,Write }
+
+/// The instance hint includes the complete persisted snapshot, its model
+/// and its database. It may also describe an unsaved instance.
+@derive(std.Eq)
+pub struct RoutedInstance {
+    pub model: Model,
+    pub alias: Option<str> = .None,
+    pub pk: Option<i64> = .None,
+    priv fields: Vec<(str,Option<str>)> = [],
+}
+
+pub struct RouteRequest {
+    pub mode: RouteMode,
+    pub model: Model,
+    pub instance: Option<RoutedInstance>,
+}
+
+pub enum RouteDecision { Use(str),Pass,Reject }
+pub enum RouteError { Denied(RouteRequest),UnknownDatabase(str),InvalidRelation(str) }
+
+/// Two independent SQLite connections. Routers are consulted when a manager
+/// is evaluated. Explicit aliases bypass the router. A policy may reject the
+/// operation, redirect it, or defer to the configured connection router.
+pub linear struct RoutingSession {
+    priv primary: bsqlite.Database,
+    priv other: bsqlite.Database,
+    pub router: ConnectionRouter,
+    pub policy: Option<fn(RouteRequest) -> RouteDecision> = .None,
+}
+
+pub fn RoutingSession.open(primary_path: str,other_path: str,router: ConnectionRouter = ConnectionRouter {})
+    -> RoutingSession needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let primary = open_database(primary_path)?
+    errdefer bsqlite.Database.close(move primary)
+    let other = open_database(other_path)?
+    RoutingSession { primary: move primary,other: move other,router: router.clone() }
+}
+
+pub fn RoutingSession.close(move session: RoutingSession) needs { std.sys.Fs } {
+    let RoutingSession { primary,other,.. } = move session
+    bsqlite.Database.close(move other)
+    bsqlite.Database.close(move primary)
+}
+
+pub fn RoutingSession.on<T>(mut session: RoutingSession,alias: str,body: |mut bsqlite.Database| -> T from { body } fails E)
+    -> T fails { RouteError,E } {
+    if alias == "default" { return body(mut session.primary)? }
+    if alias == "other" { return body(mut session.other)? }
+    fail RouteError.UnknownDatabase(alias.clone())
+}
+
+priv fn checked_alias(name: str) -> str from {} fails { RouteError } {
+    if name != "default" && name != "other" { fail RouteError.UnknownDatabase(name.clone()) }
+    name.clone()
+}
+
+priv fn route_alias(session: RoutingSession,mode: RouteMode,model: Model,instance: Option<RoutedInstance>,
+    explicit: Option<str> = .None) -> str fails { RouteError,OrmBatch7Error } {
+    if explicit is .Some(name) { return checked_alias(name)? }
+    if session.policy is .Some(decide) {
+        let request = RouteRequest { mode,model: model.clone(),instance: instance.clone() }
+        match decide(request).clone() {
+            .Use(name) => return checked_alias(name)?,
+            .Pass => {},
+            .Reject => fail RouteError.Denied(move request),
+        }
+    }
+    let sticky: Option<str> = if instance is .Some(row) { row.alias.clone() } else { .None }
+    for router in session.router.routers {
+        match router {
+            .RaiseAttributeError => {
+                if mode == .Read { fail OrmBatch7Error.AttributeError("Router attribute error on read") }
+                fail OrmBatch7Error.AttributeError("Router attribute error on write")
+            },
+            .TestRouter => {
+                if mode == .Write { return "default" }
+                return sticky ?? "other"
+            },
+            .AuthRouter => {
+                if model.table == "User" || model.table.starts_with("auth_") {
+                    return if mode == .Read { "default" } else { "other" }
+                }
+            },
+            .WriteRouter => { if mode == .Write { fail RouteError.UnknownDatabase("writer") } },
+            _ => {},
+        }
+    }
+    sticky ?? "default"
+}
+
+pub struct RoutedManager {
+    priv manager: DbManager,
+    priv bindings: Vec<(str,str)> = [],
+    priv instance: Option<RoutedInstance> = .None,
+    priv explicit: Option<str> = .None,
+}
+
+pub fn Model.routed(model: Model) -> RoutedManager {
+    RoutedManager { manager: model.objects().manager() }
+}
+
+pub fn RoutedManager.db_manager(manager: RoutedManager,alias: str) -> RoutedManager {
+    let copy = manager.clone()
+    copy.explicit = .Some(alias.clone())
+    move copy
+}
+
+pub fn RoutedManager.using(manager: RoutedManager,alias: str) -> RoutedManager { manager.db_manager(alias) }
+pub fn RoutedManager.all(manager: RoutedManager) -> RoutedManager { manager.clone() }
+
+pub fn RoutedManager.filter(manager: RoutedManager,name: str,lookup: Lookup,value: str) -> RoutedManager {
+    let out = manager.clone()
+    out.manager.base.filter(name,lookup,value)
+    move out
+}
+
+priv fn routed_alias(manager: RoutedManager,session: RoutingSession,mode: RouteMode,model: Model)
+    -> str fails { RouteError,OrmBatch7Error } {
+    route_alias(session,mode,model,manager.instance,manager.explicit)?
+}
+
+pub fn RoutedManager.db(manager: RoutedManager,session: RoutingSession)
+    -> str fails { RouteError,OrmBatch7Error } {
+    routed_alias(manager,session,.Read,manager.manager.base.model)?
+}

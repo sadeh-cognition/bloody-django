@@ -1,0 +1,104 @@
+namespace briar
+
+pub fn RoutedInstance.children(parent: RoutedInstance,model: Model,column: str)
+    -> RoutedManager fails { bsqlite.Error } {
+    let owner = parent.pk ?? fail bsqlite.Error.Usage
+    let child = model.child_manager(parent.model,column,owner)?
+    RoutedManager { manager: move child,instance: .Some(parent.clone()),bindings: [(column.clone(),"$owner")] }
+}
+
+pub fn RoutedInstance.many(parent: RoutedInstance,link: ManyToMany) -> RoutedManager fails { bsqlite.Error } {
+    if parent.model != link.owner { fail bsqlite.Error.Usage }
+    let id = parent.pk ?? fail bsqlite.Error.Usage
+    RoutedManager { manager: link.manager(id)?,instance: .Some(parent.clone()) }
+}
+
+pub fn RoutedInstance.foreign(child: RoutedInstance,column: str,target: Model)
+    -> RoutedManager fails { bsqlite.Error } {
+    let _ = prefetch_fk(child.model,column,target)?
+    let result = target.routed().filter("id",.Eq,child.value(column)?)
+    result.instance = .Some(child.clone())
+    move result
+}
+
+/// A generic relation stores a stable model table identifier and integer ID.
+/// Both keys constrain reads and both are supplied on related creates.
+pub fn RoutedInstance.generic(parent: RoutedInstance,model: Model,kind: str = "content_type",key: str = "object_id")
+    -> RoutedManager fails { bsqlite.Error } {
+    let id = parent.pk ?? fail bsqlite.Error.Usage
+    if (model.field(kind) ?? fail bsqlite.Error.Usage).kind != .Text ||
+        (model.field(key) ?? fail bsqlite.Error.Usage).kind != .Integer || key == "id" { fail bsqlite.Error.Usage }
+    let out = model.routed().filter(kind,.Eq,parent.model.table).filter(key,.Eq,"$id")
+    out.instance = .Some(parent.clone())
+    out.bindings = [(kind.clone(),parent.model.table.clone()),(key.clone(),"$id")]
+    move out
+}
+
+priv fn route_set_field(mut row: RoutedInstance,column: str,value: str) {
+    for i in 0..row.fields.len() {
+        let (key,_) = row.fields[i]
+        if key == column {
+            row.fields[i] = (column.clone(),.Some(value.clone()))
+            return
+        }
+    }
+    row.fields.push((column.clone(),.Some(value.clone())))
+}
+
+/// Bind a forward FK, reverse one-to-one or generic relation without
+/// persisting. An unsaved row may inherit the router's write database.
+pub fn RoutedInstance.bind(mut row: RoutedInstance,session: RoutingSession,parent: RoutedInstance,key: str,
+    discriminator: Option<str> = .None) fails { bsqlite.Error,RouteError,OrmBatch7Error } {
+    let id = parent.pk ?? fail bsqlite.Error.Usage
+    let alias = parent.alias.clone() ?? fail bsqlite.Error.Usage
+    if discriminator is .Some(kind) {
+        let _ = parent.generic(row.model,kind,key)?
+    } else { let _ = prefetch_fk(row.model,key,parent.model)? }
+    let dest = row.alias.clone() ?? route_alias(session,.Write,row.model,.Some(parent.clone()))?
+    if !session.router.allow_relation(dest,alias)? {
+        fail RouteError.InvalidRelation("Cannot assign the related instance across databases.")
+    }
+    row.alias = .Some(move dest)
+    route_set_field(mut row,key,"$id")
+    if discriminator is .Some(kind) { route_set_field(mut row,kind,parent.model.table) }
+}
+
+/// Add an existing row to a reverse generic/FK manager. Reject a bulk
+/// association when the related row isn't already on the selected writer.
+pub fn RoutedManager.attach(manager: RoutedManager,mut session: RoutingSession,mut child: RoutedInstance)
+    needs { std.sys.Fs } fails { bsqlite.Error,RouteError,OrmBatch7Error } {
+    if child.model != manager.manager.base.model || manager.bindings.is_empty() { fail bsqlite.Error.Usage }
+    let alias = routed_alias(manager,session,.Write,child.model)?
+    let id = child.pk ?? fail RouteError.InvalidRelation("Save the related object first.")
+    if child.alias != .Some(alias.clone()) { fail RouteError.InvalidRelation("Save the related object on the write database first.") }
+    let changed = child.model.routed().using(alias).filter("id",.Eq,"$id").update(mut session,manager.bindings)?
+    if changed != 1 { fail bsqlite.Error.Mismatch }
+    for (name,value) in manager.bindings { route_set_field(mut child,name,value) }
+}
+
+@derive(Copy,std.Eq)
+pub enum LinkEdit { Add,Remove,Set,Clear }
+
+pub fn RoutedManager.edit(manager: RoutedManager,mut session: RoutingSession,action: LinkEdit,targets: [RoutedInstance] = [])
+    -> RelationChange needs { std.sys.Fs } fails { bsqlite.Error,RouteError,OrmBatch7Error } {
+    let .Some((link,owner)) = manager.manager.many else { fail bsqlite.Error.Usage }
+    let alias = routed_alias(manager,session,.Write,link.through())?
+    let parent = manager.instance.clone() ?? fail bsqlite.Error.Usage
+    let source = parent.alias.clone() ?? fail bsqlite.Error.Usage
+    if action == .Clear && targets.len > 0 { fail bsqlite.Error.Usage }
+    let ids: Vec<i64> = []
+    for target in targets {
+        if target.model != link.target { fail bsqlite.Error.Mismatch }
+        let dest = target.alias.clone() ?? fail bsqlite.Error.Usage
+        check_cross_db_m2m(session.router,source,dest,target.model.table)?
+        ids.push(target.pk ?? fail bsqlite.Error.Usage)
+    }
+    session.on(alias,|mut db: bsqlite.Database| -> RelationChange {
+        match action {
+            .Set => link.set(mut db,owner,ids)?,
+            .Add => RelationChange { added: link.add(mut db,owner,ids)?,removed: 0 },
+            .Remove => RelationChange { added: 0,removed: link.remove(mut db,owner,ids)? },
+            .Clear => RelationChange { added: 0,removed: link.clear(mut db,owner)?.to_u64() },
+        }
+    })?
+}

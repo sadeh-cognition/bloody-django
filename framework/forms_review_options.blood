@@ -1,0 +1,142 @@
+namespace briar
+
+// Adapted from django/forms/{fields,models}.py and django/conf/__init__.py,
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+@derive(std.Eq,std.Show)
+pub enum FormNotice { RemovedInDjango60Warning(str) }
+
+pub struct FormUrlSettings {
+    priv assume_https: bool = false,
+    pub notices: Vec<FormNotice> = [],
+}
+
+/// Read the transitional setting once per configured application. Unlike
+/// accessing the resulting boolean, explicitly setting it emits a notice.
+pub fn FormUrlSettings.load(mut settings: LazySettings) -> FormUrlSettings
+    needs { std.sys.Fs } fails { SettingsError,ModelFormError } {
+    let name = "FORMS_URLFIELD_ASSUME_HTTPS"
+    if !settings.is_overridden(name)? { return FormUrlSettings {} }
+    let .Bool(value) = settings.get(name)? else { fail ModelFormError.Configuration("$name must be a boolean.") }
+    FormUrlSettings { assume_https: value,notices: [.RemovedInDjango60Warning("The FORMS_URLFIELD_ASSUME_HTTPS transitional setting is deprecated.")] }
+}
+
+pub fn FormUrlSettings.assume_https(config: FormUrlSettings) -> bool { config.assume_https }
+
+pub fn FormUrlSettings.field(mut config: FormUrlSettings,name: str,scheme: Option<str> = .None) -> FormField {
+    if !config.assume_https && scheme.is_none() {
+        config.notices.push(.RemovedInDjango60Warning("The default scheme will be changed from 'http' to 'https' in Django 6.0. Pass the forms.URLField.assume_scheme argument to silence this warning, or set the FORMS_URLFIELD_ASSUME_HTTPS transitional setting to True to opt into using 'https' as the new default scheme."))
+    }
+    FormField { name: name.clone(),kind: .Url,assume_scheme: scheme.clone() ?? resolve_url_assume_scheme(config.assume_https) }
+}
+
+pub fn FormUrlSettings.model_form(mut config: FormUrlSettings,model: Model,options: ModelFormOptions)
+    -> ModelForm fails { ModelFormError } {
+    let form = ModelForm.new(model,options)?
+    for field in mut form.fields.fields {
+        if field.kind == .Url && model_form_declared(options,field.name).is_none() {
+            field.assume_scheme = config.field(field.name).assume_scheme
+        }
+    }
+    move form
+}
+
+/// A reusable definition, separate from a bound model instance. An explicit
+/// replacement Meta changes the model. Inherited declarations stay available
+/// for validation but do not broaden the model's write allowlist.
+pub struct ModelFormClass {
+    pub model: Option<Model> = .None,
+    pub options: ModelFormOptions = ModelFormOptions { fields: .All },
+    pub declaration_order: Vec<str> = [],
+    pub customize: Option<fn(mut Vec<FormField>)> = .None,
+}
+
+pub fn ModelFormClass.with_meta(base: ModelFormClass,model: Model,options: ModelFormOptions,
+    declaration_order: [str] = []) -> ModelFormClass {
+    let derived = options.clone()
+    for field in base.options.declared {
+        if model_form_declared(options,field.name).is_none() { derived.declared.push(field.clone()) }
+    }
+    ModelFormClass { model: .Some(model.clone()),options: move derived,customize: base.customize,
+        declaration_order: declaration_order.to_vec() }
+}
+
+pub fn ModelFormClass.excluding(base: ModelFormClass,fields: [str]) -> ModelFormClass {
+    let derived = base.clone()
+    derived.options.exclude = .Some(fields.to_vec())
+    move derived
+}
+
+pub fn ModelFormClass.instantiate(spec: ModelFormClass,instance: Option<Model> = .None,
+    loaded: Option<Vec<str>> = .None) -> ModelForm fails { ModelFormError } {
+    let model = spec.model.clone() ?? fail ModelFormError.Configuration("ModelForm has no model class specified.")
+    if instance is .Some(actual) {
+        if actual != model { fail ModelFormError.Configuration("Model mismatch.") }
+    }
+    let options = spec.options.clone()
+    let selected = model_selection(model,options)?
+    if loaded is .Some(tables) {
+        for field in model.fields {
+            if !selected.contains(field.name) || model_form_declared(options,field.name).is_some() { continue }
+            if field.kind is .Foreign(target) {
+                if target != model.table && !tables.contains(target) {
+                    fail ModelFormError.Configuration("Cannot create form field for '${field.name}' yet, because its related model '$target' has not been loaded yet")
+                }
+            }
+        }
+    }
+    // Preserve declaration order across scalar and many-to-many fields.
+    if options.fields == .All && !spec.declaration_order.is_empty() {
+        let ordered: Vec<str> = []
+        for name in spec.declaration_order {
+            if selected.contains(name) && !ordered.contains(name) { ordered.push(name.clone()) }
+        }
+        for name in selected { if !ordered.contains(name) { ordered.push(name.clone()) } }
+        options.fields = .Only(move ordered)
+    }
+    let form = modelform_factory(model,options)?
+    if spec.customize is .Some(configure) {
+        configure(mut form.fields.fields)
+        let writable: Vec<str> = []
+        for key in form.writable {
+            if form.field(key).is_some() { writable.push(key.clone()) }
+        }
+        form.writable = move writable
+    }
+    move form
+}
+
+/// Keep references to declared fields by declaration index. This provides
+/// shared identity without exposing interior pointers or mutable aliases.
+pub struct FormFieldSet {
+    pub declared: Vec<FormField>,
+    priv definitions: Vec<FormField>,
+    priv positions: Vec<Option<u64>>,
+}
+
+pub fn ModelFormClass.fields_for_model(spec: ModelFormClass) -> FormFieldSet fails { ModelFormError } {
+    let model = spec.model.clone() ?? fail ModelFormError.Configuration("ModelForm has no model class specified.")
+    let definitions = fields_for_model(model,spec.options)?
+    let positions: Vec<Option<u64>> = []
+    for field in definitions {
+        let pos: Option<u64> = .None
+        for i in 0..spec.options.declared.len() {
+            if spec.options.declared[i].name == field.name { pos = .Some(i); break }
+        }
+        positions.push(pos)
+    }
+    FormFieldSet { declared: spec.options.declared.clone(),definitions: move definitions,positions: move positions }
+}
+
+pub fn FormFieldSet.field(fields: FormFieldSet,name: str) -> Option<FormField> {
+    for i in 0..fields.definitions.len() {
+        if fields.definitions[i].name != name { continue }
+        if fields.positions[i] is .Some(pos) {
+            if pos >= fields.declared.len() || fields.declared[pos].name != name { return .None }
+            return .Some(fields.declared[pos].clone())
+        }
+        return .Some(fields.definitions[i].clone())
+    }
+    .None
+}

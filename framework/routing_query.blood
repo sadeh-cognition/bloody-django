@@ -1,0 +1,136 @@
+namespace briar
+
+priv fn routed_snapshot(row: FetchedRow,alias: str) -> RoutedInstance fails { bsqlite.Error } {
+    let result = RoutedInstance { model: row.model.clone(),pk: .Some(row.id),alias: .Some(alias.clone()) }
+    for field in row.model.fields { result.fields.push((field.name.clone(),row.get(field.name)?)) }
+    move result
+}
+
+pub fn RoutedInstance.value(instance: RoutedInstance,column: str) -> str fails { bsqlite.Error } {
+    if column == "id" && instance.pk is .Some(id) { return "$id" }
+    for (name,value) in instance.fields {
+        if column == name { return value.clone() ?? fail bsqlite.Error.Mismatch }
+    }
+    fail bsqlite.Error.Usage
+}
+
+pub fn RoutedInstance.draft(model: Model,fields: [(str,str)]) -> RoutedInstance fails { bsqlite.Error } {
+    let _ = db_write_sql(model,.None,fields)?
+    let draft = RoutedInstance { model: model.clone() }
+    for (name,value) in fields {
+        if name == "id" { draft.pk = .Some(db_integer(value)?) }
+        else { draft.fields.push((name.clone(),.Some(value.clone()))) }
+    }
+    move draft
+}
+
+pub fn RoutedManager.get(manager: RoutedManager,mut session: RoutingSession) -> RoutedInstance
+    needs { std.sys.Fs } fails { RouteError,OrmBatch7Error,bsqlite.Error,JoinError,MatchError } {
+    let alias = manager.db(session)?
+    let selection = manager.manager.base.joined([])
+    let row = session.on(alias,|mut db: bsqlite.Database| -> FetchedRow {
+        selection.fetch(mut db)?.get()?
+    })?
+    routed_snapshot(row,alias)?
+}
+
+pub fn RoutedManager.select_related(manager: RoutedManager,mut session: RoutingSession,edge: DbRelation)
+    -> (RoutedInstance,RoutedInstance) needs { std.sys.Fs }
+    fails { RouteError,OrmBatch7Error,bsqlite.Error,JoinError,MatchError } {
+    let alias = manager.db(session)?
+    let selection = manager.manager.base.joined([edge.clone()]).select_related([edge.name.clone()])
+    let data = session.on(alias,|mut db: bsqlite.Database| -> JoinedRows { selection.fetch(mut db)? })?
+    let base = data.get()?
+    let related = data.one(base,edge.name)?
+    (routed_snapshot(base,alias)?,routed_snapshot(related,alias)?)
+}
+
+pub fn RoutedManager.values(manager: RoutedManager,mut session: RoutingSession,columns: [str])
+    -> Vec<Vec<str>> needs { std.sys.Fs } fails { RouteError,OrmBatch7Error,bsqlite.Error } {
+    let alias = manager.db(session)?
+    session.on(alias,|mut db: bsqlite.Database| -> Vec<Vec<str>> { manager.manager.base.values(mut db,columns)? })?
+}
+
+pub fn RoutedManager.count(manager: RoutedManager,mut session: RoutingSession) -> i64
+    needs { std.sys.Fs } fails { RouteError,OrmBatch7Error,bsqlite.Error } {
+    let alias = manager.db(session)?
+    session.on(alias,|mut db: bsqlite.Database| -> i64 { manager.manager.base.count(mut db)? })?
+}
+
+pub fn RoutedManager.update(manager: RoutedManager,mut session: RoutingSession,fields: [(str,str)]) -> i64
+    needs { std.sys.Fs } fails { RouteError,OrmBatch7Error,bsqlite.Error } {
+    let alias = routed_alias(manager,session,.Write,manager.manager.base.model)?
+    let changes = WriteDefaults.new(fields)
+    session.on(alias,|mut db: bsqlite.Database| -> i64 { manager.manager.base.update(mut db,changes.values)? })?
+}
+
+pub fn RoutedManager.delete(manager: RoutedManager,mut session: RoutingSession) -> i64
+    needs { std.sys.Fs } fails { RouteError,OrmBatch7Error,bsqlite.Error } {
+    let alias = routed_alias(manager,session,.Write,manager.manager.base.model)?
+    session.on(alias,|mut db: bsqlite.Database| -> i64 { manager.manager.base.delete(mut db)? })?
+}
+
+pub fn RoutedInstance.delete(mut instance: RoutedInstance,mut session: RoutingSession) -> i64
+    needs { std.sys.Fs } fails { RouteError,OrmBatch7Error,bsqlite.Error } {
+    let id = instance.pk ?? fail bsqlite.Error.Usage
+    let alias = route_alias(session,.Write,instance.model,.Some(instance.clone()))?
+    let rows = session.on(alias,|mut db: bsqlite.Database| -> i64 { instance.model.delete(mut db,id)? })?
+    instance.pk = .None
+    rows
+}
+
+/// Perform an update first for an existing key and insert on a missing
+/// destination. The source alias changes only after the transaction succeeds.
+pub fn RoutedInstance.save(mut instance: RoutedInstance,mut session: RoutingSession)
+    needs { std.sys.Fs } fails { RouteError,OrmBatch7Error,bsqlite.Error } {
+    let alias = route_alias(session,.Write,instance.model,.Some(instance.clone()))?
+    let next = session.on(alias,|mut db: bsqlite.Database| -> i64 {
+        db_atomic(mut db,|mut tx: bsqlite.Database| -> i64 {
+            let values = WriteDefaults { values: instance.fields.clone() }
+            if instance.pk is .Some(id) {
+                let query = instance.model.objects()
+                query.filter("id",.Eq,"$id")
+                if !values.values.is_empty() && query.update(mut tx,values.values)? > 0 { return id }
+                if values.values.is_empty() && query.count(mut tx)? > 0 { return id }
+                values.values.push(("id",.Some("$id")))
+            }
+            resolve_insert(instance.model,mut tx,values)?
+        })?
+    })?
+    instance.pk = .Some(next)
+    instance.alias = .Some(move alias)
+}
+
+/// Creation on a reverse FK or generic manager sets its binding keys.
+/// A through manager attaches the target in the same writer transaction.
+pub fn RoutedManager.create(manager: RoutedManager,mut session: RoutingSession,fields: [(str,str)])
+    -> RoutedInstance needs { std.sys.Fs } fails { RouteError,OrmBatch7Error,bsqlite.Error,JoinError,MatchError } {
+    let model = manager.manager.base.model.clone()
+    let alias = routed_alias(manager,session,.Write,model)?
+    let data = fields.to_vec()
+    for (key,value) in manager.bindings { data.push((key.clone(),value.clone())) }
+    let id = session.on(alias,|mut db: bsqlite.Database| -> i64 {
+        db_atomic(mut db,|mut tx: bsqlite.Database| -> i64 {
+            let id = model.insert(mut tx,data)?
+            if manager.manager.many is .Some((rel,owner)) {
+                let _ = rel.add(mut tx,owner,[id])?
+            }
+            id
+        })?
+    })?
+    model.routed().using(alias).filter("id",.Eq,"$id").get(mut session)?
+}
+
+pub fn RoutedManager.get_or_create(manager: RoutedManager,mut session: RoutingSession,lookup: [(str,str)],defaults: [(str,str)] = [])
+    -> ResolvedRow needs { std.sys.Fs } fails { RouteError,OrmBatch7Error,bsqlite.Error,ResolveError,MatchError } {
+    let model = manager.manager.base.model.clone()
+    if manager.manager.many.is_some() && manager.instance is .Some(parent) { model = parent.model.clone() }
+    let alias = routed_alias(manager,session,.Write,model)?
+    let params = lookup.to_vec()
+    if manager.manager.parent.is_none() {
+        for (key,value) in manager.bindings { params.push((key.clone(),value.clone())) }
+    }
+    session.on(alias,|mut db: bsqlite.Database| -> ResolvedRow {
+        manager.manager.get_or_create(mut db,params,defaults)?
+    })?
+}
