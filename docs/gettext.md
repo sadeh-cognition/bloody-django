@@ -47,3 +47,15 @@ For embedding, use `makemessages(root, ExtractOptions { ... })` or pass an argum
 Use a canonical writable project root controlled by the developer. Use UTF-8 paths, keep referenced source files inside that tree and avoid concurrent edits. Ignore patterns support `*` and `?`. Extraction limits include 20,000 visited entries, 4 MiB per source file and 30 seconds per external tool. Supply explicit settings such as the locale path and any trusted plural catalog directory. Symlink tests use `/usr/bin/ln`. The verifier rebuilds the CLI for release and AddressSanitizer and runs it from fresh project directories, including one with no settings.
 
 The Django comparison covers 66 extraction methods, 21 compilation methods and one multiple-plural merge. The fuzzy compilation tests load a fresh message catalog instead of resetting a process-global Python translation cache.
+
+## Check that the tests detect missing behavior
+
+The optional [negative controls](../scripts/gettext_controls.py) use a disposable workspace and the same locked archive. Choose a new output directory.
+
+~~~sh
+python3 scripts/gettext_controls.py --archive /path/to/django-5.2.20.tar.gz --reports /tmp/gettext-controls
+~~~
+
+For each control the runner executes the affected test file, changes one production behavior in the temporary copy, then restores the source and reruns the tests. It checks fuzzy translations, suppressed source locations, the POT charset header, translator comments and trimmed translation blocks. During the changed run only the expected assertion may fail. Missing observations, crashes, timeouts, cached results and other failing tests invalidate the check. The original and restored versions must both pass. Each phase writes a separate native JSON report.
+
+These checks establish that the selected assertions respond to the specific behavior under test. They do not measure other ports or add to the number of named Django adaptations.

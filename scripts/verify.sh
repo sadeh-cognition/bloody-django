@@ -8,6 +8,7 @@ python3 scripts/test_pending.py
 python3 scripts/test_postgres_ports.py
 python3 scripts/test_gis_ports.py
 python3 scripts/test_gettext_ports.py
+python3 scripts/test_gettext_controls.py
 python3 scripts/test_repeated_bodies.py
 python3 scripts/test_review_dashboard.py
 python3 scripts/test_replay_skips.py
