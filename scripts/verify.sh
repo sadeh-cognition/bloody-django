@@ -47,6 +47,7 @@ python3 ../scripts/check_comparisons.py
 if [[ " $* " == *"--browser"* ]]; then
   export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/browser"
   uv run --locked --extra browser python browser_smoke.py
+  uv run --locked --extra browser python popup_smoke.py
 fi
 if [[ " $* " == *"--postgres"* ]]; then
   python3 ../postgres/test_pg.py --upstream --version 16
