@@ -1,0 +1,100 @@
+namespace briar
+
+/// One ASGI send event. Headers appear only on http.response.start.
+pub struct AsgiEvent {
+    pub kind: str,
+    pub status: u16 = 0,
+    pub headers: Vec<(str,str)> = [],
+    pub body: Vec<u8> = [],
+    pub more_body: bool = false,
+}
+
+/// Pulling produces at most one chunk so the transport controls backpressure.
+pub struct AsgiResponse {
+    priv result: GatewayResult,
+    priv started: bool = false,
+    priv index: u64 = 0,
+}
+
+pub fn AsgiResponse.close(mut reply: AsgiResponse) {
+    reply.result.close()
+    reply.result.response.close()
+}
+
+pub fn AsgiResponse.next(mut reply: AsgiResponse,input: AsgiInput) -> Option<AsgiEvent>
+    needs { GatewayApplication,std.tasks.Tasks } {
+    if input.disconnected() { reply.close() }
+    if reply.result.response.closed() { return .None }
+    let status = reply.result.response.status_code()
+    let suppressed = response_body_forbidden(status)
+    if !reply.started {
+        reply.started = true
+        if !suppressed && reply.result.stream.is_none() {
+            reply.result.response.set_content_length(reply.result.response.data.len())
+        }
+        let headers = reply.result.response.items()
+        if !suppressed && !reply.result.response.has_header("Content-Type") {
+            headers.push(("Content-Type","text/html; charset=utf-8"))
+        }
+        return .Some(AsgiEvent { kind: "http.response.start",status,headers: move headers })
+    }
+    let send_body = !suppressed && reply.result.request.method != .Head
+    if send_body && reply.result.stream is .Some(handle) {
+        let chunk = handler_chunk(handle,reply.index,reply.result.task_stream)
+        if chunk is .Some(data) {
+            reply.index += 1
+            return .Some(AsgiEvent { kind: "http.response.body",body: data.clone(),more_body: true })
+        }
+    }
+    let body = if send_body && reply.result.stream.is_none() { reply.result.response.content() } else { [] }
+    reply.close()
+    .Some(AsgiEvent { kind: "http.response.body",body: move body })
+}
+
+priv fn asgi_web_request(spec: AsgiScope,input: AsgiInput) -> WebRequest fails { RequestBodyError } {
+    let query = match spec.query {
+        .Bytes(bytes) => std.text.from_utf8_slice(bytes) ?? fail RequestBodyError.Charset,
+        .Text(text) => text.clone(),
+    }
+    let params = input.limits.query(query,input.max_fields)?
+    let headers = spec.headers_of()
+    let media = headers.get("Content-Type") ?? ""
+    let raw = ""
+    for (name,value) in headers.items() {
+        if !http.is_valid_header(name,value) { fail RequestBodyError.NonAscii }
+        raw.push("$name: $value\r\n")
+    }
+    let path = spec.path.clone()
+    let info = path.clone()
+    if !spec.root_path.is_empty() && path.starts_with(spec.root_path) {
+        let suffix = path[spec.root_path.len()..path.len()].clone()
+        if suffix.is_empty() || suffix.starts_with("/") { info = suffix }
+    }
+    if request_media(media) != "multipart/form-data" && input.received() > (input.limits.memory ?? std.u64.MAX) {
+        fail RequestBodyError.BodyTooLarge
+    }
+    let parts = parse_submission(spec.method,media,input.bytes,input.max_fields,input.max_bytes,input.limits)?
+    WebRequest { method: spec.method,path: move path,path_info: .Some(move info),raw_headers: std.bytes.of_str(raw),
+        raw_query: .Some(move query),query: move params,post: QueryDict { pairs: move parts.pairs },
+        csrf_secret: "",csrf_token: "",cookies: headers.get("Cookie") ?? "",content_type: move media,
+        body: input.bytes.clone(),files: move parts.files,language: headers.get("Accept-Language") ?? "",
+        if_none_match: headers.get("If-None-Match") ?? "",
+        match_info: Resolution { name: "",args: QueryDict {},methods: [spec.method] } }
+}
+
+pub fn RequestHandler.asgi(handler: RequestHandler,spec: AsgiScope,input: AsgiInput)
+    -> Option<AsgiResponse> needs { GatewayApplication,std.tasks.Tasks } fails { Batch15Error,MiddlewareError } {
+    validate_asgi_scope_type(spec.kind)?
+    if input.disconnected() { return .None }
+    if !input.complete() { fail Batch15Error.ValueError("The ASGI request body is incomplete.") }
+    let request = asgi_web_request(spec,input) catch {
+        reason => {
+            let blank = GatewayRequest.get("/") ?? fail MiddlewareError.Configuration("Cannot build error response.")
+            return .Some(AsgiResponse { result: GatewayResult {
+                response: HttpResponse { status: reason.status() },request: move blank.request,request_path: spec.path.clone(),
+            } })
+        },
+    }
+    let result = handler.dispatch(request)?
+    .Some(AsgiResponse { result: move result })
+}

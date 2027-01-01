@@ -1,0 +1,156 @@
+namespace briar
+
+// Django 5.2.20 tests/asgi/tests.py and urls.py. See compatibility/LICENSE.Django.
+priv layer AsgiFixture: GatewayApplication {
+    fn invoke(name: str,request: WebRequest) -> GatewayReply {
+        if name == "hello" {
+            let who = request.query.get("name") ?? "World"
+            return .Response(HttpResponse { data: std.bytes.of_str("Hello $who!") })
+        }
+        if name == "meta" {
+            let referer = request.header("referer") ?? ""
+            let r = HttpResponse.new("From $referer",200,request.content_type) ?? return .Error(.BadRequest)
+            return .Response(move r)
+        }
+        if name == "post" {
+            if request.query.get("echo").is_none() { return .Status(.NoContent) }
+            return .Response(HttpResponse { data: request.body.clone() })
+        }
+        if name == "stream" { return .Stream(HttpResponse {},"parts") }
+        .Error(.NotFound)
+    }
+    fn chunk(handle: str,index: u64) -> Option<Vec<u8>> {
+        if handle != "parts" { return .None }
+        if index == 0 { return .Some(std.bytes.of_str("first\n")) }
+        if index == 1 { return .Some(std.bytes.of_str("last\n")) }
+        .None
+    }
+}
+
+priv fn asgi_example() -> RequestHandler fails { MiddlewareError } {
+    RequestHandler.new([
+        GatewayRoute { path: "/",name: "hello" },
+        GatewayRoute { path: "/meta/",name: "meta" },
+        GatewayRoute { path: "/post/",name: "post" },
+        GatewayRoute { path: "/streaming/",name: "stream",task: true },
+    ],[],true)?
+}
+
+priv fn check_asgi_reply(spec: AsgiScope,payload: str,status: u16,expected: str,media: str = "")
+    needs { GatewayApplication,std.tasks.Tasks } fails { Batch15Error,MiddlewareError } {
+    let source = AsgiInput {}
+    source.receive("http.request",std.bytes.of_str(payload))?
+    let reply = asgi_example()?.asgi(spec,source)? ?? fail MiddlewareError.Configuration("No ASGI response")
+    let head = reply.next(source) ?? fail MiddlewareError.Configuration("No response start")
+    assert head.kind == "http.response.start" && head.status == status
+    if !media.is_empty() {
+        let headers = HttpHeaders.from_environ(normalize_asgi_headers(head.headers))
+        assert head.headers.len() == 2 && headers.get("Content-Type") == .Some(media.clone())
+        assert headers.get("Content-Length") == .Some("${expected.len()}")
+    }
+    let body = reply.next(source) ?? fail MiddlewareError.Configuration("No response body")
+    assert body.kind == "http.response.body" && body.body == std.bytes.of_str(expected) && !body.more_body
+    assert reply.next(source).is_none() && reply.result.response.closed()
+}
+
+test "django asgi.tests.ASGITest.test_get_asgi_application" {
+    provide { AsgiFixture,std.tasks.Tasks = std.tasks.PoolTasks } {
+        check_asgi_reply(AsgiScope {},"",200,"Hello World!","text/html; charset=utf-8")?
+    }
+}
+
+test "django asgi.tests.ASGITest.test_headers" {
+    provide { AsgiFixture,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let spec = AsgiScope { path: "/meta/",headers: [
+            ("content-type","text/plain; charset=utf-8"),("content-length","77"),
+            ("referer","Scotland"),("referer","Wales"),
+        ] }
+        check_asgi_reply(spec,"",200,"From Scotland,Wales","text/plain; charset=utf-8")?
+    }
+}
+
+test "django asgi.tests.ASGITest.test_post_body" {
+    provide { AsgiFixture,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let spec = AsgiScope { method: .Post,path: "/post/",query: .Text("echo=1") }
+        check_asgi_reply(spec,"Echo!",200,"Echo!")?
+    }
+}
+
+test "django asgi.tests.ASGITest.test_get_query_string" {
+    provide { AsgiFixture,std.tasks.Tasks = std.tasks.PoolTasks } {
+        check_asgi_reply(AsgiScope { query: .Bytes(std.bytes.of_str("name=Andrew")) },"",200,"Hello Andrew!")?
+        check_asgi_reply(AsgiScope { query: .Text("name=Andrew") },"",200,"Hello Andrew!")?
+    }
+}
+
+test "django asgi.tests.ASGITest.test_non_unicode_query_string" {
+    provide { AsgiFixture,std.tasks.Tasks = std.tasks.PoolTasks } {
+        check_asgi_reply(AsgiScope { query: .Bytes([255]) },"",400,"")?
+    }
+}
+
+test "django asgi.tests.ASGITest.test_disconnect" {
+    provide { AsgiFixture,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let input = AsgiInput {}
+        input.receive("http.disconnect")?
+        let handler = asgi_example()?
+        assert handler.asgi(AsgiScope {},input)?.is_none()
+    }
+}
+
+test "django asgi.tests.ASGITest.test_disconnect_with_body" {
+    provide { AsgiFixture,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let input = AsgiInput {}
+        input.receive("http.request",std.bytes.of_str("some body"))?
+        input.receive("http.disconnect")?
+        let handler = asgi_example()?
+        assert handler.asgi(AsgiScope {},input)?.is_none() && input.received() == 0
+    }
+}
+
+test "django asgi.tests.ASGITest.test_assert_in_listen_for_disconnect" {
+    let input = AsgiInput {}
+    input.receive("http.request")?
+    let message = "Invalid ASGI message after request body: http.not_a_real_message"
+    assert (try input.receive("http.not_a_real_message")) is .Err(.ValueError(msg)) && msg == message
+}
+
+test "django asgi.tests.ASGITest.test_wrong_connection_type" {
+    provide { AsgiFixture,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let input = AsgiInput {}
+        input.receive("http.request")?
+        let handler = asgi_example()?
+        let message = ""
+        let result = handler.asgi(AsgiScope { kind: "other" },input) catch {
+            Batch15Error.ValueError(reason) => { message = reason.clone(); .None },
+            _ => fail MiddlewareError.Configuration("Unexpected ASGI failure."),
+        }
+        assert result.is_none() && message == "Django can only handle ASGI/HTTP connections, not other."
+    }
+}
+
+priv fn check_asgi_chunks(delay: str,cancel: bool)
+    needs { GatewayApplication,std.tasks.Tasks } fails { Batch15Error,MiddlewareError } {
+    let input = AsgiInput {}
+    input.receive("http.request")?
+    let spec = AsgiScope { path: "/streaming/",query: .Bytes(std.bytes.of_str("sleep=$delay")) }
+    let reply = asgi_example()?.asgi(spec,input)? ?? fail MiddlewareError.Configuration("No stream")
+    assert reply.next(input) is .Some(head) && head.kind == "http.response.start" && head.status == 200
+    assert reply.next(input) is .Some(first) && first.more_body && first.body == std.bytes.of_str("first\n")
+    if cancel {
+        input.receive("http.disconnect")?
+    } else {
+        assert reply.next(input) is .Some(last) && last.more_body && last.body == std.bytes.of_str("last\n")
+        assert reply.next(input) is .Some(end) && !end.more_body && end.body.is_empty()
+    }
+    assert reply.next(input).is_none() && reply.result.response.closed()
+    assert reply.index == (if cancel { 1 } else { 2 })
+}
+
+test "django asgi.tests.ASGITest.test_streaming" {
+    provide { AsgiFixture,std.tasks.Tasks = std.tasks.PoolTasks } { check_asgi_chunks("0.001",false)? }
+}
+
+test "django asgi.tests.ASGITest.test_streaming_disconnect" {
+    provide { AsgiFixture,std.tasks.Tasks = std.tasks.PoolTasks } { check_asgi_chunks("0.1",true)? }
+}
