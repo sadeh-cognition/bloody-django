@@ -1,0 +1,132 @@
+namespace briar
+
+// Adapted from django/core/management/commands/compilemessages.py
+// (Django 5.2.20). Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// Report contains both output streams and the work already completed,
+/// including successful files from an otherwise unsuccessful invocation.
+pub struct CompileReport {
+    pub status: u8 = 0,
+    pub message: str = "",
+    pub stdout: str = "",
+    pub stderr: str = "",
+    pub batches: Vec<CompileBatch> = [],
+    pub compiled: Vec<str> = [],
+    pub skipped: Vec<str> = [],
+    pub failed: Vec<str> = [],
+}
+
+pub enum CompileMessageError { Command(CompileReport) }
+
+priv fn compile_failure(message: str) -> CompileMessageError {
+    .Command(CompileReport { status: 1,message: message.clone() })
+}
+
+priv fn compile_has_bom(data: [u8]) -> bool {
+    if data.len >= 2 && ((data[0] == 255 && data[1] == 254) || (data[0] == 254 && data[1] == 255)) {
+        return true
+    }
+    data.len >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191
+}
+
+// Request raw binary stdout so failing msgfmt runs cannot leave a partial
+// target. Use an absolute program and a separate argument vector. Restrict
+// diagnostics to the C locale without changing the enclosing process.
+priv fn compile_format(program: str, po: str, options: CompileOptions) -> Vec<u8>
+    needs { std.sys.Process,std.sys.Env } fails { CompilePlanError } {
+    let cmd = std.sys.command(program)
+    cmd.args = ["--check-format"]
+    if options.fuzzy { cmd.args.push("-f") }
+    cmd.args.push("-o")
+    cmd.args.push("-")
+    cmd.args.push("--")
+    cmd.args.push(po.clone())
+    cmd.timeout_ns = 60000000000
+    let env: Vec<str> = ["LC_ALL=C"]
+    for name in ["PATH","LD_LIBRARY_PATH","DYLD_LIBRARY_PATH","SYSTEMROOT"] {
+        if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
+    }
+    cmd.env = .Some(move env)
+    let proc = std.sys.run_bytes(cmd,67108864) ?? fail CompilePlanError.Problem("Execution of msgfmt failed")
+    if proc.spawn.is_some() || proc.timed_out || proc.truncated {
+        fail CompilePlanError.Problem("Execution of msgfmt failed or exceeded its time or output budget.")
+    }
+    if proc.status is .Code { code } && code == 0 { return proc.stdout }
+    let text = std.text.from_utf8_lossy(proc.stderr)
+    let error = if text.is_empty() { "Execution of msgfmt failed" } else { "Execution of msgfmt failed: $text" }
+    fail CompilePlanError.Problem(error)
+}
+
+priv fn compile_catalog(program: str, po: str, options: CompileOptions, mut report: CompileReport)
+    needs { std.sys.Process,std.sys.Env,std.sys.Fs } fails { CompilePlanError } {
+    let input = compile_stat(po)? ?? fail CompilePlanError.Problem("Missing file $po.")
+    if input.kind != .File { fail CompilePlanError.Problem("Refusing non-regular input $po.") }
+    let mo = "${po[0..po.len()-3]}.mo"
+    let output = compile_stat(mo)?
+    if output is .Some(current) {
+        if current.kind != .File { fail CompilePlanError.Problem("Refusing non-regular output $mo.") }
+        if current.modified.ns >= input.modified.ns {
+            if options.verbosity > 0 { report.stdout.push("File “$po” is already compiled and up to date.\n") }
+            report.skipped.push(po.clone())
+            return
+        }
+    }
+    let folder = std.path.parent(po) ?? fail CompilePlanError.Problem("Invalid file path.")
+    let name = std.path.file_name(po) ?? fail CompilePlanError.Problem("Invalid file name.")
+    if options.verbosity > 0 { report.stdout.push("processing file $name in $folder\n") }
+    let source = std.sys.Fs.read_regular_bounded_nofollow(po,67108864) ??
+        fail CompilePlanError.Problem("Cannot read $po (limit 64 MiB).")
+    if compile_has_bom(source) {
+        fail CompilePlanError.Problem("The $po file has a BOM (Byte Order Mark). Django only supports .po files encoded in UTF-8 and without any BOM.")
+    }
+    let bytes = compile_format(program,po,options)?
+    // GNU msgfmt exits successfully without emitting a file when there are
+    // no translatable messages. Do not truncate a pre-existing catalog.
+    if bytes.is_empty() {
+        report.skipped.push(po.clone())
+        return
+    }
+    // No installation if the input or destination changed while compiling.
+    if compile_stat(po)? != .Some(input) || compile_stat(mo)? != output {
+        fail CompilePlanError.Problem("Catalog files changed while processing $po.")
+    }
+    std.sys.Fs.write_atomic(mo,bytes) catch {
+        _ => fail CompilePlanError.Problem("The po files under $folder are in a seemingly not writable location. mo files will not be updated/created."),
+    }
+    report.compiled.push(mo)
+}
+
+/// Compile project, app and configured locale trees with GNU msgfmt.
+/// The project and configured locale roots must be trusted, stable trees.
+/// Ordinary directory links are not traversed. Each catalog is bounded to
+/// 64 MiB input/output and 60 seconds. Independent errors are accumulated.
+pub fn compile_messages(root: str, options: CompileOptions = CompileOptions {}) -> CompileReport
+    needs { std.sys.Process,std.sys.Env,std.sys.Fs } fails { CompileMessageError } {
+    let program = std.sys.which("msgfmt",.BinaryOnly) ??
+        fail compile_failure("Can't find msgfmt. Make sure you have GNU gettext tools 0.19 or newer installed.")
+    let batches = compile_plan(root,options) catch {
+        CompilePlanError.Problem(message) => fail compile_failure(message),
+    }
+    let report = CompileReport {}
+    for batch in batches {
+        for po in batch.files {
+            compile_catalog(program,po,options,mut report) catch {
+                CompilePlanError.Problem(message) => {
+                    report.failed.push(po.clone())
+                    if options.verbosity > 0 || !message.starts_with("Execution of msgfmt failed") {
+                        report.stderr.push(message)
+                        if !message.ends_with("\n") { report.stderr.push("\n") }
+                    }
+                },
+            }
+        }
+    }
+    report.batches = move batches
+    if !report.failed.is_empty() {
+        report.status = 1
+        report.message = "compilemessages generated one or more errors."
+        fail CompileMessageError.Command(move report)
+    }
+    report
+}

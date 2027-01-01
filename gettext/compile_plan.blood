@@ -1,0 +1,244 @@
+namespace briar
+
+// Adapted from django/core/management/commands/compilemessages.py and
+// django/core/management/utils.py (Django 5.2.20).
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Locale roots are trusted application configuration. Relative ones are
+/// interpreted under the project root. Request/CLI locale names are single
+/// path components, never paths. Discovery does not follow directory links.
+pub struct CompileOptions {
+    pub locale_paths: Vec<std.path.OsPath> = [],
+    pub locale: Vec<str> = [],
+    pub exclude: Vec<str> = [],
+    pub ignore: Vec<str> = [],
+    pub fuzzy: bool = false,
+    pub verbosity: u64 = 1,
+}
+
+pub struct CompileBatch {
+    pub base: str,
+    pub files: Vec<str>,
+}
+
+priv enum CompilePlanError { Problem(str) }
+
+priv fn compile_leaf(value: str) -> bool {
+    !value.is_empty() && value != "." && value != ".." &&
+        !value.contains("/") && !value.contains("\\") && !value.contains("\x00") && !value.contains(":")
+}
+
+priv fn compile_chars(text: str) -> Vec<u32> {
+    let chars: Vec<u32> = []
+    for ch in text.chars() { let code: u32 = ch; chars.push(code) }
+    chars
+}
+
+// A missing closing bracket makes the opening bracket literal.
+priv fn compile_atom(pattern: [u32], at: u64, value: u32) -> Option<u64> {
+    let ch = pattern[at]
+    if ch == '?' { return .Some(at+1) }
+    if ch == '[' {
+        let start = at+1
+        let inverse = start < pattern.len && pattern[start] == '!'
+        if inverse { start += 1 }
+        let end = start
+        if end < pattern.len && pattern[end] == ']' { end += 1 }
+        while end < pattern.len && pattern[end] != ']' { end += 1 }
+        if end < pattern.len {
+            let found = false
+            while start < end {
+                if start + 2 < end && pattern[start+1] == '-' {
+                    if value >= pattern[start] && value <= pattern[start+2] { found = true }
+                    start += 3
+                } else {
+                    if value == pattern[start] { found = true }
+                    start += 1
+                }
+            }
+            if found != inverse { return .Some(end+1) }
+            return .None
+        }
+    }
+    if ch == value { return .Some(at+1) }
+    .None
+}
+
+// Star matches separators too. Keep just the last backtracking point.
+priv fn compile_glob(mask: str, text: str) -> bool {
+    let pattern = compile_chars(mask)
+    let chars = compile_chars(text)
+    let i: u64 = 0
+    let j: u64 = 0
+    let retry: Option<u64> = .None
+    let mark: u64 = 0
+    while j < chars.len() {
+        if i < pattern.len() && pattern[i] == '*' {
+            i += 1
+            retry = .Some(i)
+            mark = j
+        } else if i < pattern.len() && compile_atom(pattern,i,chars[j]) is .Some(next) {
+            i = next
+            j += 1
+        } else if retry is .Some(previous) {
+            mark += 1
+            j = mark
+            i = previous
+        } else { return false }
+    }
+    while i < pattern.len() && pattern[i] == '*' { i += 1 }
+    i == pattern.len()
+}
+
+priv fn compile_excluded(path: str, leaf: str, patterns: [str]) -> bool {
+    for pattern in patterns {
+        let mask = if pattern.ends_with("/*") { pattern[0..pattern.len()-2].clone() } else { pattern.clone() }
+        if compile_glob(mask,path) || compile_glob(mask,leaf) { return true }
+    }
+    false
+}
+
+priv fn compile_children(parent: str, names: [str], patterns: [str]) -> Vec<str> {
+    let selected: Vec<str> = []
+    for child in names {
+        let path = if parent.is_empty() { child.clone() } else { "$parent/$child" }
+        if !compile_excluded(path,child,patterns) { selected.push(path) }
+    }
+    selected
+}
+
+priv fn compile_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { CompilePlanError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(info) => .Some(info),
+        .Err(error) if error.kind == .NotFound => .None,
+        .Err(_) => fail CompilePlanError.Problem("Unable to inspect $path."),
+    }
+}
+
+priv fn compile_dir(path: str) -> bool needs { std.sys.Fs } fails { CompilePlanError } {
+    compile_stat(path)? is .Some(info) && info.kind == .Dir
+}
+
+priv fn compile_entries(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { CompilePlanError } {
+    std.sys.Fs.list(path) ?? fail CompilePlanError.Problem("Unable to read directory $path.")
+}
+
+priv fn compile_add_base(mut roots: Vec<str>, path: str) needs { std.sys.Fs } fails { CompilePlanError } {
+    if !compile_dir(path)? { return }
+    let base = std.sys.Fs.resolve(path) ?? fail CompilePlanError.Problem("Unable to resolve $path.")
+    if !roots.contains(base) { roots.push(base) }
+}
+
+priv fn compile_walk(root: str, options: CompileOptions) -> Vec<str>
+    needs { std.sys.Fs } fails { CompilePlanError } {
+    let roots: Vec<str> = []
+    if compile_dir("$root/conf")? { compile_add_base(mut roots,"$root/conf/locale")? }
+    compile_add_base(mut roots,"$root/locale")?
+    for path in options.locale_paths {
+        let name = path.to_str() ?? fail CompilePlanError.Problem("Locale paths must be UTF-8.")
+        if name.is_empty() || name.contains("\x00") { fail CompilePlanError.Problem("Invalid locale path.") }
+        let directory = if path.is_absolute() { name.clone() } else { std.path.join(root,name) }
+        compile_add_base(mut roots,directory)?
+    }
+    let queue: Vec<str> = [""]
+    let index: u64 = 0
+    while index < queue.len() {
+        let parent = queue[index].clone()
+        index += 1
+        let names: Vec<str> = []
+        for entry in compile_entries(std.path.join(root,parent))? {
+            if entry.kind == .Dir { names.push(entry.name.clone()) }
+        }
+        names.sort()
+        for relative in compile_children(parent,names,options.ignore) {
+            if relative == "locale" || relative.ends_with("/locale") {
+                compile_add_base(mut roots,"$root/$relative")?
+            }
+            if queue.len() >= 100000 { fail CompilePlanError.Problem("Too many project directories.") }
+            queue.push(relative.clone())
+        }
+    }
+    if roots.is_empty() {
+        fail CompilePlanError.Problem("This script should be run from the Django Git checkout or your project or app tree, or with the settings module specified.")
+    }
+    roots
+}
+
+priv fn compile_locales(roots: [str], options: CompileOptions) -> Vec<str>
+    needs { std.sys.Fs } fails { CompilePlanError } {
+    let candidates = options.locale.clone()
+    if candidates.is_empty() {
+        for base in roots {
+            for entry in compile_entries(base)? {
+                if entry.kind == .Dir && !entry.name.starts_with(".") && !candidates.contains(entry.name) {
+                    candidates.push(entry.name.clone())
+                }
+            }
+        }
+    }
+    let selected: Vec<str> = []
+    for name in candidates {
+        if !compile_leaf(name) { fail CompilePlanError.Problem("Invalid locale '$name'.") }
+        if !options.exclude.contains(name) && !selected.contains(name) { selected.push(name.clone()) }
+    }
+    selected.sort()
+    selected
+}
+
+priv fn compile_po_files(folder: str) -> Vec<str> needs { std.sys.Fs } fails { CompilePlanError } {
+    let paths: Vec<str> = []
+    if !compile_dir(folder)? { return paths }
+    let queue: Vec<str> = [folder.clone()]
+    let index: u64 = 0
+    while index < queue.len() {
+        let dir = queue[index].clone()
+        index += 1
+        for entry in compile_entries(dir)? {
+            let file = "$dir/${entry.name}"
+            if entry.kind == .Dir { queue.push(file.clone()) }
+            else if entry.kind == .File && entry.name.ends_with(".po") { paths.push(file.clone()) }
+            if paths.len()+queue.len() > 100000 { fail CompilePlanError.Problem("Too many locale files.") }
+        }
+    }
+    paths.sort()
+    paths
+}
+
+priv fn compile_batches(roots: [str], locales: [str], scan: |str,str| -> Vec<str> from { scan } fails E)
+    -> Vec<CompileBatch> fails { E } {
+    let groups: Vec<CompileBatch> = []
+    for root in roots {
+        let files: Vec<str> = []
+        for locale in locales {
+            for source in scan(root,locale)? {
+                if source.ends_with(".po") { files.push(source.clone()) }
+            }
+        }
+        if !files.is_empty() { groups.push(CompileBatch { base: root.clone(),files }) }
+    }
+    groups
+}
+
+priv fn compile_plan(project: str, options: CompileOptions) -> Vec<CompileBatch>
+    needs { std.sys.Fs } fails { CompilePlanError } {
+    if project.is_empty() || project.contains("\x00") || !compile_dir(project)? {
+        fail CompilePlanError.Problem("Invalid project directory.")
+    }
+    let root = std.sys.Fs.resolve(project) ?? fail CompilePlanError.Problem("Invalid project directory.")
+    let roots = compile_walk(root,options)?
+    let locales = compile_locales(roots,options)?
+    if locales.is_empty() && options.locale.is_empty() && options.exclude.is_empty() {
+        // GNU projects can also keep .po sources directly in a locale
+        // directory without a language hierarchy.
+        let groups: Vec<CompileBatch> = []
+        for base in roots {
+            let files = compile_po_files(base)?
+            if !files.is_empty() { groups.push(CompileBatch { base: base.clone(),files }) }
+        }
+        return groups
+    }
+    compile_batches(roots,locales,|base: str,locale: str| -> Vec<str> {
+        if !compile_dir("$base/$locale")? { return [] }
+        compile_po_files("$base/$locale/LC_MESSAGES")?
+    })?
+}
