@@ -1,0 +1,119 @@
+namespace briar
+
+/// A reverse or through relationship whose join key may be a unique
+/// non-primary column. For a through edge, source_column and target_column
+/// name fields on the intermediary. Otherwise source_column is on target.
+pub struct KeyedPrefetch {
+    pub owner: Model,
+    pub owner_key: str,
+    pub source_column: str,
+    pub target: Model,
+    pub through: Option<Model> = .None,
+    pub target_column: str = "",
+    pub target_key: str = "id",
+    pub condition: Q = Q.empty(),
+}
+
+pub struct KeyedBatch {
+    pub snapshot: Prefetched,
+    priv params: Vec<Vec<bsqlite.OwnedVal>> = [],
+}
+
+/// Opt-in diagnostics include actual query values. The ordinary snapshot
+/// retains only parameter counts.
+pub fn KeyedBatch.last_query(batch: KeyedBatch,mut db: bsqlite.Database) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if batch.params.is_empty() { fail bsqlite.Error.NotFound }
+    let sql = batch.snapshot.statements[batch.snapshot.statements.len()-1].sql
+    sqlite_last_executed_query(mut db,sql.replace("%","%%").replace("?","%s"),batch.params[batch.params.len()-1])?
+}
+
+priv fn prefetch_key_field(owner: Model,key: str,other: Model,column: str) -> Field fails { bsqlite.Error } {
+    let source = owner.field(key) ?? fail bsqlite.Error.Usage
+    let dest = other.field(column) ?? fail bsqlite.Error.Usage
+    if key != "id" && !source.unique { fail bsqlite.Error.Usage }
+    if source.kind != dest.kind && !(key == "id" && dest.kind == .Foreign(owner.table.clone())) {
+        fail bsqlite.Error.Mismatch
+    }
+    source
+}
+
+priv fn prefetch_key_source(spec: KeyedPrefetch,mut args: Vec<bsqlite.OwnedVal>)
+    -> (str,str,Field) fails { bsqlite.Error } {
+    let target = spec.target.objects()
+    target.where_q(spec.condition)
+    let (select,params) = db_select_sql(target,prefetch_columns(spec.target),.SQLite)?
+    args.append_move(move params)
+    let source = "($select) AS child"
+    if spec.through is .Some(link) {
+        let field = prefetch_key_field(spec.owner,spec.owner_key,link,spec.source_column)?
+        let _ = prefetch_key_field(spec.target,spec.target_key,link,spec.target_column)?
+        let linked = link.column(spec.target_column)?
+        let key = spec.target.column(spec.target_key)?
+        source.push(" INNER JOIN ${db_name(link.table)?} AS edge ON edge.$linked = child.$key")
+        return (move source,"edge.${link.column(spec.source_column)?}",move field)
+    }
+    let field = prefetch_key_field(spec.owner,spec.owner_key,spec.target,spec.source_column)?
+    (move source,"child.${spec.target.column(spec.source_column)?}",move field)
+}
+
+priv fn prefetch_key_owners(data: Prefetched,path: str) -> Vec<FetchedRow> fails { bsqlite.Error } {
+    if path.is_empty() { return data.rows.clone() }
+    for level in data.levels { if level.path == path { return level.targets.clone() } }
+    fail bsqlite.Error.NotFound
+}
+
+/// Extend a fetched graph using only previously selected owners. Deduplicate
+/// their keys before batching, so a shared target is sent once even when it
+/// was reached via multiple parents.
+pub fn Prefetched.prefetch_keys(data: Prefetched,mut db: bsqlite.Database,path: str,spec: KeyedPrefetch,
+    batch_size: u64 = 999) -> KeyedBatch needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (parent,leaf) = eager_parts(path)?
+    prefetch_name(leaf)?
+    if batch_size == 0 { fail bsqlite.Error.Usage }
+    for level in data.levels { if level.path == path { fail bsqlite.Error.Usage } }
+    let cache = PrefetchLevel { path: path.clone(),model: spec.owner.clone(),owner_keys: Map.new(),
+        groups: Map.new(),positions: Map.new() }
+    let ids: Map<str,i64> = Map.new()
+    let keys: Vec<str> = []
+    let fixed: Vec<bsqlite.OwnedVal> = []
+    let (source,column,definition) = prefetch_key_source(spec,mut fixed)?
+    if fixed.len() >= 32766 { fail bsqlite.Error.ResourceLimit }
+    let size = if batch_size < 32766-fixed.len() { batch_size } else { 32766-fixed.len() }
+    for owner in prefetch_key_owners(data,parent)? {
+        if owner.model != spec.owner { fail bsqlite.Error.Mismatch }
+        cache.owner_keys.insert(owner.id,.Some(owner.id))
+        let .Some(key) = owner.get(spec.owner_key)? else { continue }
+        if ids.get_cloned(key) is .Some(other) {
+            if other != owner.id { fail bsqlite.Error.Mismatch }
+            continue
+        }
+        ids.insert(key.clone(),owner.id)
+        keys.push(key.clone())
+    }
+    let out = KeyedBatch { snapshot: data.clone() }
+    out.snapshot.preloaded = .None
+    let start = 0u64
+    while start < keys.len() {
+        let stop = if keys.len()-start > size { start+size } else { keys.len() }
+        let args = fixed.clone()
+        let slots: Vec<str> = []
+        for i in start..stop {
+            args.push(db_bound(definition.kind,keys[i])?)
+            slots.push("?")
+        }
+        let markers = std.text.join(slots,", ")
+        let sql = "SELECT $column, child.* FROM $source WHERE $column IN ($markers) ORDER BY child.id"
+        let raw = prefetch_execute(mut db,mut out.snapshot.statements,path,sql,args)?
+        let values = db_strings(raw)?
+        for i in 0..values.len() {
+            let id = ids.get_cloned(values[i][0]) ?? fail bsqlite.Error.Mismatch
+            let row = prefetch_row(spec.target,raw,values[i],i,1)?
+            prefetch_attach(mut cache,id,move row)
+        }
+        out.params.push(move args)
+        start = stop
+    }
+    out.snapshot.levels.push(move cache)
+    move out
+}

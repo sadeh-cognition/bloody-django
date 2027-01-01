@@ -1,0 +1,114 @@
+namespace briar
+
+// Prefix reservation adapted from django/db/models/sql/query.py (Django 5.2.20).
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// An owned SELECT can become a subquery without modifying the source query.
+/// Reserve one distinct prefix per embedding depth, even for a self-reference.
+pub struct ScopedSelect {
+    priv query: QuerySet,
+    priv prefixes: Vec<str> = ["T"],
+    priv reduced: Option<QuerySet> = .None,
+    pub subquery: bool = false,
+}
+
+pub fn QuerySet.scoped_select(query: QuerySet) -> ScopedSelect {
+    ScopedSelect { query: query.clone() }
+}
+
+pub fn ScopedSelect.subq_aliases(q: ScopedSelect) -> Vec<str> { q.prefixes.clone() }
+
+pub fn ScopedSelect.as_subquery(q: ScopedSelect) -> ScopedSelect {
+    let copy = q.clone()
+    copy.subquery = true
+    move copy
+}
+
+priv fn scoped_prefix(depth: u64) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let n = 20u64 + depth
+    let result = ""
+    while n > 0 {
+        let digit = (n-1)%26
+        result = "${alphabet[digit..digit+1]}$result"
+        n = (n-1)/26
+    }
+    move result
+}
+
+priv fn scoped_select_sql(q: ScopedSelect,names: [str],prefix: str,dialect: DbDialect)
+    -> (str,Vec<bsqlite.OwnedVal>) fails { bsqlite.Error } {
+    let cols = if names.len == 0 { prefetch_columns(q.query.model) } else { names.to_vec() }
+    let table = db_name(q.query.model.table)?
+    let alias = db_name("${prefix}0")?
+    let projections: Vec<str> = []
+    for col in cols { projections.push("$alias.${q.query.model.column(col)?}") }
+    let select = std.text.join(projections,", ")
+    let params: Vec<bsqlite.OwnedVal> = []
+    let tail = db_suffix(q.query,dialect,mut params)?
+    let modifier = if q.query.distinct_rows { "DISTINCT " } else { "" }
+    let sql = "SELECT $modifier$select FROM $table AS $alias$tail"
+    if q.subquery { return ("($sql)",move params) }
+    (move sql,move params)
+}
+
+pub fn ScopedSelect.statement(q: ScopedSelect,names: [str] = [])
+    -> (str,Vec<bsqlite.OwnedVal>) fails { bsqlite.Error } {
+    scoped_select_sql(q,names,"T",.SQLite)?
+}
+
+pub fn ScopedSelect.where_in(q: ScopedSelect,field: str,inner: ScopedSelect,selected: str = "id")
+    -> ScopedSelect fails { bsqlite.Error } {
+    let lhs = q.query.model.column(field)?
+    let copy = q.clone()
+    for prefix in inner.prefixes { if !copy.prefixes.contains(prefix) { copy.prefixes.push(prefix.clone()) } }
+    let prefix = scoped_prefix(copy.prefixes.len())
+    let nested = inner.as_subquery()
+    let (a,args) = scoped_select_sql(nested,[selected.clone()],prefix,.SQLite)?
+    let (b,_) = scoped_select_sql(nested,[selected.clone()],prefix,.PostgreSQL)?
+    copy.prefixes.push(move prefix)
+    copy.query.subqueries.push(SubqueryPart { sqlite: "$lhs IN $a",postgres: "$lhs IN $b",args: move args })
+    copy.reduced = .None
+    // A chain of primary-key membership checks on the same table is
+    // idempotent. Execute the innermost query directly when wrappers are
+    // unrestricted. This avoids SQLite's finite subquery nesting budget.
+    if field == "id" && selected == "id" && q.query.model == inner.query.model &&
+        q.query.subqueries.is_empty() && q.query.condition.is_empty() && !q.query.distinct_rows &&
+        q.query.skip_rows == 0 && q.query.max_rows.is_none() && q.query.ordering.is_empty() &&
+        !inner.query.distinct_rows && inner.query.ordering.is_empty() {
+        copy.reduced = .Some(inner.reduced.clone() ?? inner.query.clone())
+    }
+    move copy
+}
+
+pub fn ScopedSelect.values(q: ScopedSelect,mut db: bsqlite.Database,names: [str] = [])
+    -> Vec<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if q.reduced is .Some(plan) {
+        let cols = if names.len == 0 { prefetch_columns(plan.model) } else { names.to_vec() }
+        return plan.values(mut db,cols)?
+    }
+    let (sql,args) = q.statement(names)?
+    let statement = if q.subquery { "SELECT * FROM $sql AS sub" } else { sql.clone() }
+    db_strings(db.query_params(statement,args)?)?
+}
+
+pub fn MembershipQuery.in_bulk(q: MembershipQuery,mut db: bsqlite.Database,ids: Option<Vec<str>> = .None)
+    -> KeyedRows needs { std.sys.Fs } fails { bsqlite.Error,QueryLookupError,OrmValidationError } {
+    if q.projection.is_some() {
+        fail OrmValidationError.TypeError("in_bulk() cannot be used with values() or values_list().")
+    }
+    q.base.keyed(mut db,"pk",ids)?
+}
+
+/// An unpinned inner query follows the outer connection. An explicitly
+/// pinned source must match it. Evaluate a cross-database source separately.
+pub fn RoutedManager.in_query(manager: RoutedManager,mut session: RoutingSession,column: str,
+    inner: RoutedManager,selected: str = "id") -> Vec<Vec<str>> needs { std.sys.Fs }
+    fails { bsqlite.Error,RouteError,OrmBatch7Error,OrmValidationError } {
+    let alias = manager.db(session)?
+    if inner.explicit is .Some(target) && target != alias {
+        fail OrmValidationError.ValueError("Subqueries aren't allowed across different databases. Force the inner query to be evaluated using `list(inner_query)`.")
+    }
+    let query = manager.manager.base.scoped_select().where_in(column,inner.manager.base.scoped_select(),selected)?
+    session.on(alias,|mut db: bsqlite.Database| -> Vec<Vec<str>> { query.values(mut db)? })?
+}

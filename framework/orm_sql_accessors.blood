@@ -1,0 +1,158 @@
+namespace briar
+
+// Relation descriptors adapted from Django 5.2.20 django/db/models/fields/
+// related_descriptors.py and django/db/models/query.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Each registered reverse accessor shares one manager definition across
+/// instances. Bound managers carry separate owners and writer aliases.
+pub struct ReverseCatalog {
+    priv edges: Vec<DbRelation> = [],
+    priv hidden: Vec<(Model,str)> = [],
+}
+
+pub struct ReverseAccessor {
+    pub owner: Model,
+    pub name: str,
+}
+
+pub fn ReverseCatalog.register(mut catalog: ReverseCatalog,parent: Model,name: str,child: Model,field: str)
+    -> ReverseAccessor fails { bsqlite.Error } {
+    let _ = prefetch_fk(child,field,parent)?
+    if name.ends_with("+") {
+        catalog.hidden.push((parent.clone(),name.clone()))
+    } else {
+        if catalog.has_accessor(parent,name) { fail bsqlite.Error.Usage }
+        catalog.edges.push(DbRelation.reverse(parent,name,child,field)?)
+    }
+    ReverseAccessor { owner: parent.clone(),name: name.clone() }
+}
+
+pub fn ReverseCatalog.has_accessor(catalog: ReverseCatalog,parent: Model,name: str) -> bool {
+    for edge in catalog.edges { if edge.owner == parent && edge.name == name { return true } }
+    false
+}
+
+pub struct BoundReverse {
+    pub model: Model,
+    pub class_index: u64,
+    priv parent: RoutedInstance,
+    priv fk: str,
+    priv nullable: bool,
+}
+
+pub fn ReverseCatalog.bind(catalog: ReverseCatalog,parent: RoutedInstance,name: str)
+    -> BoundReverse fails { bsqlite.Error } {
+    for i in 0..catalog.edges.len() {
+        let edge = catalog.edges[i]
+        if edge.owner != parent.model || edge.name != name { continue }
+        let .Reverse(key,_) = edge.edge else { fail bsqlite.Error.Usage }
+        let fk = edge.target.field(key) ?? fail bsqlite.Error.Usage
+        return BoundReverse { model: edge.target.clone(),class_index: i,parent: parent.clone(),fk: key.clone(),nullable: fk.nullable }
+    }
+    fail bsqlite.Error.NotFound
+}
+
+priv fn reverse_manager(binding: BoundReverse) -> NullableM2OManager {
+    NullableM2OManager { child_table: binding.model.table.clone(),fk_col: binding.fk.clone(),
+        owner_model: binding.parent.model.table.clone(),owner_repr: binding.parent.model.table.clone(),owner_pk: binding.parent.pk }
+}
+
+pub fn BoundReverse.count(binding: BoundReverse,mut session: RoutingSession) -> (u64,u64)
+    needs { std.sys.Fs } fails { RouteError,OrmBatch7Error,RelatedOpError } {
+    let manager = reverse_manager(binding)
+    let _ = m2o_require_owner(manager)?
+    let db_name = route_alias(session,.Read,binding.model,.Some(binding.parent.clone()))?
+    session.on(db_name,|mut db: bsqlite.Database| -> (u64,u64) { manager.count(mut db)? })?
+}
+
+pub fn ReverseCatalog.has_related(catalog: ReverseCatalog,parent: RoutedInstance,name: str,mut session: RoutingSession)
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error,RouteError,OrmBatch7Error,RelatedOpError } {
+    if !catalog.has_accessor(parent.model,name) || parent.pk.is_none() { return false }
+    catalog.bind(parent,name)?.count(mut session)?.0 > 0
+}
+
+pub enum ChildAssignment { Instance(RoutedInstance),Key(i64) }
+
+/// Reject bare keys and cross-database writes before changing any rows.
+/// The optional display column provides the target instance's text label.
+pub fn BoundReverse.edit(binding: BoundReverse,mut session: RoutingSession,operation: LinkEdit,
+    items: [ChildAssignment],display: str = "") needs { std.sys.Fs }
+    fails { bsqlite.Error,RouteError,OrmBatch7Error,RelatedOpError } {
+    let model = binding.model.table.clone()
+    let manager = reverse_manager(binding)
+    let _ = m2o_require_owner(manager)?
+    if !binding.nullable && (operation == .Clear || operation == .Remove) { fail bsqlite.Error.Usage }
+    if operation == .Clear && items.len > 0 { fail bsqlite.Error.Usage }
+    let alias = route_alias(session,.Write,binding.model,.Some(binding.parent.clone()))?
+    let ids: Vec<i64> = []
+    for item in items {
+        if item is .Key(id) { fail RelatedOpError.TypeError("'$model' instance expected, got $id") }
+        let .Instance(row) = item else { fail bsqlite.Error.Usage }
+        if row.model != binding.model { fail RelatedOpError.TypeError("'$model' instance expected, got ${row.model.table}") }
+        if row.pk.is_none() || row.alias != .Some(alias.clone()) {
+            let label = if display.is_empty() { model.clone() } else { row.value(display)? }
+            fail RelatedOpError.ValueError("<$model: $label> instance isn't saved. Use bulk=False or save the object first.")
+        }
+        let id = row.pk ?? fail bsqlite.Error.Usage
+        if !ids.contains(id) { ids.push(id) }
+    }
+    session.on(alias,|mut db: bsqlite.Database| {
+        db_atomic(mut db,|mut tx: bsqlite.Database| {
+            if operation == .Set || operation == .Add {
+                let found = binding.model.objects().in_bulk(mut tx,ids)?
+                if found.len() != ids.len() { fail bsqlite.Error.NotFound }
+            }
+            let _ = match operation {
+                .Add => manager.add(mut tx,ids)?,
+                .Remove => manager.remove(mut tx,ids)?,
+                .Set => if binding.nullable { manager.set(mut tx,ids)? } else { manager.add(mut tx,ids)? },
+                .Clear => manager.clear(mut tx)?,
+            }
+        })?
+    })?
+}
+
+pub enum RelationDefault { Text(str),Related(FetchedRow) }
+
+/// Accept forward references as model values. A reverse one-to-one is
+/// read-only on the parent. Resolve defaults lazily, after lookup.
+priv fn reverse_defaults(catalog: ReverseCatalog,parent: Model,values: [(str,RelationDefault)])
+    -> WriteDefaults fails { OrmValidationError,bsqlite.Error } {
+    let errors: Vec<str> = []
+    let data = WriteDefaults {}
+    for (name,value) in values {
+        if catalog.has_accessor(parent,name) {
+            errors.push(name.clone())
+            continue
+        }
+        let field = parent.field(name) ?? fail bsqlite.Error.Usage
+        let text = match value {
+            .Text(s) => s.clone(),
+            .Related(row) => {
+                if field.kind != .Foreign(row.model.table.clone()) { fail bsqlite.Error.Mismatch }
+                "${row.id}"
+            },
+        }
+        for (used,_) in data.values { if used == name { fail bsqlite.Error.Usage } }
+        data.values.push((name.clone(),.Some(move text)))
+    }
+    if !errors.is_empty() {
+        errors.sort()
+        fail OrmValidationError.ValueError("The following fields do not exist in this model: ${std.text.join(errors,", ")}")
+    }
+    move data
+}
+
+pub fn ReverseCatalog.create(catalog: ReverseCatalog,mut db: bsqlite.Database,parent: Model,
+    fields: [(str,RelationDefault)]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error,OrmValidationError } {
+    resolve_insert(parent,mut db,reverse_defaults(catalog,parent,fields)?)?
+}
+
+pub fn ReverseCatalog.resolve(catalog: ReverseCatalog,mut db: bsqlite.Database,parent: Model,
+    mode: ResolveMode,keys: [(str,str)],defaults: [(str,RelationDefault)]) -> ResolvedRow needs { std.sys.Fs }
+    fails { bsqlite.Error,ResolveError,MatchError,OrmValidationError } {
+    parent.objects().manager().resolve(mut db,mode,keys,|_: ResolveStep| -> WriteDefaults {
+        reverse_defaults(catalog,parent,defaults)?
+    })?
+}
