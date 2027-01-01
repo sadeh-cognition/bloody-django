@@ -1,0 +1,111 @@
+namespace briar
+
+// Adapted from django/core/management/commands/{migrate,showmigrations,sqlmigrate}.py.
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// Existing databases may have no applied timestamp column. Do not invent
+/// dates for legacy rows or write during a read-only showmigrations.
+priv fn migration_has_applied_column(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    for column in db_rows(mut db,"PRAGMA table_info(briar_named_migrations)",[])? {
+        if column[1] == "applied" { return true }
+    }
+    false
+}
+
+pub fn MigrationRecorder.applied_times(mut db: bsqlite.Database) -> Vec<(MigrationKey,str)>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let times: Vec<(MigrationKey,str)> = []
+    if !migration_has_applied_column(mut db)? { return times }
+    for row in db_rows(mut db,"SELECT app,name,applied FROM briar_named_migrations WHERE applied IS NOT NULL",[])? {
+        times.push((migration_key(row[0],row[1]),row[2].clone()))
+    }
+    times
+}
+
+priv fn migration_capture_time(mut db: bsqlite.Database) -> f64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let now = db_rows(mut db,"SELECT (julianday('now') - 2440587.5) * 86400.0",[])?
+    std.num.parse_f64(now[0][0]) ?? fail bsqlite.Error.Mismatch
+}
+
+priv fn migration_pending_models(catalog: MigrationCommands,graph: MigrationGraph,labels: [str])
+    -> Vec<str> fails { GraphError,bsqlite.Error } {
+    let changed: Vec<str> = []
+    for label in labels {
+        let app = catalog.lookup(label) ?? continue
+        if !app.migrated { continue }
+        let current = app.current.clone() ?? continue
+        let leaves = graph.leaf_nodes(label)
+        if leaves.len() != 1 { continue }
+        let prior = catalog.history[named_index(catalog.history,leaves[0])?].schema
+        if !current.changes_after(prior,label)?.is_empty() { changed.push(label.clone()) }
+    }
+    changed
+}
+
+priv fn migration_all_header(mut result: CommandResult,labels: [str]) {
+    result.write("Operations to perform:")
+    let names = std.text.join(labels.to_vec(),", ")
+    result.write("  Apply all migrations: $names")
+}
+
+priv fn migration_warn_pending(mut result: CommandResult,labels: [str]) {
+    if labels.len == 0 { return }
+    let names = std.text.join(labels.to_vec(),"', '")
+    result.write("  Your models in app(s): '$names' have changes that are not yet reflected in a migration, and so won't be applied.")
+    result.write("  Run 'manage.py makemigrations' to make new migrations, and then re-run 'manage.py migrate' to apply them.")
+}
+
+pub struct MigrationSyncLog {
+    pub output: CommandResult = CommandResult {},
+    pub statements: Vec<str> = [],
+}
+
+priv fn migration_schema_exec(mut log: MigrationSyncLog,mut db: bsqlite.Database,sql: str)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(sql)?
+    log.statements.push(sql.clone())
+}
+
+/// Synchronize apps without migrations and keep an execution trace, including
+/// the deferred index definitions. Never change tables of migrated apps.
+pub fn MigrationCommands.synchronize(catalog: MigrationCommands,mut db: bsqlite.Database,verbosity: u8 = 1)
+    -> MigrationSyncLog needs { std.sys.Fs } fails { bsqlite.Error } {
+    let labels: Vec<str> = []
+    for app in catalog.apps { if !app.migrated { labels.push(app.label.clone()) } }
+    labels.sort()
+    let trace = MigrationSyncLog {}
+    if labels.is_empty() { return trace }
+    if verbosity > 0 {
+        let names = std.text.join(labels,", ")
+        trace.output.write("Synchronize unmigrated apps: $names")
+        trace.output.write("  Creating tables...")
+    }
+    for label in labels {
+        let app = catalog.lookup(label) ?? fail bsqlite.Error.Usage
+        let schema = app.current.clone() ?? fail bsqlite.Error.Usage
+        for model in schema.models {
+            for field in model.fields {
+                if !(field.kind is .Foreign(_)) || field.unique { continue }
+                let indexed = for index in schema.indexes {
+                    if index.table == model.table && !index.fields.is_empty() && index.fields[0] == field.name { break true }
+                } else { false }
+                if !indexed {
+                    schema.indexes.push(DbIndex { table: model.table.clone(),name: "${model.table}_${field.name}_idx",fields: [field.name.clone()] })
+                }
+            }
+        }
+        app.current = .Some(move schema)
+        let sync = migration_sync(mut db,app,verbosity,false)?
+        trace.output.stdout.push(sync.output.stdout)
+        trace.statements.append_cloned(sync.statements)
+        if sync.output.code != 0 { trace.output.code = sync.output.code; trace.output.stderr.push(sync.output.stderr); break }
+    }
+    trace
+}
+
+/// A boundary for a reversible empty RunSQL. It emits the same SQL preview
+/// header as a non-empty SQL command, and never invokes arbitrary source.
+pub fn SchemaChange.empty_sql() -> SchemaChange {
+    SchemaChange { kind: .Elidable,model: "" }
+}

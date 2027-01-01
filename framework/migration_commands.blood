@@ -6,6 +6,7 @@ pub struct MigrationApp {
     pub name: str = "",
     pub current: Option<Migration> = .None,
     pub migrated: bool = true,
+    pub pre_migrate: Option<fn(str) -> Result<(),GraphError>> = .None,
 }
 
 @derive(Copy,std.Eq)
@@ -22,18 +23,20 @@ pub struct MigrationRequest {
     pub syncdb: bool = false,
     pub mode: MigrationMode = .Apply,
     pub verbosity: u8 = 1,
+    pub colored: bool = false,
 }
 
 pub struct MigrationCommands {
     pub apps: Vec<MigrationApp>,
     pub history: Vec<NamedMigration>,
+    pub supports_color: bool = false,
 }
 
 priv fn migration_problem(message: str) -> CommandResult {
     CommandResult { code: 1,stderr: "$message\n" }
 }
 
-priv fn MigrationCommands.lookup(catalog: MigrationCommands, label: str) -> Option<MigrationApp> {
+pub fn MigrationCommands.lookup(catalog: MigrationCommands, label: str) -> Option<MigrationApp> {
     for app in catalog.apps { if app.label == label { return .Some(app.clone()) } }
     .None
 }
@@ -47,12 +50,12 @@ priv fn migration_command_labels(catalog: MigrationCommands, request: MigrationR
     labels
 }
 
-priv fn migration_show(graph: MigrationGraph, history: [NamedMigration], labels: [str], request: MigrationRequest, applied: Vec<MigrationKey>)
+priv fn migration_show(graph: MigrationGraph, history: [NamedMigration], labels: [str], request: MigrationRequest, applied: Vec<MigrationKey>,times: [(MigrationKey,str)])
     -> CommandResult fails { GraphError } {
-    let result = CommandResult {}
+    let result = CommandResult { colored: request.colored }
     let seen: Vec<MigrationKey> = []
     for label in labels {
-        if !request.plan { result.write(label) }
+        if !request.plan { result.write(label,false,"MIGRATE_LABEL") }
         let leaves = graph.leaf_nodes(label)
         if leaves.is_empty() && !request.plan { result.write(" (no migrations)") }
         for leaf in leaves {
@@ -67,6 +70,11 @@ priv fn migration_show(graph: MigrationGraph, history: [NamedMigration], labels:
                             if step.key == key && !step.replaces.is_empty() {
                                 detail = " (${step.replaces.len()} squashed migrations)"
                                 break
+                            }
+                        }
+                        if detail.is_empty() && applied.contains(key) {
+                            for (recorded,stamp) in times {
+                                if recorded == key { detail = " (applied at $stamp)"; break }
                             }
                         }
                     }
@@ -237,13 +245,13 @@ priv fn migration_reserved(name: str) -> bool {
     lower == "briar_named_migrations" || lower == "briar_migrations" || lower == REBUILD_TABLE
 }
 
-priv fn migration_sync(mut db: bsqlite.Database, app: MigrationApp, verbosity: u8)
-    -> CommandResult needs { std.sys.Fs } fails { bsqlite.Error } {
-    if app.migrated { return migration_problem("Can't use run_syncdb with app '${app.label}' as it has migrations.") }
-    let snapshot = app.current.clone() ?? return migration_problem("Missing current schema for '${app.label}'.")
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> CommandResult {
-        let result = CommandResult {}
-        if verbosity > 0 { result.write("Synchronize unmigrated app: ${app.label}") }
+priv fn migration_sync(mut db: bsqlite.Database, app: MigrationApp, verbosity: u8,header: bool = true)
+    -> MigrationSyncLog needs { std.sys.Fs } fails { bsqlite.Error } {
+    if app.migrated { return MigrationSyncLog { output: migration_problem("Can't use run_syncdb with app '${app.label}' as it has migrations.") } }
+    let snapshot = app.current.clone() ?? return MigrationSyncLog { output: migration_problem("Missing current schema for '${app.label}'.") }
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> MigrationSyncLog {
+        let result = MigrationSyncLog {}
+        if verbosity > 0 && header { result.output.write("Synchronize unmigrated app: ${app.label}") }
         let tables = table_names(mut tx)?
         for model in snapshot.models {
             if migration_reserved(model.table) { fail bsqlite.Error.Usage }
@@ -256,14 +264,14 @@ priv fn migration_sync(mut db: bsqlite.Database, app: MigrationApp, verbosity: u
             }
             let rows = db_rows(mut tx,"SELECT name FROM sqlite_schema WHERE name=? COLLATE NOCASE",[model.table.clone()])?
             if rows.is_empty() {
-                model.create(mut tx)?
-                if verbosity > 0 { result.write("  Creating table ${model.table}") }
+                migration_schema_exec(mut result,mut tx,model.create_sql()?)?
+                if verbosity > 0 { result.output.write("  Creating table ${model.table}") }
             }
         }
         for index in snapshot.indexes {
             if migration_reserved(index.name) { fail bsqlite.Error.Usage }
             let rows = db_rows(mut tx,"SELECT name FROM sqlite_schema WHERE name=? COLLATE NOCASE",[index.name.clone()])?
-            if rows.is_empty() { let _ = tx.exec(index.create_sql(snapshot.models,.SQLite)?)? }
+            if rows.is_empty() { migration_schema_exec(mut result,mut tx,index.create_sql(snapshot.models,.SQLite)?)? }
         }
         if !snapshot.matches_schema(mut tx)? { fail bsqlite.Error.Mismatch }
         result
@@ -296,7 +304,9 @@ pub fn MigrationCommands.run(catalog: MigrationCommands, mut db: bsqlite.Databas
     let applied = MigrationRecorder.applied_migrations(mut db)?
     if kind == .Show {
         let loaded = MigrationLoader.from_history(catalog.history).build(applied)?
-        return migration_show(loaded.graph,catalog.history,selected,request,loaded.applied)?
+        let times: Vec<(MigrationKey,str)> = []
+        if request.verbosity >= 2 && !request.plan { times = MigrationRecorder.applied_times(mut db)? }
+        return migration_show(loaded.graph,catalog.history,selected,request,loaded.applied,times)?
     }
     if request.mode != .Apply && (kind != .Migrate || request.prune || request.syncdb) {
         return migration_problem("Use fake or fake-initial only with migration execution.")
@@ -327,8 +337,9 @@ pub fn MigrationCommands.run(catalog: MigrationCommands, mut db: bsqlite.Databas
             if graph.leaf_nodes(label).is_empty() { return migration_problem("App '$label' does not have migrations.") }
             return migration_prune(mut db,catalog.history,label,request.verbosity)?
         }
+        if label.is_empty() { return catalog.synchronize(mut db,request.verbosity)?.output }
         let app = catalog.lookup(label) ?? return migration_problem("Specify the app to synchronize.")
-        return migration_sync(mut db,app,request.verbosity)?
+        return migration_sync(mut db,app,request.verbosity)?.output
     }
     if kind == .Make { return migration_make_preview(catalog,graph,selected,request)? }
     if !label.is_empty() && graph.leaf_nodes(label).is_empty() {
@@ -366,15 +377,33 @@ pub fn MigrationCommands.run(catalog: MigrationCommands, mut db: bsqlite.Databas
     loaded.check_consistent_history()?
     graph = loaded.graph.clone()
     let preview = request.check || request.plan
+    if !preview {
+        for name in selected {
+            let item = catalog.lookup(name) ?? fail GraphError.Missing(name.clone())
+            if item.pre_migrate is .Some(handler) {
+                if handler(name) is .Err(reason) { fail reason.clone() }
+            }
+        }
+    }
+    let timed = request.verbosity >= 2 && !preview
+    let start = if timed { migration_capture_time(mut db)? } else { 0.0 }
     let work = if preview { named_plan(mut db,catalog.history,targets,request.mode)? }
         else { migrate_named(mut db,catalog.history,targets,request.mode)? }
     if request.check && !work.is_empty() { result.code = 1 }
     if request.verbosity == 0 || (request.check && !request.plan) { return result }
+    let elapsed = if timed { migration_capture_time(mut db)? - start } else { 0.0 }
+    let pending = if work.is_empty() && !preview { migration_pending_models(catalog,graph,selected)? } else { [] }
+    if !preview && prefix.is_empty() && !pending.is_empty() { migration_all_header(mut result,selected) }
+    if timed && !prefix.is_empty() && prefix != "zero" && targets.len() == 1 {
+        result.write("Operations to perform:")
+        result.write("  Target specific migration: ${targets[0].name}, from $label")
+        for app in selected { result.write("Running pre-migrate handlers for application $app") }
+    }
     if request.plan { result.write("Planned operations:") }
     else { result.write("Running migrations:") }
     if work.is_empty() {
         if request.plan { result.write("  No planned migration operations.") }
-        else { result.write("  No migrations to apply.") }
+        else { result.write("  No migrations to apply."); migration_warn_pending(mut result,pending) }
     }
     for item in work {
         let key = item.action.key.clone()
@@ -389,7 +418,8 @@ pub fn MigrationCommands.run(catalog: MigrationCommands, mut db: bsqlite.Databas
         } else {
             let action = if item.action.backwards { "Unapplying" } else { "Applying" }
             let status = if item.faked { "FAKED" } else { "OK" }
-            result.write("  $action ${key.label()}... $status")
+            let timing = if timed && work.len() == 1 { " (${elapsed}s)" } else { "" }
+            result.write("  $action ${key.label()}... $status$timing")
         }
     }
     result

@@ -1,0 +1,167 @@
+namespace briar
+
+// Adapted from django/db/migrations/autodetector.py and state.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Include declared real applications when resolving relations. Historical
+/// snapshots stay frozen and exclude the installed models from detection.
+pub fn ProjectState.include_real_apps(mut state: ProjectState,labels: Set<str>,installed: [HistoricalModel] = [])
+    fails { StateError } {
+    let candidate = state.clone()
+    for model in installed {
+        if !labels.contains(model.app) { continue }
+        if state.get(model.key()).is_some() { fail StateError.Duplicate(model.key()) }
+        let visible = model.clone()
+        visible.definition.fields = []
+        for field in model.definition.fields {
+            if field.column.kind is .Foreign(_) || is_many(field) { continue }
+            visible.definition.fields.push(field.clone())
+        }
+        candidate.live_models.push(move visible)
+    }
+    candidate.real_apps = labels.clone()
+    state = move candidate
+}
+
+/// Render the selected installed models along with the historical registry.
+/// The latter remains free of per-process references.
+pub fn ProjectState.render_models(state: ProjectState) -> Vec<HistoricalModel> fails { StateError } {
+    let registry = state.clone()
+    for model in state.live_models { registry.add(model)? }
+    registry.ordered_models()?
+}
+
+priv fn dependency_model_order(dest: ProjectState,app: str,definitions: [SchemaChange]) -> Vec<SchemaChange>
+    fails { StateError } {
+    let ready: Vec<SchemaChange> = []
+    let names: Vec<str> = []
+    while names.len() < definitions.len {
+        let start = names.len()
+        for def in definitions {
+            let key = "$app.${std.text.lower(def.model)}"
+            if names.contains(key) { continue }
+            let model = dest.get(key) ?? fail StateError.Missing(key.clone())
+            let available = for base in def.options.bases {
+                let parent = state_target(model,base)
+                if parent.starts_with("$app.") && dest.get(parent).is_some() && !names.contains(parent) { break false }
+            } else { true }
+            if !available { continue }
+            ready.push(def.clone())
+            names.push(move key)
+        }
+        if names.len() == start { fail StateError.Invalid("Circular model inheritance in $app.") }
+    }
+    ready
+}
+
+/// Delay child definitions that reuse a dropped field until that field is
+/// removed from the base. This avoids an invalid transient inheritance graph.
+priv fn dependency_remove_inherited(dest: ProjectState,app: str,ops: [SchemaChange]) -> Vec<SchemaChange> {
+    let early: Vec<SchemaChange> = []
+    let later: Vec<SchemaChange> = []
+    for op in ops {
+        let promote = false
+        if op.kind == .RemoveField {
+            let key = "$app.${std.text.lower(op.model)}"
+            for create in ops {
+                if create.kind != .CreateModel || definition_column(create.fields,op.name).is_none() { continue }
+                let subclass = dest.get("$app.${std.text.lower(create.model)}") ?? continue
+                for base in create.options.bases {
+                    if state_target(subclass,base) == key { promote = true }
+                }
+            }
+        }
+        if promote { early.push(op.clone()) } else { later.push(op.clone()) }
+    }
+    early.append_move(move later)
+    early
+}
+
+/// Resolve accepted model renames across *all* apps before matching field
+/// renames so an incoming foreign key sees its new target name.
+priv fn project_table_renames(mut source: ProjectState,dest: ProjectState,apps: [str])
+    -> Vec<(str,SchemaChange)> fails { GraphError,StateError } {
+    let result: Vec<(str,SchemaChange)> = []
+    for app in apps {
+        let old = source.snapshot(app)
+        let config = Detection { app: app.clone(),rename_models: true }
+        for change in detect_table_renames(mut old,dest.snapshot(app),config)? {
+            source.apply(app,change)?
+            result.push((app.clone(),change.clone()))
+        }
+    }
+    result
+}
+
+priv fn dependency_latest(graph: MigrationGraph,app: str) -> MigrationKey fails { GraphError } {
+    let leaves = graph.leaf_nodes(app)
+    if leaves.len() > 1 { fail GraphError.Inconsistent("Multiple migration heads for $app.") }
+    if leaves.is_empty() { return migration_key(app,"__first__") }
+    leaves[0].clone()
+}
+
+priv fn dependency_resolve_existing(mut programs: Vec<MigrationProgram>,graph: MigrationGraph) fails { GraphError } {
+    let created: Vec<MigrationKey> = []
+    for item in programs { created.push(item.key.clone()) }
+    for i in 0..programs.len() {
+        for j in 0..programs[i].dependencies.len() {
+            let key = programs[i].dependencies[j].clone()
+            if key.app == "__setting__" || created.contains(key) { continue }
+            programs[i].dependencies[j] = dependency_latest(graph,key.app)?
+        }
+        programs[i].dependencies.sort_by { a,b => std.Ord.cmp(a.label(),b.label()) }
+    }
+}
+
+/// Assign graph-aware migration numbers and rewrite dependencies as a unit.
+pub fn MigrationGraph.arrange(graph: MigrationGraph,changes: [MigrationProgram],now: std.time.Timestamp)
+    -> Vec<MigrationProgram> fails { GraphError } {
+    let keys: Vec<MigrationKey> = []
+    let result: Vec<MigrationProgram> = []
+    for change in changes {
+        if keys.contains(change.key) { fail GraphError.Duplicate(change.key.label()) }
+        keys.push(change.key.clone())
+        let app = change.key.app.clone()
+        let previous = dependency_latest(graph,app)?
+        for item in result { if item.key.app == app { previous = item.key.clone() } }
+        let op = change.clone()
+        let name = ""
+        if previous.name == "__first__" { name = "0001_initial"; op.initial = true }
+        else {
+            let number = source_next([previous.clone()])?
+            let suffix = suggest_migration_name(op.operations,false,now)
+            name = "${number}_$suffix"
+            if graph.contains(previous) && !op.dependencies.contains(previous) { op.dependencies.push(previous.clone()) }
+        }
+        op.key.name = move name
+        result.push(move op)
+    }
+    for i in 0..result.len() {
+        for j in 0..result[i].dependencies.len() {
+            let parent = result[i].dependencies[j].clone()
+            for k in 0..keys.len() {
+                if keys[k] == parent { result[i].dependencies[j] = result[k].key.clone(); break }
+            }
+        }
+    }
+    result
+}
+
+/// Retain every migration of the selected apps and their transitive
+/// dependencies. Visited app labels prevent cycles from looping.
+pub fn trim_migration_apps(changes: [MigrationProgram],apps: [str]) -> Vec<MigrationProgram> {
+    let selected = apps.to_vec()
+    let i = 0u64
+    while i < selected.len() {
+        for change in changes {
+            if change.key.app != selected[i] { continue }
+            for parent in change.dependencies {
+                if !selected.contains(parent.app) { selected.push(parent.app.clone()) }
+            }
+        }
+        i += 1
+    }
+    let result: Vec<MigrationProgram> = []
+    for change in changes { if selected.contains(change.key.app) { result.push(change.clone()) } }
+    result
+}

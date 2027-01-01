@@ -1,0 +1,189 @@
+namespace briar
+
+/// SQL from a trusted migration module. Use a typed operation instead for
+/// data derived from user input. None means the step cannot be reversed.
+@derive(std.Eq)
+pub struct MigrationSql {
+    pub forward: str,
+    pub reverse: Option<str> = .None,
+}
+
+@derive(std.Eq)
+pub enum MigrationPart { Database(Vec<MigrationSql>), State(Vec<SchemaChange>) }
+
+pub struct SeparateDatabaseAndState {
+    pub database_operations: Vec<MigrationSql> = [],
+    pub state_operations: Vec<SchemaChange> = [],
+}
+
+pub fn SeparateDatabaseAndState.reversible(item: SeparateDatabaseAndState) -> bool {
+    for statement in item.database_operations { if statement.reverse.is_none() { return false } }
+    true
+}
+
+pub fn SeparateDatabaseAndState.deconstruct(item: SeparateDatabaseAndState)
+    -> (str,Vec<str>,Vec<(str,MigrationPart)>) {
+    let parts: Vec<(str,MigrationPart)> = []
+    if !item.database_operations.is_empty() { parts.push(("database_operations",.Database(item.database_operations.clone()))) }
+    if !item.state_operations.is_empty() { parts.push(("state_operations",.State(item.state_operations.clone()))) }
+    ("SeparateDatabaseAndState",[],parts)
+}
+
+pub fn SeparateDatabaseAndState.describe(_item: SeparateDatabaseAndState) -> str {
+    "Custom state/database change combination"
+}
+
+/// Description fallback for an operation without a category or a custom
+/// human-readable description. Arguments are already rendered display values.
+pub struct MigrationDescriptor {
+    pub name: str = "Operation",
+    pub arguments: Vec<str> = [],
+    pub keywords: Vec<(str,str)> = [],
+    pub category: str = "",
+    pub description: str = "",
+}
+
+pub fn MigrationDescriptor.formatted_description(item: MigrationDescriptor) -> str {
+    let prefix = if item.category.is_empty() { "?" } else { item.category.clone() }
+    if !item.description.is_empty() { return "$prefix ${item.description}" }
+    let positional = std.text.join(item.arguments,", ")
+    if item.arguments.len() == 1 { positional.push(",") }
+    let keywords: Vec<str> = []
+    for (name,value) in item.keywords { keywords.push("${source_string(name)}: $value") }
+    let pairs = std.text.join(keywords,", ")
+    let mapping = "{"
+    mapping.push(pairs)
+    mapping.push("}")
+    "$prefix ${item.name}: (($positional), $mapping)"
+}
+
+pub fn SeparateDatabaseAndState.formatted_description(item: SeparateDatabaseAndState) -> str {
+    let descriptor = MigrationDescriptor { description: item.describe() }
+    descriptor.formatted_description()
+}
+
+pub fn SeparateDatabaseAndState.state_forwards(item: SeparateDatabaseAndState,state: ProjectState,app: str)
+    -> ProjectState fails { StateError } {
+    state.project(app,item.state_operations)?
+}
+
+/// Reversal visits the database operations in reverse order. Check that
+/// every reverse statement exists before opening the transaction.
+pub fn SeparateDatabaseAndState.execute(item: SeparateDatabaseAndState,mut db: bsqlite.Database,backwards: bool = false)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if backwards && !item.reversible() { fail bsqlite.Error.Unsupported }
+    if item.database_operations.is_empty() { return }
+    let plan: Vec<str> = []
+    for i in 0..item.database_operations.len() {
+        let j = item.database_operations.len()-i-1
+        let sql = if backwards { item.database_operations[j].reverse.clone() ?? fail bsqlite.Error.Unsupported }
+            else { item.database_operations[i].forward.clone() }
+        if !sql.is_empty() { plan.push(move sql) }
+    }
+    db.transaction_immediate(|mut tx: bsqlite.Database| { db_run_plan(mut tx,plan,true)? })?
+}
+
+/// The intermediate states of replacing an integer primary key with a UUID
+/// intentionally include a model without a PK. Do not invent a replacement
+/// AutoField until the transition is complete.
+priv fn migration_key_layout(state: ProjectState,item: HistoricalModel) -> OperationTable fails { StateError,bsqlite.Error } {
+    let options = item.definition.options
+    if !options.constraints.is_empty() || !options.indexes.is_empty() || !options.together.is_empty() ||
+        !options.index_together.is_empty() || !options.order_field.is_empty() || !options.bases.is_empty() ||
+        !operation_visible(MigrationScope {},item) { fail StateError.Unsupported(item.key()) }
+    let name = historical_table(item,true)
+    if migration_reserved(name) || std.text.lower(name).starts_with("sqlite_") { fail StateError.Invalid(name.clone()) }
+    let table = OperationTable { table: name }
+    let primary = false
+    for field in item.definition.fields {
+        let value = field.clone()
+        let uuid = value.field_type == "UUIDField"
+        if uuid {
+            if value.column.kind != .Text { fail StateError.Invalid(value.column.name.clone()) }
+            value.field_type = "CharField"
+        }
+        let column = operation_field(state,item,value,MigrationScope {})?
+        if uuid {
+            let quoted = db_name(column.name)?
+            column.ddl.push(" CHECK (length($quoted) = 32 AND $quoted NOT GLOB '*[^0-9A-Fa-f]*')")
+        }
+        if column.primary && primary { fail StateError.Invalid("Duplicate primary key.") }
+        if column.primary { primary = true }
+        table.fields.push(move column)
+    }
+    if table.fields.is_empty() { fail StateError.Invalid("A table must have columns.") }
+    table
+}
+
+/// This plan deliberately refuses tables with rows or inbound references.
+/// The empty-table guard executes inside the write transaction alongside
+/// schema validation, including in the reverse direction.
+priv fn migration_empty_transition(prior: OperationTable,next: OperationTable) -> OperationDDL fails { bsqlite.Error } {
+    let table = db_name(prior.table)?
+    let temporary = db_name(REBUILD_TABLE)?
+    OperationDDL { before: [prior.clone()],rebuilt: [prior.table.clone()],
+        checks: ["SELECT 1 FROM $table LIMIT 1"],
+        statements: [operation_create(next,REBUILD_TABLE)?,"DROP TABLE $table","ALTER TABLE $temporary RENAME TO $table"] }
+}
+
+pub fn ProjectState.rekey_empty(state: ProjectState,app: str,change: SchemaChange)
+    -> MigrationOperation fails { StateError,bsqlite.Error } {
+    if !field_change(change.kind) { fail StateError.Unsupported(change.describe()) }
+    let key = "$app.${std.text.lower(change.model)}"
+    let before = state.get(key) ?? fail StateError.Missing(key.clone())
+    let after = state.project(app,[change.clone()])?
+    let updated = after.get(key) ?? fail StateError.Missing(key.clone())
+    let prior = migration_key_layout(state,before)?
+    let next = migration_key_layout(after,updated)?
+    MigrationOperation { before: state.clone(),after: after.clone(),forward: migration_empty_transition(prior,next)?,
+        reverse: migration_empty_transition(next,prior)? }
+}
+
+/// SQLite needs LIKE metacharacters in a field expression escaped at
+/// evaluation time. Literal pattern values use the ordinary Q compiler.
+priv fn migration_check_expression(model: Model,condition: Q) -> str fails { bsqlite.Error } {
+    let tokens = condition.code
+    if tokens.len() == 1 || (tokens.len() == 2 && tokens[1] == .Negate) {
+        if tokens[0] is .CompareF(column,op,expr) && (op == .StartsWith || op == .EndsWith || op == .Contains) {
+            let owner = model.field(column) ?? fail bsqlite.Error.Usage
+            if owner.kind != .Text { fail bsqlite.Error.Mismatch }
+            let name = db_name(column)?
+            let args: Vec<bsqlite.OwnedVal> = []
+            let (source,kind) = db_expression(model,expr,mut args)?
+            if kind != .Text { fail bsqlite.Error.Mismatch }
+            let rhs = constraint_inline(source,args)?
+            let escaped = "REPLACE(REPLACE(REPLACE($rhs, '\\', '\\\\'), '%', '\\%'), '_', '\\_')"
+            let left = if op == .StartsWith { "" } else { "'%' || " }
+            let right = if op == .EndsWith { "" } else { " || '%'" }
+            let match_sql = "$name LIKE ($left$escaped$right) ESCAPE '\\'"
+            if tokens.len() == 2 { return "NOT COALESCE(($match_sql),0)" }
+            return match_sql
+        }
+    }
+    constraint_condition(model,condition)?
+}
+
+/// Add one reversible SQLite check to a plain historical table. The DDL
+/// compiler resolves typed expressions, never accepting raw CHECK text.
+pub fn ProjectState.add_check(state: ProjectState,app: str,model: str,name: str,condition: Q)
+    -> MigrationOperation fails { StateError,bsqlite.Error } {
+    let key = "$app.${std.text.lower(model)}"
+    let owner = state.get(key) ?? fail StateError.Missing(key.clone())
+    let prior = operation_table(state,owner,MigrationScope {})?
+    if !prior.indexes.is_empty() || prior.fields.is_empty() || condition.is_empty() { fail StateError.Unsupported(key.clone()) }
+    let projection = Model { table: prior.table.clone(),fields: [] }
+    for field in owner.definition.fields {
+        if field.column.name != operation_column(field) { fail StateError.Unsupported(field.column.name.clone()) }
+        projection.fields.push(field.column.clone())
+    }
+    let expression = migration_check_expression(projection,condition)?
+    let constraint = db_name(name)?
+    let next = prior.clone()
+    next.fields[0].ddl.push(" CONSTRAINT $constraint CHECK ($expression)")
+    let change = SchemaChange { kind: .AddConstraint,model: model.clone(),name: name.clone(),
+        options: MigrationOptions { constraints: [MigrationKeySpec { name: name.clone(),condition: condition.deconstruct() }] } }
+    let after = state.project(app,[change.clone()])?
+    let up = operation_ddl([prior.clone()],[next.clone()],change,prior.table,false)?
+    let down = operation_ddl([next.clone()],[prior.clone()],change,prior.table,true)?
+    MigrationOperation { before: state.clone(),after,forward: up,reverse: down }
+}
