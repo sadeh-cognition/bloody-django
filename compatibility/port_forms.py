@@ -11,6 +11,7 @@ import decimal
 import importlib
 import inspect
 import json
+import re
 import sys
 import textwrap
 import unittest
@@ -69,7 +70,7 @@ choicefield_grouped_mapping choicefield_grouped_mapping_inner_dict
 choicefield_callable choicefield_callable_mapping choicefield_callable_grouped_mapping
 multiplechoicefield_3
 """.split())
-partial = {"regexfield_3"}
+partial = set()
 
 
 def q(x):
@@ -136,7 +137,8 @@ def declaration(field):
             result.append(f"{key}: {str(value).lower()}")
     if getattr(field, "empty_value", "") is None:
         result.append("null_empty: true")
-    if hasattr(field, "regex"):
+    compiled_regex = getattr(field, "_port_compiled_regex", False)
+    if hasattr(field, "regex") and not compiled_regex:
         result.append(f"pattern: {q(field.regex.pattern)}")
     if field._port_kwargs.get("input_formats"):
         result.append(f"input_formats: {vector(field.input_formats)}")
@@ -180,7 +182,11 @@ def declaration(field):
             numeric.append("thousands_separator: " + q(formats.get_format("THOUSAND_SEPARATOR")))
     if numeric:
         result.append("numeric: NumericOptions { " + ", ".join(numeric) + " }")
-    return "FormField { " + ", ".join(result) + " }"
+    base = "FormField { " + ", ".join(result) + " }"
+    if compiled_regex:
+        ignore_case = ", true" if (field.regex.flags & re.IGNORECASE) else ""
+        return f"FormField.with_compiled_regex({base}, ValidatorPattern.compile({q(field.regex.pattern)}{ignore_case})?)"
+    return base
 
 
 class Widget(HTMLParser):
@@ -234,6 +240,8 @@ class Trace:
             if method == "__init__":
                 original(field, *args, **kwargs)
                 field._port_kwargs = kwargs
+                raw_regex = args[0] if args else kwargs.get("regex")
+                field._port_compiled_regex = isinstance(field, forms.RegexField) and isinstance(raw_regex, re.Pattern)
                 return
             name = trace.record(field)
             raw = args[0]
