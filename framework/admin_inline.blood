@@ -5,11 +5,14 @@ priv struct InlineRegistration {
     child: str,
     factory: ModelFormSetFactory,
     query: QuerySet,
+    enabled: Option<fn(WebRequest,User,Option<Record>) -> bool> = .None,
 }
 
 /// Editors are registered explicitly. A child field stays excluded if the
 /// child admin didn't allow it even when the inline requests all fields.
-pub fn AdminSite.add_inline(mut site: AdminSite, parent: Model, child: Model, options: InlineAdmin = InlineAdmin {})
+pub fn AdminSite.add_inline(mut site: AdminSite, parent: Model, child: Model, options: InlineAdmin = InlineAdmin {},
+    enabled: Option<fn(WebRequest,User,Option<Record>) -> bool> = .None,
+    relations: [(str,ModelChoiceField)] = [])
     fails { AdminCheck, AdminError } {
     let source = admin_lookup(site,parent.table) ?? fail AdminError.NotRegistered(parent.table.clone())
     let entry = admin_lookup(site,child.table) ?? fail AdminError.NotRegistered(child.table.clone())
@@ -27,15 +30,32 @@ pub fn AdminSite.add_inline(mut site: AdminSite, parent: Model, child: Model, op
         .All => allowed.clone(),
         .Unspecified => fail AdminError.Configuration("Specify inline fields."),
     }
-    if selected.is_empty() || repeated_admin_names(selected) { fail AdminError.Configuration("Invalid inline fields.") }
+    // A pure link table may have no editable columns beyond the owning FK.
+    if (selected.is_empty() && child.fields.len() != 1) || repeated_admin_names(selected) { fail AdminError.Configuration("Invalid inline fields.") }
     for field in selected {
         if !allowed.contains(field) { fail AdminError.Configuration("Uneditable inline field '$field'.") }
         let info = child.field(field) ?? fail AdminError.Configuration("Unknown inline field '$field'.")
-        if info.kind is .Foreign(_) { fail AdminError.Configuration("Additional inline relations require a custom form.") }
+        if info.kind is .Foreign(_) {
+            let configured = false
+            for (name,_) in relations { if name == field { configured = true } }
+            if !configured { fail AdminError.Configuration("Additional inline relations require a custom form.") }
+        }
+    }
+    for (field,choice) in relations {
+        let q = choice_query(choice) ?? fail AdminError.Configuration("Invalid inline choices.")
+        let target = admin_lookup(site,q.model.table) ?? fail AdminError.NotRegistered(q.model.table.clone())
+        if !selected.contains(field) || q.model != target.model || target.options.exclude.contains(choice.label) ||
+            choice.label == "password" || choice.label_from_instance.is_some() {
+            fail AdminError.Configuration("Invalid inline choice label or target.")
+        }
     }
     let opts = options.clone()
     opts.fields = .Only(move selected)
     let factory = opts.factory(parent,child,site.app)?
+    if !relations.is_empty() {
+        let definition = ModelFormOptions { fields: opts.fields.clone(),relations: relations.to_vec() }
+        factory.template = ModelForm.new(child,definition) ?? fail AdminError.Configuration("Invalid inline relation.")
+    }
     let prefix = factory.options().prefix
     if !admin_action_key(prefix) { fail AdminError.Configuration("Invalid inline prefix.") }
     for other in site.inlines {
@@ -45,7 +65,7 @@ pub fn AdminSite.add_inline(mut site: AdminSite, parent: Model, child: Model, op
     }
     let query = opts.get_queryset(child.objects()) ?? fail AdminError.Configuration("Invalid inline ordering.")
     if !query.ordering.contains(("id",true)) && !query.ordering.contains(("id",false)) { query.order_by("id",false) }
-    site.inlines.push(InlineRegistration { query: move query, parent: parent.table.clone(), child: child.table.clone(), factory: move factory })
+    site.inlines.push(InlineRegistration { enabled,query: move query, parent: parent.table.clone(), child: child.table.clone(), factory: move factory })
 }
 
 priv struct InlineSections {
@@ -157,7 +177,8 @@ priv fn inline_admin_store(mut batch: ModelBatch, mut db: bsqlite.Database, entr
 /// A preview binds all submitted groups and returns field errors. The commit
 /// pass runs under the parent writer transaction with the final owner ID.
 priv fn admin_inline_sections(site: AdminSite, req: WebRequest, mut db: bsqlite.Database,
-    actor: User, parent: Model, owner: Option<i64>, adding: bool, copying: bool, writing: bool = false, readonly: bool = false)
+    actor: User, parent: Model, owner: Option<i64>, adding: bool, copying: bool, writing: bool = false, readonly: bool = false,
+    previous: [str] = [])
     -> InlineSections needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if writing && (!db.is_in_transaction() || owner.is_none()) { fail bsqlite.Error.Usage }
     let output = InlineSections {}
@@ -174,6 +195,29 @@ priv fn admin_inline_sections(site: AdminSite, req: WebRequest, mut db: bsqlite.
         let title = html_escape(group.child)
         let opening = "<fieldset class=\"inline-group\" id=\"$prefix-group\"><legend>$title</legend>"
         let posted = req.post.contains("$prefix-TOTAL_FORMS")
+        // Decide from the pre-edit instance, never the just-saved values.
+        // On writes this snapshot was reread under the parent's writer lock.
+        if group.enabled is .Some(include) {
+            let before: Option<Record> = .None
+            if !adding {
+                if previous.len != parent.fields.len() + 1 { fail bsqlite.Error.Usage }
+                before = .Some(portal_full_row(parent,previous))
+            }
+            if !include(req,actor,before) {
+                if posted { output.valid = false }
+                continue
+            }
+        }
+        let choices_allowed = for (_,choice) in factory.template.config.relations {
+            let scope = choice.query ?? fail bsqlite.Error.Usage
+            let current = admin_lookup(site,scope.model.table) ?? fail bsqlite.Error.Usage
+            if current.model != scope.model || current.options.exclude.contains(choice.label) ||
+                !admin_allowed(mut db,actor,scope.model,.View)? { break false }
+        } else { true }
+        if !choices_allowed {
+            if posted { output.valid = false }
+            continue
+        }
         let fixed = !adding && visible && !change && (add || remove)
         let extras_only = !adding && !visible && add
         if readonly || (adding && !add) || (!adding && !change && !fixed && !extras_only) {
@@ -206,6 +250,9 @@ priv fn admin_inline_sections(site: AdminSite, req: WebRequest, mut db: bsqlite.
                 for i in 0..batch.len() {
                     if req.post.contains("$prefix-$i-DELETE") { batch.errors.push("Deleting records is not permitted."); break }
                 }
+            }
+            if remove && batch.is_valid() {
+                admin_validate_inline_removals(site,mut db,actor,child,mut batch)?
             }
             if !batch.is_valid() { output.valid = false }
         }
