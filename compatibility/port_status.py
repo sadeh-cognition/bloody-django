@@ -14,13 +14,18 @@ from pathlib import Path
 HOME = Path(__file__).resolve().parent
 FRAMEWORK = HOME.parent / "framework"
 FILES = HOME / "reports"
-LABEL = re.compile(r'^test "(django|related|pending) ([^"]+)"\s*\{', re.MULTILINE)
-
-
-# Pending labels still run in native builds and against the original Python
-# method. They do not count as ports, even if both executions pass.
+LABEL = re.compile(r'^test "(django|related|pending) ([\w.]+)"\s*\{', re.MULTILINE)
+MARKER = re.compile(r'^// (pending|pending-related) "([\w.]+)"[ \t]*$', re.MULTILINE)
+_RESERVED = re.compile(
+    r'^[ \t]*(?:test\s*"(?:django|related|pending(?:-related)?)(?:\s|"|$)|//[ \t]*pending(?:-related)?[ \t]*")',
+    re.MULTILINE,
+)
+# These sets are deliberately independent. Pending entries are source
+# locations only. A passing SQLite original is still replayed in Python.
+NATIVE_KINDS = {"django", "related"}
 REFERENCE_KINDS = {"django", "pending"}
-PENDING_NOTE = "Pending replacement or behavioral review"
+PENDING_KINDS = {"pending", "pending-related"}
+PENDING_NOTE = "Pending behavioral review, no native test"
 _SEP = r'(?:\s|;|//[^\n]*(?:\n|$))*'
 _OBVIOUS_PLACEHOLDER = re.compile(
     _SEP + r'(?:'
@@ -40,28 +45,71 @@ _OBVIOUS_PLACEHOLDER = re.compile(
 
 def check_body(source, match, path, line):
     """Reject known empty checks. A clean scan still requires human review."""
-    if match[1] == "django" and _OBVIOUS_PLACEHOLDER.match(source, match.end()):
+    if match[1] in PENDING_KINDS:
+        raise ValueError(f'{path}:{line} pending labels cannot execute. Use // pending "{match[2]}"')
+    if _OBVIOUS_PLACEHOLDER.match(source, match.end()):
         raise ValueError(f"{path}:{line} placeholder for {match[2]}. "
-                         "Exercise the upstream behavior or use a pending label.")
+                         "Exercise the upstream behavior or use a pending marker.")
 
 
-def port_index():
+def records(path, source, *, migrating=False):
+    """Yield canonical declarations and non-executable review markers."""
+    for start in _RESERVED.finditer(source):
+        line = source.count("\n", 0, start.start()) + 1
+        marker = MARKER.match(source, start.start())
+        match = marker or LABEL.match(source, start.start())
+        if not match or not path.name.endswith("_tests.blood"):
+            raise ValueError(f"{path}:{line} malformed or misplaced upstream label")
+        if not marker and (not migrating or match[1] == "django"):
+            check_body(source, match, path, line)
+        yield match, line
+
+
+def index_sources(sources, definitions, *, migrating=False):
     entries = {}
-    for path in sorted(FRAMEWORK.glob("*_tests.blood")):
-        source = path.read_text()
-        for match in LABEL.finditer(source):
+    for path, source in sources.items():
+        for match, line in records(path, source, migrating=migrating):
             kind, name = match.groups()
             if name in entries:
                 raise ValueError(f"Duplicate upstream label {name}")
-            line = source.count("\n", 0, match.start()) + 1
-            check_body(source, match, path, line)
             entries[name] = (kind, path.name, line)
-    with (FILES / "django-tests.csv").open(encoding="utf-8", newline="") as stream:
-        missing = entries.keys() - {row["source_name"] for row in csv.DictReader(stream)}
-    if missing:
-        detail = [f"{entries[n][1]}:{entries[n][2]} {n}" for n in sorted(missing)]
+    extra = entries.keys() - definitions
+    if extra:
+        detail = [f"{entries[n][1]}:{entries[n][2]} {n}" for n in sorted(extra)]
         raise ValueError("No matching Django test definition for " + ", ".join(detail))
+    missing = definitions - entries.keys()
+    if missing:
+        raise ValueError(f"Unmarked Django definitions ({len(missing)}): {sorted(missing)[:5]}")
     return entries
+
+
+def check_reference_set(entries, passed):
+    """An accidental label downgrade must not silently shrink the Python run."""
+    selected = {name for name, (kind, _, _) in entries.items() if kind in REFERENCE_KINDS}
+    if selected != passed:
+        raise ValueError(f"Python rerun set differs from passing SQLite definitions: {sorted(selected ^ passed)[:5]}")
+
+
+def framework_sources():
+    return {path: path.read_text(encoding="utf-8") for path in sorted(FRAMEWORK.glob("*.blood"))}
+
+
+def port_index(sources=None, *, migrating=False):
+    with (FILES / "django-tests.csv").open(encoding="utf-8", newline="") as stream:
+        definitions = [row["source_name"] for row in csv.DictReader(stream)]
+    if not definitions or len(set(definitions)) != len(definitions):
+        raise ValueError("Missing or duplicate Django test inventory")
+    if sources is None:
+        sources = framework_sources()
+    entries = index_sources(sources, set(definitions), migrating=migrating)
+    with (FILES / "django-runtime.csv").open(encoding="utf-8", newline="") as stream:
+        passed = {row["defining_method"] for row in csv.DictReader(stream) if row["python"] == "passed"}
+    check_reference_set(entries, passed)
+    return entries
+
+
+def native_labels(index):
+    return {f"briar.{kind} {name}" for name, (kind, _, _) in index.items() if kind in NATIVE_KINDS}
 
 
 def evidence_hash(framework=FRAMEWORK):
@@ -109,8 +157,9 @@ def validate_report(path, index, mode):
         executed.add(name)
     if len(executed) != result["passed"] or result["passed"] != result["picked"]:
         raise ValueError("Blood verdict and individual test counts disagree")
-    expected = {f"briar.{kind} {name}" for name, (kind, _, _) in index.items()}
-    observed = {n for n in executed if n.startswith(("briar.django ", "briar.related ", "briar.pending "))}
+    expected = native_labels(index)
+    reserved = tuple(f"briar.{kind} " for kind in NATIVE_KINDS | PENDING_KINDS)
+    observed = {n for n in executed if n.startswith(reserved)}
     if expected != observed:
         raise ValueError(f"Native test coverage changed: {sorted(expected ^ observed)[:3]}")
     return executed
@@ -236,7 +285,7 @@ def check_source(root, version):
         if len(set(map(runnable, labels))) != len(labels):
             raise ValueError("Multiple source labels resolved to the same runnable method")
         if not labels:
-            raise ValueError("No matching native ports")
+            raise ValueError("No Python reference labels")
         # Stay under the platform command-line length with room for environment variables.
         # On Jan 1 between 00:00 and 06:00 UTC, Django's default TIME_ZONE (America/Chicago)
         # is still in the prior year while timezone.now().year is in the new year. Run that
@@ -300,7 +349,7 @@ def record(directory, modes=PRIMARY):
         kind, filename, line = index.get(name, ("", "", ""))
         if kind == "django":
             status = "ported"
-        elif kind == "pending":
+        elif kind in PENDING_KINDS:
             status = "unreviewed"
             if note == "ported":
                 raise ValueError(f"Unmatched generator claim for {name}")
@@ -313,7 +362,8 @@ def record(directory, modes=PRIMARY):
             status = "unreviewed"
         if note == "ported" and status != note:
             raise ValueError(f"Unmatched generator claim for {name}")
-        rows.append((name, status, filename, line, "pass" if kind else "", "pass" if kind else "",
+        blood = "pass" if kind in NATIVE_KINDS else ""
+        rows.append((name, status, filename, line, blood, blood,
                      "pass" if kind in REFERENCE_KINDS else "", note, row["upstream"]))
     counts = dict(Counter(row[1] for row in rows))
     with (FILES / "port-status.csv").open("w", newline="") as stream:
@@ -329,12 +379,22 @@ def record(directory, modes=PRIMARY):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-index", action="store_true", help="Validate source labels without building or updating evidence")
     parser.add_argument("--require-complete", action="store_true", help="Reject any unresolved source definition")
     parser.add_argument("--all-sanitizers", action="store_true",
                         help="Also run UndefinedBehaviorSanitizer and ThreadSanitizer on the entire workspace")
     args = parser.parse_args()
     modes = ALL_MODES if args.all_sanitizers else PRIMARY
-    port_index()  # Reject unmapped labels before the expensive native builds.
+    index = port_index()
+    if args.check_index:
+        if args.all_sanitizers:
+            parser.error("--all-sanitizers requires a build")
+        inventory_hashes()
+        counts = Counter(kind for kind, _, _ in index.values())
+        print(f"{len(index)} source definitions, {len(native_labels(index))} executable labels, {dict(counts)}")
+        if args.require_complete and counts["django"] != len(index):
+            raise SystemExit("Incomplete Django ports")
+        return
     digest = evidence_hash()
     with tempfile.TemporaryDirectory(prefix="briar-ports-") as tmp:
         native(Path(tmp), modes)

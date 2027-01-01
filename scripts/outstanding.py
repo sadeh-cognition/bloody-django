@@ -36,6 +36,7 @@ def build(inventory, index, sqlite, postgres, notes):
         seen.add(name)
         kind, path, line = index.get(name, ("", "", ""))
         status = {"django": "ported", "related": "partial", "pending": "unreviewed",
+                  "pending-related": "unreviewed",
                   "": "unreviewed"}[kind]
         if not kind and notes.get(name) in ("known failing native behavior", "unresolved native behavior"):
             status = "known gap"

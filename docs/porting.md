@@ -4,14 +4,14 @@ Briar 0.4.0 targets the behavior of Django 5.2.20 LTS. It remains a development 
 
 ## Finding the remaining work
 
-The [outstanding method list](../compatibility/reports/outstanding.csv) is generated from the current source labels, independently of native build results. Each row identifies the Blood test and its location, links to the original Django definition and shows the strongest recorded Python outcome for SQLite and PostgreSQL. Start with unreviewed cases that passed in Django. A skipped or unobserved method still needs an applicability decision.
+The [outstanding method list](../compatibility/reports/outstanding.csv) is generated from the current source labels, independently of native build results. Each row identifies the Blood test or review marker and its location, links to the original Django definition and shows the strongest recorded Python outcome for SQLite and PostgreSQL. Start with unreviewed cases that passed in Django. A skipped or unobserved method still needs an applicability decision.
 
 ```sh
 python3 scripts/outstanding.py
 python3 scripts/outstanding.py --require-complete
 ```
 
-After changing a label or moving a test, run `python3 scripts/outstanding.py --write` to regenerate the list and the table below. This command never creates pass records. The method report and native summary are historical until `python3 scripts/port_report.py --check-doc` validates their source fingerprint against the checkout.
+After changing a label or moving a test or marker, run `python3 scripts/outstanding.py --write` to regenerate the list and the table below. This command never creates pass records. The method report and native summary are historical until `python3 scripts/port_report.py --check-doc` validates their source fingerprint against the checkout.
 
 ## Reading the evidence
 
@@ -21,10 +21,40 @@ The table below counts named adaptations separately from partial and unreviewed 
 | --- | --- | --- |
 | `django` | Ported | A claimed adaptation. The reference method and the Blood case must pass. Review the assertions before relying on coverage. |
 | `related` | Partial | A related native check with incomplete inputs, outputs, provider behavior or diagnostics. |
-| `pending` | Unreviewed | A check awaiting replacement or review. Both suites still execute it. It contributes no port credit. |
-| No matching label | Unreviewed or known gap | The method remains outstanding. |
+| `// pending "method"` | Unreviewed | Django reruns the original in Python. The Blood file and line locate a comment. Both native verdict cells stay blank. |
+| `// pending-related "method"` | Unreviewed | The SQLite baseline has no passing original. The review marker has no executable test and all three verdict cells stay blank. |
 
-The initial review of `d2b0845` found 1,036 constant assertions, 749 tests checking the status of a response they constructed and 144 identical settings checks. A broader scan found another 32 trivial cases. These checks stayed executable while awaiting real adaptations. The source checker rejects these patterns under `django`. The scan is deliberately narrow and cannot detect every incomplete port. For each replacement, use the original input data and failure paths, exercise the production API, verify observable outputs or side effects, and restore the direct label only after the comparison passes.
+Every inventoried source method must appear exactly once in a
+`framework/*_tests.blood` file. Write the full dotted source name on its
+own line at column one. For example, a method awaiting a real port can use
+`// pending "app.tests.ExampleTests.test_example"`. The two marker kinds
+keep the set of Python reruns equal to the passing SQLite definitions.
+A pass on another backend is still visible in the outstanding list.
+
+Run `python3 compatibility/port_status.py --check-index` before building.
+It checks names, marker syntax and the Python selection without producing
+pass records. Missing, duplicate or unknown IDs fail the check. Executable
+pending labels are forbidden. A fresh native report must include every
+`django` and `related` test and no pending cases. A stale report containing
+old executable placeholders fails validation even if all of them passed.
+Framework-only regressions count toward the native suite, never toward
+Django method coverage.
+
+The review of `d2b0845` found constant assertions, tests checking the status
+of responses they constructed and repeated settings checks. The
+[one-time migration](../scripts/migrate_pending.py) replaced those labels
+with review markers and kept distinct useful helper checks as independent
+native regressions. It also separated the repeated optional integration
+checks from method coverage. Source checks reject several common
+self-fulfilling assertions under both executable labels. They cannot detect
+every incomplete adaptation.
+
+When porting a method, replace its marker with the actual test. Preserve the
+original inputs, failure paths and observable outcomes. Choose `django`
+only after comparing the implementation with the upstream assertions.
+A downgrade from a passing adaptation to an unresolved method requires a
+visible review marker and regenerated outstanding list. Regenerate native
+and Python evidence separately before claiming an updated test result.
 
 ## What ran in Django
 
@@ -34,40 +64,40 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 
 ### Areas with native adaptations
 
-**3,984 unresolved** across 208 areas. The inventory includes 12,818 named ports, 2,128 partial, 1,856 unreviewed and 0 known gaps. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
+**3,984 unresolved** across 208 areas. The inventory includes 12,818 named ports, 1,607 partial, 2,377 unreviewed and 0 known gaps. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
 
 | Django area | Named ports | Partial | Remaining | Source definitions |
 | --- | ---: | ---: | ---: | ---: |
 | `absolute_url_overrides` | 3 | 0 | 0 | 3 |
 | `admin_autodiscover` | 1 | 0 | 0 | 1 |
-| `admin_changelist` | 24 | 10 | 68 | 92 |
+| `admin_changelist` | 24 | 0 | 68 | 92 |
 | `admin_checks` | 10 | 0 | 48 | 58 |
 | `admin_custom_urls` | 7 | 0 | 0 | 7 |
 | `admin_default_site` | 4 | 0 | 0 | 4 |
-| `admin_docs` | 9 | 49 | 49 | 58 |
+| `admin_docs` | 9 | 0 | 49 | 58 |
 | `admin_filters` | 55 | 0 | 0 | 55 |
-| `admin_inlines` | 9 | 15 | 79 | 88 |
+| `admin_inlines` | 9 | 0 | 79 | 88 |
 | `admin_ordering` | 10 | 0 | 0 | 10 |
 | `admin_registration` | 19 | 0 | 0 | 19 |
 | `admin_scripts` | 69 | 0 | 149 | 218 |
-| `admin_utils` | 8 | 5 | 44 | 52 |
-| `admin_views` | 41 | 47 | 430 | 471 |
-| `admin_widgets` | 64 | 17 | 30 | 94 |
+| `admin_utils` | 8 | 0 | 44 | 52 |
+| `admin_views` | 41 | 0 | 430 | 471 |
+| `admin_widgets` | 64 | 0 | 30 | 94 |
 | `aggregation` | 140 | 0 | 0 | 140 |
 | `aggregation_regress` | 68 | 5 | 5 | 73 |
 | `annotations` | 88 | 3 | 3 | 91 |
 | `app_loading` | 7 | 0 | 0 | 7 |
-| `apps` | 50 | 3 | 3 | 53 |
+| `apps` | 50 | 0 | 3 | 53 |
 | `asgi` | 24 | 0 | 11 | 35 |
 | `async` | 66 | 1 | 3 | 69 |
-| `auth_tests` | 386 | 15 | 301 | 687 |
+| `auth_tests` | 386 | 0 | 301 | 687 |
 | `backends` | 117 | 124 | 198 | 315 |
 | `bash_completion` | 7 | 0 | 0 | 7 |
 | `basic` | 79 | 3 | 3 | 82 |
 | `builtin_server` | 5 | 0 | 0 | 5 |
 | `bulk_create` | 45 | 7 | 7 | 52 |
-| `cache` | 180 | 19 | 20 | 200 |
-| `check_framework` | 199 | 3 | 6 | 205 |
+| `cache` | 180 | 0 | 20 | 200 |
+| `check_framework` | 199 | 0 | 6 | 205 |
 | `composite_pk` | 141 | 1 | 1 | 142 |
 | `conditional_processing` | 24 | 0 | 0 | 24 |
 | `constraints` | 99 | 4 | 4 | 103 |
@@ -105,20 +135,20 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `field_subclassing` | 2 | 0 | 0 | 2 |
 | `file_storage` | 111 | 0 | 0 | 111 |
 | `file_uploads` | 33 | 0 | 7 | 40 |
-| `files` | 28 | 8 | 17 | 45 |
+| `files` | 28 | 0 | 17 | 45 |
 | `filtered_relation` | 62 | 1 | 1 | 63 |
-| `fixtures` | 47 | 1 | 1 | 48 |
+| `fixtures` | 47 | 0 | 1 | 48 |
 | `fixtures_model_package` | 2 | 0 | 0 | 2 |
-| `fixtures_regress` | 59 | 2 | 2 | 61 |
+| `fixtures_regress` | 59 | 0 | 2 | 61 |
 | `flatpages_tests` | 54 | 0 | 0 | 54 |
 | `force_insert_update` | 13 | 0 | 0 | 13 |
 | `foreign_object` | 68 | 0 | 0 | 68 |
-| `forms_tests` | 794 | 28 | 28 | 822 |
+| `forms_tests` | 794 | 18 | 28 | 822 |
 | `from_db_value` | 6 | 0 | 0 | 6 |
 | `generic_inline_admin` | 22 | 0 | 0 | 22 |
 | `generic_relations` | 79 | 0 | 3 | 82 |
 | `generic_relations_regress` | 26 | 0 | 1 | 27 |
-| `generic_views` | 205 | 1 | 12 | 217 |
+| `generic_views` | 205 | 0 | 12 | 217 |
 | `get_earliest_or_latest` | 9 | 0 | 0 | 9 |
 | `get_object_or_404` | 4 | 0 | 0 | 4 |
 | `get_or_create` | 47 | 2 | 2 | 49 |
@@ -126,7 +156,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `handlers` | 38 | 0 | 0 | 38 |
 | `httpwrappers` | 82 | 0 | 2 | 84 |
 | `humanize_tests` | 15 | 0 | 0 | 15 |
-| `i18n` | 151 | 88 | 88 | 239 |
+| `i18n` | 151 | 0 | 88 | 239 |
 | `indexes` | 13 | 18 | 18 | 31 |
 | `inline_formsets` | 13 | 0 | 0 | 13 |
 | `inspectdb` | 22 | 5 | 6 | 28 |
@@ -144,30 +174,30 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `m2m_through` | 55 | 0 | 0 | 55 |
 | `m2m_through_regress` | 27 | 0 | 0 | 27 |
 | `m2o_recursive` | 2 | 0 | 0 | 2 |
-| `mail` | 89 | 34 | 48 | 137 |
+| `mail` | 89 | 0 | 48 | 137 |
 | `managers_regress` | 13 | 0 | 1 | 14 |
 | `many_to_many` | 38 | 1 | 1 | 39 |
 | `many_to_one` | 42 | 0 | 1 | 43 |
 | `many_to_one_null` | 14 | 0 | 0 | 14 |
 | `max_lengths` | 3 | 0 | 0 | 3 |
-| `messages_tests` | 46 | 1 | 16 | 62 |
+| `messages_tests` | 46 | 0 | 16 | 62 |
 | `middleware` | 106 | 0 | 0 | 106 |
 | `middleware_exceptions` | 20 | 0 | 13 | 33 |
 | `migrate_signals` | 3 | 0 | 0 | 3 |
 | `migration_test_data_persistence` | 3 | 0 | 0 | 3 |
 | `migrations` | 739 | 2 | 45 | 784 |
 | `model_enums` | 22 | 0 | 0 | 22 |
-| `model_fields` | 358 | 30 | 44 | 402 |
-| `model_forms` | 184 | 1 | 1 | 185 |
+| `model_fields` | 358 | 1 | 44 | 402 |
+| `model_forms` | 184 | 0 | 1 | 185 |
 | `model_formsets` | 81 | 0 | 0 | 81 |
 | `model_formsets_regress` | 22 | 0 | 0 | 22 |
 | `model_indexes` | 28 | 2 | 2 | 30 |
 | `model_inheritance` | 57 | 0 | 0 | 57 |
 | `model_inheritance_regress` | 30 | 1 | 1 | 31 |
-| `model_meta` | 35 | 1 | 1 | 36 |
-| `model_options` | 19 | 3 | 4 | 23 |
+| `model_meta` | 35 | 0 | 1 | 36 |
+| `model_options` | 19 | 0 | 4 | 23 |
 | `model_package` | 3 | 0 | 0 | 3 |
-| `model_regress` | 20 | 1 | 2 | 22 |
+| `model_regress` | 20 | 0 | 2 | 22 |
 | `model_utils` | 1 | 0 | 0 | 1 |
 | `modeladmin` | 72 | 0 | 115 | 187 |
 | `multiple_database` | 78 | 0 | 0 | 78 |
@@ -203,9 +233,9 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `select_related` | 20 | 0 | 0 | 20 |
 | `select_related_onetoone` | 22 | 0 | 0 | 22 |
 | `select_related_regress` | 9 | 0 | 0 | 9 |
-| `serializers` | 120 | 15 | 15 | 135 |
-| `servers` | 8 | 5 | 24 | 32 |
-| `sessions_tests` | 111 | 5 | 15 | 126 |
+| `serializers` | 120 | 0 | 15 | 135 |
+| `servers` | 8 | 0 | 24 | 32 |
+| `sessions_tests` | 111 | 0 | 15 | 126 |
 | `settings_tests` | 51 | 0 | 6 | 57 |
 | `shell` | 26 | 0 | 0 | 26 |
 | `shortcuts` | 5 | 1 | 1 | 6 |
@@ -221,29 +251,28 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `string_lookup` | 4 | 0 | 0 | 4 |
 | `swappable_models` | 2 | 0 | 0 | 2 |
 | `syndication_tests` | 35 | 0 | 0 | 35 |
-| `template_backends` | 21 | 10 | 10 | 31 |
+| `template_backends` | 21 | 0 | 10 | 31 |
 | `template_loader` | 22 | 0 | 0 | 22 |
-| `template_tests` | 1,425 | 16 | 16 | 1,441 |
+| `template_tests` | 1,425 | 2 | 16 | 1,441 |
 | `test_client` | 98 | 0 | 20 | 118 |
 | `test_client_regress` | 88 | 0 | 9 | 97 |
 | `test_exceptions` | 5 | 0 | 0 | 5 |
-| `test_runner` | 65 | 8 | 93 | 158 |
-| `test_runner_apps` | 0 | 31 | 31 | 31 |
-| `test_utils` | 124 | 18 | 85 | 209 |
-| `timezones` | 58 | 28 | 28 | 86 |
-| `transaction_hooks` | 20 | 1 | 1 | 21 |
+| `test_runner` | 65 | 0 | 93 | 158 |
+| `test_utils` | 124 | 0 | 85 | 209 |
+| `timezones` | 58 | 0 | 28 | 86 |
+| `transaction_hooks` | 20 | 0 | 1 | 21 |
 | `transactions` | 38 | 2 | 2 | 40 |
 | `unmanaged_models` | 3 | 0 | 0 | 3 |
 | `update` | 25 | 5 | 5 | 30 |
 | `update_only_fields` | 20 | 0 | 0 | 20 |
 | `urlpatterns` | 36 | 0 | 4 | 40 |
 | `urlpatterns_reverse` | 105 | 0 | 11 | 116 |
-| `user_commands` | 41 | 4 | 11 | 52 |
-| `utils_tests` | 409 | 14 | 188 | 597 |
+| `user_commands` | 41 | 0 | 11 | 52 |
+| `utils_tests` | 409 | 0 | 188 | 597 |
 | `validation` | 58 | 0 | 5 | 63 |
 | `validators` | 14 | 1 | 1 | 15 |
 | `version` | 5 | 0 | 0 | 5 |
-| `view_tests` | 153 | 5 | 30 | 183 |
+| `view_tests` | 153 | 0 | 30 | 183 |
 | `wsgi` | 6 | 0 | 0 | 6 |
 | `xor_lookups` | 7 | 0 | 0 | 7 |
 

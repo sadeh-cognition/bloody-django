@@ -2,6 +2,11 @@
 # Run from any path in a Linux checkout or under WSL.
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$ROOT"
+python3 scripts/test_native_reports.py
+python3 scripts/test_pending.py
+python3 compatibility/port_status.py --check-index
+python3 scripts/outstanding.py
 cd "$ROOT/framework"
 blood --version | grep -F 'blood 0.0.26 '
 blood pkg fetch
@@ -14,11 +19,9 @@ native_flags=()
 if [[ " $* " == *" --all-sanitizers "* ]]; then
   native_flags+=(--all-sanitizers)
 fi
-python3 ../scripts/test_native_reports.py
 uv run --locked python port_status.py "${native_flags[@]}"
 python3 ../scripts/port_report.py --csv reports/port-areas.csv --check-doc
 python3 ../scripts/test_port_document.py
-python3 ../scripts/outstanding.py
 python3 ../scripts/test_runtime_report.py
 python3 ../scripts/runtime_report.py --csv reports/runtime-areas.csv
 python3 ../scripts/runtime_report.py --check

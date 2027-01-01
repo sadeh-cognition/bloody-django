@@ -50,18 +50,19 @@ class CoverageDocumentTests(unittest.TestCase):
 
 class OutstandingTests(unittest.TestCase):
     def test_partial_and_pending_are_never_counted_as_complete(self):
-        names = ("real", "pending", "related", "missing")
+        names = ("real", "pending", "related", "optional", "missing")
         inventory = [dict(source_name=n, area="area", upstream=n) for n in names]
         index = {"real": ("django", "ok.blood", 1), "pending": ("pending", "wip.blood", 2),
-                 "related": ("related", "partial.blood", 3)}
+                 "related": ("related", "partial.blood", 3), "optional": ("pending-related", "wip.blood", 4)}
         sqlite = observations([dict(defining_method="pending", python=state)
                                for state in ("skipped", "passed", "expected failure")])
         areas, text, counts = build(inventory, index, sqlite, {"related": "passed"}, {})
-        self.assertEqual(areas["area"], Counter(ported=1, unreviewed=2, partial=1))
-        self.assertEqual(counts, {"all": 3, "reference_pass": 2})
+        self.assertEqual(areas["area"], Counter(ported=1, unreviewed=3, partial=1))
+        self.assertEqual(counts, {"all": 4, "reference_pass": 2})
         self.assertNotIn("ok.blood", text)
         self.assertIn("pending,unreviewed,passed,unobserved,wip.blood,2", text)
         self.assertIn("related,partial,unobserved,passed,partial.blood,3", text)
+        self.assertIn("optional,unreviewed,unobserved,unobserved,wip.blood,4", text)
         self.assertIn("missing,unreviewed,unobserved,unobserved,,,missing", text)
 
     def test_reject_inconsistent_inventory(self):

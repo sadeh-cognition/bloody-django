@@ -28,7 +28,7 @@ def audit():
     inherited = {n: ports.runnable(n) for n in labels if ports.runnable(n) != n}
     if not labels or original["labels"] != labels or original["inherited"] != inherited:
         raise ValueError("Django labels or inherited methods differ from source")
-    if results["release_passed"] != results["asan_passed"] or results["release_passed"] < len(names):
+    if results["release_passed"] != results["asan_passed"] or results["release_passed"] < len(ports.native_labels(names)):
         raise ValueError("Native verdict counts disagree")
 
     extras = {key for key in results if key.endswith("_passed")} - {"release_passed", "asan_passed"}
@@ -53,12 +53,12 @@ def audit():
         name = item["source_name"]
         kind, path, line = names.get(name, ("", "", ""))
         note = templates.get(name, "")
-        if kind == "pending":
+        if kind in ports.PENDING_KINDS:
             note = ports.PENDING_NOTE
         state = {"django": "ported", "related": "partial"}.get(kind, "unreviewed")
         if not kind and note in ("known failing native behavior", "unresolved native behavior"):
             state = "known gap"
-        blood = "pass" if kind else ""
+        blood = "pass" if kind in ports.NATIVE_KINDS else ""
         python = "pass" if kind in ports.REFERENCE_KINDS else ""
         expected = dict(source_name=name, status=state, native_file=path, line=str(line),
                         release=blood, asan=blood, python=python, note=note, upstream=item["upstream"])

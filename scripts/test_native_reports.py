@@ -8,6 +8,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compatibility"))
 import port_status as ports
+from port_report import audit
 
 
 class TestPortBodies(unittest.TestCase):
@@ -25,7 +26,10 @@ class TestPortBodies(unittest.TestCase):
             with self.subTest(body=body):
                 with self.assertRaisesRegex(ValueError, "placeholder for area.example"):
                     self.check(body)
-                self.check(body, "pending")
+                with self.assertRaisesRegex(ValueError, "placeholder for area.example"):
+                    self.check(body, "related")
+                with self.assertRaisesRegex(ValueError, "cannot execute"):
+                    self.check(body, "pending")
 
     def test_real_implementation_is_exercised(self):
         self.check('let actual = dispatch(req)?; assert actual.status_code() == 403')
@@ -73,27 +77,41 @@ class WorkspaceReports(unittest.TestCase):
         self.assertEqual(ports.validate_native(self.root, self.index), 2)
         self.assertEqual(ports.validate_native(self.root, self.index, ports.ALL_MODES), 2)
 
-    def test_pending_cases_still_run_without_port_credit(self):
-        index = {"example.one": ("pending", "case_tests.blood", 1)}
-        with self.assertRaisesRegex(ValueError, "Native test coverage changed"):
-            ports.validate_native(self.root, index)
-        for mode in ports.PRIMARY:
+    def test_markers_are_never_native_passes(self):
+        index = {"example.one": ("pending", "case_tests.blood", 1),
+                 "example.two": ("pending-related", "case_tests.blood", 2)}
+        for mode in ports.ALL_MODES:
             path = self.root / f"{mode}.json"
-            path.write_text(path.read_text().replace("briar.django ", "briar.pending "))
-        with self.assertRaisesRegex(ValueError, "Native test coverage changed"):
-            ports.validate_native(self.root, self.index)
-        self.assertEqual(ports.validate_native(self.root, index), 2)
+            result = json.loads(path.read_text())
+            for kind in ("django", "pending", "pending-related"):
+                result["choices"][0]["name"] = f"briar.{kind} example.one"
+                path.write_text(json.dumps(result))
+                with self.subTest(mode=mode, kind=kind), self.assertRaisesRegex(ValueError, "coverage changed"):
+                    ports.validate_report(path, index, mode)
+            result["choices"].pop(0)
+            result.update(picked=1, passed=1)
+            path.write_text(json.dumps(result))
+        self.assertEqual(ports.validate_native(self.root, index, ports.ALL_MODES), 1)
         (self.root / "django-ports.json").write_text(json.dumps({
-            "inventory_sha256": {}, "source_sha256": "source", "labels": ["example.one"], "django": "5.2.20"
+            "inventory_sha256": {}, "source_sha256": "source", "labels": ["example.one"],
+            "inherited": {}, "django": "5.2.20"
         }))
-        (self.root / "django-tests.csv").write_text("source_name,upstream\nexample.one,example\n")
+        (self.root / "django-tests.csv").write_text(
+            "source_name,area,upstream\nexample.one,example,url1\nexample.two,example,url2\n")
         (self.root / "template-audit.csv").write_text("source_name,status\n")
         with mock.patch.object(ports, "FILES", self.root), mock.patch.object(ports, "port_index", return_value=index), \
                 mock.patch.object(ports, "evidence_hash", return_value="source"), \
                 mock.patch.object(ports, "inventory_hashes", return_value={}), mock.patch("builtins.print"):
             self.assertFalse(ports.record(self.root))
-        self.assertIn("example.one,unreviewed,case_tests.blood,1,pass,pass,pass,",
-                      (self.root / "port-status.csv").read_text())
+            self.assertEqual(audit()["example"], {"unreviewed": 2})
+            path = self.root / "port-status.csv"
+            text = path.read_text()
+            self.assertIn("example.one,unreviewed,case_tests.blood,1,,,pass,", text)
+            self.assertIn("example.two,unreviewed,case_tests.blood,2,,,,", text)
+            for original, forged in (("1,,,pass,", "1,pass,pass,pass,"), ("2,,,,", "2,,,pass,")):
+                path.write_text(text.replace(original, forged))
+                with self.assertRaisesRegex(ValueError, "Unmatched test evidence"):
+                    audit()
 
     def test_reject_relabelled_sanitizer(self):
         path = self.root / "tsan.json"
