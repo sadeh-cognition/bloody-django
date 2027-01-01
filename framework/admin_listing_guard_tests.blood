@@ -1,0 +1,124 @@
+namespace briar
+
+priv fn listing_parent(mut db: bsqlite.Database) -> (ListingClient,Model,i64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error,AdminError } {
+    let parent = Model { table: "folder",fields: [Field { name: "slug",kind: .Text,unique: true }] }
+    let file = Model { table: "attachment",fields: [Field { name: "owner",kind: .Foreign("folder") },
+        Field { name: "filename",kind: .Text }] }
+    parent.create(mut db)?
+    file.create(mut db)?
+    let _ = parent.insert(mut db,[("slug","annual/report")])?
+    let _ = file.insert(mut db,[("owner","1"),("filename","report.csv")])?
+    let entry = AdminPortalModel { app_label: "archive",object_name: "Folder",model: parent,
+        options: ModelAdmin { object_label: "slug" } }
+    let client = listing_fixture(mut db,entry,AdminListing { table: "folder",key: "slug",allow_delete: true })?
+    let staff = user_model().insert(mut db,[("username","editor"),("password","!"),("is_staff","1")])?
+    assert grant_user(mut db,staff,"folder.view")?
+    assert grant_user(mut db,staff,"folder.delete")?
+    let actor = find_user(mut db,"editor")? ?? fail bsqlite.Error.Corrupt
+    client.login = start_session(mut db,actor,"")?
+    (move client,move file,staff)
+}
+
+priv fn listing_register_file(mut client: ListingClient,model: Model) fails { AdminError } {
+    client.portal.register(AdminPortalModel { app_label: "archive",object_name: "Attachment",model: model.clone(),
+        options: ModelAdmin { object_label: "filename" } })?
+}
+
+priv fn listing_assert_preserved(mut db: bsqlite.Database, client: ListingClient, file: Model)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    assert client.entry.model.objects().count(mut db)? == 1
+    assert file.objects().count(mut db)? == 1
+    assert admin_log_model().objects().count(mut db)? == 0
+}
+
+test "listing refuses a cascading deletion without the child model permission" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let (client,file,staff) = listing_parent(mut db)?
+        listing_register_file(mut client,file)?
+        let path = "annual_2Freport/delete/"
+        let blocked = listing_client_request(client,mut db,path,"post=yes")?
+        assert blocked.page.response.status == 403
+        listing_assert_preserved(mut db,client,file)?
+        let warning = listing_client_html(client,mut db,path)?
+        assert warning.contains("attachment") && !warning.contains("report.csv") && !warning.contains("Confirm deletion")
+        assert grant_user(mut db,staff,"attachment.delete")?
+        let prompt = listing_client_html(client,mut db,path)?
+        assert prompt.contains("Confirm deletion") && prompt.contains("_deletion_stamp")
+        assert !prompt.contains("report.csv")
+        assert listing_client_redirect(client,mut db,path,"post=yes")? == client.base
+        assert client.entry.model.objects().count(mut db)? == 0
+        assert file.objects().count(mut db)? == 0
+        let rows = admin_log_model().objects().all(mut db)?
+        assert rows.len() == 1
+        let log = admin_log_decode(rows[0])?
+        assert log.user_id == staff && log.content_type == "folder" && log.action_flag == ADMIN_DELETION
+    }
+}
+
+test "listing refuses unregistered dependents and rechecks the confirmation against live data" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let (client,file,staff) = listing_parent(mut db)?
+        let path = "annual_2Freport/delete/"
+        let unknown = listing_client_request(client,mut db,path,"post=yes")?
+        assert unknown.page.response.status == 409
+        listing_assert_preserved(mut db,client,file)?
+        assert !listing_client_html(client,mut db,path)?.contains("Confirm deletion")
+        listing_register_file(mut client,file)?
+        assert grant_user(mut db,staff,"attachment.delete")?
+        assert grant_user(mut db,staff,"attachment.view")?
+        let prompt = listing_client_html(client,mut db,path)?
+        assert prompt.contains("report.csv")
+        let marker = "name=\"_deletion_stamp\" value=\""
+        let fragments = prompt.split(marker)
+        assert fragments.len() == 2
+        let stamp = fragments[1].split("\"")[0].clone()
+        assert !stamp.is_empty()
+        let _ = file.update(mut db,1,[("filename","new.csv")])?
+        let stale = listing_client_request(client,mut db,path,"post=yes&_deletion_stamp=$stamp")?
+        assert stale.page.response.status == 409
+        listing_assert_preserved(mut db,client,file)?
+        assert revoke_user(mut db,staff,"attachment.delete")?
+        let revoked = listing_client_request(client,mut db,path,"post=yes")?
+        assert revoked.page.response.status == 403
+        listing_assert_preserved(mut db,client,file)?
+    }
+}
+
+priv fn listing_proxy_label(text: str) -> str { "Proxy $text" }
+
+test "admin histories isolate proxy and concrete changes to the same stored object" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let model = Model { table: "story",fields: [Field { name: "title",kind: .Text }] }
+        model.create(mut db)?
+        let _ = model.insert(mut db,[("title","Original")])?
+        let site = AdminSite.new()
+        site.register(model,ModelAdmin { object_label: "title" })?
+        site.register_identity(model,AdminIdentity { route_name: "storyproxy",verbose_name: "Story proxy",render: listing_proxy_label })?
+        let key = portal_login(mut db)?
+        for (route_name,title) in [("story","Concrete"),("storyproxy","Alias")] {
+            let post = review_req(key,route_name,"title=$title&_save=Save","","1/change/")
+            assert site.view(post,mut db)?.status == 302
+        }
+        let viewer = user_model().insert(mut db,[("username","reader"),("password","!"),("is_staff","1")])?
+        let reader = find_user(mut db,"reader")? ?? fail bsqlite.Error.Corrupt
+        let session = start_session(mut db,reader,"")?
+        let history = review_req(session,"storyproxy","","","1/history/")
+        assert site.view(history,mut db)?.status == 403
+        assert grant_user(mut db,viewer,"story.view")?
+        for (route_name,included,excluded) in [("storyproxy","Alias","Concrete"),("story","Concrete","Alias")] {
+            let req = review_req(session,route_name,"","","1/history/")
+            let response = site.view(req,mut db)?
+            assert response.status == 200
+            let html = std.text.from_utf8_lossy(response.body.as_bytes())
+            assert html.contains(included) && !html.contains(excluded)
+            assert html.contains("href=\"/admin/$route_name/\"")
+        }
+    }
+}
