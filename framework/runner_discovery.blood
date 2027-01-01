@@ -1,0 +1,283 @@
+namespace briar
+
+@derive(Copy,std.Eq)
+pub enum RunnerShuffle { Off, Generated, Seed(i64) }
+
+/// Explicit registration replaces dynamic module imports. Empty classes
+/// and modules are recorded too, so selecting one isn't a loader failure.
+pub struct RunnerCatalog {
+    pub cases: Vec<RunnerCase> = [],
+    pub empty: Vec<str> = [],
+    pub cwd_module: str = "",
+    pub loader_patterns: Vec<str> = [],
+    pub extension: str = ".blood",
+}
+
+pub struct SuiteRunner {
+    pub verbosity: u64 = 1,
+    pub debug_mode: bool = false,
+    pub debug_sql: bool = false,
+    pub buffer: bool = false,
+    pub timing: bool = false,
+    pub durations: Option<u64> = .None,
+    pub reverse: bool = false,
+    pub shuffle: RunnerShuffle = .Off,
+    pub order: Option<RunnerShuffler> = .None,
+    pub pattern: str = "test*",
+    pub name_patterns: Vec<str> = [],
+    pub logger: Option<str> = .None,
+    pub output: RunnerStreams = RunnerStreams {},
+    pub times: Vec<(str,u64)> = [],
+}
+
+pub fn SuiteRunner.parse(args: [str]) -> SuiteRunner fails { RunnerError } {
+    let runner = SuiteRunner {}
+    for arg in args {
+        match arg {
+            "--debug-mode" => { runner.debug_mode = true },
+            "--buffer" => { runner.buffer = true },
+            "--debug-sql" => { runner.debug_sql = true },
+            "--reverse" => { runner.reverse = true },
+            "--timing" => { runner.timing = true },
+            "--shuffle" => { runner.shuffle = .Generated },
+            _ => {
+                if arg.starts_with("--shuffle=") {
+                    let seed = std.num.parse_i64(arg[10..arg.len()]) ?? fail RunnerError.Usage(arg.clone())
+                    runner.shuffle = .Seed(seed)
+                } else if arg.starts_with("--durations=") {
+                    runner.durations = .Some(std.num.parse_u64(arg[12..arg.len()]) ?? fail RunnerError.Usage(arg.clone()))
+                } else { fail RunnerError.Usage(arg.clone()) }
+            },
+        }
+    }
+    runner
+}
+
+pub fn SuiteRunner.log(mut runner: SuiteRunner,text: str,level: Option<i64> = .None) {
+    let rank = level ?? 20
+    if runner.logger is .Some(logger) {
+        let tag = match rank {
+            10 => "DEBUG",20 => "INFO",30 => "WARNING",40 => "ERROR",50 => "CRITICAL",_ => "Level $rank",
+        }
+        runner.output.stdout.push("$tag:$logger:$text\n")
+    } else if runner.verbosity > 1 || (runner.verbosity == 1 && rank >= 20) {
+        runner.output.stdout.push("$text\n")
+    }
+}
+
+pub fn SuiteRunner.setup_shuffler(mut runner: SuiteRunner,generate: Option<fn() -> u64> = .None)
+    needs { std.sys.Random } fails { RunnerError } {
+    runner.order = .None
+    if runner.shuffle == .Off { return }
+    let seed: Option<i64> = if runner.shuffle is .Seed(number) { .Some(number) } else { .None }
+    let order = RunnerShuffler.new(seed,generate)?
+    let description = order.seed_display()
+    runner.log("Using shuffle seed: $description")
+    runner.order = .Some(move order)
+}
+
+priv fn runner_glob(pattern: str,text: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: Option<u64> = .None
+    let mark: u64 = 0
+    while j < text.len() {
+        if i < pattern.len() && pattern.byte(i) == 42 {
+            i += 1
+            star = .Some(i)
+            mark = j
+        } else if i < pattern.len() && pattern.byte(i) == text.byte(j) {
+            i += 1
+            j += 1
+        } else if star is .Some(next) {
+            mark += 1
+            j = mark
+            i = next
+        } else { return false }
+    }
+    while i < pattern.len() && pattern.byte(i) == 42 { i += 1 }
+    i == pattern.len()
+}
+
+priv fn runner_matches_name(patterns: [str],name: str) -> bool {
+    if patterns.len == 0 { return true }
+    for mask in patterns {
+        if mask.contains("*") {
+            if runner_glob(mask,name) { return true }
+        } else if name.contains(mask) { return true }
+    }
+    false
+}
+
+pub fn SuiteRunner.build_suite(mut runner: SuiteRunner,catalog: RunnerCatalog,labels: [str])
+    -> Vec<RunnerCase> fails { RunnerError } {
+    let requested = labels.to_vec()
+    if requested.is_empty() { requested.push(catalog.cwd_module.clone()) }
+    let selected: Vec<RunnerCase> = []
+    for label in requested {
+        if (!catalog.extension.is_empty() && label.ends_with(catalog.extension)) || label.ends_with(".blood") {
+            fail RunnerError.Usage("One of the test labels is a path to a file: '$label', which is not supported. Use a dotted module name or path to a directory instead.")
+        }
+        let dotted = label.replace("/",".")
+        let path = if dotted.ends_with(".") { dotted[0..dotted.len()-1].clone() } else { dotted.clone() }
+        let found = catalog.empty.contains(path) || path.is_empty()
+        for item in catalog.cases {
+            let id = item.id()
+            let exact = item.module == path || item.group() == path || id == path
+            if !exact && !path.is_empty() && !item.module.starts_with("$path.") { continue }
+            found = true
+            if !exact {
+                let leaf = ""
+                for part in item.module.split(".") { leaf = part.clone() }
+                if !runner_glob(runner.pattern,"$leaf${catalog.extension}") { continue }
+            }
+            if runner_matches_name(runner.name_patterns,id) { selected.push(item.clone()) }
+        }
+        if !found {
+            selected.push(RunnerCase { module: "unittest.loader",class_name: "_FailedTest",method: path.clone(),kind: .LoadFailure })
+        }
+    }
+    let iter = reorder_tests(selected,[.LoadFailure,.Database,.Simple],runner.order,runner.reverse)?
+    let size = iter.count()
+    runner.log("Found $size test(s).")
+    iter.collect()
+}
+
+/// The boolean is the serialized-rollback requirement, ORed across all
+/// selected tests. Only configured aliases are eligible for setup.
+pub fn SuiteRunner.get_databases(mut runner: SuiteRunner,items: [RunnerCase],aliases: [str])
+    -> Vec<(str,bool)> fails { RunnerError } {
+    for item in items {
+        for alias in item.databases {
+            if alias != "__all__" && !aliases.to_vec().contains(alias) { fail RunnerError.Usage(alias.clone()) }
+        }
+    }
+    let result: Vec<(str,bool)> = []
+    let unused: Vec<str> = []
+    for alias in aliases {
+        let required = false
+        let serialize = false
+        for item in items {
+            if item.databases.contains(alias) || item.databases.contains("__all__") {
+                required = true
+                serialize = serialize || item.serialized_rollback
+            }
+        }
+        if required { result.push((alias.clone(),serialize)) }
+        else { unused.push(alias.clone()) }
+    }
+    if !unused.is_empty() {
+        unused.sort()
+        let names = std.text.join(unused,", ")
+        runner.log("Skipping setup of unused database(s): $names.",.Some(10))
+    }
+    result
+}
+
+pub struct RunnerSummary {
+    pub outcomes: Vec<(str,RunnerOutcome)> = [],
+    pub durations_ns: Vec<(str,u64)> = [],
+}
+
+pub fn RunnerSummary.suite_result(summary: RunnerSummary) -> u64 {
+    let count: u64 = 0
+    for (_,result) in summary.outcomes {
+        if result is .Failure(_) || result is .Error(_) || result is .UnexpectedSuccess { count += 1 }
+    }
+    count
+}
+
+priv fn SuiteRunner.log_used_seed(mut runner: SuiteRunner) {
+    if runner.order is .Some(order) {
+        let display = order.seed_display()
+        runner.log("Used shuffle seed: $display")
+    }
+}
+
+@inline
+pub fn SuiteRunner.run_with<T: std.Storable + std.Clone>(mut runner: SuiteRunner,
+    run: || -> Result<T,RunnerError> from { run }) -> T fails { RunnerError } {
+    defer runner.log_used_seed()
+    match run() {
+        .Ok(result) => result.clone(),
+        .Err(error) => { fail error.clone() },
+    }
+}
+
+@inline
+pub fn SuiteRunner.timed<T>(mut runner: SuiteRunner,name: str,body: || -> T from { body } fails E)
+    -> T needs { std.sys.Clock } fails { E } {
+    let start = std.sys.Clock.now()
+    let result = body()?
+    if runner.timing {
+        let finish = std.sys.Clock.now()
+        runner.times.push((name.clone(),if finish > start { finish-start } else { 0 }))
+    }
+    result
+}
+
+pub fn SuiteRunner.print_timings(mut runner: SuiteRunner) {
+    for (name,elapsed) in runner.times { runner.output.stderr.push("$name: $elapsed ns\n") }
+}
+
+pub fn SuiteRunner.run_suite(mut runner: SuiteRunner,items: [RunnerCase]) -> RunnerSummary needs { std.sys.Clock } {
+    defer runner.log_used_seed()
+    let result = RunnerSummary {}
+    for item in items {
+        let streams = RunnerStreams {}
+        let start = std.sys.Clock.now()
+        let outcome = if item.body is .Some(run) { run(mut streams).clone() }
+            else { RunnerOutcome.Error("Missing test callback for ${item.id()}") }
+        let finish = std.sys.Clock.now()
+        let elapsed = if finish > start { finish-start } else { 0 }
+        let failed = outcome is .Failure(_) || outcome is .Error(_) || outcome is .UnexpectedSuccess
+        if !runner.buffer || failed {
+            runner.output.stdout.push(streams.stdout)
+            runner.output.stderr.push(streams.stderr)
+        }
+        if runner.debug_sql && (failed || runner.verbosity > 1) {
+            for sql_text in streams.queries { runner.output.stderr.push("$sql_text\n") }
+        }
+        result.outcomes.push((item.id(),move outcome))
+        result.durations_ns.push((item.id(),elapsed))
+    }
+    if runner.durations is .Some(limit) && !result.durations_ns.is_empty() {
+        runner.output.stderr.push("Slowest test durations\n")
+        let remaining = result.durations_ns.clone()
+        let emitted: u64 = 0
+        while !remaining.is_empty() && (limit == 0 || emitted < limit) {
+            let slowest: u64 = 0
+            for i in 1..remaining.len() {
+                if remaining[i].1 > remaining[slowest].1 { slowest = i }
+            }
+            let (id,elapsed) = remaining[slowest]
+            runner.output.stderr.push("$elapsed ns $id\n")
+            let _ = remaining.remove(slowest) ?? break
+            emitted += 1
+        }
+    }
+    result
+}
+
+/// Invoked around a selected suite. Hooks share the runner's output streams,
+/// including diagnostics emitted while checks or cleanup fail.
+@derive(Copy)
+pub struct RunnerHooks {
+    pub checks: fn(mut RunnerStreams) -> Result<(),RunnerError>,
+    pub teardown_databases: fn(mut RunnerStreams) -> Result<(),RunnerError>,
+    pub teardown_environment: fn(mut RunnerStreams) -> Result<(),RunnerError>,
+}
+
+/// The caller sets up the environment and databases. Once checks start,
+/// attempt teardown even on failure. Preserve the primary check exception.
+pub fn SuiteRunner.run_checked(mut runner: SuiteRunner,items: [RunnerCase],hooks: RunnerHooks)
+    -> RunnerSummary needs { std.sys.Clock } fails { RunnerError } {
+    let checked = (hooks.checks)(mut runner.output).clone()
+    let summary = if checked is .Ok(_) { runner.run_suite(items) } else { RunnerSummary {} }
+    let cleanup = (hooks.teardown_databases)(mut runner.output).clone()
+    let finished = if cleanup is .Ok(_) { (hooks.teardown_environment)(mut runner.output).clone() }
+        else { cleanup.clone() }
+    if checked is .Err(error) { fail error.clone() }
+    if finished is .Err(error) { fail error.clone() }
+    summary
+}
