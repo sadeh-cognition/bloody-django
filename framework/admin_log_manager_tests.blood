@@ -3,10 +3,26 @@ namespace briar
 // Adapted from tests/admin_utils/test_logentry.py in Django 5.2.20.
 // Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
 priv fn log_capture(mut state: Vec<AdminLogEntry>,sender: str,entry: AdminLogEntry) -> Result<str,str> {
+    if sender != "pre_save" && sender != "post_save" { return .Err("unexpected signal") }
     if sender == "pre_save" && entry.id != 0 { return .Err("unexpected existing log ID") }
     if sender == "post_save" && entry.id <= 0 { return .Err("missing log ID") }
     state.push(entry.clone())
     .Ok(sender.clone())
+}
+
+priv fn capture_log_save(mut state: Vec<AdminLogSave>,sender: str,notice: AdminLogSave) -> Result<str,str> {
+    if sender != "LogEntry" { return .Err("unexpected sender") }
+    state.push(notice.clone())
+    .Ok(notice.signal.clone())
+}
+
+// Blood snapshots the entry instead of retaining a mutable Python object.
+// The complete pre-save value differs only by its not-yet-generated ID.
+priv fn expected_log_save(log: AdminLogEntry,created: bool) -> Vec<AdminLogSave> {
+    let before = log.clone()
+    if created { before.id = 0 }
+    [AdminLogSave { signal: "pre_save",entry: move before },
+        AdminLogSave { signal: "post_save",entry: log.clone(),created: .Some(created) }]
 }
 
 priv fn log_query_rows(mut db: bsqlite.Database,model: Model) -> Vec<(i64,str)>
@@ -28,9 +44,13 @@ test "django admin_utils.test_logentry.LogEntryTests.test_logentry_save" {
         let row = admin_log_model().get(mut db,log.id)? ?? fail bsqlite.Error.Corrupt
         let existing = admin_log_decode(row)?
         existing.change_message = "Corrected"
-        existing.save(mut db)?
+        let manager = AdminLogManager {}
+        assert manager.lifecycle.connect("capture",capture_log_save,.Some("LogEntry"))
+        let events: Vec<AdminLogEntry> = []
+        manager.save(mut db,existing,mut events)?
         let saved = admin_log_decode(admin_log_model().get(mut db,log.id)? ?? fail bsqlite.Error.Corrupt)?
         assert saved.action_time == 104923 && saved == existing
+        assert manager.notifications == expected_log_save(saved,false)
     }
 }
 
@@ -46,10 +66,12 @@ test "django admin_utils.test_logentry.LogEntryTests.test_log_actions" {
         assert objects == [(3,"Title 3"),(2,"Title 2"),(1,"Title")]
         let manager = AdminLogManager {}
         assert manager.saved.connect("observe",log_capture)
+        assert manager.lifecycle.connect("capture",capture_log_save,.Some("LogEntry"))
         let signals: Vec<AdminLogEntry> = []
         let result = manager.log_actions(mut db,initial.user_id,article,objects,ADMIN_DELETION,"Deleted Something",mut signals)?
         let .Many(logs) = result else { fail bsqlite.Error.Corrupt }
         assert manager.statements.len() == 1 && logs.len() == 3 && signals.is_empty()
+        assert manager.notifications.is_empty()
         let query = admin_log_model().objects()
         query.filter("action_flag",.Eq,"3")
         query.order_by("id",false)
@@ -75,7 +97,9 @@ test "django admin_utils.test_logentry.LogEntryTests.test_log_actions_single_obj
         assert objects.len() == 1
         let manager = AdminLogManager {}
         assert manager.saved.connect("observe",log_capture)
+        assert manager.lifecycle.connect("capture",capture_log_save,.Some("LogEntry"))
         for single in [true,false] {
+            manager.notifications = []
             let signals: Vec<AdminLogEntry> = []
             let result = manager.log_actions(mut db,initial.user_id,article,objects,ADMIN_DELETION,
                 "Deleted Something",mut signals,single)?
@@ -88,7 +112,9 @@ test "django admin_utils.test_logentry.LogEntryTests.test_log_actions_single_obj
             assert log.object_id == initial.object_id && log.object_repr == "Title"
             assert log.action_flag == ADMIN_DELETION && log.change_message == "Deleted Something"
             assert signals.len() == 2 && signals[0].id == 0 && signals[1] == log
-            assert signals[0].object_id == log.object_id && signals[0].action_flag == log.action_flag
+            let expected = expected_log_save(log,true)
+            assert manager.notifications == expected
+            assert signals[0] == expected[0].entry
         }
     }
 }
@@ -116,5 +142,33 @@ test "django admin_utils.test_logentry.LogEntryTests.test_recentactions_without_
         assert after.contains("Recent actions") && after.contains("Changed something")
         assert before.split("Article").len() == after.split("Article").len()+1
         assert !after.contains("/admin/article/1/change/")
+    }
+}
+
+test "log save validation precedes dispatch and failed INSERT emits only pre_save" {
+    provide { std.sys.Host } {
+        let db = history_database()?
+        defer bsqlite.Database.close(move db)
+        let log = log_fixture(mut db)?
+        let manager = AdminLogManager {}
+        assert manager.lifecycle.connect("capture",capture_log_save,.Some("LogEntry"))
+        let events: Vec<AdminLogEntry> = []
+        let bad = log.clone()
+        bad.object_repr = "Unrelated"
+        let change: Option<()> = try manager.save(mut db,bad,mut events)
+        assert change.is_none()
+        let article = admin_person("article")
+        let invalid: Option<AdminLogResult> = try manager.log_actions(mut db,log.user_id,article,[(0,"Title")],ADMIN_CHANGE,"",mut events)
+        assert invalid.is_none()
+        assert manager.notifications.is_empty()
+        let _ = db.exec("CREATE TRIGGER reject_insert BEFORE INSERT ON briar_admin_log BEGIN SELECT RAISE(ABORT,'no'); END")?
+        let blocked: Option<AdminLogResult> = try manager.log_actions(mut db,log.user_id,article,[(1,"Title")],ADMIN_CHANGE,"",mut events)
+        assert blocked.is_none()
+        assert manager.notifications.len() == 1
+        let notice = manager.notifications[0].clone()
+        assert notice.signal == "pre_save" && notice.entry.id == 0 && notice.created.is_none()
+        assert admin_log_model().objects().count(mut db)? == 1
+        let row = admin_log_model().get(mut db,log.id)? ?? fail bsqlite.Error.Corrupt
+        assert admin_log_decode(row)? == log
     }
 }
