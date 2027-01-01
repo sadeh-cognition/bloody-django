@@ -1,0 +1,124 @@
+namespace briar
+
+// Use the real target primary key, including a foreign key primary key, and
+// require every parent link to agree with the live SQLite catalog. Only
+// registered column names enter SQL; selected values always use parameters.
+priv fn admin_ajax_primary_choices(control: AdminAutocompleteWidget,mut db: bsqlite.Database,
+    actor: User, selected: Vec<str>) -> Vec<WidgetChoice> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let owner = control.target.model.clone()
+    let pk = admin_catalog_key(mut db,owner.table)?
+    let result_key = "t0.${db_name(pk)?}"
+    let tables = "${db_name(owner.table)?} t0"
+    let prefix = "t0"
+    let index = 0u64
+    for parent in control.parents {
+        if !admin_allowed(mut db,actor,parent,.View)? { return [] }
+        let key = admin_catalog_key(mut db,parent.table)?
+        let child = AdminKeyColumn { table: owner.table.clone(), column: pk.clone() }
+        let ancestor = AdminKeyColumn { table: parent.table.clone(), column: key.clone() }
+        if !admin_key_parent(mut db,child,ancestor)? { return [] }
+        index += 1
+        let alias = "t$index"
+        tables.push(" JOIN ${db_name(parent.table)?} $alias ON $prefix.${db_name(pk)?} = $alias.${db_name(key)?}")
+        pk = move key
+        owner = parent.clone()
+        prefix = move alias
+    }
+    let label = owner.column(control.lookup.text)?
+    let params: Vec<str> = []
+    for _ in selected { params.push("?") }
+    let sql = "SELECT $result_key,$prefix.$label FROM $tables WHERE $result_key IN (${std.text.join(params,",")}) ORDER BY $result_key"
+    let output: Vec<WidgetChoice> = []
+    for row in db_rows(mut db,sql,selected)? {
+        if selected.contains(row[0]) { output.push(WidgetChoice { value: row[0].clone(),label: row[1].clone() }) }
+    }
+    output
+}
+
+priv fn admin_ajax_selected(control: AdminAutocompleteWidget,mut db: bsqlite.Database,
+    actor: User, selected: Vec<str>) -> Vec<WidgetChoice> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if selected.is_empty() || !actor.active || !actor.staff { return [] }
+    if db_rows(mut db,"SELECT id FROM auth_user WHERE id=? AND is_active=1 AND is_staff=1",[actor.id.clone()])?.is_empty() {
+        return []
+    }
+    let target = control.target.model.clone()
+    if !admin_allowed(mut db,actor,target,.View)? { return [] }
+    if control.lookup.primary_key.is_some() {
+        return admin_ajax_primary_choices(control,mut db,actor,selected)?
+    }
+    let q = admin_ordered_scope(control.target,actor,target.objects())?
+    if control.lookup.limit_choices_to is .Some(filter) { q.where_q(filter) }
+    q.where_q(Q.one_of(control.lookup.to_field,selected))
+    if q.ordering.is_empty() { q.order_by("id",false) }
+    let _ = admin_deterministic_order(mut q)?
+    let output: Vec<WidgetChoice> = []
+    for row in q.all(mut db)? {
+        let value = admin_value(target,row,control.lookup.to_field)
+        if !selected.contains(value) { continue }
+        output.push(WidgetChoice { value: move value,label: admin_value(target,row,control.lookup.text) })
+    }
+    output
+}
+
+/// Materialize only selected keys, using the same target, permission and
+/// limit_choices_to as the JSON endpoint. A caller may use the returned
+/// Widget in a related-field wrapper or add it to a FormPresentation.
+pub fn AdminAutocompleteWidget.as_widget(control: AdminAutocompleteWidget,mut db: bsqlite.Database,actor: User,
+    value: FormValue = .Null,extra: [WidgetAttr] = []) -> Widget needs { std.sys.Fs } fails { bsqlite.Error } {
+    let widget = admin_ajax_control(control,extra)
+    if !control.config.required && !control.multiple {
+        widget.choices.push(WidgetChoice { value: "",label: "" })
+    }
+    if value is .Many(items) && items.len() > 500 { fail bsqlite.Error.ResourceLimit }
+    let selected: Vec<str> = []
+    for key in widget.format_values(value) {
+        if key.is_empty() || selected.contains(key) { continue }
+        if key.len() > 4096 || key.contains("\0") { fail bsqlite.Error.Mismatch }
+        selected.push(key.clone())
+    }
+    let choices = admin_ajax_selected(control,mut db,actor,selected)?
+    widget.choices.append_cloned(choices)
+    widget
+}
+
+/// Install a request-local field. Supply the same data to present() for a
+/// bound form. An arbitrary AJAX key is never itself a valid choice; server
+/// queries restricted to that actor determine which keys can be accepted.
+pub fn AdminAutocompleteWidget.add_to(control: AdminAutocompleteWidget,mut form: FormPresentation,
+    mut db: bsqlite.Database,actor: User,initial: FormValue = .Null,data: Option<QueryDict> = .None,
+    name: str = "") needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = if name.is_empty() { control.field.clone() } else { name.clone() }
+    let start = admin_ajax_initial(initial)
+    let value = start.clone()
+    if data is .Some(post) {
+        let prefix = form.prefix.clone()
+        if form.prefix_formatter is .Some(format) { prefix = format(prefix).clone() }
+        let input = if prefix.is_empty() { key.clone() } else { "$prefix-$key" }
+        value = admin_ajax_control(control,[]).value_from_data(post,input)
+    }
+    let widget = control.as_widget(mut db,actor,value)?
+    let field = FormField { name: move key,required: control.config.required,
+        kind: if control.multiple { .MultipleSelect } else { .Select } }
+    form.add(field,.Some(move widget),start)
+}
+
+// The optional placeholder option is never marked selected by default.
+// A generic single Select, in contrast, normally selects its empty string.
+priv fn admin_ajax_initial(value: FormValue) -> FormValue {
+    if value is .Null || value == .Text("") { .Many([]) } else { value.clone() }
+}
+
+/// Autocomplete emits one unnamed group even when the selection is empty.
+pub fn AdminAutocompleteWidget.optgroups(control: AdminAutocompleteWidget,mut db: bsqlite.Database,actor: User,
+    name: str,value: FormValue = .Null,extra: [WidgetAttr] = []) -> Vec<OptionGroup>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let widget = control.as_widget(mut db,actor,value,extra)?
+    let items = widget.options(name,admin_ajax_initial(value))
+    [OptionGroup { index: 0,options: move items,input_type: "select",template_name: "django/forms/widgets/select_option.html" }]
+}
+
+pub fn AdminAutocompleteWidget.render(control: AdminAutocompleteWidget,mut db: bsqlite.Database,actor: User,
+    name: str,value: FormValue = .Null,extra: [WidgetAttr] = []) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let widget = control.as_widget(mut db,actor,value,extra)?
+    widget.render(name,admin_ajax_initial(value))
+}

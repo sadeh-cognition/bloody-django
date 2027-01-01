@@ -1,0 +1,147 @@
+namespace briar
+
+// Native integration coverage. These exercise the form, router, admin session
+// and real SQLite queries. Browser interactions remain separate Selenium cases.
+priv fn ajax_endpoint_request(widget: AdminAutocompleteWidget, routes: [Route],key: str,term: str)
+    -> WebRequest fails { bsqlite.Error } {
+    let control = widget.build_attrs()
+    let params: Vec<(str,str)> = [("term",term.clone())]
+    for (attr,query) in [("data-app-label","app_label"),("data-model-name","model_name"),("data-field-name","field_name")] {
+        let .Some(.Text(value)) = control.get_cloned(attr) else { fail bsqlite.Error.Corrupt }
+        params.push((query.clone(),value.clone()))
+    }
+    let .Some(.Text(path)) = control.get_cloned("data-ajax--url") else { fail bsqlite.Error.Corrupt }
+    let matched = resolve(routes,path) ?? fail bsqlite.Error.Corrupt
+    WebRequest { method: .Get,path: path.clone(),match_info: move matched,
+        query: QueryDict.from_pairs(params),post: QueryDict {},csrf_secret: "",csrf_token: "",
+        cookies: "sessionid=$key",content_type: "",body: [],language: "en" }
+}
+
+test "admin autocomplete renders only authorized rows and dispatches its own AJAX metadata" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = ajax_widget_db()?
+        defer bsqlite.Database.close(move db)
+        let actor = ajax_widget_actor(mut db)?
+        let key = start_session(mut db,actor,"")?
+        let first = ajax_create_band(mut db,"R&B <live>")?
+        let second = ajax_create_band(mut db,"R&B unplugged","jazz")?
+        let site = ajax_widget_site(true)?
+        let routes: Vec<Route> = []
+        admin_patterns(mut routes,true)
+        let widget = site.autocomplete_widget(ajax_album_model(),"band",routes)?
+        assert widget.get_url() == "/admin/autocomplete/"
+        let request = ajax_endpoint_request(widget,routes,key,"R&B")?
+        let response = site.view(request,mut db)?
+        assert response.status == 200
+        let body = std.text.from_utf8_lossy(response.body.as_bytes())
+        assert body.contains(first.uuid) && !body.contains(second.uuid)
+        let value = FormValue.Text(first.uuid.clone())
+        let visible = widget.as_widget(mut db,actor,value)?
+        assert visible.choices.len() == 1
+        let html = visible.render("band",value)
+        assert html.contains("R&amp;B &lt;live&gt;") && !html.contains("<live>")
+        let missing = widget.as_widget(mut db,actor,.Text(second.uuid.clone()))?
+        assert missing.choices.is_empty()
+        let _ = db_exec(mut db,"UPDATE auth_user SET is_superuser=0 WHERE id=?",[actor.id.clone()])?
+        assert site.view(request,mut db)?.status == 403
+        assert widget.as_widget(mut db,actor,value)?.choices.is_empty()
+    }
+}
+
+test "admin autocomplete validates submitted AJAX keys against the restricted query, including form prefixes" {
+    provide { std.sys.Host } {
+        let db = ajax_widget_db()?
+        defer bsqlite.Database.close(move db)
+        let actor = ajax_widget_actor(mut db)?
+        let allowed = ajax_create_band(mut db,"The Beatles")?
+        let blocked = ajax_create_band(mut db,"Private","other")?
+        let control = ajax_album_control(ajax_widget_site(true)?,"band")?
+        for (value,expected) in [(allowed.uuid.clone(),true),(blocked.uuid.clone(),false),("unknown",false)] {
+            let post = QueryDict.from_pairs([("albums-0-band",value.clone())])
+            let form = FormPresentation.new("AlbumForm","albums-0")
+            control.add_to(mut form,mut db,actor,.Null,.Some(post.clone()))?
+            let bound = form.present(.Some(move post))?
+            assert bound.is_valid() == expected
+            assert !bound.render(.Table).contains("Private")
+        }
+    }
+}
+
+test "many-side autocomplete queries registered through relations without exposing the intermediary" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = ajax_widget_db()?
+        defer bsqlite.Database.close(move db)
+        let actor = ajax_widget_actor(mut db)?
+        let key = start_session(mut db,actor,"")?
+        let band = ajax_create_band(mut db,"The Who")?
+        let _ = db_exec(mut db,"INSERT INTO album(name,band) VALUES (?,?)",["Who's Next",band.uuid.clone()])?
+        let _ = db_exec(mut db,"INSERT INTO album_featuring(album,band) VALUES (?,?)",["1","${band.id}"])?
+        let site = ajax_widget_site()?
+        let routes = ajax_widget_routes()
+        let many = ajax_album_control(site,"featuring")?
+        let query = ajax_endpoint_request(many,routes,key,"Who")?
+        let result = site.view(query,mut db)?
+        assert result.status == 200
+        let output = std.text.from_utf8_lossy(result.body.as_bytes())
+        assert output.contains("\"id\":\"${band.id}\"") && output.contains("The Who")
+        let reverse_field = ajax_reverse_control(site,false)?
+        let reverse_query = ajax_endpoint_request(reverse_field,routes,key,"Next")?
+        let reply = site.view(reverse_query,mut db)?
+        assert reply.status == 200
+        assert std.text.from_utf8_lossy(reply.body.as_bytes()).contains("Who's Next")
+        assert site.len() == 4
+    }
+}
+
+test "admin autocomplete media includes debug CSS and locale scripts once per form" {
+    let site = ajax_widget_site()?
+    let options = AdminAutocompleteOptions { language: .Some("pt-br"),debug: true }
+    let widget = site.autocomplete_widget(ajax_album_model(),"band",ajax_widget_routes(),options)?
+    let ready = widget.media().plus(widget.media()).resolve()
+    assert ready.js.len() == 5 && ready.css.len() == 1
+    assert ready.js[0].source == "admin/js/vendor/jquery/jquery.js"
+    assert ready.js[1].source == "admin/js/vendor/select2/select2.full.js"
+    assert ready.js[2].source == "admin/js/vendor/select2/i18n/pt-BR.js"
+    assert ready.css[0].medium == "screen"
+    assert ready.css[0].assets[0].source == "admin/css/vendor/select2/select2.css"
+    assert ready.css[0].assets[1].source == "admin/css/autocomplete.css"
+}
+
+test "autocomplete reverse requires a resolvable local GET handler" {
+    let site = ajax_widget_site()?
+    let source = ajax_album_model()
+    assert (try site.autocomplete_widget(source,"band",[])) is .Err(.Configuration(_))
+    let post = [route("admin:autocomplete","/autocomplete/",[.Post])]
+    assert (try site.autocomplete_widget(source,"band",post)) is .Err(.Configuration(_))
+    let shadowed = [route("other","/autocomplete/",[.Get]),route("admin:autocomplete","/autocomplete/",[.Get])]
+    assert (try site.autocomplete_widget(source,"band",shadowed)) is .Err(.Configuration(_))
+    assert (try site.autocomplete_widget(source,"unregistered",ajax_widget_routes())) is .Err(.Configuration(_))
+}
+
+test "autocomplete preserves escaped labels and generated metadata inside related-widget wrappers" {
+    provide { std.sys.Host } {
+        let db = ajax_widget_db()?
+        defer bsqlite.Database.close(move db)
+        let actor = ajax_widget_actor(mut db)?
+        let band = ajax_create_band(mut db,"Rock & Roll")?
+        let site = ajax_widget_site()?
+        let relation = ajax_reverse_control(site,false)?
+        let placeholder = relation.optgroups(mut db,actor,"band")?
+        assert placeholder.len() == 1 && placeholder[0].label.is_none()
+        assert placeholder[0].options.len() == 1 && !placeholder[0].options[0].selected
+        assert relation.render(mut db,actor,"band")?.contains("<option value=\"\"></option>")
+        let many = ajax_album_control(site,"featuring")?
+        let selected = FormValue.Many([.Integer("${band.id}"),.Integer("${band.id}")])
+        let groups = many.optgroups(mut db,actor,"featuring",selected)?
+        assert groups.len() == 1 && groups[0].options.len() == 1
+        assert groups[0].options[0].selected
+        let widget = many.as_widget(mut db,actor,selected)?
+        let opts = AdminRelatedOptions { model: "Band",verbose_name: "band",base: "/admin/",registered: true,change: true }
+        let wrapper = AdminRelatedWidget.wrap(widget,opts)
+        let rendered = wrapper.render("featuring",selected)
+        assert !rendered.contains("data-context=")
+        assert rendered.contains("data-ajax--url=\"/autocomplete/\"")
+        assert rendered.contains("Rock &amp; Roll") && rendered.contains("add-related")
+        assert !rendered.contains("change-related")
+    }
+}

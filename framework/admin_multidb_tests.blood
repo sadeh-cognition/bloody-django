@@ -1,0 +1,161 @@
+namespace briar
+
+// Adapted from tests/admin_views/test_multidb.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn admin_route_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for model in auth_models() { model.create(mut db)? }
+    for model in auth_catalog_models() { model.create(mut db)? }
+    ensure_catalog_indexes(mut db)?
+    session_model().create(mut db)?
+    install_admin_log(mut db)?
+}
+
+priv fn admin_route_login(mut db: bsqlite.Database,name: str = "admin",secret: str = "something") -> str
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    let _ = auth_create_with_minimum(mut db,name,secret,.Superuser,1)?
+    let user = find_user(mut db,name)? ?? fail bsqlite.Error.Corrupt
+    start_session(mut db,user,"")?
+}
+
+priv fn admin_route_request(login: str,path: str,method: http.Method = .Get,body: str = "",query: str = "") -> WebRequest {
+    let secret = "abcdefghijklmnopqrstuvwxyz012345"
+    let posted = if method == .Post { "$body&csrfmiddlewaretoken=$secret" } else { "" }
+    WebRequest { method,path: path.clone(),match_info: Resolution { name: "",args: QueryDict {},methods: [method] },
+        query: QueryDict.parse(query),post: QueryDict.parse(posted,true),csrf_secret: secret.clone(),csrf_token: secret.clone(),
+        cookies: "sessionid=$login",content_type: "application/x-www-form-urlencoded",body: std.bytes.of_str(posted),language: "en" }
+}
+
+priv fn admin_route_target_default(_request: RouteRequest) -> RouteDecision { .Use("default") }
+priv fn admin_route_target_other(_request: RouteRequest) -> RouteDecision { .Use("other") }
+
+priv fn admin_route_books() -> Model {
+    Model { table: "book",fields: [Field { name: "name",kind: .Text,max_length: 100 }] }
+}
+
+priv fn admin_route_book_url(row: Record) -> str { "/books/${row.get("id")}/" }
+
+priv fn admin_route_exercise(view: AdminPortalView,readonly: bool)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AdminError,RouteError,OrmBatch7Error,JoinError,MatchError } {
+    let session = RoutingSession.open(":memory:",":memory:")?
+    defer RoutingSession.close(move session)
+    let (main_key,main_id) = session.on("default",|mut db: bsqlite.Database| -> (str,i64) { admin_route_seed(mut db)? })?
+    let (other_key,other_id) = session.on("other",|mut db: bsqlite.Database| -> (str,i64) { admin_route_seed(mut db)? })?
+    admin_route_policy(mut session,admin_route_target_default)
+    admin_route_one(mut session,view,readonly,"default",main_key,main_id)?
+    admin_route_policy(mut session,admin_route_target_other)
+    admin_route_one(mut session,view,readonly,"other",other_key,other_id)?
+}
+
+priv fn admin_route_policy(mut session: RoutingSession,target: fn(RouteRequest) -> RouteDecision) {
+    session.policy = .Some(target)
+}
+
+priv fn admin_route_seed(mut db: bsqlite.Database) -> (str,i64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    admin_route_schema(mut db)?
+    admin_route_books().create(mut db)?
+    let login = admin_route_login(mut db)?
+    let pk = admin_route_books().insert(mut db,[("name","Test Book")])?
+    (login,pk)
+}
+
+priv fn admin_route_one(mut session: RoutingSession,view: AdminPortalView,readonly: bool,alias: str,key: str,id: i64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AdminError,RouteError,OrmBatch7Error,JoinError,MatchError } {
+    let portal = AdminPortal.new("/admin/","test_adminsite")?
+    let model = admin_route_books()
+    let entry = AdminPortalModel { app_label: "admin_views",object_name: "Book",model: model.clone(),
+        options: ModelAdmin { object_label: "name" } }
+    portal.register(entry)?
+    let spec = AdminListing { table: "book",fields: ["name"],allow_delete: true }
+    let base = portal.model_url(entry)
+    let url = if view == .Add { "${base}add/" } else if view == .Delete { "$base$id/delete/" } else { "$base$id/change/" }
+    if readonly {
+        for method in [http.Method.Get,.Options,.Head,.Trace] {
+            let query = if view == .Change { "name=Test+Book+2%3A+Test+more" } else { "" }
+            let req = admin_route_request(key,url,method,"",query)
+            let reply = portal.routed_listing(req,mut session,spec)?
+            assert reply.result.page.response.status == 200
+            assert reply.alias == alias && !reply.in_transaction
+        }
+        assert model.routed().get(mut session)?.value("name")? == "Test Book"
+    } else {
+        let post = if view == .Add { "name=Foobar%3A+5th+edition" } else if view == .Delete { "post=yes" }
+            else { "name=Test+Book+2%3A+Test+more" }
+        let req = admin_route_request(key,url,.Post,post)
+        let reply = portal.routed_listing(req,mut session,spec)?
+        assert reply.result.page.response.status == 302
+        assert reply.result.page.response.header("Location") == .Some(base.clone())
+        assert reply.alias == alias && reply.in_transaction
+        let count = model.routed().count(mut session)?
+        if view == .Delete { assert count == 0 }
+        else if view == .Add {
+            assert count == 2 && model.routed().filter("name",.Eq,"Foobar: 5th edition").count(mut session)? == 1
+        } else {
+            assert count == 1 && model.routed().get(mut session)?.value("name")? == "Test Book 2: Test more"
+        }
+        if alias == "default" {
+            assert model.routed().using("other").get(mut session)?.value("name")? == "Test Book"
+        }
+    }
+}
+
+test "django admin_views.test_multidb.MultiDatabaseTests.test_add_view" {
+    provide { std.sys.Host,PasswordEngine } { admin_route_exercise(.Add,false)? }
+}
+
+test "django admin_views.test_multidb.MultiDatabaseTests.test_change_view" {
+    provide { std.sys.Host,PasswordEngine } { admin_route_exercise(.Change,false)? }
+}
+
+test "django admin_views.test_multidb.MultiDatabaseTests.test_delete_view" {
+    provide { std.sys.Host,PasswordEngine } { admin_route_exercise(.Delete,false)? }
+}
+
+test "django admin_views.test_multidb.MultiDatabaseTests.test_read_only_methods_add_view" {
+    provide { std.sys.Host,PasswordEngine } { admin_route_exercise(.Add,true)? }
+}
+
+test "django admin_views.test_multidb.MultiDatabaseTests.test_read_only_methods_change_view" {
+    provide { std.sys.Host,PasswordEngine } { admin_route_exercise(.Change,true)? }
+}
+
+test "django admin_views.test_multidb.MultiDatabaseTests.test_read_only_methods_delete_view" {
+    provide { std.sys.Host,PasswordEngine } { admin_route_exercise(.Delete,true)? }
+}
+
+priv fn admin_route_site_policy(request: RouteRequest) -> RouteDecision {
+    if request.model.table.starts_with("auth_") || request.model.table == "web_session" ||
+        request.model.table == "briar_content_type" { return .Use("default") }
+    .Use("other")
+}
+
+test "django admin_views.test_multidb.ViewOnSiteTests.test_contenttype_in_separate_db" {
+    provide { std.sys.Host,PasswordEngine } {
+        let session = RoutingSession.open(":memory:",":memory:")?
+        defer RoutingSession.close(move session)
+        session.policy = .Some(admin_route_site_policy)
+
+        let (key,type_id) = session.on("default",|mut db: bsqlite.Database| -> (str,i64) {
+            admin_route_schema(mut db)?
+            let token = admin_route_login(mut db,"super","secret")?
+            let type_id = auth_catalog_models()[0].insert(mut db,[("app_label","admin_views"),("model","book")])?
+            (token,type_id)
+        })?
+        let id = session.on("other",|mut db: bsqlite.Database| -> i64 {
+            for item in auth_catalog_models() { item.create(mut db)? }
+            let _ = db.exec("DELETE FROM briar_content_type")?
+            admin_route_books().create(mut db)?
+            admin_route_books().insert(mut db,[("name","other book")])?
+        })?
+        let portal = AdminPortal.new("/admin/","test_adminsite")?
+        portal.register(AdminPortalModel { model: admin_route_books(),app_label: "admin_views",object_name: "Book",
+            content_type: "$type_id",absolute_url: .Some(admin_route_book_url) })?
+        let path = portal.public_url("$type_id","$id") ?? fail bsqlite.Error.Usage
+        let result = portal.routed_shortcut(admin_route_request(key,path),mut session,"testserver")?
+        assert result.status == 302
+        assert result.header("Location") == .Some("http://testserver/books/$id/")
+    }
+}

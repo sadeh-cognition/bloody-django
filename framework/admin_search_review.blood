@@ -1,0 +1,174 @@
+namespace briar
+
+// Adapted from django/contrib/admin/views/main.py and options.py in Django
+// 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// Explicit through-table filter. parent is required when the through table
+/// points at the base class of a multi-table child instead of the child itself.
+pub struct AdminThroughFilter {
+    pub name: str,
+    pub through: Model,
+    pub owner: str,
+    pub target: Model,
+    pub remote: str,
+    pub parent: Option<Model> = .None,
+}
+
+/// A named reverse relation. Non-unique joins are fetched in a separate
+/// page-bounded select so a parent never consumes multiple result slots.
+pub struct AdminReverseColumn {
+    pub name: str,
+    pub model: Model,
+    pub foreign: str,
+    pub display: bool = false,
+    pub label: str = "",
+}
+
+/// Staff-superuser change lists. Keys and all relation names are supplied
+/// by application code. A custom key must be unique, immutable and non-null.
+/// The internal id on these tables is still the ORM's integer row identity.
+pub struct AdminQueryView {
+    pub model: Model,
+    pub key: str = "id",
+    pub numbers: Vec<str> = [],
+    pub related: Vec<AdminReverseColumn> = [],
+    pub filters: Vec<AdminThroughFilter> = [],
+}
+
+pub struct AdminQueryPage {
+    pub response: http.Response,
+    pub queryset: QuerySet,
+    pub results: Option<AdminChangeList> = .None,
+    pub show_admin_actions: bool = false,
+    pub selection_note: str = "",
+    pub selection_note_all: str = "",
+    pub select_related: Vec<str> = [],
+    pub related_rows: Vec<(str,Vec<Vec<str>>)> = [],
+}
+
+pub fn AdminQueryPage.html(page: AdminQueryPage) -> str { std.text.from_utf8_lossy(page.response.body.as_bytes()) }
+
+priv fn search_review_status(view: AdminQueryView,status: u16) -> AdminQueryPage {
+    let empty = view.model.objects()
+    empty.where_q(Q.one_of("id",[]))
+    AdminQueryPage { response: http.Response.status(status),queryset: empty }
+}
+
+// Keep authentication separate from list loading. The second select checks
+// the session again, including expiry, so revocation between reads fails closed.
+priv fn search_review_actor(req: WebRequest,mut db: bsqlite.Database,mut conn: DatabaseWrapper)
+    -> Option<User> needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let secret = req.cookie("sessionid") ?? return .None
+    if !token_valid(secret) { return .None }
+    let sessions = conn.query(mut db,"SELECT user_id FROM web_session WHERE session_key=%s AND expires>CAST(%s AS INTEGER)",
+        db_text_args([secret.clone(),"${now_seconds()}"]))?
+    if sessions.len() != 1 { return .None }
+    let records = conn.query(mut db,"SELECT u.id,u.username,'',u.is_staff,u.is_superuser,u.is_active FROM auth_user u JOIN web_session s ON s.user_id=u.id WHERE u.id=%s AND s.session_key=%s AND s.expires>CAST(%s AS INTEGER) AND u.is_active=1 AND u.is_superuser=1 AND u.is_staff=1",
+        db_text_args([sessions[0][0].clone(),secret.clone(),"${now_seconds()}"]))?
+    if records.len() != 1 { return .None }
+    .Some(user_from_row(records[0]))
+}
+
+priv fn search_review_query(mut conn: DatabaseWrapper,mut db: bsqlite.Database,query: QuerySet,columns: [str],
+    count: bool = false) -> Vec<Vec<str>> needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let (sql,args) = db_select_sql(query,columns,.SQLite)?
+    if count { sql = "SELECT COUNT(*) FROM ($sql)" }
+    conn.query(mut db,sql.replace("%","%%").replace("?","%s"),args)?
+}
+
+priv fn search_review_count(mut conn: DatabaseWrapper,mut db: bsqlite.Database,query: QuerySet)
+    -> u64 needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let rows = search_review_query(mut conn,mut db,query,["id"],true)?
+    if rows.len() != 1 { fail bsqlite.Error.Corrupt }
+    std.num.parse_u64(rows[0][0]) ?? fail bsqlite.Error.Corrupt
+}
+
+// Use the registered admin's lookup parsing and term compiler. Access to this
+// path is restricted to freshly authenticated superusers. Do not query one
+// permission row per relation. The same alias must serve every search term.
+priv fn search_review_predicate(site: AdminSite,entry: AdminRegistration,key: str,text: str,mut query: QuerySet)
+    fails { bsqlite.Error } {
+    if text.is_empty() || entry.options.search_fields.is_empty() { return }
+    if text.len() > 4096 || text.contains("\0") { fail bsqlite.Error.Mismatch }
+    let terms = admin_search_terms(text)
+    if terms.is_empty() { return }
+    let plan = AdminSearch {}
+    let paths: Map<str,str> = Map.new()
+    for path in entry.options.search_fields {
+        let field = admin_search_spec(site,entry,path) ?? fail bsqlite.Error.Usage
+        let alias = "r0"
+        if field.link is .Some(relation) {
+            if paths.get_cloned(relation.path) is .Some(previous) { alias = previous.clone() }
+            else {
+                let index = paths.len()+1
+                alias = "r$index"
+                paths.insert(relation.path.clone(),alias.clone())
+                let target = db_name(relation.target)?
+                let lhs = db_name(relation.local)?
+                let rhs = db_name(relation.remote)?
+                if relation.through.is_empty() {
+                    plan.joins.push(" LEFT JOIN $target $alias ON r0.$lhs = $alias.$rhs")
+                } else {
+                    let through = db_name(relation.through)?
+                    plan.joins.push(" LEFT JOIN $through j$index ON r0.id = j$index.$lhs")
+                    plan.joins.push(" LEFT JOIN $target $alias ON j$index.$rhs = $alias.id")
+                }
+            }
+        }
+        let raw = if path.starts_with("^") || path.starts_with("=") { path[1..path.len()].clone() } else { path.clone() }
+        let col = if field.link.is_none() && raw.split("__")[0] == "pk" { db_name(key)? } else { db_name(field.column)? }
+        plan.columns.push(("CAST($alias.$col AS TEXT)",field.op))
+    }
+    let part = admin_search_part(plan,entry.model,terms)?
+    if entry.search_alternative is .Some(callback) && callback(text) is .Some(extra) {
+        let (column,value) = extra
+        if entry.model.field(column).is_none() || value.len() > 4096 { fail bsqlite.Error.Usage }
+        let name = db_name(column)?
+        part.sqlite = "(${part.sqlite} OR $name = ?)"
+        part.postgres = "(${part.postgres} OR $name = ?)"
+        part.args.push(.Text(std.bytes.of_str(value)))
+    }
+    query.subqueries.push(move part)
+}
+
+priv fn search_review_filters(site: AdminSite,view: AdminQueryView,params: QueryDict,mut query: QuerySet)
+    fails { bsqlite.Error } {
+    for link in view.filters {
+        let values = params.getlist(link.name)
+        if values.is_empty() { continue }
+        if values.len() > 500 { fail bsqlite.Error.ResourceLimit }
+        let local = link.through.field(link.owner) ?? fail bsqlite.Error.Usage
+        let remote = link.through.field(link.remote) ?? fail bsqlite.Error.Usage
+        let owners = if link.parent is .Some(parent) { parent.objects() } else { view.model.objects() }
+        if local.kind != .Foreign(owners.model.table.clone()) || remote.kind != .Foreign(link.target.table.clone()) ||
+           admin_lookup(site,owners.model.table).is_none() || admin_lookup(site,link.target.table).is_none() {
+            fail bsqlite.Error.Usage
+        }
+        let selected = link.target.objects()
+        selected.where_q(Q.one_of("id",values))
+        let through = link.through.objects()
+        through.filter_query(link.remote,.In,selected,"id")?
+        owners.filter_query("id",.In,through,link.owner)?
+        query.filter_query("id",.In,owners,"id")?
+    }
+}
+
+priv fn search_review_links(mut page: AdminQueryPage,view: AdminQueryView,site: AdminSite,
+    mut db: bsqlite.Database,mut conn: DatabaseWrapper) needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let result = page.results.clone() ?? return
+    let ids: Vec<str> = []
+    for row in result.result_list { ids.push(row[0].clone()) }
+    for field in view.related {
+        let record = admin_lookup(site,field.model.table) ?? fail bsqlite.Error.Usage
+        let fk = field.model.field(field.foreign) ?? fail bsqlite.Error.Usage
+        if record.model != field.model || fk.kind != .Foreign(view.model.table.clone()) ||
+           (field.display && !fk.unique) || page.select_related.contains(field.name) { fail bsqlite.Error.Usage }
+        page.select_related.push(field.name.clone())
+        let query = field.model.objects()
+        query.where_q(Q.one_of(field.foreign,ids))
+        query.order_by("id",false)
+        let rows = search_review_query(mut conn,mut db,query,["id",field.foreign.clone()])?
+        page.related_rows.push((field.name.clone(),move rows))
+    }
+}

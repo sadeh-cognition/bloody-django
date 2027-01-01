@@ -75,13 +75,13 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 
 ### Areas with native adaptations
 
-**2,591 unresolved in the core suite** across 208 areas. The core inventory includes 14,211 named ports, 28 partial and 2,563 unreviewed methods. See the [combined list](../compatibility/reports/combined-outstanding.csv) after adapter checks. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
+**2,556 unresolved in the core suite** across 208 areas. The core inventory includes 14,246 named ports, 28 partial and 2,528 unreviewed methods. See the [combined list](../compatibility/reports/combined-outstanding.csv) after adapter checks. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
 
 | Django area | Named ports | Partial | Remaining | Source definitions |
 | --- | ---: | ---: | ---: | ---: |
 | `absolute_url_overrides` | 3 | 0 | 0 | 3 |
 | `admin_autodiscover` | 1 | 0 | 0 | 1 |
-| `admin_changelist` | 73 | 0 | 19 | 92 |
+| `admin_changelist` | 82 | 0 | 10 | 92 |
 | `admin_checks` | 58 | 0 | 0 | 58 |
 | `admin_custom_urls` | 7 | 0 | 0 | 7 |
 | `admin_default_site` | 4 | 0 | 0 | 4 |
@@ -92,8 +92,8 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `admin_registration` | 19 | 0 | 0 | 19 |
 | `admin_scripts` | 202 | 0 | 16 | 218 |
 | `admin_utils` | 45 | 0 | 7 | 52 |
-| `admin_views` | 332 | 0 | 139 | 471 |
-| `admin_widgets` | 64 | 0 | 30 | 94 |
+| `admin_views` | 348 | 0 | 123 | 471 |
+| `admin_widgets` | 74 | 0 | 20 | 94 |
 | `aggregation` | 140 | 0 | 0 | 140 |
 | `aggregation_regress` | 68 | 0 | 5 | 73 |
 | `annotations` | 84 | 0 | 7 | 91 |

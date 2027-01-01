@@ -1,0 +1,156 @@
+namespace briar
+
+pub enum AdminQueryProjection { All, Only(Vec<str>), Defer(Vec<str>) }
+
+/// Use a model manager by default or replace it with an explicit admin
+/// queryset. Scope callbacks are trusted server configuration, never request data.
+/// Detail writes use the same projected, scoped row as detail reads.
+pub struct AdminQueryPolicy {
+    pub listing: AdminListing,
+    pub manager: Option<fn(User,Model) -> QuerySet> = .None,
+    pub projection: AdminQueryProjection = .All,
+}
+
+@derive(std.Json)
+priv struct AdminQueryNotice {
+    user: str,
+    table: str,
+    message: str,
+    id: str,
+    action: str,
+}
+
+priv fn admin_project_row(plan: InstancePlan, projection: AdminQueryProjection,mut db: bsqlite.Database,
+    names: [str]) -> Option<Record> needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,DbFunctionError } {
+    let pick = match projection {
+        .All => plan.clone(),
+        .Only(fields) => plan.only(fields)?,
+        .Defer(fields) => plan.defer_fields(fields)?,
+    }
+    let instance = pick.first(mut db)? ?? return .None
+    let row = Record.new()
+    let pk = instance.pk() ?? fail bsqlite.Error.Corrupt
+    row.set("id","$pk")
+    for name in names { row.set(name,instance.load(mut db,name)? ?? "") }
+    .Some(row)
+}
+
+priv fn admin_query_object(scope: QuerySet, policy: AdminQueryPolicy,mut db: bsqlite.Database,key: str)
+    -> Option<Record> needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,DbFunctionError } {
+    let q = scope.clone()
+    q.filter("id",.Eq,key)
+    admin_project_row(q.load_plan()?,policy.projection,mut db,policy.listing.fields)?
+}
+
+priv fn admin_query_redirect(ctx: AdminPortalContext, req: WebRequest, mut db: bsqlite.Database,
+    target: str, notice: AdminQueryNotice) -> AdminPortalPage
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let session = Session.from_request(req,mut db)?
+    session.set_json("admin_query_notice",notice)
+    portal_immediate(ctx,session.finish(mut db,redirect_to(target))?)
+}
+
+priv fn admin_query_index(portal: AdminPortal, policy: AdminQueryPolicy, req: WebRequest, mut db: bsqlite.Database,
+    user: User, entry: AdminPortalModel, spec: AdminListing) -> AdminPortalPage
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    let page_result = portal.listing(req,mut db,spec)?
+    if page_result.page.response.status != 200 { return page_result.page }
+    let ctx = page_result.page.context.clone()
+    let session = Session.from_request(req,mut db)?
+    let notice = session.get_json<AdminQueryNotice>("admin_query_notice") ?? return page_result.page
+    if notice.user != user.id || notice.table != policy.listing.table { return page_result.page }
+    let _ = session.pop("admin_query_notice") ?? fail bsqlite.Error.Corrupt
+    let message = html_escape(notice.message)
+    let item = "<li class=\"warning\">$message</li>"
+    let text = notice.message.clone()
+    if !notice.action.is_empty() {
+        let href = html_escape(listing_url(portal.model_url(entry),notice.id,"change"))
+        let label = html_escape(entry.singular)
+        let verb = html_escape(notice.action)
+        item = "<li class=\"success\">The $label “<a href=\"$href\">$message</a>” was $verb successfully.</li>"
+        text = "The ${entry.singular} “${notice.message}” was $verb successfully."
+    }
+    ctx.messages.push(text)
+    let html = page_result.html().replace("</main>","<ul class=\"messagelist\">$item</ul></main>")
+    let output = page(200,move html)
+    portal_immediate(ctx,session.finish(mut db,move output)?)
+}
+
+priv fn admin_query_handle(portal: AdminPortal, policy: AdminQueryPolicy, req: WebRequest, mut db: bsqlite.Database)
+    -> AdminPortalPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,InstanceError,DbFunctionError } {
+    let ctx = portal.each_context(req,mut db)?
+    let actor = ctx.actor.clone() ?? return portal_immediate(ctx,http.Response.status(403))
+    if !ctx.has_permission || !actor.staff { return portal_immediate(ctx,http.Response.status(403)) }
+    let spec = policy.listing.clone()
+    if spec.scope.is_none() { spec.scope = policy.manager }
+    let reg = admin_lookup(portal.site,spec.table) ?? fail bsqlite.Error.Usage
+    let model = reg.model.clone()
+    if spec.key != "id" || spec.table == user_model().table || spec.accounts { fail bsqlite.Error.Usage }
+    let item = portal_item(ctx,model) ?? return portal_immediate(ctx,http.Response.status(403))
+    if !item.perms.view { return portal_immediate(ctx,http.Response.status(403)) }
+    let entry = item.entry.clone()
+    let route = listing_route(portal,entry,req) ?? return portal_immediate(ctx,http.Response.status(404))
+    if req.method == .Get && (route.view == .List || route.view == .Index) {
+        return admin_query_index(portal,policy,req,mut db,actor,entry,spec)?
+    }
+    if route.view != .Add && route.view != .Change { return portal.listing(req,mut db,spec)?.page }
+    let adding = route.view == .Add
+    if (adding && (!spec.allow_add || !item.perms.add)) || (!adding && !item.perms.change && req.method == .Post) {
+        return portal_immediate(ctx,http.Response.status(403))
+    }
+    let scope = model.objects()
+    if spec.scope is .Some(narrow) { scope = narrow(actor,model).clone() }
+    if scope.model != model || scope.skip_rows > 0 || scope.max_rows.is_some() { fail bsqlite.Error.Usage }
+    for field in spec.fields {
+        if model.field(field).is_none() || reg.options.exclude.contains(field) || reg.options.readonly_fields.contains(field) {
+            fail bsqlite.Error.Usage
+        }
+    }
+    let row = Record.new()
+    if !adding {
+        let found = admin_query_object(scope,policy,mut db,route.object_id)?
+        if found is .Some(current) { row = current.clone() }
+        else {
+            let text = "${entry.singular} with ID “${route.object_id}” doesn’t exist. Perhaps it was deleted?"
+            return admin_query_redirect(ctx,req,mut db,portal.root,AdminQueryNotice {
+                user: actor.id.clone(),table: spec.table.clone(),message: text,id: "",action: "" })?
+        }
+    }
+    let form = Form.for_fields(model,spec.fields)
+    if req.method == .Get {
+        let content = portal_form_content(req,form,row,!adding && !item.perms.change)
+        return portal_layout(portal,ctx,req,route,content)?
+    }
+    if spec.fields.is_empty() { return portal_immediate(ctx,http.Response.status(403)) }
+    let values: Vec<(str,str)> = []
+    for field in spec.fields {
+        let value = admin_once(req.post,field) ?? return portal_immediate(ctx,http.Response.status(400))
+        values.push((field.clone(),value))
+    }
+    form.bind(values)
+    if !form.is_valid() { return portal_immediate(ctx,http.Response.status(400)) }
+    let op = if adding { AdminWrite.Add } else { AdminWrite.Change(db_integer(row.get("id"))?) }
+    let pk = admin_mutate(mut db,actor,reg,op,form.values())?
+    let current = admin_query_object(scope,policy,mut db,"$pk")? ?? fail bsqlite.Error.Constraint
+    let label = "${entry.object_name} object ($pk)"
+    if spec.display is .Some(display) { label = display(current).clone() }
+    admin_query_redirect(ctx,req,mut db,portal.model_url(entry),AdminQueryNotice { user: actor.id.clone(),
+        table: spec.table.clone(),id: "$pk",message: label,action: if adding { "added" } else { "changed" } })?
+}
+
+/// Integer primary key add/change forms with redirects, record labels and
+/// deferred columns. Display callbacks receive id and configured form fields.
+pub fn AdminPortal.query_admin(portal: AdminPortal, req: WebRequest, mut db: bsqlite.Database,
+    policy: AdminQueryPolicy) -> AdminPortalPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,InstanceError,DbFunctionError } {
+    if req.method == .Post {
+        let valid = csrf_verify(req.csrf_secret,req.post.get("csrfmiddlewaretoken") ?? "") ?? false
+        if !valid { return portal_immediate(portal.each_context(req,mut db)?,http.Response.status(403)) }
+        return db_atomic(mut db,|mut tx: bsqlite.Database| -> AdminPortalPage {
+            admin_query_handle(portal,policy,req,mut tx)?
+        })?
+    }
+    if req.method != .Get { return portal_immediate(portal.each_context(req,mut db)?,http.Response.status(405)) }
+    admin_query_handle(portal,policy,req,mut db)?
+}

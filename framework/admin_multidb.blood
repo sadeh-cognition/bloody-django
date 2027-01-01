@@ -1,0 +1,93 @@
+namespace briar
+
+// Adapted from django/contrib/admin/options.py and contenttypes/views.py,
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// The alias and connection state observed at entry to the handler. A safe
+/// request never opens a transaction, but can inherit one from its caller.
+pub struct RoutedAdminPage {
+    pub alias: str,
+    pub in_transaction: bool,
+    pub result: AdminListingPage,
+}
+
+priv fn admin_route_call(portal: AdminPortal,req: WebRequest,mut db: bsqlite.Database,
+    spec: AdminListing,alias: str) -> RoutedAdminPage
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    let in_transaction = db.is_in_transaction()
+    let request = req.clone()
+    if req.method == .Head || req.method == .Trace || req.method == .Options {
+        request.method = .Get
+    }
+    let result = listing_handle(portal,request,mut db,spec)?
+    if req.method == .Head { result.page.response = http.Response.empty(result.page.response.status) }
+    if req.method == .Options { result.page.response = result.page.response.with_header("Allow","GET, HEAD, OPTIONS, TRACE, POST") }
+    RoutedAdminPage { alias: alias.clone(),in_transaction,result }
+}
+
+/// Model, staff, session and audit tables must live on the selected database.
+/// Never fall back to another tenant if a session does not match.
+pub fn AdminPortal.routed_listing(portal: AdminPortal,req: WebRequest,mut session: RoutingSession,spec: AdminListing)
+    -> RoutedAdminPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,RouteError,OrmBatch7Error } {
+    let registration = admin_lookup(portal.site,spec.table) ?? fail bsqlite.Error.Usage
+    let write = req.method == .Post
+    let mode: RouteMode = if write { .Write } else { .Read }
+    let alias = route_alias(session,mode,registration.model,.None)?
+    if route_alias(session,mode,user_model(),.None)? != alias {
+        fail RouteError.InvalidRelation("Use the same database for admin mutations and actors.")
+    }
+    session.on(alias,|mut db: bsqlite.Database| -> RoutedAdminPage {
+        if !write { return admin_route_call(portal,req,mut db,spec,alias)? }
+        let presented = req.post.get("csrfmiddlewaretoken") ?? ""
+        if !(csrf_verify(req.csrf_secret,presented) ?? false) {
+            return RoutedAdminPage { alias: alias.clone(),in_transaction: db.is_in_transaction(),
+                result: listing_status(portal.each_context(req,mut db)?,403) }
+        }
+        db_atomic(mut db,|mut tx: bsqlite.Database| -> RoutedAdminPage {
+            admin_route_call(portal,req,mut tx,spec,alias)?
+        }) catch {
+            bsqlite.Error.Constraint => RoutedAdminPage { alias: alias.clone(),in_transaction: db.is_in_transaction(),
+                result: listing_status(portal.each_context(req,mut db)?,400) },
+            other => fail other,
+        }
+    })?
+}
+
+/// Resolve the administrator and numeric content type on their own routed
+/// connections, then load the registered model on its read connection.
+/// Only application-provided domains and local absolute paths are accepted.
+pub fn AdminPortal.routed_shortcut(portal: AdminPortal,req: WebRequest,mut session: RoutingSession,
+    domain: str,scope: Q = Q.empty()) -> http.Response needs { std.sys.Fs,std.sys.Clock }
+    fails { bsqlite.Error,RouteError,OrmBatch7Error } {
+    if req.method != .Get && req.method != .Head { return http.Response.status(405) }
+    let route = portal.resolve(req.path) ?? return http.Response.status(404)
+    if route.view != .Public { return http.Response.status(404) }
+    let entry = route.entry ?? return http.Response.status(404)
+    if entry.view_on_site is .Hidden { return http.Response.status(404) }
+    let resolver = entry.absolute_url ?? return http.Response.status(404)
+    let auth = route_alias(session,.Read,user_model(),.None)?
+    let ctx = session.on(auth,|mut db: bsqlite.Database| -> AdminPortalContext { portal.each_context(req,mut db)? })?
+    let item = portal_item(ctx,entry.model) ?? return http.Response.status(403)
+    if !ctx.has_permission || !item.perms.view { return http.Response.status(403) }
+    let catalog = route_alias(session,.Read,auth_catalog_models()[0],.None)?
+    let found = session.on(catalog,|mut db: bsqlite.Database| -> bool {
+        let objects = db_rows(mut db,"SELECT id FROM briar_content_type WHERE id=? AND app_label=? AND model=?",
+            [entry.content_type.clone(),entry.app_label.clone(),std.text.lower(entry.object_name)])?
+        !objects.is_empty()
+    })?
+    if !found { return http.Response.status(404) }
+    let id = db_integer(route.object_id) ?? return http.Response.status(404)
+    let source = route_alias(session,.Read,entry.model,.None)?
+    let row = session.on(source,|mut db: bsqlite.Database| -> Option<Vec<str>> {
+        let query = entry.model.objects()
+        query.where_q(scope)
+        query.filter("id",.Eq,"$id")
+        query.first(mut db)?
+    })? ?? return http.Response.status(404)
+    let path = resolver(portal_full_row(entry.model,row))
+    if !local_location(path) || split_domain_port(domain).0.is_empty() { return http.Response.status(400) }
+    let scheme = if req.secure { "https" } else { "http" }
+    http.Response.empty(302).with_header("Location",iri_to_uri("$scheme://$domain$path"))
+}
