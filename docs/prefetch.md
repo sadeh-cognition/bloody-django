@@ -69,3 +69,11 @@ The root query and caches are materialized in memory. Batching limits the size o
 
 The [main tests](../framework/db_prefetch_tests.blood), [object tests](../framework/db_prefetch_objects_tests.blood) and [custom paths](../framework/db_prefetch_custom_tests.blood) exercise Django 5.2.20 examples. [Additional tests](../framework/db_prefetch_edges_tests.blood) cover access scopes, missing keys, alias validation and cache lifetime.
 
+## Generic prefetch warnings
+
+The [legacy generic prefetch adapter](../framework/checks_content_prefetch.blood)
+emits a deprecation warning and delegates to the batched lookup. It receives
+its caller location explicitly. Django's two warning tests check automatic
+attribution to the calling file. Their definitions remain pending until the
+Blood implementation can discover that location independently. A standalone
+regression checks the warning and both query directions.
