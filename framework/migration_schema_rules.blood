@@ -1,0 +1,99 @@
+namespace briar
+
+/// Convert supported constraint definitions to immutable migration data.
+/// SQLite omits deferrable and covering unique constraints from DDL while
+/// preserving them in state. Unknown expression strings are never executed.
+pub fn MigrationKeySpec.rule(rule: DbConstraint) -> MigrationKeySpec fails { StateError } {
+    if !rule.expressions.is_empty() || !rule.nulls_distinct || !rule.opclasses.is_empty() ||
+        rule.deferrable == .Some(.Immediate) { fail StateError.Unsupported(rule.name.clone()) }
+    rule.verify() catch {
+        ConstraintError.Unsupported(_) => {
+            if rule.include.is_empty() && rule.deferrable.is_none() { fail StateError.Unsupported(rule.name.clone()) }
+        },
+        ConstraintError.Invalid(msg) => fail StateError.Invalid(msg.clone()),
+    }
+    let condition = if rule.condition is .Some(q) { q.deconstruct() } else { "" }
+    let message = if rule.violation_error_message.is_empty() { "Constraint “%(name)s” is violated." }
+        else { rule.violation_error_message.clone() }
+    MigrationKeySpec { name: rule.name.clone(),fields: rule.fields.clone(),condition,
+        unique: rule.kind == .Unique,include: rule.include.clone(),deferred: rule.deferrable.is_some(),
+        message,code: rule.violation_error_code.clone() }
+}
+
+pub fn SchemaChange.constraint(kind: ChangeKind,model: str,rule: DbConstraint) -> SchemaChange fails { StateError } {
+    if kind != .AddConstraint && kind != .AlterConstraint { fail StateError.Invalid(model.clone()) }
+    SchemaChange { kind,model: model.clone(),name: rule.name.clone(),
+        options: MigrationOptions { constraints: [MigrationKeySpec.rule(rule)?] } }
+}
+
+/// Closed comparison subset of parameterized boolean SQL expressions.
+/// Translate to Q before serializing. Neither SQL nor placeholder text is
+/// spliced into a CREATE TABLE statement.
+pub fn migration_comparison(template: str,value: i64) -> Q fails { StateError } {
+    let parts = template.split(" ")
+    if parts.len() != 3 || !source_identifier(parts[0]) || parts[2] != "%s" {
+        fail StateError.Unsupported(template.clone())
+    }
+    let op: Lookup = match parts[1] {
+        "=" => .Eq,"<>" => .Ne,"<" => .Lt,"<=" => .Lte,">" => .Gt,">=" => .Gte,
+        _ => fail StateError.Unsupported(template.clone()),
+    }
+    Q.compare(parts[0],op,"$value")
+}
+
+priv fn operation_constraints(mut table: OperationTable,item: HistoricalModel)
+    fails { StateError,bsqlite.Error } {
+    let model = Model { table: table.table.clone(),fields: [] }
+    for field in item.definition.fields {
+        if field.field_type == "ForeignObject" { continue }
+        let column = field.column.clone()
+        column.name = operation_column(field)
+        model.fields.push(move column)
+    }
+    let names: Vec<str> = []
+    for key in item.definition.options.constraints {
+        let label = db_name(key.name)?
+        if names.contains(key.name) { fail StateError.Duplicate(key.name.clone()) }
+        names.push(key.name.clone())
+        if !key.expression.is_empty() { fail StateError.Unsupported(key.name.clone()) }
+        let sql = ""
+        if !key.condition.is_empty() {
+            let condition = Q.reconstruct(key.condition)?
+            if condition.is_empty() { fail StateError.Invalid(key.name.clone()) }
+            sql = migration_check_expression(model,condition)?
+        }
+        if !key.unique {
+            if !key.fields.is_empty() || sql.is_empty() || key.deferred || !key.include.is_empty() {
+                fail StateError.Invalid(key.name.clone())
+            }
+            table.fields[0].ddl.push(" CONSTRAINT $label CHECK ($sql)")
+            continue
+        }
+        if key.fields.is_empty() { fail StateError.Invalid(key.name.clone()) }
+        let columns: Vec<str> = []
+        for field in key.fields {
+            let source = item.get_field(field) ?? fail StateError.Missing(field.clone())
+            let name = model.column(operation_column(source))?
+            if columns.contains(name) { fail StateError.Duplicate(name.clone()) }
+            columns.push(move name)
+        }
+        if key.deferred || !key.include.is_empty() {
+            if key.deferred && (!key.include.is_empty() || !sql.is_empty()) { fail StateError.Invalid(key.name.clone()) }
+            for field in key.include {
+                if item.get_field(field).is_none() { fail StateError.Missing(field.clone()) }
+            }
+            continue
+        }
+        let keys = std.text.join(columns,", ")
+        if sql.is_empty() {
+            let last = table.fields.len()-1
+            table.fields[last].ddl.push(", CONSTRAINT $label UNIQUE ($keys)")
+        } else {
+            for pair in table.indexes {
+                if migration_eq(pair.0,key.name) { fail StateError.Duplicate(key.name.clone()) }
+            }
+            let target = db_name(table.table)?
+            table.indexes.push((key.name.clone(),"CREATE UNIQUE INDEX $label ON $target ($keys) WHERE $sql"))
+        }
+    }
+}

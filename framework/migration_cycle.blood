@@ -1,0 +1,91 @@
+namespace briar
+
+/// A primary key, or a column used by construction-time metadata, cannot
+/// be moved without also moving the object that depends on it.
+priv fn project_movable_relation(op: SchemaChange,field: MigrationField) -> bool {
+    if op.kind != .CreateModel || field.primary_key || field.field_type == "ForeignObject" { return false }
+    let name = field.column.name
+    if op.options.order_field == name { return false }
+    for columns in op.options.together { if columns.contains(name) { return false } }
+    for columns in op.options.index_together { if columns.contains(name) { return false } }
+    for key in op.options.indexes { if key.fields.contains(name) { return false } }
+    for key in op.options.constraints { if key.fields.contains(name) { return false } }
+    for dependent in op.fields { if dependent.from_fields.contains(name) { return false } }
+    true
+}
+
+/// A foreign key to an unchanged key on a pre-existing table can point
+/// to the prior migration head instead of waiting for a simultaneous
+/// change elsewhere on that model. Do not ignore a rename or a key change.
+priv fn project_prior_target(before: ProjectState,parent: HistoricalModel,field: MigrationField) -> bool {
+    let previous = before.get(parent.key()) ?? return false
+    if previous.proxy || parent.proxy || historical_table(previous,true) != historical_table(parent,true) {
+        return false
+    }
+    if !field.to_fields.is_empty() {
+        for name in field.to_fields {
+            let old = previous.get_field(name) ?? return false
+            let current = parent.get_field(name) ?? return false
+            if old != current { return false }
+        }
+        return true
+    }
+    let old = operation_primary(previous) ?? return false
+    let current = operation_primary(parent) ?? return false
+    old == current
+}
+
+/// Work with app batches, not pairs of models. E.g. three unrelated
+/// models may depend on three different models in a ring of apps. The
+/// graph here uses the actual target app even for swappable relations.
+/// project_collect emits their public __setting__ keys afterwards.
+priv fn project_deferred_edges(batches: [MigrationProgram],before: ProjectState,dest: ProjectState)
+    -> Vec<(str,str)> fails { GraphError } {
+    let required = MigrationGraph.new()
+    for batch in batches { required.add_node(batch.key)? }
+    let movable: Vec<(MigrationKey,MigrationKey)> = []
+    // Reverse app order preserves Django's preference to split the first
+    // app when a cycle permits more than one choice.
+    for i in 0..batches.len {
+        let batch = batches[batches.len-1-i]
+        let app = batch.key.app
+        for op in batch.operations {
+            let owner = dest.get("$app.${std.text.lower(op.model)}") ?? continue
+            if op.kind == .CreateModel {
+                for base in op.options.bases {
+                    let parent = dest.get(state_target(owner,base)) ?? continue
+                    let key = migration_key(parent.app,"auto_1")
+                    if key != batch.key && required.contains(key) { required.add_dependency(batch.key,key)? }
+                }
+            }
+            for field in op.fields {
+                let .Foreign(name) = field.column.kind else { continue }
+                let parent = dest.get(state_target(owner,name)) ?? continue
+                let key = migration_key(parent.app,"auto_1")
+                if key == batch.key || !required.contains(key) { continue }
+                if project_movable_relation(op,field) || project_prior_target(before,parent,field) {
+                    let edge = (batch.key.clone(),key.clone())
+                    if !movable.contains(edge) { movable.push(move edge) }
+                } else {
+                    required.add_dependency(batch.key,key)?
+                }
+            }
+        }
+    }
+    // Acyclic projects need only one traversal. If a cycle exists, keep
+    // all mandatory edges and admit each movable edge only when the parent
+    // does not already depend transitively on the child.
+    let all = required.clone()
+    for (child,parent) in movable { all.add_dependency(child,parent)? }
+    if (try all.ensure_not_cyclic()) is .Ok(_) { return [] }
+    required.ensure_not_cyclic()?
+    let delayed: Vec<(str,str)> = []
+    for (child,parent) in movable {
+        if required.forwards_plan(parent)?.contains(child) {
+            delayed.push((child.app.clone(),parent.app.clone()))
+        } else {
+            required.add_dependency(child,parent)?
+        }
+    }
+    delayed
+}

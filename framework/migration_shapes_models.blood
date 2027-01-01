@@ -1,0 +1,157 @@
+namespace briar
+
+// Adapted from django/db/migrations/state.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq,std.Json)
+pub enum ManagerArgument { Text(str), Number(i64), Flag(bool) }
+
+/// Frozen constructor metadata. No manager class or Python code is imported.
+/// The creation ordinal determines precedence independently of declaration order.
+@derive(std.Eq,std.Json)
+pub struct MigrationManager {
+    pub name: str,
+    pub implementation: str = "Manager",
+    pub arguments: Vec<ManagerArgument> = [],
+    pub queryset: str = "",
+    pub use_in_migrations: bool = false,
+    pub ordinal: u64 = 0,
+}
+
+pub fn MigrationManager.encode(manager: MigrationManager) -> (str,str) {
+    (manager.name.clone(),std.json.encode(manager))
+}
+
+pub fn HistoricalModel.managers(model: HistoricalModel) -> Vec<MigrationManager> fails { StateError } {
+    let items: Vec<MigrationManager> = []
+    for (name,data) in model.definition.options.managers {
+        if data.starts_with("{") {
+            let item = std.json.decode<MigrationManager>(data) catch { _ => fail StateError.Invalid(name.clone()) }
+            if item.name != name { fail StateError.Invalid(name.clone()) }
+            items.push(move item)
+        } else { items.push(MigrationManager { name: name.clone(),implementation: data.clone() }) }
+    }
+    items
+}
+
+/// Live declarations are independent of historical snapshots, so abstract
+/// bases can be flattened before resolving implicit PKs and index names.
+pub struct MigrationDeclaration {
+    pub app: str,
+    pub name: str,
+    pub fields: Vec<MigrationField> = [],
+    pub private_fields: Vec<str> = [],
+    pub options: MigrationOptions = MigrationOptions {},
+    pub managers: Vec<MigrationManager> = [],
+    pub default_manager: str = "",
+    pub base_manager: str = "",
+    pub abstract_base: bool = false,
+    pub proxy: bool = false,
+    pub inherited_meta: bool = false,
+}
+
+pub fn MigrationDeclaration.inherit(mut child: MigrationDeclaration,parent: MigrationDeclaration) {
+    let local = std.mem.take(mut child.fields)
+    if parent.abstract_base {
+        child.fields = parent.fields.clone()
+        child.options.bases = parent.options.bases.clone()
+        if child.options.indexes.is_empty() { child.options.indexes = parent.options.indexes.clone() }
+        if child.options.constraints.is_empty() { child.options.constraints = parent.options.constraints.clone() }
+    } else {
+        let base = std.text.lower(parent.name)
+        let key = "${parent.app}.$base"
+        child.options.bases.push(key.clone())
+        if !child.proxy {
+            child.fields.push(MigrationField { field_type: "OneToOneField",primary_key: true,
+                column: Field { name: "${base}_ptr",kind: .Foreign(key) },to_fields: ["id"] })
+        }
+    }
+    child.fields.append_move(move local)
+    for manager in parent.managers {
+        let shadowed = for own in child.managers { if manager.name == own.name { break true } } else { false }
+        if !shadowed { child.managers.push(manager.clone()) }
+    }
+}
+
+priv fn migration_selected_managers(item: MigrationDeclaration) -> Vec<(str,str)> fails { StateError } {
+    let ordered = item.managers.clone()
+    ordered.sort_by { a,b => std.Ord.cmp(a.ordinal,b.ordinal) }
+    let selected: Vec<(str,str)> = []
+    let default_name = item.default_manager.clone()
+    if default_name.is_empty() && !ordered.is_empty() { default_name = ordered[0].name.clone() }
+    let seen: Vec<str> = []
+    let shim = false
+    for manager in ordered {
+        if manager.name.is_empty() || seen.contains(manager.name) { fail StateError.Duplicate(manager.name.clone()) }
+        seen.push(manager.name.clone())
+        if manager.use_in_migrations { selected.push(manager.encode()) }
+        else if manager.name == default_name || manager.name == item.base_manager {
+            selected.push((manager.name.clone(),"Manager"))
+            if manager.name == "objects" { shim = true }
+        }
+    }
+    for reference in [default_name,item.base_manager.clone()] {
+        if !reference.is_empty() && !seen.contains(reference) { fail StateError.Missing(reference.clone()) }
+    }
+    if shim && selected.len() == 1 { return [] }
+    selected
+}
+
+pub fn HistoricalModel.add_unbound(mut model: HistoricalModel,field: MigrationField,owner: Option<str> = .None)
+    fails { StateError } {
+    if owner.is_some() {
+        let name = field.column.name.clone()
+        fail StateError.Invalid("ModelState.fields cannot be bound to a model - \"$name\" is.")
+    }
+    if model.get_field(field.column.name).is_some() { fail StateError.Duplicate(field.column.name.clone()) }
+    model.definition.fields.push(field.clone())
+}
+
+pub fn HistoricalModel.bases(model: HistoricalModel) -> Vec<str> {
+    if model.definition.options.bases.is_empty() { return ["models.Model"] }
+    model.definition.options.bases.clone()
+}
+
+pub fn HistoricalModel.field_names(model: HistoricalModel) -> Vec<str> {
+    let names: Vec<str> = []
+    for field in model.definition.fields { names.push(field.column.name.clone()) }
+    names
+}
+
+pub fn MigrationDeclaration.capture(item: MigrationDeclaration) -> HistoricalModel fails { StateError } {
+    let options = item.options.clone()
+    if !item.default_manager.is_empty() { options.metadata.push(("default_manager_name",item.default_manager.clone())) }
+    if !item.base_manager.is_empty() { options.metadata.push(("base_manager_name",item.base_manager.clone())) }
+    if item.inherited_meta { options.metadata.push(("abstract",if item.abstract_base { "True" } else { "False" })) }
+    if item.proxy { options.metadata.push(("proxy","True")) }
+    if item.private_fields.contains(options.order_field) { options.order_field = "" }
+    options.managers = migration_selected_managers(item)?
+    let model = HistoricalModel { app: item.app.clone(),proxy: item.proxy,abstract_base: item.abstract_base,
+        definition: SchemaChange { kind: .CreateModel,model: item.name.clone(),options } }
+    let has_key = for field in item.fields { if field.primary_key || field.field_type == "AutoField" { break true } } else { false }
+    if !item.abstract_base && !item.proxy && !has_key {
+        model.add_unbound(MigrationField { field_type: "AutoField",primary_key: true,column: Field { name: "id",kind: .Integer } })?
+    }
+    let columns: Vec<(str,str)> = []
+    for field in item.fields {
+        if field.field_type == "OrderWrt" || item.private_fields.contains(field.column.name) { continue }
+        model.add_unbound(field)?
+        columns.push((field.column.name.clone(),operation_column(field)))
+    }
+    for i in 0..model.definition.options.indexes.len() {
+        let idx = model.definition.options.indexes[i].clone()
+        if !idx.name.is_empty() { continue }
+        if idx.fields.is_empty() { fail StateError.Invalid("Missing index fields") }
+        let spec = ModelIndexSpec { fields: idx.fields.clone() }
+        spec.set_name_with_model(historical_table(model,true),columns) catch { _ => fail StateError.Invalid(item.name.clone()) }
+        model.definition.options.indexes[i].name = spec.name.clone()
+    }
+    state_validate(model)?
+    model
+}
+
+pub fn ProjectState.from_declarations(items: [MigrationDeclaration]) -> ProjectState fails { StateError } {
+    let models: Vec<HistoricalModel> = []
+    for item in items { if !item.abstract_base { models.push(item.capture()?) } }
+    ProjectState.from_models(models)?
+}

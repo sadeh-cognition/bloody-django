@@ -1,0 +1,171 @@
+namespace briar
+
+priv fn cycle_graph(changes: [MigrationProgram]) -> MigrationGraph fails { GraphError } {
+    let graph = MigrationGraph.new()
+    for change in changes { graph.add_node(change.key)? }
+    for change in changes {
+        for parent in change.dependencies { graph.add_dependency(change.key,parent)? }
+    }
+    graph.ensure_not_cyclic()?
+    graph
+}
+
+priv fn cycle_triangle() -> ProjectState fails { StateError } {
+    ProjectState.from_models([
+        review_model("a","A",[review_fk("parent","b.B")]),
+        review_model("b","B",[review_fk("parent","c.C")]),
+        review_model("c","C",[review_fk("parent","a.A")])
+    ])?
+}
+
+test "three-app foreign key cycle yields Django's split, applies and reverses in SQLite" {
+    let dest = cycle_triangle()?
+    let changes = ProjectState {}.detect_project(dest)?
+    assert changes.len() == 4
+    let a = review_steps(changes,"a",2,[.CreateModel])
+    let tail = review_steps(changes,"a",2,[.AddField],1)
+    let b = review_steps(changes,"b",1,[.CreateModel])
+    let c = review_steps(changes,"c",1,[.CreateModel])
+    assert a.key == migration_key("a","auto_1") && tail.key == migration_key("a","auto_2")
+    assert a.initial && tail.initial && b.initial && c.initial
+    assert a.dependencies.is_empty() && a.operations[0].fields == [src_id()]
+    assert c.dependencies == [a.key.clone()] && b.dependencies == [c.key.clone()]
+    assert tail.dependencies == [a.key.clone(),b.key.clone()]
+    assert tail.operations[0].model == "a" && tail.operations[0].name == "parent"
+    assert tail.operations[0].fields == [review_fk("parent","b.B")]
+    let graph = cycle_graph(changes)?
+    let forward = graph.forwards_plan(tail.key)?
+    assert forward == [a.key.clone(),c.key.clone(),b.key.clone(),tail.key.clone()]
+    assert graph.backwards_plan(a.key)? == [tail.key.clone(),b.key.clone(),c.key.clone(),a.key.clone()]
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let state = ProjectState {}
+        let applied: Vec<MigrationOperation> = []
+        for key in forward {
+            for program in changes {
+                if program.key != key { continue }
+                for change in program.operations {
+                    let step = state.operation(key.app,change)?
+                    step.execute(mut db)?
+                    state = step.after.clone()
+                    applied.push(move step)
+                }
+            }
+        }
+        assert applied.len() == 4 && state.detect_project(dest)?.is_empty()
+        for (table,parent) in [("a_a","b_b"),("b_b","c_c"),("c_c","a_a")] {
+            let columns = db_rows(mut db,"PRAGMA foreign_key_list($table)",[])?
+            assert columns.len() == 1 && columns[0][2] == parent
+            assert columns[0][3] == "parent_id" && columns[0][4] == "id"
+        }
+        assert (try db.exec("INSERT INTO a_a(id,parent_id) VALUES(1,1)")) is .Err(.Constraint)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = db.exec("PRAGMA defer_foreign_keys=ON")?
+        let _ = db.exec("INSERT INTO a_a(id,parent_id) VALUES(1,2)")?
+        let _ = db.exec("INSERT INTO b_b(id,parent_id) VALUES(2,3)")?
+        let _ = db.exec("INSERT INTO c_c(id,parent_id) VALUES(3,1)")?
+        let _ = db.exec("COMMIT")?
+        assert db_rows(mut db,"PRAGMA foreign_key_check",[])?.is_empty()
+        while !applied.is_empty() {
+            let step = applied.pop()?
+            step.execute(mut db,true)?
+            state = step.before.clone()
+            if applied.len() == 3 {
+                assert db_rows(mut db,"PRAGMA foreign_key_list(a_a)",[])?.is_empty()
+                assert db_rows(mut db,"SELECT * FROM a_a",[])? == [["1"]]
+                assert db_rows(mut db,"SELECT * FROM b_b",[])? == [["2","3"]]
+                assert db_rows(mut db,"SELECT * FROM c_c",[])? == [["3","1"]]
+            }
+            assert db_rows(mut db,"PRAGMA foreign_key_check",[])?.is_empty()
+            assert db_rows(mut db,"PRAGMA foreign_keys",[])? == [["1"]]
+        }
+        assert state.models.is_empty()
+        for name in ["a_a","b_b","c_c"] { assert !table_names(mut db)?.contains(name) }
+    }
+}
+
+test "overlapping app cycles delay only necessary fields, with deterministic dependencies" {
+    let a = review_model("a","A",[review_fk("b","b.B"),review_fk("d","d.D"),review_fk("e","e.E")])
+    let b = review_model("b","B",[review_fk("c","c.C")])
+    let c = review_model("c","C",[review_fk("a","a.A")])
+    let d = review_model("d","D",[review_fk("c","c.C")])
+    let e = review_model("e","E")
+    let ordered = dependency_detect([a.clone(),b.clone(),c.clone(),d.clone(),e.clone()])?
+    let changes = dependency_detect([e,c,b,d,a])?
+    let _ = cycle_graph(changes)?
+    assert changes.len() == 6 && changes.len() == ordered.len()
+    for i in 0..changes.len() {
+        assert changes[i].key == ordered[i].key && changes[i].operations == ordered[i].operations
+        assert changes[i].dependencies == ordered[i].dependencies
+    }
+    let initial = review_steps(changes,"a",2,[.CreateModel])
+    let later = review_steps(changes,"a",2,[.AddField,.AddField],1)
+    assert initial.dependencies == [migration_key("e","auto_1")]
+    assert initial.operations[0].fields == [src_id(),review_fk("e","e.E")]
+    assert later.dependencies == [initial.key.clone(),migration_key("b","auto_1"),migration_key("d","auto_1")]
+    assert later.operations[0].name == "b" && later.operations[1].name == "d"
+}
+
+test "a mandatory inheritance dependency takes priority over movable foreign keys" {
+    let a = review_model("a","A")
+    a.definition.options.bases = ["b.B"]
+    let b = review_model("b","B",[review_fk("c","c.C")])
+    let c = review_model("c","C",[review_fk("a","a.A")])
+    let changes = dependency_detect([a,b,c])?
+    let _ = cycle_graph(changes)?
+    assert changes.len() == 4
+    assert review_steps(changes,"a",1,[.CreateModel]).dependencies == [migration_key("b","auto_1")]
+    assert review_steps(changes,"b",2,[.CreateModel]).dependencies.is_empty()
+    assert review_steps(changes,"b",2,[.AddField],1).operations[0].name == "c"
+}
+
+test "cross-app inheritance without any movable edge reports a cycle" {
+    let a = review_model("a","A")
+    let b = review_model("b","B")
+    let c = review_model("c","C")
+    a.definition.options.bases = ["b.B"]
+    b.definition.options.bases = ["c.C"]
+    c.definition.options.bases = ["a.A"]
+    let _ = dependency_detect([a,b,c]) catch {
+        GraphError.Cycle(name) => { assert name == "a.auto_1"; return },
+        _ => ?,
+    }
+    assert false
+}
+
+test "three existing tables break an add-field ring via the previous migration head" {
+    let before = ProjectState.from_models([review_model("a","A"),review_model("b","B"),review_model("c","C")])?
+    let dest = cycle_triangle()?
+    let history = MigrationGraph.new()
+    let latest = migration_key("b","0002_second")
+    let initial = migration_key("b","0001_initial")
+    history.add_node(initial)?
+    history.add_node(latest)?
+    history.add_dependency(latest,initial)?
+    let changes = before.detect_project(dest,[],false,history)?
+    let a = review_steps(changes,"a",1,[.AddField])
+    let b = review_steps(changes,"b",1,[.AddField])
+    let c = review_steps(changes,"c",1,[.AddField])
+    assert !a.initial && !b.initial && !c.initial && changes.len() == 3
+    assert a.dependencies == [latest.clone()] && b.dependencies == [c.key.clone()] && c.dependencies == [a.key.clone()]
+    for change in changes { history.add_node(change.key)? }
+    for change in changes { history.add_dependency(change.key,change.dependencies[0])? }
+    history.ensure_not_cyclic()?
+    assert history.forwards_plan(b.key)? == [initial,latest,a.key.clone(),c.key.clone(),b.key.clone()]
+    let unknown = before.detect_project(dest)?
+    assert review_steps(unknown,"a",1,[.AddField]).dependencies == [migration_key("b","__first__")]
+}
+
+test "a mixed ring can use an existing target without splitting the new table" {
+    let before = ProjectState.from_models([review_model("b","B")])?
+    let changes = before.detect_project(cycle_triangle()?)?
+    assert changes.len() == 3
+    let a = review_steps(changes,"a",1,[.CreateModel])
+    let c = review_steps(changes,"c",1,[.CreateModel])
+    let b = review_steps(changes,"b",1,[.AddField])
+    assert a.operations[0].fields == [src_id(),review_fk("parent","b.B")]
+    assert a.dependencies == [migration_key("b","__first__")]
+    assert c.dependencies == [a.key.clone()] && b.dependencies == [c.key.clone()]
+    assert a.initial && c.initial && !b.initial
+}
