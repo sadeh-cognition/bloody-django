@@ -1,0 +1,197 @@
+namespace briar
+
+// Adapted from django/db/models/base.py Model.save(force_insert=..., force_update=...) in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq, std.Show)
+pub enum ForceSaveError {
+    ValueError(str),
+    TypeError(str),
+    DatabaseError(str),
+    IntegrityError(str),
+}
+
+@derive(std.Eq, std.Show)
+pub enum ForceInsertSpec {
+    Off,
+    SelfOnly,
+    Models(Vec<str>),
+    InvalidType,
+    InvalidMember(str),
+}
+
+/// Multi-table inheritance node describing a concrete model table, its columns,
+/// and its direct concrete parents. Proxy models share their concrete parent's table.
+pub struct MtiNode {
+    pub name: str,
+    pub table: str,
+    pub columns: Vec<str> = [],
+    pub parents: Vec<str> = [],
+    pub proxy: bool = false,
+}
+
+pub struct MtiGraph {
+    pub nodes: Vec<MtiNode> = [],
+}
+
+priv fn mti_find(graph: MtiGraph, name: str) -> Option<MtiNode> {
+    for node in graph.nodes {
+        if node.name == name { return .Some(node.clone()) }
+    }
+    .None
+}
+
+priv fn mti_ancestors(graph: MtiGraph, name: str, mut seen: Vec<str>) {
+    let .Some(node) = mti_find(graph,name) else { return }
+    for parent in node.parents {
+        if !seen.contains(parent) {
+            seen.push(parent.clone())
+            mti_ancestors(graph,parent,mut seen)
+        }
+    }
+}
+
+priv fn mti_is_base(graph: MtiGraph, candidate: str, child: str) -> bool {
+    if candidate == "Model" || candidate == child { return true }
+    let ancestors: Vec<str> = []
+    mti_ancestors(graph,child,mut ancestors)
+    ancestors.contains(candidate)
+}
+
+/// Collect concrete tables in topological order (ancestors before descendants),
+/// deduplicating shared diamond grandparents.
+priv fn mti_save_order(graph: MtiGraph, name: str, mut order: Vec<MtiNode>, mut visited: Vec<str>) {
+    if visited.contains(name) { return }
+    let .Some(node) = mti_find(graph,name) else { return }
+    visited.push(name.clone())
+    for parent in node.parents {
+        mti_save_order(graph,parent,mut order,mut visited)
+    }
+    if !node.proxy {
+        order.push(node)
+    }
+}
+
+priv fn force_insert_applies(graph: MtiGraph, spec: ForceInsertSpec, target: str, self_name: str) -> bool {
+    match spec {
+        .Off => false,
+        .SelfOnly => target == self_name,
+        .Models(list) => {
+            for item in list {
+                if item == "Model" || item == target || mti_is_base(graph,item,target) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn validate_force_save(graph: MtiGraph, model_name: str, force_insert: ForceInsertSpec,
+        force_update: bool, has_pk: bool) fails { ForceSaveError } {
+    let inserting = match force_insert {
+        .Off => false,
+        .SelfOnly => true,
+        .Models(list) => {
+            for member in list {
+                if member != "Model" && mti_find(graph,member).is_none() {
+                    fail ForceSaveError.TypeError("Invalid force_insert member. $member must be a model subclass.")
+                }
+                if !mti_is_base(graph,member,model_name) {
+                    fail ForceSaveError.TypeError("Invalid force_insert member. $member must be a base of $model_name.")
+                }
+            }
+            !list.is_empty()
+        }
+        .InvalidType => fail ForceSaveError.TypeError("force_insert must be a bool or tuple."),
+        .InvalidMember(repr) => fail ForceSaveError.TypeError("Invalid force_insert member. $repr must be a model subclass."),
+    }
+    if inserting && force_update {
+        fail ForceSaveError.ValueError("Cannot force both insert and updating in model saving.")
+    }
+    if force_update && !has_pk {
+        fail ForceSaveError.ValueError("Cannot force an update in save() with no primary key.")
+    }
+}
+
+/// Save an instance across its MTI hierarchy honoring Django's force_insert and
+/// force_update semantics, returning the assigned primary key and exact query count.
+pub fn mti_save(mut db: bsqlite.Database, graph: MtiGraph, model_name: str, pk: Option<i64>,
+        values: [(str,str)], force_insert: ForceInsertSpec = .Off, force_update: bool = false)
+        -> (i64, u64) needs { std.sys.Fs } fails { ForceSaveError } {
+    validate_force_save(graph,model_name,force_insert,force_update,pk.is_some())?
+    let order: Vec<MtiNode> = []
+    let visited: Vec<str> = []
+    mti_save_order(graph,model_name,mut order,mut visited)
+    let queries: u64 = 0
+    let current_pk = pk
+    let concrete_self = if order.is_empty() { model_name.clone() } else { order[order.len()-1].name.clone() }
+
+    for node in order {
+        let forced_ins = force_insert_applies(graph,force_insert,node.name,concrete_self)
+        let table = db_name(node.table) catch { _ => fail ForceSaveError.DatabaseError("Invalid table name.") }
+        let col_names: Vec<str> = []
+        let col_vals: Vec<str> = []
+        for col in node.columns {
+            for (k,v) in values {
+                if k == col { col_names.push(col.clone()); col_vals.push(v.clone()) }
+            }
+        }
+        let did_update = false
+        if current_pk is .Some(id) && !forced_ins {
+            if !col_names.is_empty() {
+                let sets: Vec<str> = []
+                let args: Vec<bsqlite.OwnedVal> = []
+                for i in 0..col_names.len() {
+                    let cn = db_name(col_names[i]) catch { _ => fail ForceSaveError.DatabaseError("Invalid column name.") }
+                    sets.push("$cn = ?")
+                    args.push(.Text(std.bytes.of_str(col_vals[i])))
+                }
+                args.push(.Int(id))
+                let sql = "UPDATE $table SET ${std.text.join(sets,", ")} WHERE id = ?"
+                let affected = db.exec_params(sql,args) catch { _ => fail ForceSaveError.DatabaseError("Update failed.") }
+                queries += 1
+                if affected > 0 { did_update = true }
+            } else {
+                let rows = db.query_params("SELECT 1 FROM $table WHERE id = ?",[.Int(id)]) catch {
+                    _ => fail ForceSaveError.DatabaseError("Existence check failed.")
+                }
+                queries += 1
+                if rows.len() > 0 { did_update = true }
+            }
+            if force_update && !did_update {
+                fail ForceSaveError.DatabaseError("Forced update did not affect any rows.")
+            }
+        }
+        if !did_update {
+            let cols: Vec<str> = []
+            let slots: Vec<str> = []
+            let args: Vec<bsqlite.OwnedVal> = []
+            if current_pk is .Some(id) {
+                cols.push("\"id\"")
+                slots.push("?")
+                args.push(.Int(id))
+            }
+            for i in 0..col_names.len() {
+                let cn = db_name(col_names[i]) catch { _ => fail ForceSaveError.DatabaseError("Invalid column name.") }
+                cols.push(cn)
+                slots.push("?")
+                args.push(.Text(std.bytes.of_str(col_vals[i])))
+            }
+            let suffix = if cols.is_empty() {
+                "DEFAULT VALUES"
+            } else {
+                "(${std.text.join(cols,", ")}) VALUES (${std.text.join(slots,", ")})"
+            }
+            let _ = db.exec_params("INSERT INTO $table $suffix",args) catch {
+                _ => fail ForceSaveError.IntegrityError("UNIQUE constraint failed: ${node.table}.id")
+            }
+            queries += 1
+            if current_pk.is_none() {
+                current_pk = .Some(db.last_insert_rowid())
+            }
+        }
+    }
+    (current_pk ?? 0, queries)
+}

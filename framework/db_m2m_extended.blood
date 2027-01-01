@@ -1,0 +1,334 @@
+namespace briar
+
+// Adapted from django/db/models/fields/related_descriptors.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq, std.Show)
+pub enum RelatedOpError {
+    ValueError(str),
+    TypeError(str),
+    DoesNotExist(str),
+    Database(str),
+    FieldError(str),
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum M2MAction {
+    PreAdd,
+    PostAdd,
+    PreRemove,
+    PostRemove,
+    PreClear,
+    PostClear,
+}
+
+@derive(std.Eq, std.Show)
+pub struct M2MChangedEvent {
+    pub instance_id: i64,
+    pub action: M2MAction,
+    pub reverse: bool,
+    pub model_name: str,
+    pub pk_set: Vec<i64> = [],
+}
+
+/// Recursive (self-referential) or general M2M manager supporting symmetrical
+/// pairs, through_defaults, and m2m_changed signal logging.
+pub struct RecursiveM2M {
+    pub through_table: str,
+    pub from_col: str,
+    pub to_col: str,
+    pub target_model: str,
+    pub symmetrical: bool = true,
+    pub reverse: bool = false,
+}
+
+priv fn sorted_unique_ids(ids: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for id in ids {
+        if !out.contains(id) { out.push(id) }
+    }
+    out.sort()
+    out
+}
+
+pub fn RecursiveM2M.ids(rel: RecursiveM2M, mut db: bsqlite.Database, owner_id: i64) -> Vec<i64>
+        needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db_name(rel.through_table)?
+    let from = db_name(if rel.reverse { rel.to_col } else { rel.from_col })?
+    let to = db_name(if rel.reverse { rel.from_col } else { rel.to_col })?
+    let rows = db_strings(db.query_params("SELECT DISTINCT $to FROM $table WHERE $from = ? ORDER BY $to ASC",[.Int(owner_id)])?)?
+    let out: Vec<i64> = []
+    for r in rows { out.push(db_integer(r[0])?) }
+    out
+}
+
+priv fn m2m_insert_pair(mut db: bsqlite.Database, table: str, from: str, to: str,
+        left: i64, right: i64, defaults: [(str,str)]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let exists = db.query_params("SELECT 1 FROM $table WHERE $from = ? AND $to = ?",[.Int(left),.Int(right)])?
+    if exists.len() > 0 { return }
+    let cols: Vec<str> = [from.clone(), to.clone()]
+    let slots: Vec<str> = ["?", "?"]
+    let args: Vec<bsqlite.OwnedVal> = [.Int(left), .Int(right)]
+    for (k,v) in defaults {
+        cols.push(db_name(k)?)
+        slots.push("?")
+        args.push(.Text(std.bytes.of_str(v)))
+    }
+    let _ = db.exec_params("INSERT INTO $table (${std.text.join(cols,", ")}) VALUES (${std.text.join(slots,", ")})",args)?
+}
+
+pub fn RecursiveM2M.add(rel: RecursiveM2M, mut db: bsqlite.Database, owner_id: i64, target_ids: [i64],
+        mut events: Vec<M2MChangedEvent>, defaults: [(str,str)] = [])
+        needs { std.sys.Fs } fails { bsqlite.Error } {
+    let existing = rel.ids(mut db,owner_id)?
+    let missing: Vec<i64> = []
+    for id in sorted_unique_ids(target_ids) {
+        if !existing.contains(id) { missing.push(id) }
+    }
+    events.push(M2MChangedEvent {
+        instance_id: owner_id, action: .PreAdd, reverse: rel.reverse,
+        model_name: rel.target_model.clone(), pk_set: missing.clone(),
+    })
+    let table = db_name(rel.through_table)?
+    let from = db_name(if rel.reverse { rel.to_col } else { rel.from_col })?
+    let to = db_name(if rel.reverse { rel.from_col } else { rel.to_col })?
+    for id in missing {
+        m2m_insert_pair(mut db,table,from,to,owner_id,id,defaults)?
+        if rel.symmetrical && id != owner_id {
+            m2m_insert_pair(mut db,table,from,to,id,owner_id,defaults)?
+        }
+    }
+    events.push(M2MChangedEvent {
+        instance_id: owner_id, action: .PostAdd, reverse: rel.reverse,
+        model_name: rel.target_model.clone(), pk_set: missing,
+    })
+}
+
+pub fn RecursiveM2M.remove(rel: RecursiveM2M, mut db: bsqlite.Database, owner_id: i64, target_ids: [i64],
+        mut events: Vec<M2MChangedEvent>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pks = sorted_unique_ids(target_ids)
+    events.push(M2MChangedEvent {
+        instance_id: owner_id, action: .PreRemove, reverse: rel.reverse,
+        model_name: rel.target_model.clone(), pk_set: pks.clone(),
+    })
+    let table = db_name(rel.through_table)?
+    let from = db_name(if rel.reverse { rel.to_col } else { rel.from_col })?
+    let to = db_name(if rel.reverse { rel.from_col } else { rel.to_col })?
+    for id in pks {
+        let _ = db.exec_params("DELETE FROM $table WHERE $from = ? AND $to = ?",[.Int(owner_id),.Int(id)])?
+        if rel.symmetrical {
+            let _ = db.exec_params("DELETE FROM $table WHERE $from = ? AND $to = ?",[.Int(id),.Int(owner_id)])?
+        }
+    }
+    events.push(M2MChangedEvent {
+        instance_id: owner_id, action: .PostRemove, reverse: rel.reverse,
+        model_name: rel.target_model.clone(), pk_set: pks,
+    })
+}
+
+pub fn RecursiveM2M.clear(rel: RecursiveM2M, mut db: bsqlite.Database, owner_id: i64,
+        mut events: Vec<M2MChangedEvent>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    events.push(M2MChangedEvent {
+        instance_id: owner_id, action: .PreClear, reverse: rel.reverse,
+        model_name: rel.target_model.clone(),
+    })
+    let table = db_name(rel.through_table)?
+    let from = db_name(if rel.reverse { rel.to_col } else { rel.from_col })?
+    let to = db_name(if rel.reverse { rel.from_col } else { rel.to_col })?
+    let _ = db.exec_params("DELETE FROM $table WHERE $from = ?",[.Int(owner_id)])?
+    if rel.symmetrical {
+        let _ = db.exec_params("DELETE FROM $table WHERE $to = ?",[.Int(owner_id)])?
+    }
+    events.push(M2MChangedEvent {
+        instance_id: owner_id, action: .PostClear, reverse: rel.reverse,
+        model_name: rel.target_model.clone(),
+    })
+}
+
+pub fn RecursiveM2M.set(rel: RecursiveM2M, mut db: bsqlite.Database, owner_id: i64, target_ids: [i64],
+        clear_first: bool, mut events: Vec<M2MChangedEvent>, defaults: [(str,str)] = [])
+        needs { std.sys.Fs } fails { bsqlite.Error } {
+    let desired = sorted_unique_ids(target_ids)
+    if clear_first {
+        rel.clear(mut db,owner_id,mut events)?
+        if !desired.is_empty() {
+            rel.add(mut db,owner_id,desired,mut events,defaults)?
+        }
+        return
+    }
+    let existing = rel.ids(mut db,owner_id)?
+    let to_remove: Vec<i64> = []
+    for id in existing { if !desired.contains(id) { to_remove.push(id) } }
+    let to_add: Vec<i64> = []
+    for id in desired { if !existing.contains(id) { to_add.push(id) } }
+    if !to_remove.is_empty() { rel.remove(mut db,owner_id,to_remove,mut events)? }
+    if !to_add.is_empty() { rel.add(mut db,owner_id,to_add,mut events,defaults)? }
+}
+
+pub fn RecursiveM2M.reversed(rel: RecursiveM2M, target_model: str) -> RecursiveM2M {
+    RecursiveM2M {
+        through_table: rel.through_table.clone(),
+        from_col: rel.from_col.clone(),
+        to_col: rel.to_col.clone(),
+        target_model: target_model.clone(),
+        symmetrical: rel.symmetrical,
+        reverse: !rel.reverse,
+    }
+}
+
+/// Nullable reverse ForeignKey manager supporting bulk add/clear/set,
+/// pre-evaluated queryset assignment, membership validation on remove,
+/// and unsaved/null to_field guardrails.
+pub struct NullableM2OManager {
+    pub child_table: str,
+    pub fk_col: str,
+    pub owner_model: str,
+    pub owner_repr: str,
+    pub owner_pk: Option<i64>,
+    pub to_field_name: str = "id",
+    pub to_field_val: Option<str> = .None,
+}
+
+priv fn m2o_require_owner(mgr: NullableM2OManager) -> bsqlite.OwnedVal fails { RelatedOpError } {
+    let .Some(pk) = mgr.owner_pk else {
+        fail RelatedOpError.ValueError(
+            "'${mgr.owner_model}' instance needs to have a primary key value before this relationship can be used."
+        )
+    }
+    if mgr.to_field_name != "id" {
+        let .Some(val) = mgr.to_field_val else {
+            fail RelatedOpError.ValueError(
+                "\"${mgr.owner_repr}\" needs to have a value for field \"${mgr.to_field_name}\" before this relationship can be used."
+            )
+        }
+        return .Text(std.bytes.of_str(val))
+    }
+    .Int(pk)
+}
+
+pub fn NullableM2OManager.all_ids(mgr: NullableM2OManager, mut db: bsqlite.Database) -> (Vec<i64>, u64)
+        needs { std.sys.Fs } fails { RelatedOpError } {
+    if mgr.owner_pk.is_none() {
+        fail RelatedOpError.ValueError(
+            "'${mgr.owner_model}' instance needs to have a primary key value before this relationship can be used."
+        )
+    }
+    if mgr.to_field_name != "id" && mgr.to_field_val.is_none() {
+        return ([], 0)
+    }
+    let key = m2o_require_owner(mgr)?
+    let table = db_name(mgr.child_table) catch { _ => fail RelatedOpError.Database("Invalid table.") }
+    let fk = db_name(mgr.fk_col) catch { _ => fail RelatedOpError.Database("Invalid column.") }
+    let rows = db_strings(db.query_params("SELECT id FROM $table WHERE $fk = ? ORDER BY id ASC",[key]) catch {
+        _ => fail RelatedOpError.Database("Query failed.")
+    }) catch { _ => fail RelatedOpError.Database("Row decode failed.") }
+    let ids: Vec<i64> = []
+    for r in rows {
+        let id = db_integer(r[0]) catch { _ => fail RelatedOpError.Database("Invalid id.") }
+        ids.push(id)
+    }
+    (ids, 1)
+}
+
+pub fn NullableM2OManager.count(mgr: NullableM2OManager, mut db: bsqlite.Database) -> (u64, u64)
+        needs { std.sys.Fs } fails { RelatedOpError } {
+    if mgr.to_field_name != "id" && mgr.to_field_val.is_none() { return (0, 0) }
+    let (ids, q) = mgr.all_ids(mut db)?
+    (ids.len(), q)
+}
+
+pub fn NullableM2OManager.add(mgr: NullableM2OManager, mut db: bsqlite.Database, child_ids: [i64], bulk: bool = true)
+        -> u64 needs { std.sys.Fs } fails { RelatedOpError } {
+    let key = m2o_require_owner(mgr)?
+    if child_ids.len == 0 { return 0 }
+    let table = db_name(mgr.child_table) catch { _ => fail RelatedOpError.Database("Invalid table.") }
+    let fk = db_name(mgr.fk_col) catch { _ => fail RelatedOpError.Database("Invalid column.") }
+    if bulk {
+        let slots: Vec<str> = []
+        let args: Vec<bsqlite.OwnedVal> = [key]
+        for id in child_ids { slots.push("?"); args.push(.Int(id)) }
+        let _ = db.exec_params("UPDATE $table SET $fk = ? WHERE id IN (${std.text.join(slots,", ")})",args) catch {
+            _ => fail RelatedOpError.Database("Bulk update failed.")
+        }
+        return 1
+    }
+    let queries: u64 = 0
+    for id in child_ids {
+        let _ = db.exec_params("UPDATE $table SET $fk = ? WHERE id = ?",[key.clone(),.Int(id)]) catch {
+            _ => fail RelatedOpError.Database("Update failed.")
+        }
+        queries += 1
+    }
+    queries
+}
+
+pub fn NullableM2OManager.clear(mgr: NullableM2OManager, mut db: bsqlite.Database, bulk: bool = true)
+        -> u64 needs { std.sys.Fs } fails { RelatedOpError } {
+    let key = m2o_require_owner(mgr)?
+    let table = db_name(mgr.child_table) catch { _ => fail RelatedOpError.Database("Invalid table.") }
+    let fk = db_name(mgr.fk_col) catch { _ => fail RelatedOpError.Database("Invalid column.") }
+    if bulk {
+        let _ = db.exec_params("UPDATE $table SET $fk = NULL WHERE $fk = ?",[key]) catch {
+            _ => fail RelatedOpError.Database("Clear failed.")
+        }
+        return 1
+    }
+    let (ids, q1) = mgr.all_ids(mut db)?
+    let queries = q1
+    for id in ids {
+        let _ = db.exec_params("UPDATE $table SET $fk = NULL WHERE id = ?",[.Int(id)]) catch {
+            _ => fail RelatedOpError.Database("Clear item failed.")
+        }
+        queries += 1
+    }
+    queries
+}
+
+pub fn NullableM2OManager.remove(mgr: NullableM2OManager, mut db: bsqlite.Database, child_ids: [i64])
+        -> u64 needs { std.sys.Fs } fails { RelatedOpError } {
+    let key = m2o_require_owner(mgr)?
+    let (current, _) = mgr.all_ids(mut db)?
+    for id in child_ids {
+        if !current.contains(id) {
+            fail RelatedOpError.DoesNotExist("Object $id is not related to ${mgr.owner_model}.")
+        }
+    }
+    if child_ids.len == 0 { return 0 }
+    let table = db_name(mgr.child_table) catch { _ => fail RelatedOpError.Database("Invalid table.") }
+    let fk = db_name(mgr.fk_col) catch { _ => fail RelatedOpError.Database("Invalid column.") }
+    let slots: Vec<str> = []
+    let args: Vec<bsqlite.OwnedVal> = [key]
+    for id in child_ids { slots.push("?"); args.push(.Int(id)) }
+    let _ = db.exec_params("UPDATE $table SET $fk = NULL WHERE $fk = ? AND id IN (${std.text.join(slots,", ")})",args) catch {
+        _ => fail RelatedOpError.Database("Remove failed.")
+    }
+    1
+}
+
+@derive(Copy)
+pub struct RelatedSetOptions {
+    pub bulk: bool = true,
+    pub clear: bool = false,
+}
+
+pub fn NullableM2OManager.set(mgr: NullableM2OManager, mut db: bsqlite.Database, child_ids: [i64],
+        options: RelatedSetOptions = RelatedSetOptions {}) -> u64
+        needs { std.sys.Fs } fails { RelatedOpError } {
+    let _ = m2o_require_owner(mgr)?
+    let queries: u64 = 0
+    if options.clear {
+        queries += mgr.clear(mut db,options.bulk)?
+        queries += mgr.add(mut db,child_ids,options.bulk)?
+        return queries
+    }
+    let (existing, q0) = mgr.all_ids(mut db)?
+    queries += q0
+    let desired = child_ids.to_vec()
+    let to_remove: Vec<i64> = []
+    for id in existing { if !desired.contains(id) { to_remove.push(id) } }
+    let to_add: Vec<i64> = []
+    for id in desired { if !existing.contains(id) { to_add.push(id) } }
+    if !to_remove.is_empty() { queries += mgr.remove(mut db,to_remove)? }
+    if !to_add.is_empty() { queries += mgr.add(mut db,to_add,options.bulk)? }
+    queries
+}
