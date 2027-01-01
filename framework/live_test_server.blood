@@ -1,0 +1,104 @@
+namespace briar
+
+/// Loopback transport for integration tests. A script controls both ends and
+/// executes the application callback in the caller's database transaction.
+/// Only bounded UTF-8 test traffic is supported.
+pub linear struct LiveTestServer {
+    priv listener: std.os.Fd,
+    pub port: u16,
+    pub threaded: bool,
+}
+
+pub fn LiveTestServer.bind(port: u16 = 0,threaded: bool = true) -> LiveTestServer
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port),std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let selected = std.sys.Net.local_port(listener)?
+    LiveTestServer { listener: move listener,port: selected,threaded }
+}
+
+pub fn LiveTestServer.url(server: LiveTestServer) -> str { "http://127.0.0.1:${server.port}" }
+
+pub fn LiveTestServer.close(move server: LiveTestServer) needs { std.sys.Net } {
+    let LiveTestServer { listener,.. } = move server
+    std.sys.Net.close_quiet(move listener)
+}
+
+@derive(Copy)
+pub enum LiveTestError { InvalidRequest, Incomplete, Closed, Limit }
+pub struct LiveRequest { pub path: str,pub method: str = "GET",pub body: str = "",pub query: str = "",pub keep_alive: bool = false }
+pub struct LiveReply { pub status: u16 = 200,pub body: str = "",pub streaming: bool = false }
+pub struct LiveObservation {
+    pub protocol: str,
+    pub status: u16,
+    pub headers: str,
+    pub body: str,
+    pub will_close: bool,
+}
+
+priv fn live_transfer(sender: std.os.Fd,receiver: std.os.Fd,text: str) -> str
+    needs { std.sys.Net } fails { std.sys.IoError,LiveTestError } {
+    if text.len() > 16384 { fail LiveTestError.Limit }
+    std.sys.Net.send(sender,text)?
+    let data = std.bytes.Bytes.new()
+    while data.len() < text.len() {
+        let remaining = text.len()-data.len()
+        if std.sys.Net.recv_upto(receiver,mut data,remaining)? == 0 { fail LiveTestError.Incomplete }
+    }
+    std.bytes.to_str(data.view_of()) ?? fail LiveTestError.Incomplete
+}
+
+priv fn LiveRequest.decode(raw: str) -> LiveRequest fails { LiveTestError } {
+    let sections = raw.split("\r\n\r\n")
+    if sections.len() != 2 { fail LiveTestError.InvalidRequest }
+    let lines = sections[0].split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || words[2] != "HTTP/1.1" { fail LiveTestError.InvalidRequest }
+    let parts = words[1].split("?")
+    if !lines.contains("Content-Length: ${sections[1].len()}") { fail LiveTestError.InvalidRequest }
+    LiveRequest { path: parts[0].clone(),method: words[0].clone(),body: sections[1].clone(),
+        query: if parts.len() > 1 { parts[1].clone() } else { "" } }
+}
+
+priv fn LiveObservation.decode(raw: str,head: bool) -> LiveObservation fails { LiveTestError } {
+    let sections = raw.split("\r\n\r\n")
+    if sections.len() != 2 { fail LiveTestError.Incomplete }
+    let lines = sections[0].split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() < 2 { fail LiveTestError.Incomplete }
+    let status = std.num.parse_u16(words[1]) ?? fail LiveTestError.Incomplete
+    let close = lines.contains("Connection: close")
+    if head && !sections[1].is_empty() { fail LiveTestError.Incomplete }
+    if !head && !close && !lines.contains("Content-Length: ${sections[1].len()}") { fail LiveTestError.Incomplete }
+    LiveObservation { status,protocol: words[0].clone(),headers: sections[0].clone(),body: sections[1].clone(),will_close: close }
+}
+
+pub fn LiveTestServer.exchange(server: LiveTestServer,requests: [LiveRequest],
+    view: |LiveRequest| -> LiveReply from { view } fails E) -> Vec<LiveObservation>
+    needs { std.sys.Net } fails { std.sys.IoError,LiveTestError,E } {
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port),.None)?
+    defer std.sys.Net.close_quiet(move client)
+    let peer = std.sys.Net.accept(server.listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let replies: Vec<LiveObservation> = []
+    let closed = false
+    for i in 0..requests.len {
+        if closed { fail LiveTestError.Closed }
+        let input = requests[i]
+        let target = if input.query.is_empty() { input.path.clone() } else { "${input.path}?${input.query}" }
+        if !target.starts_with("/") || target.contains("\r") || target.contains("\n") ||
+            (input.method != "GET" && input.method != "POST" && input.method != "HEAD") { fail LiveTestError.InvalidRequest }
+        let connection = if i+1 < requests.len || input.keep_alive { "keep-alive" } else { "close" }
+        let request = "${input.method} $target HTTP/1.1\r\nHost: localhost\r\nConnection: $connection\r\nContent-Length: ${input.body.len()}\r\n\r\n${input.body}"
+        let parsed = LiveRequest.decode(live_transfer(client,peer,request)?)?
+        let reply = view(parsed)?
+        let label = if reply.status == 200 { "OK" } else if reply.status == 404 { "Not Found" } else { "Response" }
+        let frame = if reply.streaming { "" } else { "Content-Length: ${reply.body.len()}\r\n" }
+        closed = !server.threaded || reply.streaming
+        let header = if closed { "Connection: close\r\n" } else { "" }
+        let body = if parsed.method == "HEAD" { "" } else { reply.body.clone() }
+        let response = "HTTP/1.1 ${reply.status} $label\r\n$frame$header\r\n$body"
+        replies.push(LiveObservation.decode(live_transfer(peer,client,response)?,parsed.method == "HEAD")?)
+    }
+    replies
+}
