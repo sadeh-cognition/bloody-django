@@ -1,5 +1,6 @@
 """The duplicate audit supplements, and never grants, port credit."""
 import csv
+import hashlib
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,6 +9,18 @@ import repeated_bodies as review
 
 
 class BodyReview(unittest.TestCase):
+    def test_retired_assertion_cannot_reclaim_its_method(self):
+        old = 'assert detect_fixture_format("articles.json") == "json"'
+        retired = {"the_loader": hashlib.sha256(old.encode()).hexdigest()}
+        source = f'test "django the_loader" {{\n     {old}   \n}}'
+        with self.assertRaisesRegex(ValueError, "retired assertion restored for the_loader"):
+            review.inventory([("app", source)], {"the_loader": "url"}, {"the_loader"}, retired=retired)
+        # Reusing a legitimate format assertion in a format test is fine.
+        renamed = source.replace("the_loader", "the_format")
+        review.inventory([("app", renamed)], {"the_format": "url"}, {"the_format"}, retired=retired)
+        fixed = source.replace(old, "assert load_and_query_database()? == expected()")
+        review.inventory([("app", fixed)], {"the_loader": "url"}, {"the_loader"}, retired=retired)
+
     def test_detects_reused_code_across_workspaces(self):
         src = ('test "django a" {\n    assert output() == " a "\n}\n'
                '// pending "p"\ntest "related r" { assert output() == " a " }\n'

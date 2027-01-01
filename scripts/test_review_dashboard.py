@@ -28,10 +28,14 @@ class TestReview(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             fixture = dict(item, review="fixtures-09cfa47", method="x.y", finding="fixture check")
-            dashboard.render(root, "1afcdef", [], [item, fixture], [], [])
+            recheck = dict(item, review="rechecks-ecff000", method="f.g", finding="legacy test")
+            dashboard.render(root, "1afcdef", [], [item, fixture, recheck], [], [])
             html = (root / "index.html").read_text(encoding="utf-8")
             self.assertIn("<button>Literal checks</button>", html)
             self.assertIn("<button>Fixture checks</button>", html)
+            self.assertIn("<button>Rechecked methods</button>", html)
+            self.assertIn('[7,"f.g","unreviewed","framework/f.blood","15","django",'
+                          '"legacy test","","prior"]', html)
             self.assertIn('[6,"x.y","unreviewed","framework/f.blood","15","django",'
                           '"fixture check","","prior"]', html)
             self.assertIn('[5,"a.b","unreviewed","framework/f.blood","15","django",'

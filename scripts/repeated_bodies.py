@@ -65,13 +65,15 @@ def fixture_only(body):
     return not re.search(r'\b[a-z_]\w*\s*(?:<[^>]+>)?\s*\(', LITERALS.sub(" ", body))
 
 
-def inventory(sources, upstream, expected, reviewed=()):
+def inventory(sources, upstream, expected, reviewed=(), retired=None):
     groups = defaultdict(list)
     seen = set()
     for path, source in sources:
         for name, line, body in bodies(path, source):
             if name in seen or name not in upstream:
                 raise ValueError(f"{path}:{line} unknown or duplicate method {name}")
+            if retired and retired.get(name) == hashlib.sha256(body.encode()).hexdigest():
+                raise ValueError(f"{path}:{line} retired assertion restored for {name}")
             if literal_only(body):
                 raise ValueError(f"{path}:{line} literal-only check for {name}")
             if name in reviewed and fixture_only(body):
@@ -107,7 +109,16 @@ def verify(files, postgres, gis, write=False):
     if findings.is_file():
         with findings.open(encoding="utf-8", newline="") as stream:
             reviewed = {row["method"] for row in csv.DictReader(stream)}
-    output, count = inventory(sources, {key: row["upstream"] for key, row in index.items()}, expected, reviewed)
+    retired = {}
+    audit = files.parent / "audits" / "rechecks-ecff000.csv"
+    # replacement_report verifies the complete historical input, including
+    # these SHA-256 values, before the combined report invokes this check.
+    if audit.is_file():
+        with audit.open(encoding="utf-8", newline="") as stream:
+            retired = {row["method"]: row["retired_body_sha256"] for row in csv.DictReader(stream)
+                       if row["retired_body_sha256"]}
+    output, count = inventory(sources, {key: row["upstream"] for key, row in index.items()},
+                              expected, reviewed, retired)
     dest = files / "repeated-bodies.csv"
     if write:
         dest.write_text(output, newline="", encoding="utf-8")

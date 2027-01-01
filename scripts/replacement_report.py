@@ -10,6 +10,7 @@ REVIEWS = {
     "repetitions-060d3ae": (1843, "d3afa374d5242967946a5a3747459ae3381e7e1138a931dca86ff2f23537b04e"),
     "literals-3faacd3": (176, "2fef604f3e212f8d6e85abd8ad3c658df1d5b4a5eb772c8c10d3adf27b5bc94c"),
     "fixtures-09cfa47": (129, "dba6e6650c32de4611cfbd9758237dc231a36fdc48ac33dab3760cfa6cbc8678"),
+    "rechecks-ecff000": (387, "bcf726857017020cd73f3534d219e2552dfa4c054f45daaa869afbaeceb26435"),
 }
 
 
