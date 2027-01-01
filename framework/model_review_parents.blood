@@ -1,0 +1,146 @@
+namespace briar
+
+/// SQLite multi-table inheritance for a single chain of concrete models.
+/// Each child table uses the parent's integer ID as a primary foreign key.
+pub struct ParentTables {
+    priv chain: Vec<Model>,
+    priv alias: str,
+}
+
+pub struct ParentRecord {
+    priv chain: Vec<Model>,
+    priv keys: Vec<Option<i64>>,
+    pub db_alias: str,
+    pub adding: bool,
+}
+
+@derive(std.Eq,std.Show)
+pub struct InheritedMissing { pub model: str, pub bases: Vec<str> }
+
+pub fn InheritedMissing.matches(error: InheritedMissing,model: str) -> bool {
+    error.model == model || error.bases.contains(model)
+}
+
+pub fn ParentTables.root(model: Model,alias: str = "default") -> ParentTables fails { bsqlite.Error } {
+    let _ = model.create_sql()?
+    if alias.is_empty() { fail bsqlite.Error.Usage }
+    ParentTables { chain: [model.clone()],alias: alias.clone() }
+}
+
+pub fn ParentTables.extend(base: ParentTables,child: Model) -> ParentTables fails { bsqlite.Error } {
+    let _ = child.create_sql()?
+    for prior in base.chain {
+        if std.text.eq_ignore_ascii_case(prior.table,child.table) { fail bsqlite.Error.Usage }
+        for field in child.fields {
+            if prior.field(field.name).is_some() { fail bsqlite.Error.Usage }
+        }
+    }
+    let out = base.clone()
+    out.chain.push(child.clone())
+    out
+}
+
+/// Install the entire chain once, rolling back all tables on failure.
+pub fn ParentTables.install(store: ParentTables,mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_atomic(mut db,|mut tx: bsqlite.Database| {
+        store.chain[0].create(mut tx)?
+        for i in 1..store.chain.len() {
+            let item = store.chain[i]
+            let parent = db_name(store.chain[i-1].table)?
+            let table = db_name(item.table)?
+            let fields: Vec<str> = ["id INTEGER NOT NULL PRIMARY KEY REFERENCES $parent(id) ON DELETE CASCADE"]
+            for field in item.fields { fields.push(field.definition()?) }
+            let columns = std.text.join(fields,", ")
+            let _ = tx.exec("CREATE TABLE $table ($columns)")?
+        }
+    })?
+}
+
+priv fn parent_record(store: ParentTables,id: i64) -> ParentRecord {
+    let keys: Vec<Option<i64>> = []
+    for _ in store.chain { keys.push(.Some(id)) }
+    ParentRecord { chain: store.chain.clone(),keys,adding: false,db_alias: store.alias.clone() }
+}
+
+pub fn ParentRecord.id(row: ParentRecord) -> Option<i64> { row.keys[0] }
+pub fn ParentRecord.pk(row: ParentRecord) -> Option<i64> { row.keys[row.keys.len()-1] }
+
+pub fn ParentRecord.parent(row: ParentRecord) -> Option<ParentRecord> {
+    if row.keys.len() < 2 || row.pk().is_none() { return .None }
+    let end = row.keys.len()-1
+    .Some(ParentRecord { chain: row.chain[0..end].to_vec(),keys: row.keys[0..end].to_vec(),
+        adding: row.adding,db_alias: row.db_alias.clone() })
+}
+
+priv fn parent_compatible(chain: [Model],alias: str,parent: ParentRecord) -> bool {
+    if alias != parent.db_alias || chain.len != parent.chain.len()+1 { return false }
+    for i in 0..parent.chain.len() { if chain[i] != parent.chain[i] { return false } }
+    true
+}
+
+/// Assignment is local to the instance, just as a foreign-key assignment
+/// is separate from saving it. Clearing a parent clears every inherited ID.
+pub fn ParentRecord.assign_parent(mut row: ParentRecord,parent: Option<ParentRecord>) fails { bsqlite.Error } {
+    if row.keys.len() < 2 { fail bsqlite.Error.Usage }
+    if parent is .Some(item) {
+        if !parent_compatible(row.chain,row.db_alias,item) { fail bsqlite.Error.Mismatch }
+        row.keys = item.keys.clone()
+        row.keys.push(item.pk())
+    } else {
+        for i in 0..row.keys.len() { row.keys[i] = .None }
+    }
+}
+
+/// Supply values for all tables when creating a whole chain, or only
+/// local fields when attaching to an existing immediate parent.
+pub fn ParentTables.create(store: ParentTables,mut db: bsqlite.Database,values: [(str,str)] = [],
+    parent: Option<ParentRecord> = .None) -> ParentRecord needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> ParentRecord {
+        let start = 0u64
+        let key: Option<i64> = .None
+        if parent is .Some(row) {
+            if !parent_compatible(store.chain,store.alias,row) || row.adding { fail bsqlite.Error.Mismatch }
+            let id = row.pk() ?? fail bsqlite.Error.Usage
+            start = row.chain.len()
+            if store.chain[start-1].get(mut tx,id)?.is_none() { fail bsqlite.Error.NotFound }
+            key = .Some(id)
+        }
+        let written = 0u64
+        for i in start..store.chain.len() {
+            let item = store.chain[i]
+            let fields: Vec<(str,str)> = []
+            if key is .Some(id) { fields.push(("id","$id")) }
+            for (name,value) in values {
+                if name != "id" && item.field(name).is_some() {
+                    fields.push((name.clone(),value.clone()))
+                    written += 1
+                }
+            }
+            key = .Some(item.insert(mut tx,fields)?)
+        }
+        if written != values.len { fail bsqlite.Error.Usage }
+        parent_record(store,key ?? fail bsqlite.Error.Usage)
+    })?
+}
+
+/// Resolve fields on their declaring table, retaining the leaf restriction.
+pub fn ParentTables.get(store: ParentTables,mut db: bsqlite.Database,name: str,value: str)
+    -> ParentRecord needs { std.sys.Fs } fails { bsqlite.Error,InheritedMissing } {
+    let leaf = store.chain[store.chain.len()-1].clone()
+    let owner = for item in store.chain {
+        if item.field(name).is_some() { break item.clone() }
+    } else { fail bsqlite.Error.Usage }
+    let inner = owner.objects()
+    inner.filter(name,.Eq,value)
+    let query = leaf.objects()
+    query.filter_query("id",.In,inner,"id")?
+    query.limit(2)
+    let rows = query.values(mut db,["id"])?
+    if rows.is_empty() {
+        let bases: Vec<str> = []
+        for i in 0..store.chain.len()-1 { bases.push(store.chain[i].table.clone()) }
+        fail InheritedMissing { model: leaf.table.clone(),bases }
+    }
+    if rows.len() != 1 { fail bsqlite.Error.Mismatch }
+    parent_record(store,db_integer(rows[0][0])?)
+}
