@@ -4,7 +4,16 @@ Briar 0.4.0 targets the behavior of Django 5.2.20 LTS. It remains a development 
 
 ## Finding the remaining work
 
-The [outstanding method list](../compatibility/reports/outstanding.csv) is generated from the current source labels, independently of native build results. Each row identifies the Blood test or review marker and its location, links to the original Django definition and shows the strongest recorded Python outcome for SQLite and PostgreSQL. Start with unreviewed cases that passed in Django. A skipped or unobserved method still needs an applicability decision.
+Start with the [combined outstanding list](../compatibility/reports/combined-outstanding.csv). It removes a PostgreSQL-only method from the core list only after the pinned original and the corresponding Blood test pass on both supported database versions. The [adapter guide](postgres-ports.md) describes the separate reports and the exact checks. Verify those reports from the repository root.
+
+~~~sh
+python3 scripts/postgres_report.py
+python3 scripts/postgres_report.py --require-complete
+~~~
+
+The second command exits with an error while any inventoried definition remains open. The table below and the core reports retain the original SQLite-based classification for reproducibility.
+
+The [core outstanding method list](../compatibility/reports/outstanding.csv) is generated from the current source labels, independently of native build results. Each row identifies the Blood test or review marker and its location, links to the original Django definition and shows the strongest recorded Python outcome for SQLite and PostgreSQL. Start with unreviewed cases that passed in Django. A skipped or unobserved method still needs an applicability decision.
 
 ```sh
 python3 scripts/outstanding.py

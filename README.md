@@ -2,7 +2,7 @@
 
 Briar is an experimental web framework written in Blood. It comes with a local Polls application, a generator for a second app called Notebook and an executable comparison suite against Django 5.2.20 LTS. The application server runs independently of Python. The test tools use Python to run Django, drive both servers and inspect their databases.
 
-**Briar 0.4.0 is for local test data only.** This is an early development release with selected Django behaviors. See [coverage and limitations](docs/coverage.md), [outstanding Django methods](compatibility/reports/outstanding.csv) and [operating notes](docs/operations.md) · [Offline snapshots](docs/snapshots.md) before using it. Existing Python apps and extensions need to be rewritten or integrated separately.
+**Briar 0.4.0 is for local test data only.** This is an early development release with selected Django behaviors. See [coverage and limitations](docs/coverage.md), [outstanding Django methods across both backends](compatibility/reports/combined-outstanding.csv) and [operating notes](docs/operations.md) · [Offline snapshots](docs/snapshots.md) before using it. Existing Python apps and extensions need to be rewritten or integrated separately.
 
 ## Try Polls on this computer
 
@@ -61,6 +61,7 @@ Visit [Notebook](http://127.0.0.1:8000/). The generator requires a new directory
 | Caching, email and persistent tasks | [Services](docs/services.md) · [MIME mail](docs/mail.md) · [Local memory cache](docs/cache.md) · [Page and database caches](docs/page-cache.md) |
 | Sitemaps, RSS and Atom | [Publishing](docs/publishing.md) · [Sites and feeds](docs/publication.md) · [Site directory](docs/sites.md) |
 | In-process requests and redirects | [Native test client](docs/testing.md) · [Client sessions and uploads](docs/client-services.md) |
+| PostgreSQL adapter and verification | [Feature guides, known limits and replay instructions](docs/postgres-ports.md) |
 | Native Django test ports | [Test mapping and remaining work](docs/porting.md) · [Source-by-source results](compatibility/reports/port-status.csv) · [SQLite executions by area](compatibility/reports/runtime-areas.csv) |
 | Python reference app and HTTP comparisons | [Test harness](compatibility/README.md) · [Recorded results](docs/reference.md) |
 
@@ -76,7 +77,7 @@ For the additional browser and PostgreSQL checks, install the Playwright browser
 
 ## Package the checked build
 
-After a successful verification including `--edge --load`, measure the executable and bundle it with the source, guides, licenses and selected test reports. These commands require Linux or WSL with Python 3.12. Run them from the project root.
+After a successful verification including `--postgres --edge --load`, measure the executable and bundle it with the source, guides, licenses and selected test reports. These commands require Linux or WSL with Python 3.12. Run them from the project root.
 
 ```sh
 (cd compatibility && UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference" uv run --locked python benchmark.py --requests 150 --report ../docs/benchmark.json)

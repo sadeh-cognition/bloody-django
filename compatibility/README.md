@@ -52,7 +52,9 @@ python3 ../scripts/port_report.py --csv reports/port-areas.csv
 
 [The native runner](port_status.py) launches a fresh release build with 100 property trials and a separate AddressSanitizer run. It verifies individual verdicts and selection, rejects skipped, failed or refused tests, and joins the results to the source inventory. `django` labels identify translated behavior. A `related` label records a partial adaptation. Review markers never execute in Blood. A `// pending` marker records a Python rerun only. A `// pending-related` marker excludes the method from both runs. Both remain unreviewed with blank native verdicts. A source scan rejects several empty or self-fulfilling assertions under either executable label. Passing this check does not establish semantic equivalence. See [the port review](../docs/porting.md) for limitations.
 
-The [area report](reports/port-areas.csv) summarizes the [method report](reports/port-status.csv). To check existing reports without another build, run `python3 ../scripts/port_report.py --require-complete`. It fails while any definition is unresolved. Use `--area pagination` to inspect one area. Run `uv run --locked python port_status.py --require-complete` to rebuild both native configurations and enforce the same strict rule globally.
+The [area report](reports/port-areas.csv) summarizes the [method report](reports/port-status.csv). To check existing reports without another build, run `python3 ../scripts/port_report.py --require-complete`. It fails while any definition is unresolved. Use `--area pagination` to inspect one area. Run `uv run --locked python port_status.py --require-complete` to rebuild both native configurations and enforce the same rule for the core suite.
+
+The [PostgreSQL adapter](../docs/postgres-ports.md) can cover a subset of the core review markers. Run `python3 ../scripts/postgres_report.py --require-complete` to check the [combined list](reports/combined-outstanding.csv) against the current source, core suite and both adapter reports. This stricter completion target remains open.
 
 ## Map the full SQLite run to source methods
 

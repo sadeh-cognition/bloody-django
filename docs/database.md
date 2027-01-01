@@ -263,6 +263,8 @@ Delivery runs synchronously. A handler failure stops later handlers and propagat
 
 ## Optional PostgreSQL adapter
 
+See the [PostgreSQL feature guides and verification instructions](postgres-ports.md) for DISTINCT ON, aggregates, full-text search, specialized column types and row locks.
+
 The [PostgreSQL extension](../postgres/postgres.blood) uses Blood's `sql.pg` pool and the same model, query and migration definitions. Inside `provide { sql.pg.Pooled(pool) }`, use `pg_migrate(history, target)?`, `pg_insert_record(item)?`, `pg_find<Book>(id)?`, `pg_update_record(id, item)?`, `model.pg_delete(id)?`, `q.pg_values(columns)?` and `q.pg_increment("votes", 1)?`. The [integration test](../postgres/postgres_tests.blood) shows the full setup.
 
 | Need | PostgreSQL API |
