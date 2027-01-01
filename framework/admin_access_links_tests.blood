@@ -1,0 +1,312 @@
+namespace briar
+
+// Adapted from tests/admin_views/{tests,urls,views}.py and
+// tests/auth_tests/test_views.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn links_fixture_db(file: str) -> bsqlite.Database
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,PasswordEngine } fails { bsqlite.Error } {
+    let db = open_database(file)?
+    errdefer bsqlite.Database.close(move db)
+    let models = auth_models()
+    models.push(backend_session_model())
+    db_migrate(mut db,[Migration { version: 1,models }],1)?
+    install_admin_log(mut db)?
+    let _ = db_exec(mut db,"ALTER TABLE auth_user ADD COLUMN email TEXT NOT NULL DEFAULT ''",[])?
+    let _ = auth_create_with_minimum(mut db,"super","secret",.Superuser,1)?
+    let _ = db_exec(mut db,"UPDATE auth_user SET email=? WHERE username=?",["super@example.com","super"])?
+    move db
+}
+
+priv fn links_fixture_view(req: WebRequest,_user: User) -> http.Response {
+    http.Response.ok(req.post.urlencode())
+}
+
+priv fn links_fixture_site() -> AdminAccessLinks fails { AdminError } {
+    let portal = AdminPortal.new("/test_admin/admin/")?
+    AdminAccessLinks { site: AdminDisplay { portal }, staff: [
+        StaffView { name: "secure_view",path: "/test_admin/admin/secure-view/",render: links_fixture_view },
+        StaffView { name: "secure_view2",path: "/test_admin/admin/secure-view2/",render: links_fixture_view,redirect_field_name: "myfield" },
+    ] }
+}
+
+// Capture the template selected and rendered by the actual response. Keep
+// these observations private to the in-process client, outside HTTP headers.
+priv layer LinksFixtureSite(move file: str): Site
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,PasswordEngine,ClientProbe } {
+    fn patterns() -> Vec<Route> {
+        let links = links_fixture_site() ?? return []
+        links.patterns() ?? []
+    }
+    fn respond(req: WebRequest) -> http.Response {
+        let links = links_fixture_site() ?? return http.Response.status(500)
+        let db = open_database(file) ?? return http.Response.status(500)
+        defer bsqlite.Database.close(move db)
+        let result = links.dispatch(req,mut db) ?? return http.Response.status(500)
+        if result.template is .Some(t) && t.is_rendered() && t.template_name is .Named(name) {
+            let events = ClientEvents { templates: [name.clone()] }
+            events.context.append(t.context_data)
+            ClientProbe.record(events)
+        }
+        move result.response
+    }
+}
+
+priv fn links_route(name: str) -> str fails { AdminError,bsqlite.Error } {
+    reverse(links_fixture_site()?.patterns()?,name,[]) ?? fail bsqlite.Error.Usage
+}
+
+priv fn links_post_options(mut client: TestClient) -> ClientOptions
+    needs { Site,PasswordEngine,std.sys.Clock,std.sys.Random } fails { ClientIssue,AdminError,bsqlite.Error } {
+    // Bootstrap a CSRF cookie and token through a real rendered login form.
+    let response = client.send(.Get,links_route("admin:login")?)?
+    let token = TestClient.csrf(response.raw) ?? fail ClientIssue.Transport(.MissingToken)
+    ClientOptions.form([("csrfmiddlewaretoken",move token)])
+}
+
+test "django admin_views.tests.SecureViewTests.test_secure_view_shows_login_if_not_logged_in" {
+    provide { std.sys.Host,PasswordEngine,ClientRecorder } {
+        let temp = std.r#test.TempDir.with_prefix("secure-view")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("admin.db")?
+        let db = links_fixture_db(file)?
+        defer bsqlite.Database.close(move db)
+        provide { LinksFixtureSite(move file) } {
+            let client = TestClient.new()?
+            let target = links_route("secure_view")?
+            let location = links_route("admin:login")?
+            let response = client.send(.Get,target)?
+            client.assert_redirects(response,"$location?next=$target")?
+            let rendered = client.observe(.Get,target,ClientOptions { follow: true })?
+            rendered.events.assert_used("admin/login.html")?
+            assert rendered.events.context.require("next")? == target
+        }
+    }
+}
+
+test "django admin_views.tests.SecureViewTests.test_staff_member_required_decorator_works_with_argument" {
+    provide { std.sys.Host,PasswordEngine,ClientRecorder } {
+        let temp = std.r#test.TempDir.with_prefix("custom-view")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("admin.db")?
+        let db = links_fixture_db(file)?
+        defer bsqlite.Database.close(move db)
+        provide { LinksFixtureSite(move file) } {
+            let client = TestClient.new()?
+            let target = "/test_admin/admin/secure-view2/"
+            let location = links_route("admin:login")?
+            let response = client.send(.Get,target)?
+            client.assert_redirects(response,"$location?myfield=$target")?
+        }
+    }
+}
+
+test "django admin_views.tests.AdminViewLogoutTests.test_logout" {
+    provide { std.sys.Host,PasswordEngine,ClientRecorder } {
+        let temp = std.r#test.TempDir.with_prefix("admin-out")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("admin.db")?
+        let db = links_fixture_db(file)?
+        defer bsqlite.Database.close(move db)
+        provide { LinksFixtureSite(move file) } {
+            let client = TestClient.new()?
+            let options = links_post_options(mut client)?
+            let admin = find_user(mut db,"super")? ?? fail bsqlite.Error.Usage
+            let chain = AuthBackends.new([AuthBackend.database("django.contrib.auth.backends.ModelBackend")])?
+            let _ = client.force_login(mut db,chain,admin)?
+            let key = client.cookie("sessionid") ?? fail bsqlite.Error.Usage
+            let logout = links_route("admin:logout")?
+            let observed = client.observe(.Post,logout,options)?
+            assert observed.response.raw.status == 200
+            observed.events.assert_used("registration/logged_out.html")?
+            assert observed.response.request.meta.require("PATH_INFO")? == logout
+            assert observed.events.context.require("has_permission")? == "False"
+            observed.response.assert_not_contains("user-tools")?
+            assert client.cookie("sessionid").is_none() && session_user(mut db,key)?.is_none()
+        }
+    }
+}
+
+test "django admin_views.tests.AdminViewLogoutTests.test_client_logout_url_can_be_used_to_login" {
+    provide { std.sys.Host,PasswordEngine,ClientRecorder } {
+        let temp = std.r#test.TempDir.with_prefix("anon-out")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("admin.db")?
+        let db = links_fixture_db(file)?
+        defer bsqlite.Database.close(move db)
+        provide { LinksFixtureSite(move file) } {
+            let client = TestClient.new()?
+            let options = links_post_options(mut client)?
+            let logout = links_route("admin:logout")?
+            let index = links_route("admin:index")?
+            let first = client.send(.Post,logout,options)?
+            assert first.raw.status == 302 && first.header("Location") == .Some(index.clone())
+            options.follow = true
+            let observed = client.observe(.Post,logout,options)?
+            observed.response.assert_contains("<input type=\"hidden\" name=\"next\" value=\"$index\">")?
+            observed.events.assert_used("admin/login.html")?
+            assert observed.response.request.meta.require("PATH_INFO")? == links_route("admin:login")?
+        }
+    }
+}
+
+priv fn links_auth_data() -> bsqlite.Database needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    let db = open_database(":memory:")?
+    errdefer bsqlite.Database.close(move db)
+    db_migrate(mut db,[Migration { version: 1,models: auth_models() }],1)?
+    let _ = db_exec(mut db,"ALTER TABLE auth_user ADD COLUMN email TEXT NOT NULL DEFAULT ''",[])?
+    for (name,email) in [("testclient","testclient@example.com"),("staff","staffmember@example.com")] {
+        let _ = auth_create_with_minimum(mut db,name,"password",.Member,1)?
+        let _ = db_exec(mut db,"UPDATE auth_user SET email=? WHERE username=?",[email.clone(),name.clone()])?
+    }
+    move db
+}
+
+priv layer LinksPrivateView(move config: LoginRequiredMiddleware,move trust: LoginRedirectTrust): Site
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } {
+    fn patterns() -> Vec<Route> { [route("login_required","/login_required/",[.Get])] }
+    fn respond(req: WebRequest) -> http.Response {
+        let db = links_auth_data() ?? return http.Response.status(500)
+        defer bsqlite.Database.close(move db)
+        let decision = config.process_links(mut db,req,trust) ?? return http.Response.status(500)
+        match decision {
+            .Continue(_) => {
+                let form = PasswordResetForm.new()
+                reset_form_page(req,"Password reset",form.widget().as_widget(),"Reset my password")
+            },
+            .Redirect(response) => response.clone(),
+        }
+    }
+}
+
+priv fn links_login_expected(url: str,trust: LoginRedirectTrust,expected: str)
+    needs { std.sys.Clock,std.sys.Random,std.sys.Fs,PasswordEngine } fails { TestClientError,std.sys.IoError,ClientIssue } {
+    let config = LoginRequiredMiddleware { login_url: url.clone(), return_origin: "http://testserver" }
+    provide { LinksPrivateView(move config,trust.clone()) } {
+        let client = TestClient.new(Settings { allowed_hosts: ["testserver"] },"testserver")?
+        let response = client.send(.Get,"/login_required/")?
+        // Compare status and Location without fetching an external origin.
+        assert response.raw.status == 302
+        let actual = response.header("Location") ?? fail ClientIssue.Invalid("Missing redirect")
+        assert_url_equal(actual,expected)?
+        assert actual == expected
+    }
+}
+
+test "django auth_tests.test_views.LoginURLSettings.test_remote_login_url" {
+    provide { std.sys.Host,PasswordEngine } {
+        let trust = LoginRedirectTrust { authorities: ["remote.example.com"],allow_http: true }
+        links_login_expected("http://remote.example.com/login",trust,
+            "http://remote.example.com/login?next=http%3A//testserver/login_required/")?
+    }
+}
+
+test "django auth_tests.test_views.LoginURLSettings.test_https_login_url" {
+    provide { std.sys.Host,PasswordEngine } {
+        let trust = LoginRedirectTrust { authorities: ["login"],allow_hostless_https: true }
+        links_login_expected("https:///login/",trust,"https:///login/?next=http%3A//testserver/login_required/")?
+    }
+}
+
+test "django auth_tests.test_views.LoginURLSettings.test_remote_login_url_with_next_querystring" {
+    provide { std.sys.Host,PasswordEngine } {
+        let trust = LoginRedirectTrust { authorities: ["remote.example.com"],allow_http: true }
+        links_login_expected("http://remote.example.com/login/?next=/default/",trust,
+            "http://remote.example.com/login/?next=http%3A//testserver/login_required/")?
+    }
+}
+
+priv fn links_rejection(config: LoginRequiredMiddleware, mut db: bsqlite.Database, req: WebRequest,
+    trust: LoginRedirectTrust = LoginRedirectTrust {}) -> Option<AccessError> needs { std.sys.Fs,std.sys.Clock }
+    fails { bsqlite.Error,LoginConfigError,AccessError } {
+    let _ = config.process_links(mut db,req,trust) catch {
+        AccessError.InvalidConfiguration => return .Some(.InvalidConfiguration),
+        AccessError.UnsafeTarget => return .Some(.UnsafeTarget),
+        _ => ?
+    }
+    .None
+}
+
+test "remote login requires an exact trusted authority, canonical origin and safe transport" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let req = RequestFactory.new().get("/private/?x=1&x=2")?.web
+        req.match_info.name = "private"
+        let config = LoginRequiredMiddleware { login_url: "https://sso.example/login/",return_origin: "http://testserver" }
+        assert links_rejection(config,mut db,req)? == .Some(.InvalidConfiguration)
+        let trust = LoginRedirectTrust { authorities: ["sso.example"] }
+        let allow = config.process_links(mut db,req,trust)?
+        assert allow is .Redirect(reply) && reply.header("Location") == .Some("https://sso.example/login/?next=http%3A//testserver/private/%3Fx%3D1%26x%3D2")
+        for value in ["https://sso.example@other.invalid/path","https://sso.example.invalid/login","https://sso.example:443/login",
+                    "https://sso.example/\\evil","http://sso.example/login","https:///sso.example/login","https://sso.example/\r\nX: v"] {
+            config.login_url = value.clone()
+            assert links_rejection(config,mut db,req,trust)? == .Some(.InvalidConfiguration)
+        }
+        config.login_url = "https://sso.example/login"
+        req.origin = "http://other.invalid"
+        assert links_rejection(config,mut db,req,trust)? == .Some(.InvalidConfiguration)
+        req.origin = "http://testserver"
+        req.path = "//other.invalid/"
+        assert links_rejection(config,mut db,req,trust)? == .Some(.UnsafeTarget)
+        req.path = "/private/"
+        req.secure = true
+        config.return_origin = "https://testserver"
+        req.origin = "https://testserver"
+        config.login_url = "http://sso.example/login"
+        trust.allow_http = true
+        assert links_rejection(config,mut db,req,trust)? == .Some(.InvalidConfiguration)
+        config.login_url = "https://testserver/login?via=ui&next=old"
+        trust.authorities = ["testserver"]
+        assert config.process_links(mut db,req,trust)? is .Redirect(same) &&
+            same.header("Location") == .Some("https://testserver/login?via=ui&next=/private/%3Fx%3D1%26x%3D2")
+    }
+}
+
+test "admin access reloads staff and rejects a forged logout without invalidating the session" {
+    provide { std.sys.Host,PasswordEngine,ClientRecorder } {
+        let temp = std.r#test.TempDir.with_prefix("staff-policy")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("admin.db")?
+        let db = links_fixture_db(file)?
+        defer bsqlite.Database.close(move db)
+        provide { LinksFixtureSite(move file) } {
+            let client = TestClient.new()?
+            let admin = find_user(mut db,"super")? ?? fail bsqlite.Error.Usage
+            let chain = AuthBackends.new([AuthBackend.database("django.contrib.auth.backends.ModelBackend")])?
+            let _ = client.force_login(mut db,chain,admin)?
+            let path = links_route("secure_view")?
+            let logout = links_route("admin:logout")?
+            assert client.get(path)?.status == 200
+            assert client.post(logout,[])?.status == 403
+            assert client.identity(mut db,chain)?.is_some()
+            let _ = db_exec(mut db,"UPDATE auth_user SET is_staff=0 WHERE id=?",[admin.id.clone()])?
+            let denied = client.send(.Get,path)?
+            assert denied.raw.status == 302
+            assert denied.header("Location") == .Some("${links_route("admin:login")?}?next=$path")
+            let _ = db_exec(mut db,"UPDATE auth_user SET is_staff=1,is_active=0 WHERE id=?",[admin.id.clone()])?
+            assert client.get(path)?.status == 302
+        }
+    }
+}
+
+test "admin login ignores an untrusted return target in the posted credentials" {
+    provide { std.sys.Host,PasswordEngine,ClientRecorder } {
+        let temp = std.r#test.TempDir.with_prefix("admin-return")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("admin.db")?
+        let db = links_fixture_db(file)?
+        defer bsqlite.Database.close(move db)
+        provide { LinksFixtureSite(move file) } {
+            let client = TestClient.new()?
+            let opts = links_post_options(mut client)?
+            opts.data.push(("username",.Scalar(.Text("super"))))
+            opts.data.push(("password",.Scalar(.Text("secret"))))
+            opts.data.push(("next",.Scalar(.Text("https://other.invalid/path"))))
+            let response = client.send(.Post,links_route("admin:login")?,opts)?
+            assert response.raw.status == 302
+            assert response.header("Location") == .Some(links_route("admin:index")?)
+            assert session_user(mut db,client.cookie("sessionid") ?? "")? is .Some(admin) && admin.staff
+        }
+    }
+}

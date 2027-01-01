@@ -1,0 +1,184 @@
+namespace briar
+
+// Adapted from django/contrib/admin/{sites,views/decorators}.py and
+// django/contrib/auth/{middleware,views}.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Operator policy for a separately hosted login page. Authorities are exact
+/// host[:port] values, never request parameters. The default allows local
+/// redirects only. Cleartext and legacy authority-less HTTPS URLs are opt-ins.
+pub struct LoginRedirectTrust {
+    pub authorities: Vec<str> = [],
+    pub allow_http: bool = false,
+    pub allow_hostless_https: bool = false,
+}
+
+priv fn links_remote_redirect(config: LoginRequiredMiddleware, rule: LoginRule, req: WebRequest,
+    url: str, trust: LoginRedirectTrust) -> http.Response fails { AccessError, LoginConfigError } {
+    let origin = config.return_origin.clone()
+    if !access_origin(origin) || origin != req.origin || req.secure != origin.starts_with("https://") {
+        fail AccessError.InvalidConfiguration
+    }
+    if url.len() > 2048 || url.contains("#") || url.contains("\\") || !http.is_valid_header("Location",url) {
+        fail AccessError.InvalidConfiguration
+    }
+    for ch in std.bytes.of_str(url) { if ch <= 32 || ch >= 127 { fail AccessError.InvalidConfiguration } }
+    let cut = url.find("?") ?? url.len()
+    let path = url[0..cut].clone()
+    let secure = path.starts_with("https://")
+    if !secure && (!path.starts_with("http://") || !trust.allow_http || req.secure) {
+        fail AccessError.InvalidConfiguration
+    }
+    let hostless = path.starts_with("https:///")
+    if hostless && !trust.allow_hostless_https { fail AccessError.InvalidConfiguration }
+    // Browsers can interpret the first component of https:///host/... as the
+    // authority. Require that exact effective host in the same allowlist.
+    let start = if hostless { 9u64 } else if secure { 8u64 } else { 7u64 }
+    let end = path.find_from("/",start) ?? path.len()
+    let authority = path[start..end].clone()
+    if !valid_authority(authority) || !trust.authorities.contains(authority) { fail AccessError.InvalidConfiguration }
+    let same_site = !hostless && origin == path[0..end]
+    if same_site && req.path == path[end..path.len()] { fail LoginConfigError.RedirectLoop }
+    let field = config.get_redirect_field_name(rule)
+    if field.is_empty() { return http.Response.empty(302).with_header("Location",url) }
+    if req.path.contains("#") || req.path.contains("?") || !local_location(req.path) {
+        fail AccessError.UnsafeTarget
+    }
+    let next = req.get_full_path()
+    if !local_location(next) { fail AccessError.UnsafeTarget }
+    let destination = if same_site { next.clone() } else { "$origin$next" }
+    let original = if cut < url.len() { url[cut+1..url.len()].clone() } else { "" }
+    let query = QueryDict.parse(original,true)
+    query.set(field,destination) ?? fail AccessError.InvalidConfiguration
+    let location = "$path?${query.urlencode("/")}"
+    if location.len() > 8192 || !http.is_valid_header("Location",location) { fail AccessError.UnsafeTarget }
+    http.Response.empty(302).with_header("Location",location)
+}
+
+/// Like process(), with an explicit allowlist for configured remote login
+/// endpoints. Set return_origin to the canonical validated application origin.
+/// This opt-in path does not relax validation of user-supplied return URLs.
+pub fn LoginRequiredMiddleware.process_links(config: LoginRequiredMiddleware,mut db: bsqlite.Database,
+    req: WebRequest,trust: LoginRedirectTrust = LoginRedirectTrust {},routes: [Route] = [],
+    backends: Option<AuthBackends> = .None) -> LoginDecision needs { std.sys.Fs,std.sys.Clock }
+    fails { bsqlite.Error,LoginConfigError,AccessError } {
+    let rule = login_rule(config,req.match_info.name)?
+    let url = rule.login_url ?? config.login_url.clone()
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return config.process(mut db,req,routes,backends)?
+    }
+    let identity = request_identity(mut db,req,backends)?
+    if identity.user.is_authenticated() || !rule.login_required { return .Continue(move identity) }
+    .Redirect(links_remote_redirect(config,rule,req,url,trust)?)
+}
+
+/// A staff-only endpoint registered alongside the admin site. Paths are
+/// literal application paths, not URL patterns supplied by a caller.
+pub struct StaffView {
+    pub name: str,
+    pub path: str,
+    pub render: fn(WebRequest,User) -> http.Response,
+    pub redirect_field_name: str = "next",
+}
+
+priv fn links_staff(user: User) -> bool {
+    user.is_authenticated() && user.active && user.staff
+}
+
+/// The staff check is independent of any alternate site entry permission.
+pub fn staff_member_required(login: str, redirect_field_name: str = "next") -> AccessPolicy {
+    let policy = AccessPolicy.decorator(.Test(links_staff))
+    policy.login_url = login.clone()
+    policy.redirect_parameter = redirect_field_name.clone()
+    move policy
+}
+
+/// Mount using patterns() behind the standard Gateway. Use dispatch() to
+/// handle the index, login, logout and any configured staff-only endpoints.
+/// Ordinary model views can continue to use AdminDisplay.dispatch().
+pub struct AdminAccessLinks {
+    pub site: AdminDisplay,
+    pub staff: Vec<StaffView> = [],
+}
+
+pub fn AdminAccessLinks.patterns(links: AdminAccessLinks) -> Vec<Route> fails { AdminError } {
+    let root = links.site.portal.root.clone()
+    let name = links.site.portal.name.clone()
+    if !local_location(root) || !root.ends_with("/") || root.contains("?") || root.contains("#") || root.contains("<") || name.is_empty() {
+        fail AdminError.Configuration("Invalid admin root or name.")
+    }
+    let paths = [route("$name:index",root,[.Get,.Head]),route("$name:login","${root}login/",[.Get,.Head,.Post]),
+        route("$name:logout","${root}logout/",[.Get,.Head,.Post])]
+    for endpoint in links.staff {
+        let path = endpoint.path.clone()
+        if !local_location(path) || path.contains("?") || path.contains("#") || path.contains("<") || endpoint.name.is_empty() {
+            fail AdminError.Configuration("Expected a literal staff view path and a nonempty route name.")
+        }
+        for item in paths {
+            if item.name == endpoint.name || item.pattern == path { fail AdminError.Configuration("Duplicate admin route.") }
+        }
+        paths.push(route(endpoint.name,path,[.Get,.Head,.Post]))
+    }
+    paths
+}
+
+priv fn links_account_site(links: AdminAccessLinks,req: WebRequest,login: bool) -> AdminDisplay {
+    let site = links.site.clone()
+    if login {
+        let target = auth_next(AuthViews {},req)
+        if target.is_empty() { target = site.portal.root.clone() }
+        site.extra.push(AdminDisplayContext { view: "login",values: [("next",move target)] })
+    } else {
+        // The pre-logout context may still contain the active staff identity.
+        // Set the typed template value before rendering the logged-out page.
+        site.portal.flags.push(("has_permission",false))
+        // Preserve configured admin logout overrides. Only supply the default
+        // registration template when the application did not provide one.
+        let name = "registration/logged_out.html"
+        let exists = for (key,_) in site.sources { if key == name { break true } } else { false }
+        if !exists {
+            site.sources.push((name.clone(),r#"{% extends "admin/base_site.html" %}{% block content %}{{ content|safe }}{% endblock %}"#))
+        }
+        site.names.push(("logout",name.clone()))
+    }
+    move site
+}
+
+pub fn AdminAccessLinks.dispatch(links: AdminAccessLinks,req: WebRequest,mut db: bsqlite.Database)
+    -> AdminPortalPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AuthViewError,AuthFormError,AdminError,AccessError } {
+    let paths = links.patterns()?
+    let path = req.path_info.clone() ?? req.path.clone()
+    let ctx = links.site.portal.each_context(req,mut db)?
+    let matched = resolve(paths,path) ?? return portal_immediate(ctx,http.Response.status(404))
+    if !matched.methods.contains(req.method) { return portal_immediate(ctx,http.Response.status(405)) }
+    if req.method == .Post {
+        let valid = csrf_verify(req.csrf_secret,req.post.get("csrfmiddlewaretoken") ?? "") ?? false
+        if !valid { return portal_immediate(ctx,http.Response.status(403)) }
+    }
+    let root = links.site.portal.root.clone()
+    let login = "${root}login/"
+    for endpoint in links.staff {
+        if matched.name == endpoint.name {
+            let policy = staff_member_required(login,endpoint.redirect_field_name)
+            let user = ctx.actor ?? anonymous_user()
+            let reply = match policy.authorize(mut db,req,user)? {
+                .Granted(actor) => {
+                    let render = endpoint.render
+                    render(req,actor).clone()
+                },
+                .Redirect(response) => response.clone(),
+            }
+            return portal_immediate(ctx,move reply)
+        }
+    }
+    if path == "${root}logout/" {
+        if !ctx.has_permission {
+            let reply = redirect_to(root).with_header("Cache-Control",build_never_cache_header())
+            return portal_immediate(ctx,move reply)
+        }
+        return links_account_site(links,req,false).dispatch(req,mut db)?
+    }
+    if path == login { return links_account_site(links,req,true).dispatch(req,mut db)? }
+    links.site.dispatch(req,mut db)?
+}

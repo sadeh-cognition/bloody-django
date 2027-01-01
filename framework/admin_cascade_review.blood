@@ -1,0 +1,168 @@
+namespace briar
+
+/// A one-to-one parent link used for multi-table inheritance. The collector
+/// verifies the FK and unique non-null field before following it upstream.
+pub struct AdminCascadeParent {
+    pub child: str,
+    pub column: str,
+}
+
+/// Extend an AdminPortal with explicit non-routable dependent models,
+/// inheritance edges and generic relations. Use only application metadata.
+/// Unknown tables with related rows still veto the entire operation.
+pub struct AdminCascadeReview {
+    pub portal: AdminPortal,
+    pub hidden: Vec<AdminPortalModel> = [],
+    pub parents: Vec<AdminCascadeParent> = [],
+    pub generic: Vec<GenericLookup> = [],
+    pub actions: Option<AdminActionReview> = .None,
+}
+
+priv struct CascadeTree {
+    plan: DeletionPlan = DeletionPlan {},
+    parents: Vec<Option<u64>> = [],
+    manual: Vec<(Model,i64)> = [],
+}
+
+priv fn cascade_model(review: AdminCascadeReview, table: str) -> Option<AdminPortalModel> {
+    for entry in review.portal.models { if entry.model.table == table { return .Some(entry.clone()) } }
+    for entry in review.hidden { if entry.model.table == table { return .Some(entry.clone()) } }
+    .None
+}
+
+priv fn cascade_add(mut tree: CascadeTree, review: AdminCascadeReview, mut db: bsqlite.Database,
+    actor: User, config: AdminPortalModel, id: i64, parent: Option<u64>, manual: bool = false)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = config.model.table.clone()
+    let count = tree.plan.items.len()
+    let depth: u64 = 0
+    if parent is .Some(pos) { depth = tree.plan.items[pos].depth + 1 }
+    let linked = admin_lookup(review.portal.site,table)
+    let entry = linked ?? AdminRegistration { model: config.model.clone(),options: config.options.clone() }
+    // A user row can also be reached indirectly, through a configured edge.
+    if table == user_model().table && ("$id" == actor.id || linked.is_none()) {
+        tree.plan.blocked = true
+        return
+    }
+    deletion_visit(mut tree.plan,mut db,actor,entry,id,depth)?
+    if count == tree.plan.items.len() { return }
+    tree.parents.push(parent)
+    if manual { tree.manual.push((entry.model.clone(),id)) }
+    let item = tree.plan.items[count].clone()
+    item.title = modelset_title(config.singular)
+    if linked.is_none() { item.url = .None }
+    else if item.url.is_some() {
+        item.url = .Some(listing_url(review.portal.model_url(config),"$id","change"))
+    }
+    tree.plan.items[count] = move item
+}
+
+priv fn cascade_physical(mut tree: CascadeTree, review: AdminCascadeReview, mut db: bsqlite.Database,
+    actor: User, edges: [DeletionEdge], pos: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let item = tree.plan.items[pos].clone()
+    for edge in edges {
+        if !std.text.eq_ignore_ascii_case(edge.parent,item.table) { continue }
+        if !edge.primary { tree.plan.blocked = true; return }
+        let child = db_name(edge.child)?
+        let field = db_name(edge.column)?
+        let config = cascade_model(review,edge.child)
+        if config.is_none() || !edge.cascade {
+            if !db_rows(mut db,"SELECT 1 FROM $child WHERE $field=? LIMIT 1",["${item.key}"])?.is_empty() {
+                tree.plan.blocked = true
+                return
+            }
+            continue
+        }
+        let meta = config ?? fail bsqlite.Error.Usage
+        let rows = db_rows(mut db,"SELECT id FROM $child WHERE $field=? ORDER BY id LIMIT 501",["${item.key}"])?
+        for row in rows {
+            cascade_add(mut tree,review,mut db,actor,meta,db_integer(row[0])?,.Some(pos))?
+            if tree.plan.blocked { return }
+        }
+    }
+}
+
+priv fn cascade_inheritance(mut tree: CascadeTree, review: AdminCascadeReview, mut db: bsqlite.Database,
+    actor: User, edges: [DeletionEdge], pos: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let item = tree.plan.items[pos].clone()
+    for link in review.parents {
+        if link.child != item.table { continue }
+        let child = cascade_model(review,item.table) ?? fail bsqlite.Error.Usage
+        let field = child.model.field(link.column) ?? fail bsqlite.Error.Usage
+        let .Foreign(table) = field.kind else { fail bsqlite.Error.Usage }
+        if field.nullable || !field.unique { fail bsqlite.Error.Usage }
+        let valid = false
+        for edge in edges {
+            if edge.child == item.table && edge.column == link.column && edge.parent == table && edge.primary && edge.cascade {
+                valid = true
+            }
+        }
+        if !valid { fail bsqlite.Error.Usage }
+        let parent = cascade_model(review,table) ?? fail bsqlite.Error.Usage
+        let row = child.model.get(mut db,item.key)? ?? fail bsqlite.Error.Corrupt
+        let key = db_integer(admin_value(child.model,row,link.column))?
+        cascade_add(mut tree,review,mut db,actor,parent,key,.Some(pos),true)?
+        if tree.plan.blocked { return }
+        if child.options.object_label.is_empty() && admin_allowed(mut db,actor,child.model,.View)? &&
+            admin_allowed(mut db,actor,parent.model,.View)? {
+            for ancestor in tree.plan.items {
+                if ancestor.table == table && ancestor.key == key {
+                    let name = ancestor.label.clone()
+                    tree.plan.items[pos].label = move name
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn cascade_generic(mut tree: CascadeTree, review: AdminCascadeReview, mut db: bsqlite.Database,
+    actor: User, pos: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let item = tree.plan.items[pos].clone()
+    for relation in review.generic {
+        for target in relation.binding.targets {
+            if target.model.table != item.table { continue }
+            let source = cascade_model(review,item.table) ?? fail bsqlite.Error.Usage
+            let owner = cascade_model(review,relation.binding.owner.table) ?? fail bsqlite.Error.Usage
+            if source.model != target.model || owner.model != relation.binding.owner { fail bsqlite.Error.Usage }
+            let ct = target.kind.clone()
+            let sql = "SELECT id FROM briar_content_type WHERE id=? AND app_label=? AND model=?"
+            if db_rows(mut db,sql,["${ct.id}",ct.app_label.clone(),ct.model.clone()])?.is_empty() {
+                tree.plan.blocked = true
+                return
+            }
+            let query = target.model.objects()
+            query.filter("id",.Eq,"${item.key}")
+            query.where_q(target.scope)
+            let load = query.load_plan() ?? fail bsqlite.Error.Usage
+            let object = load.get(mut db) ?? fail bsqlite.Error.Usage
+            let related = relation.binding.reverse(object) ?? fail bsqlite.Error.Usage
+            related.order_by("id",false)
+            related.limit(501)
+            for record in related.values(mut db,["id"])? {
+                cascade_add(mut tree,review,mut db,actor,owner,db_integer(record[0])?,.Some(pos),true)?
+                if tree.plan.blocked { return }
+            }
+        }
+    }
+}
+
+priv fn cascade_collect(review: AdminCascadeReview, mut db: bsqlite.Database, actor: User,
+    root: AdminPortalModel, id: i64) -> CascadeTree needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tree = CascadeTree {}
+    let edges = deletion_edges(mut db)?
+    cascade_add(mut tree,review,mut db,actor,root,id,.None)?
+    let pos: u64 = 0
+    while pos < tree.plan.items.len() && !tree.plan.blocked {
+        cascade_physical(mut tree,review,mut db,actor,edges,pos)?
+        if tree.plan.blocked { break }
+        cascade_inheritance(mut tree,review,mut db,actor,edges,pos)?
+        if tree.plan.blocked { break }
+        cascade_generic(mut tree,review,mut db,actor,pos)?
+        pos += 1
+    }
+    let payload: Vec<str> = [actor.id.clone()]
+    for item in tree.plan.items { payload.push("${item.table}:${item.key}:${item.fingerprint}") }
+    tree.plan.stamp = std.enc.hex_str(std.hash.blake3(std.json.encode(payload)))
+    tree
+}

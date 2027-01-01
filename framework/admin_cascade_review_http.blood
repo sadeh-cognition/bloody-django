@@ -1,0 +1,78 @@
+namespace briar
+
+priv fn cascade_branch(tree: CascadeTree, pos: u64) -> str {
+    let line = deletion_link(tree.plan.items[pos])
+    let children = ""
+    for i in pos+1..tree.parents.len() {
+        if tree.parents[i] == .Some(pos) { children.push(cascade_branch(tree,i)) }
+    }
+    if children.is_empty() { return line }
+    let heading = line[0..line.len()-5].clone()
+    "$heading<ul>$children</ul></li>"
+}
+
+priv fn cascade_confirm(review: AdminCascadeReview, req: WebRequest, tree: CascadeTree) -> http.Response {
+    if !tree.plan.allowed() { return admin_deletion_page(req,tree.plan) }
+    let table = tree.plan.items[0].table.clone()
+    let options = AdminActionOptions {}
+    if review.actions is .Some(actions) { options = review_options(actions,table) }
+    let html = "<h2>Objects</h2><ul>"
+    if options.get_deleted_objects is .Some(custom) {
+        for line in custom(tree.plan) { html.push("<li>${html_escape(line.clone())}</li>") }
+    } else { html.push(cascade_branch(tree,0)) }
+    html.push("</ul>")
+    let fields = "<input type=\"hidden\" name=\"_deletion_stamp\" value=\"${tree.plan.stamp}\"><input type=\"hidden\" name=\"post\" value=\"yes\">"
+    html.push(post_form(req,fields,"Confirm deletion"))
+    admin_page(req,"Delete",html)
+}
+
+priv fn cascade_process(review: AdminCascadeReview, req: WebRequest, mut db: bsqlite.Database)
+    -> http.Response needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let route = review.portal.resolve(req.path) ?? return http.Response.status(404)
+    if route.view != .Delete { return http.Response.status(404) }
+    let root = route.entry ?? return http.Response.status(404)
+    let id = db_integer(route.object_id) ?? return http.Response.status(404)
+    let context = review.portal.each_context(req,mut db)?
+    let actor = context.actor ?? return http.Response.status(403)
+    if !context.has_permission || !actor.active || !actor.staff || !admin_allowed(mut db,actor,root.model,.Delete)? {
+        return http.Response.status(403)
+    }
+    if id <= 0 || root.model.get(mut db,id)?.is_none() { return http.Response.status(404) }
+    let tree = cascade_collect(review,mut db,actor,root,id)?
+    if req.method == .Get { return cascade_confirm(review,req,tree) }
+    if !tree.plan.allowed() { return http.Response.status(403) }
+    if req.post.contains("_deletion_stamp") && req.post.getlist("_deletion_stamp") != [tree.plan.stamp.clone()] {
+        return http.Response.status(409)
+    }
+    let enabled = db_rows(mut db,"PRAGMA foreign_keys",[])?
+    if enabled.is_empty() || enabled[0][0] != "1" { fail bsqlite.Error.Usage }
+    let entry = admin_lookup(review.portal.site,root.model.table) ?? fail bsqlite.Error.Usage
+    let changed = admin_mutate(mut db,actor,entry,.Delete(id),[])?
+    if changed != id { fail bsqlite.Error.Constraint }
+    // Ordinary edges cascade in SQLite. Generic and parent pointers require
+    // an explicit delete unless a second edge has removed the row already.
+    for (model,key) in tree.manual {
+        if model.get(mut db,key)?.is_some() && model.delete(mut db,key)? != 1 { fail bsqlite.Error.Constraint }
+    }
+    redirect_to(review.portal.model_url(root))
+}
+
+/// Render a nested preview or confirm an explicit deletion. Re-resolve the
+/// actor, related rows and permissions under the same lock as the write.
+/// A submitted preview stamp must still match. Direct POST is supported.
+pub fn AdminCascadeReview.serve(review: AdminCascadeReview, req: WebRequest, mut db: bsqlite.Database)
+    -> http.Response needs { std.sys.Fs,std.sys.Clock,PasswordEngine } fails { bsqlite.Error } {
+    if req.method != .Get && req.method != .Post { return http.Response.status(405) }
+    if req.method == .Post {
+        let presented = req.post.get("csrfmiddlewaretoken") ?? ""
+        if !(csrf_verify(req.csrf_secret,presented) ?? false) || req.post.getlist("post") != ["yes"] {
+            return http.Response.status(403)
+        }
+        let response = db_atomic(mut db,|mut tx: bsqlite.Database| -> http.Response {
+            cascade_process(review,req,mut tx)?
+        }) catch { bsqlite.Error.Constraint => return http.Response.status(409), e => fail e }
+        return response.with_header("Cache-Control","private, no-store")
+    }
+    let response = cascade_process(review,req,mut db)?
+    response.with_header("Cache-Control","private, no-store")
+}
