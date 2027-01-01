@@ -1,0 +1,164 @@
+namespace briar
+
+/// PostgreSQL jsonb expressions. Keys and array offsets have separate
+/// types so that a key named "0" never implicitly becomes an index.
+priv enum PgJsonOrigin { Field(str), Literal(std.json.Value) }
+priv enum PgJsonPart { Key(str), Index(i64) }
+pub struct PgJson {
+    priv origin: PgJsonOrigin,
+    priv parts: Vec<PgJsonPart> = [],
+}
+
+pub fn PgJson.field(name: str) -> PgJson { PgJson { origin: .Field(name.clone()) } }
+pub fn PgJson.literal(value: std.json.Value) -> PgJson { PgJson { origin: .Literal(value.clone()) } }
+pub fn PgJson.parse(text: str) -> PgJson fails { DbJsonError } {
+    let value = std.json.Value.parse(text) ?? fail DbJsonError.Invalid("Enter a valid JSON.")
+    PgJson.literal(value)
+}
+
+pub fn PgJson.key(source: PgJson, key: str) -> PgJson {
+    let result = source.clone()
+    result.parts.push(.Key(key.clone()))
+    result
+}
+
+pub fn PgJson.index(source: PgJson, index: i64) -> PgJson {
+    let result = source.clone()
+    result.parts.push(.Index(index))
+    result
+}
+
+/// Parse a Django-style field path. Use key() for numeric object keys
+/// and names that contain literal double underscores.
+pub fn PgJson.lookup(path: str) -> PgJson fails { DbJsonError } {
+    let parts = path.split("__")
+    if parts.is_empty() || parts[0].is_empty() { fail DbJsonError.Invalid("Missing JSON column.") }
+    let result = PgJson.field(parts[0])
+    for i in 1..parts.len() {
+        let n: Option<i64> = try std.num.parse_i64(parts[i])
+        if n is .Some(index) { result.parts.push(.Index(index)) }
+        else { result.parts.push(.Key(parts[i].clone())) }
+    }
+    result
+}
+
+pub enum PgJsonPredicate { Contains(PgJson, PgJson), ContainedBy(PgJson, PgJson), Exact(PgJson, PgJson) }
+
+pub fn PgJson.contains(left: PgJson, right: PgJson) -> PgJsonPredicate { .Contains(left.clone(), right.clone()) }
+pub fn PgJson.contained_by(left: PgJson, right: PgJson) -> PgJsonPredicate { .ContainedBy(left.clone(), right.clone()) }
+pub fn PgJson.equals(left: PgJson, right: PgJson) -> PgJsonPredicate { .Exact(left.clone(), right.clone()) }
+
+priv fn pg_json_column(model: Model, name: str) -> str fails { sql.Error } {
+    if name == "id" || name.len() > 63 || model.table.len() > 63 { fail sql.Error.Usage }
+    model.column(name) ?? fail sql.Error.Usage
+}
+
+priv fn PgJson.render(source: PgJson, model: Model, mut args: Vec<sql.Val>) -> str fails { sql.Error } {
+    let sql_text = match source.origin {
+        .Field(name) => {
+            let column = pg_json_column(model, name)?
+            "b.$column"
+        }
+        .Literal(value) => {
+            args.push(.Text(std.json.encode(value)))
+            "CAST(? AS jsonb)"
+        }
+    }
+    for part in source.parts {
+        match part {
+            .Key(name) => {
+                args.push(.Text(name.clone()))
+                sql_text = "($sql_text -> CAST(? AS text))"
+            }
+            .Index(n) => {
+                if n < -2147483648 || n > 2147483647 { fail sql.Error.Usage }
+                args.push(.Int(n))
+                sql_text = "($sql_text -> CAST(? AS integer))"
+            }
+        }
+    }
+    sql_text
+}
+
+priv fn pg_json_source(q: QuerySet, mut args: Vec<sql.Val>) -> str fails { sql.Error } {
+    if q.model.table.len() > 63 { fail sql.Error.Usage }
+    let columns: Vec<str> = ["id"]
+    for field in q.model.fields {
+        if field.name.len() > 63 { fail sql.Error.Usage }
+        columns.push(field.name.clone())
+    }
+    let (inner, bindings) = db_select_sql(q, columns, .PostgreSQL) ?? fail sql.Error.Usage
+    for v in pg_args(bindings)? { args.push(v.clone()) }
+    "($inner) AS b"
+}
+
+priv fn pg_json_where(q: QuerySet, predicate: PgJsonPredicate, mut args: Vec<sql.Val>) -> str fails { sql.Error } {
+    let base = pg_json_source(q, mut args)?
+    let (lhs, op, rhs) = match predicate {
+        .Contains(a, b) => (a.clone(), "@>", b.clone()),
+        .ContainedBy(a, b) => (a.clone(), "<@", b.clone()),
+        .Exact(a, b) => (a.clone(), "=", b.clone()),
+    }
+    let left = lhs.render(q.model, mut args)?
+    let right = rhs.render(q.model, mut args)?
+    "FROM $base WHERE $left $op $right"
+}
+
+/// The target column must have the physical type jsonb. None writes
+/// SQL NULL. A parsed JSON null inside Some writes a jsonb null.
+pub fn Model.pg_insert_json(model: Model, name: str, value: Option<std.json.Value>)
+    -> i64 needs { sql.Db } fails { sql.Error } {
+    let table = db_name(model.table) ?? fail sql.Error.Usage
+    let field = pg_json_column(model, name)?
+    let arg: sql.Val = match value {
+        .Some(item) => .Text(std.json.encode(item)),
+        .None => .Null,
+    }
+    let statement = "INSERT INTO $table ($field) VALUES (CAST(? AS jsonb)) RETURNING id"
+    let rows = pg_read(.Returning, statement, [move arg])?
+    if rows.items.len() != 1 || rows.items[0].vals.len() != 1 { fail sql.Error.Decode }
+    let .Int(id) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+    id
+}
+
+pub fn QuerySet.pg_json_ids(q: QuerySet, predicate: PgJsonPredicate) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let args: Vec<sql.Val> = []
+    let clause = pg_json_where(q, predicate, mut args)?
+    let rows = pg_read(.Query, "SELECT b.id $clause ORDER BY b.id", args)?
+    let ids: Vec<i64> = []
+    for row in rows.items {
+        if row.vals.len() != 1 { fail sql.Error.Decode }
+        let .Int(id) = row.vals[0] else { fail sql.Error.Decode }
+        ids.push(id)
+    }
+    ids
+}
+
+pub fn QuerySet.pg_json_exists(q: QuerySet, predicate: PgJsonPredicate) -> bool needs { sql.Db } fails { sql.Error } {
+    let args: Vec<sql.Val> = []
+    let clause = pg_json_where(q, predicate, mut args)?
+    let rows = pg_read(.Query, "SELECT 1 $clause LIMIT 1", args)?
+    !rows.items.is_empty()
+}
+
+/// DISTINCT ON compares the jsonb values themselves, before converting
+/// them to text for transport. A missing path remains SQL NULL.
+pub fn QuerySet.pg_json_distinct(q: QuerySet, expr: PgJson)
+    -> Vec<Option<std.json.Value>> needs { sql.Db } fails { sql.Error } {
+    let args: Vec<sql.Val> = []
+    let projection = expr.render(q.model, mut args)?
+    let source = pg_json_source(q, mut args)?
+    let inner = "SELECT $projection AS element FROM $source"
+    let stmt = "SELECT DISTINCT ON (j.element) CAST(j.element AS text) FROM ($inner) AS j ORDER BY j.element ASC NULLS LAST"
+    let rows = pg_read(.Query, stmt, args)?
+    let values: Vec<Option<std.json.Value>> = []
+    for row in rows.items {
+        if row.vals.len() != 1 { fail sql.Error.Decode }
+        match row.vals[0] {
+            .Null => { values.push(.None) }
+            .Text(text) => { values.push(.Some(std.json.Value.parse(text) ?? fail sql.Error.Decode)) }
+            _ => fail sql.Error.Decode,
+        }
+    }
+    values
+}
