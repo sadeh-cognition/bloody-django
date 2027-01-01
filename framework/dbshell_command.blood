@@ -1,0 +1,120 @@
+namespace briar
+
+/// Trusted executable locations, configured by the operator. Names without
+/// slashes use the process search path. Never populate these from a request.
+pub struct DbShellPrograms {
+    pub mysql: str = "mysql",
+    pub postgresql: str = "psql",
+    pub sqlite3: str = "sqlite3",
+}
+
+priv fn dbshell_command_bytes(text: str) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    bytes
+}
+
+/// No shell quoting, command interpreter, parent environment mutation or
+/// process-wide signal handler. Bytes not touched by overrides remain intact.
+priv fn dbshell_command(plan: DbShellPlan, programs: DbShellPrograms) -> std.sys.RawCommand
+    needs { std.sys.Env } fails { CommandError } {
+    let program = match plan.argv[0] {
+        "mysql" => programs.mysql.clone(),
+        "psql" => programs.postgresql.clone(),
+        "sqlite3" => programs.sqlite3.clone(),
+        _ => fail CommandError.Configuration("Unknown database client."),
+    }
+    if program.is_empty() || program.contains("\0") { fail CommandError.Configuration("Invalid database client.") }
+    let argv: Vec<std.bytes.Bytes> = [dbshell_command_bytes(program)]
+    for i in 1..plan.argv.len() { argv.push(dbshell_command_bytes(plan.argv[i])) }
+    let command = std.sys.RawCommand.new(move argv)
+    if !plan.variables.is_empty() {
+        let env = std.sys.Env.snapshot()
+        for (key,value) in plan.variables {
+            env = std.sys.EnvMap.set(move env,key,value) ?? fail CommandError.Configuration("Invalid database client environment.")
+        }
+        command.env = .Some(move env)
+    }
+    command
+}
+
+/// Only a safe SQLite file name is included in exit diagnostics. Do not
+/// include connection arguments, arbitrary client parameters or environment.
+priv fn dbshell_display(plan: DbShellPlan) -> str {
+    let client = plan.argv[0].clone()
+    if client == "sqlite3" {
+        let name = plan.argv[1].clone()
+        if name.len() > 255 || name.starts_with("file:") { return client }
+        for ch in std.bytes.of_str(name) {
+            let plain = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57)
+            if !plain && ch != 45 && ch != 46 && ch != 95 { return client }
+        }
+        return "$client $name"
+    }
+    client
+}
+
+pub fn DbShellPlan.run(plan: DbShellPlan, programs: DbShellPrograms = DbShellPrograms {})
+    needs { std.sys.Process, std.sys.Env } fails { CommandError } {
+    let command = dbshell_command(plan,programs)?
+    let name = plan.argv[0].clone()
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
+        own_group: false, reset_sigpipe: true, detached: false }
+    let status = std.sys.run_raw_inherit(command,options) catch {
+        std.sys.IoError { kind: .NotFound, .. } =>
+            fail CommandError.Command("You appear not to have the '$name' program installed or on your path.",1),
+        _ => fail CommandError.Command("Cannot start database client '$name'.",1)
+    }
+    match status {
+        .Code { code } => {
+            if code == 0 { return }
+            let display = dbshell_display(plan)
+            fail CommandError.Command("\"$display\" returned non-zero exit status $code.",code)
+        },
+        .Signal { number } => fail CommandError.Command("Database client '$name' terminated by signal $number.",1),
+        .Unknown => fail CommandError.Command("Database client '$name' ended unexpectedly.",1),
+    }
+}
+
+pub fn dbshell_command_app() -> CommandApp {
+    CommandApp { label: "dbshell", name: "briar.dbshell", commands: [
+        ManagementCommand { name: "dbshell", handle: external_command, system_checks: false,
+            description: "Run the command-line client for the selected database.",
+            options: [CommandOption { name: "database", initial: .Text("default"), help: "Database alias" }],
+            positionals: .Many },
+    ] }
+}
+
+/// Parse the management command without starting a client. Pass client
+/// options after "--" so the management parser leaves them unchanged.
+pub fn prepare_dbshell(registry: CommandRegistry, connections: [DbShellConnection], words: [str] = [])
+    -> DbShellPlan fails { CommandError } {
+    // The general argument parser echoes invalid words. A mistyped client
+    // option may contain authentication material. Report only the usage.
+    let command = registry.prepare("dbshell",words) catch {
+        CommandError.Usage(_) => fail CommandError.Usage("Invalid dbshell arguments. Pass client options after --."),
+        error => fail error,
+    }
+    if !command.pending() { fail CommandError.Configuration("Database command did not start.") }
+    let args = command.context.args
+    let alias = args.text("database","default")
+    let selected: Option<u64> = .None
+    for i in 0..connections.len {
+        if connections[i].alias != alias { continue }
+        if selected.is_some() { fail CommandError.Configuration("Duplicate database alias.") }
+        selected = .Some(i)
+    }
+    let at = selected ?? fail CommandError.Usage("Unknown database alias.")
+    connections[at].settings_to_cmd_args_env(args.labels) catch {
+        Batch15Error.KeyError(key) => fail CommandError.Configuration("Missing database setting $key."),
+        _ => fail CommandError.Configuration("Invalid database client configuration.")
+    }
+}
+
+pub fn run_dbshell(registry: CommandRegistry, connections: [DbShellConnection], words: [str] = [],
+    programs: DbShellPrograms = DbShellPrograms {}) -> CommandResult
+    needs { std.sys.Process, std.sys.Env } fails { CommandError } {
+    let plan = prepare_dbshell(registry,connections,words)?
+    plan.run(programs)?
+    CommandResult {}
+}

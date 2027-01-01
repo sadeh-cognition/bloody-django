@@ -1,0 +1,193 @@
+namespace briar
+
+/// Database client settings are supplied by the operator. They are neither
+/// serialized nor included in command errors. OPTIONS uses Django key names.
+pub struct DbShellConnection {
+    pub alias: str = "default",
+    pub engine: str,
+    pub settings: Vec<(str,DataValue)> = [],
+}
+
+pub fn DbShellConnection.sqlite(path: std.path.OsPath, alias: str = "default")
+    -> DbShellConnection fails { Batch15Error } {
+    let name = path.to_str() ?? fail Batch15Error.ValueError("Database path must be valid UTF-8.")
+    DbShellConnection { alias: alias.clone(), engine: "sqlite3", settings: [("NAME",.Text(move name))] }
+}
+
+priv fn dbshell_get(values: [(str,DataValue)], key: str) -> Option<DataValue> {
+    for (name,value) in values {
+        if key == name { return .Some(value.clone()) }
+    }
+    .None
+}
+
+priv fn dbshell_mapping(values: [(str,DataValue)], key: str, required: bool = false)
+    -> Vec<(str,DataValue)> fails { Batch15Error } {
+    let .Some(setting) = dbshell_get(values,key) else {
+        if required { fail Batch15Error.KeyError(key.clone()) }
+        return []
+    }
+    let .Mapping(items) = setting else { fail Batch15Error.TypeError("Expected a mapping for $key.") }
+    items.clone()
+}
+
+priv fn dbshell_scalar(values: [(str,DataValue)], key: str, fallback: str = "") -> str fails { Batch15Error } {
+    let .Some(value) = dbshell_get(values,key) else { return fallback.clone() }
+    match value {
+        .Null => "",
+        .Text(s) => {
+            if s.contains("\0") { fail Batch15Error.ValueError("Invalid database setting.") }
+            s.clone()
+        },
+        .Integer(port) => {
+            if key != "PORT" && key != "port" { fail Batch15Error.TypeError("Expected text for $key.") }
+            if port == 0 { "" } else { "$port" }
+        },
+        _ => fail Batch15Error.TypeError("Invalid database setting type for $key."),
+    }
+}
+
+priv fn dbshell_require(settings: [(str,DataValue)], keys: [str]) fails { Batch15Error } {
+    for key in keys {
+        if dbshell_get(settings,key).is_none() { fail Batch15Error.KeyError(key.clone()) }
+    }
+}
+
+/// A prepared argv and the child-only environment overrides. Both remain
+/// private so callers cannot replace the executable after validation.
+pub struct DbShellPlan {
+    priv argv: Vec<str>,
+    priv variables: Vec<(str,str)> = [],
+}
+
+pub fn DbShellPlan.arguments(plan: DbShellPlan) -> Vec<str> { plan.argv.clone() }
+
+/// Contains credentials when a password is configured. Never log the
+/// result. None means that the entire environment is inherited as is.
+pub fn DbShellPlan.environment(plan: DbShellPlan) -> Option<Vec<(str,str)>> {
+    if plan.variables.is_empty() { return .None }
+    .Some(plan.variables.clone())
+}
+
+priv fn dbshell_env(mut plan: DbShellPlan, key: str, value: str) {
+    if !value.is_empty() { plan.variables.push((key.clone(),value.clone())) }
+}
+
+priv fn dbshell_check_name(name: str) fails { Batch15Error } {
+    if name.starts_with("-") || name.contains("\0") || name.contains("\r") || name.contains("\n") {
+        fail Batch15Error.ValueError("Invalid database name.")
+    }
+}
+
+priv fn dbshell_mysql(settings: [(str,DataValue)], parameters: [str])
+    -> DbShellPlan fails { Batch15Error } {
+    let options = dbshell_mapping(settings,"OPTIONS",true)?
+    dbshell_require(settings,["NAME","USER","PASSWORD","HOST","PORT"])?
+    let defaults = dbshell_scalar(options,"read_default_file")?
+    let database = dbshell_scalar(options,"database",dbshell_scalar(options,"db",dbshell_scalar(settings,"NAME")?)?)?
+    dbshell_check_name(database)?
+    let user = dbshell_scalar(options,"user",dbshell_scalar(settings,"USER")?)?
+    let password = dbshell_scalar(options,"password",dbshell_scalar(options,"passwd",dbshell_scalar(settings,"PASSWORD")?)?)?
+    let host = dbshell_scalar(options,"host",dbshell_scalar(settings,"HOST")?)?
+    let port = dbshell_scalar(options,"port",dbshell_scalar(settings,"PORT")?)?
+    let ssl = dbshell_mapping(options,"ssl")?
+    let charset = dbshell_scalar(options,"charset")?
+    let plan = DbShellPlan { argv: ["mysql"] }
+    if !defaults.is_empty() { plan.argv.push("--defaults-file=$defaults") }
+    if !user.is_empty() { plan.argv.push("--user=$user") }
+    dbshell_env(mut plan,"MYSQL_PWD",password)
+    if host.contains("/") { plan.argv.push("--socket=$host") }
+    else if !host.is_empty() { plan.argv.push("--host=$host") }
+    if !port.is_empty() { plan.argv.push("--port=$port") }
+    for key in ["ca","cert","key"] {
+        let path = dbshell_scalar(ssl,key)?
+        if !path.is_empty() { plan.argv.push("--ssl-$key=$path") }
+    }
+    if !charset.is_empty() { plan.argv.push("--default-character-set=$charset") }
+    if !database.is_empty() { plan.argv.push(database.clone()) }
+    for value in parameters { plan.argv.push(value.clone()) }
+    plan
+}
+
+priv fn dbshell_postgres(settings: [(str,DataValue)], parameters: [str])
+    -> DbShellPlan fails { Batch15Error } {
+    let options = dbshell_mapping(settings,"OPTIONS")?
+    let service = dbshell_scalar(options,"service")?
+    let database = dbshell_scalar(settings,"NAME")?
+    if database.is_empty() && service.is_empty() { database = "postgres" }
+    dbshell_check_name(database)?
+    // psql also accepts connection strings as database names. Those
+    // can embed passwords or override the configured connection options.
+    if database.contains("=") || database.contains("://") {
+        fail Batch15Error.ValueError("Use separate PostgreSQL connection settings.")
+    }
+    let plan = DbShellPlan { argv: ["psql"] }
+    for (key,option) in [("USER","-U"),("HOST","-h"),("PORT","-p")] {
+        let setting = dbshell_scalar(settings,key)?
+        if !setting.is_empty() {
+            plan.argv.push(option.clone())
+            plan.argv.push(move setting)
+        }
+    }
+    for value in parameters { plan.argv.push(value.clone()) }
+    if !database.is_empty() { plan.argv.push(database.clone()) }
+    dbshell_env(mut plan,"PGPASSWORD",dbshell_scalar(settings,"PASSWORD")?)
+    dbshell_env(mut plan,"PGSERVICE",service)
+    for (key,name) in [("sslmode","PGSSLMODE"),("sslrootcert","PGSSLROOTCERT"),("sslcert","PGSSLCERT"),
+            ("sslkey","PGSSLKEY"),("passfile","PGPASSFILE")] {
+        dbshell_env(mut plan,name,dbshell_scalar(options,key)?)
+    }
+    plan
+}
+
+pub fn DbShellConnection.settings_to_cmd_args_env(connection: DbShellConnection, parameters: [str] = [])
+    -> DbShellPlan fails { Batch15Error } {
+    let engine = connection.engine.clone()
+    // Parameters are operator options, not web input. Keep password-bearing
+    // switches out of the child process list. Do not log arbitrary switches.
+    for value in parameters {
+        if value.contains("\0") { fail Batch15Error.ValueError("Invalid client parameter.") }
+        if (engine == "mysql" || engine == "django.db.backends.mysql") &&
+            (value.starts_with("--password") || value.starts_with("-p")) {
+            fail Batch15Error.ValueError("Provide the password via database settings.")
+        }
+    }
+    match engine {
+        "mysql" | "django.db.backends.mysql" => dbshell_mysql(connection.settings,parameters)?,
+        "postgresql" | "django.db.backends.postgresql" => dbshell_postgres(connection.settings,parameters)?,
+        "sqlite3" | "django.db.backends.sqlite3" => {
+            dbshell_require(connection.settings,["NAME"])?
+            let name = dbshell_scalar(connection.settings,"NAME")?
+            if name.is_empty() { fail Batch15Error.CommandError("You must specify a database name for sqlite3.") }
+            dbshell_check_name(name)?
+            let plan = DbShellPlan { argv: ["sqlite3",name.clone()] }
+            for value in parameters { plan.argv.push(value.clone()) }
+            plan
+        },
+        _ => fail Batch15Error.CommandError("Unknown dbshell engine."),
+    }
+}
+
+/// Adapt the compact configuration to Django's setting names. Explicit
+/// OPTIONS entries override corresponding compact fields.
+pub fn DbShellConfig.connection(config: DbShellConfig, options: [(str,DataValue)] = [], alias: str = "default")
+    -> DbShellConnection {
+    let opts = options.to_vec()
+    if !config.service.is_empty() && dbshell_get(opts,"service").is_none() {
+        opts.push(("service",.Text(config.service.clone())))
+    }
+    if !config.ssl_cert.is_empty() {
+        if config.engine == "mysql" || config.engine == "django.db.backends.mysql" {
+            if dbshell_get(opts,"ssl").is_none() {
+                opts.push(("ssl",.Mapping([("cert",.Text(config.ssl_cert.clone()))])))
+            }
+        } else if dbshell_get(opts,"sslcert").is_none() {
+            opts.push(("sslcert",.Text(config.ssl_cert.clone())))
+        }
+    }
+    DbShellConnection { alias: alias.clone(), engine: config.engine.clone(), settings: [
+        ("NAME",.Text(config.name.clone())), ("USER",.Text(config.user.clone())),
+        ("HOST",.Text(config.host.clone())), ("PASSWORD",.Text(config.password.clone())),
+        ("PORT",.Text(config.port.clone())), ("OPTIONS",.Mapping(move opts)),
+    ] }
+}
