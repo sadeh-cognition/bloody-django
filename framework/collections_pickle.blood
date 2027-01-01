@@ -1,0 +1,171 @@
+namespace briar
+
+// Only the one-frame, protocol 4/5 MultiValueDict[str] layout. Never dispatch
+// a pickle opcode to a Python interpreter, resolve names or invoke callbacks.
+@derive(Copy,std.Show,std.Eq)
+pub enum MultiValueCodecError { Invalid, Limit, Unsupported }
+
+priv fn mvd_write_text(mut out: Vec<u8>, value: str) fails { MultiValueCodecError } {
+    let count = value.len()
+    if count > 65535 || out.len() + count > 65535 { fail MultiValueCodecError.Limit }
+    if count < 256 { out.push(140); out.push(count.to_u8()) }
+    else {
+        out.push('X')
+        out.push((count & 255).to_u8()); out.push((count >> 8u64).to_u8())
+        out.push(0); out.push(0)
+    }
+    for ch in std.bytes.of_str(value) { out.push(ch) }
+}
+
+/// Emit the canonical _data state consumed by Django's __setstate__.
+/// No redundant scalar entries or memo references are needed when writing.
+pub fn MultiValueDict.pickle(d: MultiValueDict<str>, protocol: u8 = 4) -> Vec<u8> fails { MultiValueCodecError } {
+    if protocol != 4 && protocol != 5 { fail MultiValueCodecError.Unsupported }
+    if !d.shapes.is_empty() { fail MultiValueCodecError.Unsupported }
+    let out: Vec<u8> = [128,protocol,149,0,0,0,0,0,0,0,0]
+    mvd_write_text(mut out,"django.utils.datastructures")?
+    mvd_write_text(mut out,"MultiValueDict")?
+    out.push(147); out.push(')'); out.push(129); out.push('}')
+    mvd_write_text(mut out,"_data")?
+    out.push('}')
+    if d.len() > 0 {
+        out.push('(')
+        for i in 0..d.len() {
+            mvd_write_text(mut out,d.names[i])?
+            out.push(']')
+            if !d.rows[i].is_empty() {
+                out.push('(')
+                for item in d.rows[i] { mvd_write_text(mut out,item)? }
+                out.push('e')
+            }
+        }
+        out.push('u')
+    }
+    out.push('s'); out.push('b'); out.push('.')
+    if out.len() > 65535 { fail MultiValueCodecError.Limit }
+    let n = out.len()-11
+    out[3] = (n & 255).to_u8()
+    out[4] = (n >> 8u64).to_u8()
+    out
+}
+
+priv struct MultiValueReader {
+    priv at: u64 = 11,
+    priv memo: Vec<Option<str>> = [],
+    priv budget: u64 = 1048576,
+}
+
+priv fn MultiValueReader.take(mut r: MultiValueReader, b: [u8], code: u8) -> bool {
+    if r.at >= b.len() || b[r.at] != code { return false }
+    r.at += 1
+    true
+}
+
+priv fn MultiValueReader.expect(mut r: MultiValueReader, b: [u8], code: u8) fails { MultiValueCodecError } {
+    if !r.take(b,code) { fail MultiValueCodecError.Invalid }
+}
+
+priv fn MultiValueReader.object(mut r: MultiValueReader, b: [u8], code: u8) fails { MultiValueCodecError } {
+    r.expect(b,code)?
+    if r.take(b,148) { r.memo.push(.None) }
+}
+
+priv fn MultiValueReader.size(mut r: MultiValueReader, b: [u8], short: bool) -> u64 fails { MultiValueCodecError } {
+    if r.at >= b.len() { fail MultiValueCodecError.Invalid }
+    let n = b[r.at].to_u64()
+    r.at += 1
+    if !short {
+        if r.at+3 > b.len() || b[r.at+1] != 0 || b[r.at+2] != 0 { fail MultiValueCodecError.Invalid }
+        n += 256 * b[r.at].to_u64()
+        r.at += 3
+    }
+    n
+}
+
+priv fn MultiValueReader.text(mut r: MultiValueReader, b: [u8]) -> str fails { MultiValueCodecError } {
+    let small = r.take(b,140)
+    if small || r.take(b,'X') {
+        let n = r.size(b,small)?
+        if r.at+n > b.len() { fail MultiValueCodecError.Invalid }
+        let value = std.text.from_utf8_slice(b[r.at..r.at+n]) ?? fail MultiValueCodecError.Invalid
+        r.at += n
+        if r.take(b,148) { r.memo.push(.Some(value.clone())) }
+        return value
+    }
+    let byte_index = r.take(b,'h')
+    if !byte_index { r.expect(b,'j')? }
+    let index = r.size(b,byte_index)?
+    if index >= r.memo.len() { fail MultiValueCodecError.Invalid }
+    let .Some(s) = r.memo[index] else { fail MultiValueCodecError.Invalid }
+    if s.len() > r.budget { fail MultiValueCodecError.Limit }
+    r.budget -= s.len()
+    s.clone()
+}
+
+priv fn MultiValueReader.values(mut r: MultiValueReader, b: [u8]) -> Vec<str> fails { MultiValueCodecError } {
+    r.object(b,']')?
+    let items: Vec<str> = []
+    if r.take(b,'(') {
+        while !r.take(b,'e') { items.push(r.text(b)?) }
+    } else if r.at < b.len() && b[r.at] != 'u' && b[r.at] != 's' {
+        // An empty row in a multi-key dictionary may be followed directly
+        // by the next key. Only consume a scalar when APPEND follows it.
+        let start = r.at
+        let count = r.memo.len()
+        let budget = r.budget
+        let item = r.text(b)?
+        if r.take(b,'a') { items.push(move item) }
+        else {
+            r.at = start
+            r.budget = budget
+            if r.memo.len() > count { let _ = r.memo.pop() ?? fail MultiValueCodecError.Invalid }
+        }
+    }
+    items
+}
+
+pub fn MultiValueDict.unpickle(b: [u8]) -> MultiValueDict<str> fails { MultiValueCodecError } {
+    if b.len() > 65535 { fail MultiValueCodecError.Limit }
+    if b.len() < 11 || b[0] != 128 || (b[1] != 4 && b[1] != 5) || b[2] != 149 { fail MultiValueCodecError.Unsupported }
+    for i in 5..11 { if b[i] != 0 { fail MultiValueCodecError.Invalid } }
+    if 11 + b[3].to_u64() + 256*b[4].to_u64() != b.len() { fail MultiValueCodecError.Invalid }
+    let r = MultiValueReader {}
+    if r.text(b)? != "django.utils.datastructures" || r.text(b)? != "MultiValueDict" { fail MultiValueCodecError.Unsupported }
+    r.object(b,147)?
+    r.expect(b,')')?
+    r.object(b,129)?
+    let initial = MultiValueDict.new<str>()
+    if r.at < b.len() && b[r.at] != '}' {
+        let many = r.take(b,'(')
+        loop {
+            let name = r.text(b)?
+            if initial.contains(name) { fail MultiValueCodecError.Invalid }
+            if r.at < b.len() && b[r.at] == ']' { r.object(b,']')?; initial.setlist(name,[]) }
+            else { initial.set(name,r.text(b)?) }
+            if !many { r.expect(b,'s')?; break }
+            if r.take(b,'u') { break }
+        }
+    }
+    r.object(b,'}')?
+    if r.text(b)? != "_data" { fail MultiValueCodecError.Invalid }
+    r.object(b,'}')?
+    let result = MultiValueDict.new<str>()
+    if r.at < b.len() && b[r.at] != 's' {
+        let many = r.take(b,'(')
+        loop {
+            let name = r.text(b)?
+            if result.contains(name) { fail MultiValueCodecError.Invalid }
+            result.setlist(name,r.values(b)?)
+            if initial.len() != 0 && (!initial.contains(name) || result.get(name) != initial.get(name)) {
+                fail MultiValueCodecError.Invalid
+            }
+            if !many { r.expect(b,'s')?; break }
+            if r.take(b,'u') { break }
+        }
+    }
+    r.expect(b,'s')?
+    r.expect(b,'b')?
+    r.expect(b,'.')?
+    if r.at != b.len() || (initial.len() != 0 && result.len() != initial.len()) { fail MultiValueCodecError.Invalid }
+    result
+}

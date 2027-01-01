@@ -68,6 +68,14 @@ Plain character truncation performs canonical composition and ignores nonzero co
 
 Use `LoremGenerator.new(seed)` to produce repeatable placeholder words, sentences and paragraphs. You can supply `randint`, `choice` or `sample` callbacks to control generation. Their mutable record belongs to that generator.
 
+## Multi-value mappings
+
+`CaseInsensitiveMapping.duplicate()` borrows the same immutable mapping. `MultiValueDict.duplicate()` gives each copy its own rows. For nested handles, `deep_duplicate` accepts a mutable object store and a callback that copies each referenced object. The callback can memoize aliases. `from_mapping` accepts raw scalar, null and list entries. Use `getlist_or` to distinguish a missing key from a stored null and an empty list.
+
+`MultiValueDict<str>.pickle()` writes the ordered list state used by Django. `MultiValueDict.unpickle` parses the single-frame text mapping layout of protocols 4 and 5 with a 65,535-byte input limit and 1 MiB budget for repeated strings. It rejects other classes, callbacks, trailing data and non-list state. Use this narrow interchange format only for trusted application data. Broader Python serialization, including multiple frames and arbitrary objects, remains outside this codec.
+
+From `compatibility`, run `uv run --locked python ../scripts/check_multivalue.py` for the two-way Django/Blood comparison.
+
 ## Reproduce the checks
 
 Use Python 3.12 with Unicode 15.0.0 to regenerate the checked-in canonical tables. The runtime has no Python dependency. The [Unicode license](../compatibility/LICENSE.Unicode) covers the data. The [Django license](../compatibility/LICENSE.Django) covers the ported test fixtures.

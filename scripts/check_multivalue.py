@@ -1,0 +1,72 @@
+"""Cross-check Django MultiValueDict protocol 4 and 5 in a disposable workspace."""
+import io
+import pickle
+from pathlib import Path
+import random
+import subprocess
+import tempfile
+
+from django.utils.datastructures import MultiValueDict
+
+from check_storage import copy_framework
+
+PROBE = """namespace probe
+
+pub fn main() -> u8 fails { std.sys.IoError,briar.MultiValueCodecError } {
+    provide { std.sys.Host } {
+        for entry in std.sys.Fs.list("cases")? {
+            let path = std.path.join("cases",entry.name)
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(path,65535)?
+            let d = briar.MultiValueDict.unpickle(raw)?
+            let body = d.pickle(raw.byte(1))?
+            std.sys.Fs.write(std.path.join("results",entry.name),body)?
+        }
+        0
+    }
+}
+"""
+
+
+class OnlyMapping(pickle.Unpickler):
+    # Only read the test process's own output from a private temporary directory.
+    def find_class(self, module, name):
+        if (module, name) != ("django.utils.datastructures", "MultiValueDict"):
+            raise ValueError(module, name)
+        return MultiValueDict
+
+
+def examples():
+    yield from ({}, {"a": ["1", "2"], "b": ["3"]}, {"a": []}, {"a": ["1"], "k": []},
+                {"a": ["a"]}, {"first": [], "last": ["x"]}, {str(i): [str(i)] for i in range(310)})
+    randomizer = random.Random(1205)
+    options = ["one", "two", "☂", "東京", "Å" * 140, "\x00", ""]
+    for _ in range(200):
+        yield {f"key{i}": randomizer.choices(options, k=randomizer.randrange(8))
+               for i in range(randomizer.randrange(20))}
+
+
+def run(root):
+    copy_framework(root)
+    (root / "multivalue_probe.blood").write_text(PROBE)
+    (root / "cases").mkdir()
+    (root / "results").mkdir()
+    subprocess.run(["blood", "build", "--frozen", "--asan", "probe.main", "-o", "probe"], cwd=root, check=True)
+    expected = {}
+    for protocol in (4, 5):
+        for i, example in enumerate(examples()):
+            name = f"{protocol}-{i}"
+            expected[name] = list(example.items())
+            payload = pickle.dumps(MultiValueDict(example), protocol=protocol)
+            (root / "cases" / name).write_bytes(payload)
+    subprocess.run(["./probe"], cwd=root, check=True)
+    for name, entries in expected.items():
+        raw = (root / "results" / name).read_bytes()
+        value = OnlyMapping(io.BytesIO(raw)).load()
+        if type(value) is not MultiValueDict or list(value.lists()) != entries or raw[:2] != bytes([128, int(name[0])]):
+            raise ValueError(f"MultiValueDict mismatch for {name}")
+    print(f"{len(expected)} Django → Blood → Django MultiValueDict round trips matched on protocols 4 and 5")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="briar-multivalue-") as directory:
+        run(Path(directory) / "framework")
