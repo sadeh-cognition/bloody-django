@@ -145,6 +145,7 @@ MIXINS = {
     "forms_tests.tests.test_renderers.SharedTests": "DjangoTemplatesTests",
     "template_backends.test_dummy.TemplateStringsTests": "template_backends.test_django.DjangoTemplatesTests",
     "template_tests.tests.TemplateTestMixin": "DebugTemplateTests",
+    "staticfiles_tests.test_storage.TestHashedFiles": "staticfiles_tests.test_storage.TestCollectionManifestStorage",
 }
 
 
