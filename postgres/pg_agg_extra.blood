@@ -1,0 +1,232 @@
+namespace briar
+
+/// Zero-based array indexes and half-open slices. Comparisons are native SQL
+/// operators, applied before converting the result to the adapter's text form.
+pub enum PgMetricProjection {
+    Value, Index(i64), Slice(i64, i64), Overlap(Vec<i64>), JsonFlag(i64, str, bool),
+}
+
+priv fn pg_annotation_read(statement: str, args: Vec<sql.Val>) -> Vec<PgAnnotatedValue>
+    needs { sql.Db } fails { sql.Error } {
+    let rows = pg_read(.Query, statement, args)?
+    let result: Vec<PgAnnotatedValue> = []
+    for row in rows.items {
+        if row.vals.len() != 2 { fail sql.Error.Decode }
+        result.push(PgAnnotatedValue { source: pg_metric_decode(row.vals[0])?, aggregate: pg_metric_decode(row.vals[1])? })
+    }
+    result
+}
+
+priv fn pg_annotation_order(q: QuerySet) -> str fails { sql.Error } {
+    let orders: Vec<str> = []
+    for (name, desc) in q.ordering {
+        let col = q.model.column(name) ?? fail sql.Error.Usage
+        orders.push(if desc { "p.$col DESC" } else { "p.$col ASC" })
+    }
+    orders.push("p.id")
+    std.text.join(orders, ", ")
+}
+
+priv fn pg_annotation_value(metric: PgMetric, projection: PgMetricProjection, mut args: Vec<sql.Val>)
+    -> str fails { sql.Error } {
+    match projection {
+        .Value | .Overlap(_) | .JsonFlag(_, _, _) => pg_extra_output(metric, "a.val", mut args),
+        .Index(n) => {
+            if n < 0 || n >= 2147483647 || metric.op != .ArrayAgg || metric.default_value.is_some() { fail sql.Error.Usage }
+            args.push(.Int(n + 1))
+            "CAST(a.val[CAST(? AS int)] AS text)"
+        }
+        .Slice(start, stop) => {
+            if start < 0 || start >= 2147483647 || stop < start || stop > 2147483647 ||
+                metric.op != .ArrayAgg || metric.default_value.is_some() { fail sql.Error.Usage }
+            args.push(.Int(start + 1))
+            args.push(.Int(stop))
+            "CAST(array_to_json(a.val[CAST(? AS int):CAST(? AS int)]) AS text)"
+        }
+    }
+}
+
+priv fn pg_annotation_where(metric: PgMetric, projection: PgMetricProjection, mut args: Vec<sql.Val>)
+    -> str fails { sql.Error } {
+    match projection {
+        .Overlap(values) => {
+            if metric.op != .ArrayAgg || metric.default_value.is_some() { fail sql.Error.Usage }
+            let terms: Vec<str> = []
+            for v in values {
+                args.push(.Int(v))
+                terms.push("CAST(? AS bigint)")
+            }
+            let items = std.text.join(terms, ", ")
+            " WHERE a.val && ARRAY[$items]::bigint[]"
+        }
+        .JsonFlag(index, key, value) => {
+            if index < 0 || index > 2147483647 || metric.op != .JsonbAgg || metric.default_value.is_some() { fail sql.Error.Usage }
+            args.push(.Int(index))
+            args.push(.Text(key.clone()))
+            args.push(.Text(if value { "true" } else { "false" }))
+            " WHERE (a.val -> CAST(? AS int) -> CAST(? AS text)) = CAST(? AS jsonb)"
+        }
+        _ => "",
+    }
+}
+
+priv fn pg_extra_output(metric: PgMetric, value: str, mut args: Vec<sql.Val>) -> str {
+    let v = if metric.op == .ArrayAgg { "array_to_json($value)" } else { value.clone() }
+    if metric.default_value is .Some(fallback) {
+        args.push(.Text(fallback.clone()))
+        return "COALESCE(CAST($v AS text), CAST(? AS text))"
+    }
+    "CAST($v AS text)"
+}
+
+priv fn pg_correlated_call(metric: PgMetric, m: Model, mut args: Vec<sql.Val>)
+    -> str fails { sql.Error } {
+    metric.validate("agg") ?? fail sql.Error.Usage
+    let .Field(name) = metric.source else { fail sql.Error.Usage }
+    let field = pg_metric_column(m, name)?
+    let distinct = if metric.distinct { "DISTINCT " } else { "" }
+    let start = match metric.op {
+        .StringAgg => {
+            args.push(.Text(metric.delimiter.clone() ?? fail sql.Error.Usage))
+            "string_agg(${distinct}CAST($field AS text), CAST(? AS text)"
+        }
+        .ArrayAgg => "array_agg($distinct$field",
+        .JsonbAgg => "jsonb_agg($distinct$field",
+        _ => fail sql.Error.Usage,
+    }
+    let terms: Vec<str> = []
+    for order in metric.order_by {
+        let .Field(key) = order.source else { fail sql.Error.Usage }
+        let col = pg_metric_column(m, key)?
+        terms.push(if order.descending { "$col DESC" } else { "$col ASC" })
+    }
+    if !terms.is_empty() {
+        let ordering = std.text.join(terms, ", ")
+        start = "$start ORDER BY $ordering"
+    }
+    if metric.filter is .Some(condition) {
+        let .Predicate(q) = condition else { fail sql.Error.Usage }
+        let bindings: Vec<bsqlite.OwnedVal> = []
+        let predicate = db_compile_q(m, q, .PostgreSQL, mut bindings) ?? fail sql.Error.Usage
+        for v in pg_args(bindings)? { args.push(v.clone()) }
+        return "$start) FILTER (WHERE $predicate)"
+    }
+    "$start)"
+}
+
+/// One lateral aggregate per selected parent. The child queryset may
+/// itself be ordered, sliced, or filtered before matching the foreign key.
+pub fn QuerySet.pg_related_metric(q: QuerySet, column: str, children: QuerySet, fk: str,
+    metric: PgMetric, projection: PgMetricProjection = .Value, parent_filter: Option<Q> = .None)
+    -> Vec<PgAnnotatedValue> needs { sql.Db } fails { sql.Error } {
+    let .Some(field) = children.model.field(fk) else { fail sql.Error.Usage }
+    if field.kind != .Foreign(q.model.table.clone()) { fail sql.Error.Usage }
+    let link = children.model.column(fk) ?? fail sql.Error.Usage
+    let col = q.model.column(column) ?? fail sql.Error.Usage
+    let (parent, parent_args) = pg_metric_inner(q)?
+    let (child, child_args) = pg_metric_inner(children)?
+    let args: Vec<sql.Val> = []
+    let output = pg_annotation_value(metric, projection, mut args)?
+    for v in pg_args(parent_args)? { args.push(v.clone()) }
+    let call = pg_correlated_call(metric, children.model, mut args)?
+    for v in pg_args(child_args)? { args.push(v.clone()) }
+    let gate = ""
+    if parent_filter is .Some(predicate) {
+        // Evaluate this predicate in the parent model's namespace only.
+        let bindings: Vec<bsqlite.OwnedVal> = []
+        let clause = db_compile_q(q.model, predicate, .PostgreSQL, mut bindings) ?? fail sql.Error.Usage
+        gate = " AND EXISTS (SELECT 1 FROM (SELECT p.*) AS parent_row WHERE $clause)"
+        for v in pg_args(bindings)? { args.push(v.clone()) }
+    }
+    let sub = "SELECT $call AS val FROM ($child) AS b WHERE b.$link = p.id$gate"
+    let guard = pg_annotation_where(metric, projection, mut args)?
+    let order = pg_annotation_order(q)?
+    pg_annotation_read("SELECT CAST(p.$col AS text), $output FROM ($parent) AS p CROSS JOIN LATERAL ($sub) AS a$guard ORDER BY $order", args)?
+}
+
+/// Group rows by an actual model column and apply a native aggregate lookup.
+pub fn QuerySet.pg_group_metric(q: QuerySet, column: str, metric: PgMetric, projection: PgMetricProjection = .Value)
+    -> Vec<PgAnnotatedValue> needs { sql.Db } fails { sql.Error } {
+    let (inner, bindings) = pg_metric_inner(q)?
+    let source = pg_metric_column(q.model, column)?
+    let args: Vec<sql.Val> = []
+    let output = pg_annotation_value(metric, projection, mut args)?
+    let call = pg_correlated_call(metric, q.model, mut args)?
+    for v in pg_args(bindings)? { args.push(v.clone()) }
+    let sub = "SELECT $source AS group_key, $call AS val FROM ($inner) AS b GROUP BY $source"
+    let guard = pg_annotation_where(metric, projection, mut args)?
+    pg_annotation_read("SELECT CAST(a.group_key AS text), $output FROM ($sub) AS a$guard ORDER BY a.group_key", args)?
+}
+
+/// Filter a QuerySet by a grouped subselect over the same model. NULL
+/// aggregates do not satisfy SQL <>. A default must be applied explicitly.
+pub fn QuerySet.pg_excluding_metric(q: QuerySet, candidates: QuerySet, metric: PgMetric, excluded: str, columns: [str])
+    -> Vec<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    if q.model != candidates.model || metric.op != .StringAgg { fail sql.Error.Usage }
+    let (parent, params) = pg_metric_inner(q)?
+    let (child, bindings) = pg_metric_inner(candidates)?
+    let selection: Vec<str> = []
+    for name in columns {
+        let col = q.model.column(name) ?? fail sql.Error.Usage
+        selection.push("p.$col")
+    }
+    if selection.is_empty() { fail sql.Error.Usage }
+    let cols = std.text.join(selection, ", ")
+    let args = pg_args(params)?
+    let call_args: Vec<sql.Val> = []
+    let call = pg_correlated_call(metric, q.model, mut call_args)?
+    let value = pg_extra_output(metric, call, mut call_args)
+    for v in pg_args(bindings)? { args.push(v.clone()) }
+    for v in call_args { args.push(v.clone()) }
+    args.push(.Text(excluded.clone()))
+    let sub = "SELECT b.id FROM ($child) AS b GROUP BY b.id HAVING $value <> CAST(? AS text)"
+    let order = pg_annotation_order(q)?
+    pg_strings(pg_read(.Query, "SELECT $cols FROM ($parent) AS p WHERE p.id IN ($sub) ORDER BY $order", args)?)?
+}
+
+/// ARRAY(SELECT ...) preserves the inner order. With outer_order, use a
+/// scalar first-row subquery containing an outer-reference ArrayAgg.
+pub fn QuerySet.pg_array_subquery(q: QuerySet, source: str, subquery: QuerySet, column: str,
+    outer_order: Option<str> = .None) -> Vec<PgAnnotatedValue> needs { sql.Db } fails { sql.Error } {
+    let (parent, parent_args) = pg_metric_inner(q)?
+    let (child, child_args) = pg_metric_inner(subquery)?
+    let col = q.model.column(source) ?? fail sql.Error.Usage
+    let field = pg_metric_column(subquery.model, column)?
+    let array = "ARRAY(SELECT $field FROM ($child) AS b)"
+    if outer_order is .Some(name) {
+        let key = q.model.column(name) ?? fail sql.Error.Usage
+        array = "(SELECT array_agg($field ORDER BY p.$key) FROM ($child) AS b GROUP BY b.id ORDER BY b.id LIMIT 1)"
+    }
+    let args = pg_args(child_args)?
+    for v in pg_args(parent_args)? { args.push(v.clone()) }
+    let order = pg_annotation_order(q)?
+    pg_annotation_read("SELECT CAST(p.$col AS text), CAST(array_to_json($array) AS text) FROM ($parent) AS p ORDER BY $order", args)?
+}
+
+@derive(std.Eq, std.Show)
+pub enum PgMetricWarning { RemovedInDjango61Warning(str) }
+
+/// Accept Django 5.2's old ordering keyword. Record a diagnostic before
+/// reporting a conflict so callers can observe both, as Django does.
+pub fn PgMetric.legacy_ordering(mut metric: PgMetric, ordering: [PgOrder], mut warnings: Vec<PgMetricWarning>)
+    fails { PgAggregateError } {
+    if ordering.is_empty() { return }
+    warnings.push(.RemovedInDjango61Warning("The ordering argument is deprecated. Use order_by instead."))
+    if !metric.order_by.is_empty() { fail PgAggregateError.Type("Cannot specify both order_by and ordering.") }
+    for item in ordering { metric.order_by.push(item.clone()) }
+}
+
+/// Explicit Value(...) defaults serialize before both empty-query folding
+/// and SQL execution, with the same representation as pg_measure().
+pub enum PgMetricLiteral { Text(str), JsonStrings(Vec<str>), Integers(Vec<i64>) }
+
+pub fn PgMetric.with_literal_default(metric: PgMetric, value: PgMetricLiteral) -> PgMetric fails { PgAggregateError } {
+    let result = metric.clone()
+    result.default_value = .Some(match value {
+        .Text(text) => text.clone(),
+        .JsonStrings(items) => std.json.encode(items),
+        .Integers(items) => std.json.encode(items),
+    })
+    result.validate("agg")?
+    result
+}
