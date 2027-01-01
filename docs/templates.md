@@ -327,3 +327,9 @@ Use `Messages.new()` and `messages.add(.Success, "Saved")` for a flash message. 
 ## Tests
 
 Run `blood test --frozen` from the framework directory. See the [rendering cases](../framework/template_tests.blood), [URL tags](../framework/template_urls_tests.blood), [locale and message cases](../framework/template_i18n_tests.blood), [form cases](../framework/forms_tests.blood), [upload cases](../framework/upload_tests.blood) and [static file cases](../framework/static_tests.blood).
+
+## Trusted and lazy values
+
+`HtmlValue` carries ordinary text and optional callbacks for lazy resolution and HTML output. `mark_safe` preserves a custom HTML renderer. With `ctx.set_lazy`, regular interpolation uses that renderer, while `force_escape` escapes the underlying text. A transform such as `upper` cannot inherit the original HTML callback. Combining two values with `concat` keeps the safety marker only if both operands are marked safe.
+
+Use `HtmlFormatter` for reusable formatters. `html_safe` requires the formatter to supply its own plain representation and rejects a conflicting HTML callback. A formatter, an HTML callback, and a translated message explicitly marked safe all opt out of ordinary HTML escaping. Reserve them for trusted application code and trusted catalogs. `Context.set_message` escapes translated values by default.
