@@ -1,0 +1,117 @@
+namespace briar
+
+/// Preserve the SQLSTATE and primary message supplied by the actual server.
+/// Error classes follow the PostgreSQL SQLSTATE family, not message text.
+@derive(std.Eq,std.Show)
+pub enum PgWrappedFailure {
+    Programming(PgSessionFailure),
+    Integrity(PgSessionFailure),
+    Data(PgSessionFailure),
+    Operational(PgSessionFailure),
+    Database(PgSessionFailure),
+}
+
+pub fn PgWrappedFailure.wrap(err: PgSessionFailure) -> PgWrappedFailure {
+    if err is .Server(code,_) {
+        if code.starts_with("42") || code.starts_with("3F") || code.starts_with("26") { return .Programming(err.clone()) }
+        if code.starts_with("23") { return .Integrity(err.clone()) }
+        if code.starts_with("22") { return .Data(err.clone()) }
+        if code.starts_with("08") || code.starts_with("40") || code.starts_with("57") { return .Operational(err.clone()) }
+    }
+    if err is .Programming(_) { return .Programming(err.clone()) }
+    .Database(err.clone())
+}
+
+pub fn PgBackend.checked_query(backend: PgBackend,mut session: PgSession,source: str,params: [str] = [])
+    -> PgSessionResult needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots } fails { PgWrappedFailure } {
+    backend.query(mut session,source,params) catch {
+        error => fail PgWrappedFailure.wrap(error),
+    }
+}
+
+priv fn pg_more_ident(name: str) -> str fails { PgSessionFailure } {
+    if name.is_empty() || name.contains("\0") || name.len() > 63 {
+        fail PgSessionFailure.Configuration("Invalid PostgreSQL identifier.")
+    }
+    let quoted = name.replace("\"","\"\"")
+    "\"$quoted\""
+}
+
+@derive(Copy,std.Eq,std.Show)
+pub enum PgRoutineType { Integer, BigInt, Text, Boolean }
+
+priv fn PgRoutineType.sql_name(kind: PgRoutineType) -> str {
+    match kind {
+        .Integer => "INTEGER",
+        .BigInt => "BIGINT",
+        .Text => "TEXT",
+        .Boolean => "BOOLEAN",
+    }
+}
+
+/// PostgreSQL callproc targets functions. Explicit casts also distinguish
+/// overloaded functions on the same connection. Arguments are always bound.
+pub struct PgRoutine {
+    pub schema: str,
+    pub name: str,
+    pub parameter_types: Vec<PgRoutineType> = [],
+}
+
+priv fn PgRoutine.qualified(routine: PgRoutine) -> str fails { PgSessionFailure } {
+    let schema = pg_more_ident(routine.schema)?
+    let name = pg_more_ident(routine.name)?
+    "$schema.$name"
+}
+
+pub fn PgBackend.callproc(backend: PgBackend, mut session: PgSession, cursor: PgSessionCursor, routine: PgRoutine,
+    values: [str] = []) -> PgSessionResult needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { PgSessionFailure } {
+    if values.len != routine.parameter_types.len() { fail PgSessionFailure.Programming("Wrong number of function arguments.") }
+    let args: Vec<str> = []
+    for i in 0..values.len {
+        let n = i+1
+        let kind = routine.parameter_types[i].sql_name()
+        let marker = "$"
+        args.push("$marker$n::$kind")
+    }
+    let sql = "SELECT * FROM ${routine.qualified()?}(${std.text.join(args,", ")})"
+    backend.execute(mut session,cursor,sql,values)?
+}
+
+pub fn PgBackend.remove_procedure(backend: PgBackend,mut session: PgSession,routine: PgRoutine)
+    needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots } fails { PgSessionFailure } {
+    let types: Vec<str> = []
+    for kind in routine.parameter_types { types.push(kind.sql_name()) }
+    let _ = backend.query(mut session,"DROP FUNCTION ${routine.qualified()?}(${std.text.join(types,", ")})")?
+}
+
+@derive(Copy,std.Eq,std.Show)
+pub enum PgTestDatabaseOutcome { Created, Reused }
+
+@derive(std.Eq,std.Show)
+pub enum PgTestDatabaseStop { Cancelled, Failed(PgSessionFailure) }
+
+/// Equivalent to non-autoclobber test database creation with an explicit
+/// "no" to any replacement prompt. Never drops an existing database.
+pub fn PgBackend.create_test_database(backend: PgBackend,mut session: PgSession,name: str,keep: bool)
+    -> PgTestDatabaseOutcome needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots } fails { PgTestDatabaseStop } {
+    if !name.starts_with("test_") || session.in_transaction() || !session.autocommit() {
+        fail PgTestDatabaseStop.Failed(.Configuration("Requires a test_ database name and an autocommit connection."))
+    }
+    let ident = pg_more_ident(name) catch { e => fail PgTestDatabaseStop.Failed(e) }
+    if keep {
+        let prior = backend.query(mut session,"SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1",[name.clone()]) catch {
+            e => fail PgTestDatabaseStop.Failed(e),
+        }
+        if !prior.rows.is_empty() { return .Reused }
+    }
+    let _ = backend.query(mut session,"CREATE DATABASE $ident") catch {
+        e => {
+            if e is .Server("42P04",_) {
+                if keep { return .Reused }
+                fail PgTestDatabaseStop.Cancelled
+            }
+            fail PgTestDatabaseStop.Failed(e)
+        },
+    }
+    .Created
+}

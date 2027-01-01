@@ -1,0 +1,109 @@
+namespace briar
+
+// Adapted from tests/backends/postgresql/test_creation.py, backends/test_utils.py
+// and db_utils/tests.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+test "postgres backends.postgresql.test_creation.DatabaseCreationTests.test_create_test_db" {
+    provide { std.sys.Host } {
+        let url = pg_session_url()
+        let owner = PgBackend.open(url)?
+        defer PgBackend.close(move owner)
+        let session = owner.session()
+        defer owner.finish(move session)
+        owner.connect(mut session)?
+        let pid = session.backend_pid() ?? fail PgSessionFailure.Closed
+        let dbname = "test_briar_creation_$pid"
+        let other = "test_briar_denied_$pid"
+        assert owner.create_test_database(mut session,dbname,false)? == .Created
+        defer { let _ = try owner.query(mut session,"DROP DATABASE \"$dbname\"") }
+        // PostgreSQL raises DuplicateDatabase. Declining replacement
+        // cancels creation without removing the preexisting database.
+        assert (try owner.create_test_database(mut session,dbname,false)) is .Err(.Cancelled)
+        assert owner.create_test_database(mut session,dbname,true)? == .Reused
+        // The built-in role lacks CREATEDB even in the disposable superuser
+        // database. Keep this connection separate from the cleanup owner.
+        let restricted = PgBackend.open(url,PgSessionSettings { assume_role: .Some("pg_read_all_data") })?
+        defer PgBackend.close(move restricted)
+        let reader = restricted.session()
+        defer restricted.finish(move reader)
+        for keep in [false,true] {
+            let denied = try restricted.create_test_database(mut reader,other,keep)
+            assert denied is .Err(.Failed(.Server("42501",_)))
+        }
+        assert restricted.create_test_database(mut reader,dbname,true)? == .Reused
+        assert owner.query(mut session,"SELECT datname FROM pg_database WHERE datname IN ($1, $2)",[dbname.clone(),other])?.scalar()? == dbname
+    }
+}
+
+priv fn pg_more_procedure(statement: str,values: [str],kinds: Vec<PgRoutineType>) needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,std.sys.Env } fails { PgSessionFailure } {
+    let backend = PgBackend.open(pg_session_url())?
+    defer PgBackend.close(move backend)
+    let session = backend.session()
+    defer backend.finish(move session)
+    let routine = PgRoutine { schema: "pg_temp",name: "test_procedure",parameter_types: kinds.clone() }
+    let setup = backend.cursor(mut session)?
+    let _ = backend.execute(mut session,setup,statement)?
+    setup.close()
+    let fresh = backend.cursor(mut session)?
+    let result = backend.callproc(mut session,fresh,routine,values)?
+    assert result.rows.len() == 1
+    fresh.close()
+    backend.remove_procedure(mut session,routine)?
+    let query = "SELECT count(*) FROM pg_proc WHERE pronamespace = pg_my_temp_schema() AND proname = $1"
+    assert backend.query(mut session,query,["test_procedure"])?.scalar()? == "0"
+}
+
+test "postgres backends.test_utils.CursorWrapperTests.test_callproc_without_params" {
+    provide { std.sys.Host } {
+        let sql = "CREATE FUNCTION pg_temp.test_procedure () RETURNS void AS 'DECLARE V_I INTEGER; BEGIN V_I := 1; END;' LANGUAGE plpgsql"
+        pg_more_procedure(sql,[],[])?
+    }
+}
+
+test "postgres backends.test_utils.CursorWrapperTests.test_callproc_with_int_params" {
+    provide { std.sys.Host } {
+        let sql = "CREATE FUNCTION pg_temp.test_procedure (P_I INTEGER) RETURNS void AS 'DECLARE V_I INTEGER; BEGIN V_I := P_I; END;' LANGUAGE plpgsql"
+        pg_more_procedure(sql,["1"],[.Integer])?
+    }
+}
+
+test "postgres db_utils.tests.DatabaseErrorWrapperTests.test_reraising_backend_specific_database_exception" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url())?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        backend.set_autocommit(mut session,false)?
+        let _ = backend.query(mut session,"SET LOCAL search_path TO pg_temp")?
+        let result = try backend.checked_query(mut session,"DROP TABLE \"X\"")
+        let .Err(.Programming(cause)) = result else { fail PgSessionFailure.Decode }
+        let .Server(sqlstate,primary) = cause else { fail PgSessionFailure.Decode }
+        assert sqlstate == "42P01"
+        assert primary == "table \"X\" does not exist"
+        backend.rollback(mut session)?
+    }
+}
+
+test "PostgreSQL callproc selects exact overloads and keeps text values bound" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url())?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        let cursor = backend.cursor(mut session)?
+        defer { cursor.close() }
+        let _ = backend.execute(mut session,cursor,"CREATE FUNCTION pg_temp.echo(i integer) RETURNS integer LANGUAGE SQL AS 'SELECT i+1'")?
+        let _ = backend.execute(mut session,cursor,"CREATE FUNCTION pg_temp.echo(i text) RETURNS text LANGUAGE SQL AS 'SELECT i'")?
+        let number = PgRoutine { schema: "pg_temp",name: "echo",parameter_types: [.Integer] }
+        let text = PgRoutine { schema: "pg_temp",name: "echo",parameter_types: [.Text] }
+        assert backend.callproc(mut session,cursor,number,["6"])?.scalar()? == "7"
+        assert backend.callproc(mut session,cursor,text,["6"])?.scalar()? == "6"
+        let value = "O'Connor — blue"
+        assert backend.callproc(mut session,cursor,text,[value.clone()])?.scalar()? == value
+        assert (try backend.callproc(mut session,cursor,number)) is .Err(.Programming(_))
+        backend.remove_procedure(mut session,number)?
+        assert backend.callproc(mut session,cursor,text,["7"])?.scalar()? == "7"
+        backend.remove_procedure(mut session,text)?
+    }
+}

@@ -1,0 +1,67 @@
+namespace briar
+
+/// Capture a bounded sequence of user queries. Complete opening and optional
+/// initialization before setting the baseline. Do not silently miscount after
+/// the session's ring buffer fills. Do not clear the log inside the callback.
+@inline
+pub fn PgBackend.capture_queries(backend: PgBackend,mut session: PgSession,
+    initialize: |mut PgSession| from { initialize } fails E,
+    body: |mut PgSession| from { body } fails E)
+    -> Vec<str> needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots } fails { PgSessionFailure,E } {
+    if !backend.config.log_queries || session.limit == 0 { fail PgSessionFailure.Configuration("Query logging is disabled.") }
+    let prior = session.checkout
+    backend.ensure(mut session)?
+    if session.checkout != prior { initialize(mut session)? }
+    let prefix = session.queries.clone()
+    let size = prefix.len()
+    let checkout = session.checkout
+    body(mut session)?
+    if checkout != session.checkout || session.queries.len() < size || session.queries.len() == session.limit {
+        fail PgSessionFailure.Programming("The query log may have been reset or truncated during capture.")
+    }
+    for i in 0..size {
+        if prefix[i] != session.queries[i] { fail PgSessionFailure.Programming("Query log changed while capturing queries.") }
+    }
+    let captured: Vec<str> = []
+    for i in size..session.queries.len() { captured.push(session.queries[i].clone()) }
+    captured
+}
+
+/// Own one outer transaction. The database and pending callbacks have the
+/// same lifetime. Closing a session abandons both. Nested scopes require a
+/// savepoint and are rejected here. A dispatch failure follows the commit.
+/// Do not issue transaction control manually in body. Use set_rollback()
+/// on the queue to request rollback without failing the scope.
+@inline
+pub fn PgBackend.atomic_scope<T>(backend: PgBackend,mut session: PgSession,
+    body: |mut PgSession,mut CommitQueue<T>| from { body } fails E,
+    dispatch: |mut PgSession,T| from { dispatch } fails E)
+    needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots } fails { PgSessionFailure,E } {
+    if session.in_atomic_block || !session.autocommit() || session.in_transaction() {
+        fail PgSessionFailure.Programming("An outer atomic scope requires an idle autocommit session.")
+    }
+    let hooks: CommitQueue<T> = CommitQueue { pending: [],rollback: false }
+    backend.set_autocommit(mut session,false)?
+    let checkout = session.checkout
+    session.in_atomic_block = true
+    let committed = false
+    {
+        defer {
+            session.in_atomic_block = false
+            if !committed && session.in_transaction() && (try backend.rollback(mut session)) is .Err(_) {
+                backend.disconnect(mut session)
+            }
+            session.automatic = true
+            session.closed_in_transaction = false
+        }
+        body(mut session,mut hooks)?
+        if session.closed_in_transaction || session.backend_pid().is_none() { return }
+        if checkout != session.checkout || !session.in_transaction() {
+            fail PgSessionFailure.Programming("The session transaction was changed inside an atomic scope.")
+        }
+        if hooks.needs_rollback() { backend.rollback(mut session)?; return }
+        backend.commit(mut session)?
+        committed = true
+    }
+    for event in hooks.pending { dispatch(mut session,event)? }
+}

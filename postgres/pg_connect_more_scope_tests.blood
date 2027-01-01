@@ -1,0 +1,139 @@
+namespace briar
+
+// Adapted from tests/test_utils/tests.py, transaction_hooks/tests.py
+// and transactions/tests.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+test "postgres test_utils.tests.AssertNumQueriesUponConnectionTests.test_ignores_connection_configuration_queries" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url(),PgSessionSettings { log_queries: true })?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        backend.connect(mut session)?
+        let pid = session.backend_pid() ?? fail PgSessionFailure.Closed
+        let table = "test_briar_car_$pid"
+        let _ = backend.query(mut session,"CREATE TABLE $table (id integer primary key, name text)")?
+        defer { let _ = try backend.query(mut session,"DROP TABLE $table") }
+        backend.disconnect(mut session)
+        session.reset_queries()
+        let recorded = backend.capture_queries(mut session,|mut db: PgSession| {
+            assert backend.query(mut db,"SELECT 1")?.scalar()? == "1"
+        },|mut db: PgSession| {
+            let cars = backend.query(mut db,"SELECT id, name FROM $table")?
+            assert cars.rows.is_empty()
+        })?
+        assert recorded == ["SELECT id, name FROM $table"]
+        assert session.query_log().statements == ["SELECT 1","SELECT id, name FROM $table"]
+    }
+}
+
+test "postgres transaction_hooks.tests.TestConnectionOnCommit.test_hooks_cleared_on_reconnect" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url())?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        backend.connect(mut session)?
+        let pid = session.backend_pid() ?? fail PgSessionFailure.Closed
+        let table = "test_briar_thing_$pid"
+        let _ = backend.query(mut session,"CREATE TABLE $table (num integer)")?
+        defer { let _ = try backend.query(mut session,"DROP TABLE $table") }
+        let notified: Vec<i64> = []
+        backend.atomic_scope(mut session,|mut db: PgSession,mut hooks: CommitQueue<i64>| {
+            let _ = backend.query(mut db,"INSERT INTO $table (num) VALUES (1)")?
+            hooks.on_commit(1)
+            backend.disconnect(mut db)
+        },|mut _db: PgSession,n: i64| { notified.push(n) })?
+        assert session.backend_pid().is_none() && notified.is_empty()
+        backend.connect(mut session)?
+        assert session.backend_pid() != .Some(pid)
+        backend.atomic_scope(mut session,|mut db: PgSession,mut hooks: CommitQueue<i64>| {
+            let _ = backend.query(mut db,"INSERT INTO $table (num) VALUES (2)")?
+            hooks.on_commit(2)
+        },|mut db: PgSession,n: i64| {
+            assert !db.in_atomic_block && db.autocommit() && !db.in_transaction()
+            notified.push(n)
+        })?
+        assert notified == [2]
+        assert backend.query(mut session,"SELECT num FROM $table ORDER BY num")?.scalar()? == "2"
+    }
+}
+
+test "postgres transactions.tests.AtomicErrorsTests.test_atomic_prevents_queries_in_broken_transaction_after_client_close" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url())?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        backend.connect(mut session)?
+        let pid = session.backend_pid() ?? fail PgSessionFailure.Closed
+        let table = "test_briar_reporter_$pid"
+        let _ = backend.query(mut session,"CREATE TABLE $table (first_name text, last_name text)")?
+        defer { let _ = try backend.query(mut session,"DROP TABLE $table") }
+        let insert = "INSERT INTO $table(first_name,last_name) VALUES ($1,$2)"
+        backend.atomic_scope(mut session,|mut db: PgSession,mut _hooks: CommitQueue<i64>| {
+            let _ = backend.query(mut db,insert,["Archibald","Haddock"])?
+            backend.disconnect(mut db)
+            assert db.closed_in_transaction
+            let attempt = try backend.query(mut db,insert,["Cuthbert","Calculus"])
+            assert attempt is .Err(.Programming("Cannot open a new connection in an atomic block."))
+        },|mut _db: PgSession,_n: i64| { assert false })?
+        assert backend.query(mut session,"SELECT count(*) FROM $table")?.scalar()? == "0"
+    }
+}
+
+test "PostgreSQL atomic scope drops callbacks on rollback and failure and does not undo a commit on dispatch error" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url())?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        let _ = backend.query(mut session,"CREATE TEMP TABLE pending_hook(num integer PRIMARY KEY)")?
+        let received: Vec<i64> = []
+        backend.atomic_scope(mut session,|mut db: PgSession,mut hooks: CommitQueue<i64>| {
+            let _ = backend.query(mut db,"INSERT INTO pending_hook VALUES (1)")?
+            hooks.on_commit(1)
+            hooks.set_rollback()
+        },|mut _db: PgSession,n: i64| { received.push(n) })?
+        assert received.is_empty() && session.autocommit()
+        assert backend.query(mut session,"SELECT count(*) FROM pending_hook")?.scalar()? == "0"
+        let failed = try backend.atomic_scope(mut session,|mut db: PgSession,mut hooks: CommitQueue<i64>| {
+            let _ = backend.query(mut db,"INSERT INTO pending_hook VALUES (2)")?
+            hooks.on_commit(2)
+            let _ = backend.query(mut db,"INSERT INTO pending_hook VALUES (2)")?
+        },|mut _db: PgSession,n: i64| { received.push(n) })
+        assert failed is .Err(.Server("23505",_))
+        assert received.is_empty() && !session.in_transaction() && session.autocommit()
+        let dispatched = try backend.atomic_scope(mut session,|mut db: PgSession,mut hooks: CommitQueue<i64>| {
+            let _ = backend.query(mut db,"INSERT INTO pending_hook VALUES (3)")?
+            hooks.on_commit(3)
+            hooks.on_commit(4)
+        },|mut _db: PgSession,n: i64| {
+            received.push(n)
+            fail PgSessionFailure.Programming("Dispatch failed.")
+        })
+        assert dispatched is .Err(.Programming("Dispatch failed."))
+        assert received == [3]
+        assert backend.query(mut session,"SELECT num FROM pending_hook")?.scalar()? == "3"
+    }
+}
+
+test "PostgreSQL query capture rejects a saturated log and skips setup when already connected" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url(),PgSessionSettings { log_queries: true,queries_limit: 2 })?
+        defer PgBackend.close(move backend)
+        let session = backend.session()
+        defer backend.finish(move session)
+        backend.connect(mut session)?
+        let captured = backend.capture_queries(mut session,|mut _db: PgSession| { assert false },
+            |mut db: PgSession| { let _ = backend.query(mut db,"SELECT 1")? })?
+        assert captured == ["SELECT 1"]
+        let overflow = try backend.capture_queries(mut session,|mut _db: PgSession| { assert false },
+            |mut db: PgSession| {
+                let _ = backend.query(mut db,"SELECT 2")?
+                let _ = backend.query(mut db,"SELECT 3")?
+            })
+        assert overflow is .Err(.Programming(_))
+    }
+}
