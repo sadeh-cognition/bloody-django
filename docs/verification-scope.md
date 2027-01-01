@@ -1,0 +1,34 @@
+# What the Django comparison establishes
+
+This is a development build. Keep the release decision separate from the number of named test ports. The [coverage table](coverage.md) describes the product surface and the [combined list](../compatibility/reports/combined-outstanding.csv) identifies every outstanding reference method.
+
+## How to read the counts
+
+* The denominator is 16,802 distinct test method definitions in Django 5.2.20. A method inherited by several classes counts once. A named port maps one of these definitions to Blood source.
+* The SQLite reference suite includes successful Python executions even where the Blood method is pending. A passing Python test alone gives no Blood credit.
+* The PostgreSQL runner verifies additional methods on both supported major versions. Only the PostgreSQL-only names that pass the two native modes and their Python comparisons are deducted from the core backlog. The two database versions do not multiply the count.
+* The [replacement audit](../compatibility/reports/replacement-status.csv) starts from two historical lists of weak tests. Those findings overlap the combined backlog. The audit cannot detect every weak assertion in other files. Review each new port against its upstream fixture, action, result and side effects.
+* The raw native count also includes internal regressions. Use the paired evidence to evaluate a port. A passing suite is insufficient evidence of total compatibility.
+
+## Scope of the adaptations
+
+| Area | Behavior checked | Limit that still matters |
+| --- | --- | --- |
+| [Admin](admin-inline-panels.md) | SQLite-backed staff permissions, typed form selection, read-only rendering, [choice lists and deletion previews](admin-inline-choices.md) | The panel API requires explicit registration. It does not install arbitrary change handlers, inherited model writes or protected inline POST validation. |
+| [Application startup](../framework/app_startup.blood) | Initialization warnings and reads or writes on two aliases, including PostgreSQL procedures | The host invokes typed callbacks. Arbitrary Python module imports are outside the loader. |
+| [Management commands](../framework/management_launch.blood) | File-based settings, argument precedence, app lookup, stream selection, system checks | Applications must be registered. The [local template generator](../framework/project_templates.blood) writes Blood sources. It accepts a bounded local tree and ASCII identifiers. It does not fetch or unpack remote project archives. |
+| [Live HTTP test support](../framework/live_test_server.blood) | Bounded loopback requests, repeated requests on a connection, HEAD and streaming response headers | The test client scripts both ends of a connection. The callback runs in the caller's transaction. Nested requests on independent server threads need separate coverage. |
+| [PostgreSQL](postgres-columns.md) | Column changes, constraints, transaction rollback, locking from independent connections and query results | Column edits use explicit typed plans. They cannot infer migration graphs. Custom tablespace syntax was checked separately from live DDL using the default tablespace. |
+| [Connection adapter](../postgres/pg_backend_review_cursor.blood) | Physical session state, role and timezone selection, procedure calls and cursor use | The text cursor binds up to four text arguments. Connection cleanup is deterministic. Python garbage collection and implicit caller-frame discovery remain distinct. |
+| [Test runner](../framework/runner_discovery.blood) | Registered suites, labels, result reporting, ordering, query counts and rollback | Test discovery uses explicit registrations. Remote event transport uses typed data. Python pickle and interpreter-specific stack visibility remain separate cases. |
+
+## Release decision
+
+Run the [ordinary verification workflow](../scripts/verify.sh) and the [strict combined gate](../scripts/postgres_report.py) against the same checkout.
+
+~~~sh
+python3 scripts/postgres_report.py
+python3 scripts/postgres_report.py --require-complete
+~~~
+
+An incomplete-coverage exit keeps the parity claim open. The deployment checks exercise a specific Linux configuration and sample workload. The remaining production work also includes independent security review, target-environment load and recovery testing, and operational procedures for the selected database and deployment platform.

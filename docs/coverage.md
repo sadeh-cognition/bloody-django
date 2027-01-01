@@ -17,6 +17,8 @@ The reference is [Django 5.2.20 LTS](https://www.djangoproject.com/download/#sup
 
 ## Evidence
 
+See [verification scope and remaining limitations](verification-scope.md) for the differences between the method inventory, native test counts and the release decision.
+
 - [408 checks](reference.md) cover 339 comparisons with Django and 69 additional admin checks. The same 65 HTTP/database comparisons also run under the worker pool. Repeated runs do not increase the unique total.
 - The [port report](porting.md) distinguishes named upstream ports, partial adaptations and outstanding definitions. The [native tests](../framework) also exercise Blood-specific behavior. The [generated app tests](../framework/starter/site_tests.in) exercise the public API from a different package.
 - [The HTTPS test](../scripts/check_deployment.py) checks redirects, allowed hosts, session protection, rate limiting, database integrity and recovery on loopback. [The load test](../scripts/check_load.py) compares confirmed writes with persisted votes.
