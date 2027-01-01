@@ -4,6 +4,7 @@ Mount `doc_routes()` behind the normal gateway and dispatch those requests to `d
 
 ~~~blood
 let docs = AdminDocs { models: doc_auth_models() }
+docs.pages.engines.register("default",Templates.new())
 let pattern = route("polls:index","/polls/",[.Get])
 docs.pages.register_view(move pattern,AdminView.Function("polls.views","index"),
     "Browse the latest questions.\n\nSee :model:`polls.Question`.")
@@ -12,7 +13,7 @@ let patterns = doc_routes(docs.base)
 
 `AdminDocs.serve` loads the current user from the session. Inactive, anonymous and non-staff users go to login with a local return URL. Models require a staff superuser or the app's view or change grant. Model documentation uses `DocModel` entries supplied by the app. A schema describes real database columns. `DocColumn`, `DocCollection` and `DocMember` describe labels, relationships, methods, arguments, properties and docstrings. The application must keep these definitions aligned with its public model API.
 
-`DocPages.register_view` associates routes with their public names and documentation. Dynamic URL configurations can provide `urlconf`. `DocPages.load_templates` loads snapshots of templates, and `use_sites` resolves optional site metadata. Only expose templates and documentation intended for all staff with access. The lower-level `page` function accepts an already trusted identity and grants. Never populate those from client headers or form data.
+`DocPages.register_view` associates routes with their public names and documentation. Dynamic URL configurations can provide `urlconf`. `DocPages.load_templates` loads snapshots of templates. The first configured engine supplies the tag, filter and template indexes. With no engines those indexes are empty. `use_sites` resolves optional site metadata. Only expose templates and documentation intended for all staff with access. The lower-level `page` function accepts an already trusted identity and grants. Never populate those from client headers or form data.
 
 The [markup renderer](../framework/admin_rst.blood) supports the tested paragraphs, headings, lists, emphasis, literal text and documentation links. It escapes raw HTML and never reads files, makes network requests or executes directives. `RstSource` supplies a name for diagnostics and an optional mount path. The default role is local to a publisher. Warnings are available as data. This subset does not support every Docutils directive or import Python objects. `available = false` selects the Django-compatible diagnostic page. Python and Docutils are used only for reference tests.
 
