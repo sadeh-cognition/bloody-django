@@ -1,0 +1,196 @@
+namespace briar
+
+priv fn named_find(history: [NamedMigration], key: MigrationKey) -> Option<u64> {
+    for i in 0..history.len { if history[i].key == key { return .Some(i) } }
+    .None
+}
+
+// The executor accepts a squash at the first version of its span. Subsequent
+// steps may retain their original numbers while both paths are on disk.
+priv fn named_span_end(history: [NamedMigration], step: NamedMigration) -> u64 fails { bsqlite.Error } {
+    let count = 0u64
+    let stack = step.replaces.clone()
+    let seen: Vec<MigrationKey> = []
+    while !stack.is_empty() {
+        let key = stack.pop() ?? fail bsqlite.Error.Usage
+        if key == step.key || seen.contains(key) { fail bsqlite.Error.Usage }
+        seen.push(key.clone())
+        if named_find(history,key) is .Some(i) && !history[i].replaces.is_empty() {
+            stack.append_cloned(history[i].replaces)
+        } else { count += 1 }
+    }
+    if count == 0 { return step.schema.version }
+    step.schema.version.checked_add(count-1) ?? fail bsqlite.Error.Usage
+}
+
+// A replacement cannot change the schema to which it claims to be
+// equivalent. In particular no submitted SQL should be required merely
+// because a new squash was published after all its originals were applied.
+priv fn named_check_squash(history: [NamedMigration], step: NamedMigration) fails { bsqlite.Error } {
+    let next = step.schema.version
+    let previous: Option<u64> = .None
+    for key in step.replaces {
+        if key.name.is_empty() || key.app != step.key.app { fail bsqlite.Error.Usage }
+        if named_find(history,key) is .Some(i) {
+            let item = history[i]
+            if item.schema.version != next { fail bsqlite.Error.Usage }
+            if previous is .Some(p) && !item.dependencies.contains(history[p].key) && !history[p].run_before.contains(key) {
+                fail bsqlite.Error.Usage
+            }
+            previous = .Some(i)
+            next = named_span_end(history,item)?.checked_add(1) ?? fail bsqlite.Error.Usage
+        } else {
+            // A fully retired chain can still have a replacement in source.
+            previous = .None
+            next = next.checked_add(1) ?? fail bsqlite.Error.Usage
+        }
+    }
+    if previous is .Some(i) {
+        let terminal = history[i].schema
+        if terminal.models != step.schema.models || terminal.indexes != step.schema.indexes {
+            fail bsqlite.Error.Mismatch
+        }
+    }
+}
+
+/// A squash targeted on a partly applied branch resolves to its last
+/// surviving original. Explicit original targets stay on the original path.
+priv fn named_resolve_targets(history: [NamedMigration], graph: MigrationGraph, targets: [MigrationKey])
+    -> Vec<MigrationKey> fails { bsqlite.Error } {
+    let resolved: Vec<MigrationKey> = []
+    for target in targets {
+        let key = target.clone()
+        let depth = 0u64
+        while !key.name.is_empty() && !graph.contains(key) {
+            if depth >= history.len { fail bsqlite.Error.Usage }
+            let item = history[named_index(history,key)?]
+            if item.replaces.is_empty() { fail bsqlite.Error.Usage }
+            key = item.replaces[item.replaces.len()-1].clone()
+            depth += 1
+        }
+        resolved.push(move key)
+    }
+    resolved
+}
+
+priv fn named_effective(mut db: bsqlite.Database, history: [NamedMigration], targets: [MigrationKey])
+    -> LoadedMigrations needs { std.sys.Fs } fails { bsqlite.Error } {
+    let recorded: Vec<MigrationKey> = []
+    let replaced: Vec<MigrationKey> = []
+    for step in history { replaced.append_cloned(step.replaces) }
+    for row in migration_records(mut db)? {
+        let key = migration_key(row[0],row[1])
+        if named_find(history,key) is .Some(i) {
+            if named_definition(history[i]) != row[2] { fail bsqlite.Error.Mismatch }
+        } else if !replaced.contains(key) || row[2].is_empty() {
+            fail bsqlite.Error.Mismatch
+        }
+        recorded.push(move key)
+    }
+    let loader = MigrationLoader.from_history(history)
+    let loaded = loader.for_targets(recorded,targets) ?? fail bsqlite.Error.Usage
+    named_validate(loaded.graph,history)?
+    if replaced.is_empty() {
+        let ordered: Vec<MigrationKey> = []
+        for key in recorded {
+            for parent in loaded.graph.parents(key) ?? fail bsqlite.Error.Mismatch {
+                if !ordered.contains(parent) { fail bsqlite.Error.Mismatch }
+            }
+            ordered.push(key.clone())
+        }
+        return loaded
+    }
+    for step in history {
+        if step.replaces.is_empty() { continue }
+        named_check_squash(history,step)?
+        if recorded.contains(step.key) {
+            for key in step.replaces {
+                if !recorded.contains(key) { fail bsqlite.Error.Mismatch }
+            }
+        }
+    }
+    loaded.check_consistent_history() ?? fail bsqlite.Error.Mismatch
+    // A replacement may have been recorded long after its successors.
+    // Reconstruct effective heads from dependency order, never ledger IDs.
+    let ordered: Vec<MigrationKey> = []
+    for key in loaded.generate_plan(loaded.graph.leaf_nodes()) ?? fail bsqlite.Error.Mismatch {
+        if loaded.applied.contains(key) { ordered.push(key.clone()) }
+    }
+    if ordered.len() != loaded.applied.len() { fail bsqlite.Error.Mismatch }
+    loaded.applied = move ordered
+    loaded
+}
+
+/// Return the app snapshots represented by the ledger, even after a fake
+/// migration or an empty plan. This performs no DDL or ledger writes.
+pub fn named_applied_state(mut db: bsqlite.Database, history: [NamedMigration]) -> Migration
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let loaded = named_effective(mut db,history,[])?
+    named_state(history,loaded.applied,migration_key("",""))?
+}
+
+/// Record one known snapshot with its full immutable schema signature.
+pub fn MigrationRecorder.record_snapshot(mut db: bsqlite.Database, step: NamedMigration)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    MigrationRecorder.record_applied(mut db,step.key,named_definition(step))?
+}
+
+// The loader has already rejected overlapping groups and cycles. Expand
+// nested squashes to every represented original without recursive calls.
+priv fn named_record_step(mut db: bsqlite.Database, history: [NamedMigration], action: MigrationAction)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let stack: Vec<MigrationKey> = [action.key.clone()]
+    let keys: Vec<MigrationKey> = []
+    while !stack.is_empty() {
+        let key = stack.pop() ?? fail bsqlite.Error.Usage
+        if named_find(history,key) is .Some(i) { stack.append_cloned(history[i].replaces) }
+        keys.push(move key)
+    }
+    for i in 0..keys.len() {
+        let key = keys[keys.len()-i-1]
+        if action.backwards {
+            MigrationRecorder.record_unapplied(mut db,key)?
+        } else if named_find(history,key) is .Some(j) {
+            MigrationRecorder.record_snapshot(mut db,history[j])?
+        } else {
+            // The original is no longer available. This marker cannot pass
+            // as a valid signature if an old definition reappears later.
+            MigrationRecorder.record_applied(mut db,key,"retired:${action.key.label()}")?
+        }
+    }
+}
+
+// Reconcile even when the SQL plan was empty. On a partial rollback remove
+// obsolete parent markers as well. This always runs inside the same writer
+// transaction as the operations and the original records.
+priv fn named_reconcile(mut db: bsqlite.Database, history: [NamedMigration])
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pending: Vec<MigrationKey> = []
+    for item in history { if !item.replaces.is_empty() { pending.push(item.key.clone()) } }
+    if pending.is_empty() { return }
+    let keys = MigrationRecorder.applied_migrations(mut db)?
+    while !pending.is_empty() {
+        let next: Vec<MigrationKey> = []
+        for key in pending {
+            let item = history[named_index(history,key)?]
+            let complete = true
+            let wait = false
+            for member in item.replaces {
+                if pending.contains(member) { wait = true }
+                if !keys.contains(member) { complete = false }
+            }
+            if wait { next.push(key.clone()); continue }
+            if complete && !keys.contains(key) {
+                MigrationRecorder.record_snapshot(mut db,item)?
+                keys.push(key.clone())
+            } else if !complete && keys.contains(key) {
+                MigrationRecorder.record_unapplied(mut db,key)?
+                let keep: Vec<MigrationKey> = []
+                for other in keys { if other != key { keep.push(other.clone()) } }
+                keys = move keep
+            }
+        }
+        if next.len() == pending.len() { fail bsqlite.Error.Usage }
+        pending = move next
+    }
+}

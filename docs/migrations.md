@@ -36,13 +36,43 @@ assert changes.len() == 2
 
 Include the full immutable history on every call. Declare a dependency on each referenced app's required version. Alternatively, `run_before` on a parent adds an edge to a child. A target that has already been applied will undo later changes in its own app and any changes that depend on them. A sibling app that only requires the target can stay in place. To roll an app all the way back, target `briar.migration_key("books","")`. **Rollback can drop tables and columns.** Inspect the plan and back up the database first.
 
+## Replacing a migration chain
+
+To publish a squash, keep its original steps in the catalog. Give the replacement the first step's version, the last step's complete models and indexes, and the dependencies required to create that schema directly. Set `replaces` to the ordered keys of the contiguous same-app chain. The snapshot describes the direct transition from the preceding schema. Omit temporary fields, retired tables and intermediate renames that have no effect on that transition. For example, with two existing initial steps and their final schema, add the following entry to the history.
+
+```blood
+let squashed = briar.NamedMigration {
+    key: briar.migration_key("catalog","0001_squashed_0002"),
+    replaces: [first.key.clone(),second.key.clone()],
+    schema: briar.Migration {
+        version: 1,
+        models: second.schema.models.clone(),
+        indexes: second.schema.indexes.clone()
+    }
+}
+```
+
+A fresh database executes the replacement once and records both the originals and the replacement in one transaction. If only the first step was applied, the executor uses the remaining original step. Applying an empty plan also adds a missing marker for a fully applied group. Explicitly targeting an original step reopens the chain, including nested groups. Rolling back a group removes its ledger entries. A successor can retain the original next version during transition.
+
+`named_graph(history)` describes a fresh database. Use `MigrationLoader.from_history(history).load(mut db)?` to inspect the effective graph on a given database, or `named_applied_state(mut db,history)?` to reconstruct the applied models and indexes from the ledger. Neither call changes the database. Keep the original definitions until every deployment has recorded its replacement. Once an original has been retired, the executor cannot roll back to that intermediate schema. Review [prune restrictions](migration-commands.md) before deleting any history.
+
+## Adopting existing tables
+
+`named_plan` and `migrate_named` accept an optional final `MigrationMode`. The default `.Apply` executes the planned SQL. `.FakeInitial` detects tables and columns created by initial steps, including explicit many-to-many intermediary models. Set `initial: .Some(true)` on each step in a split initial migration, or `.Some(false)` to disable detection. `NamedMigration.detect_soft_applied(mut db,history)?` checks for the added objects. Adoption also checks the combined destination with the SQLite snapshot inspector. A plan consisting entirely of initial adoptions allows ASCII case differences in catalog identifiers. Match the physical spelling exactly before executing subsequent schema changes. The inspector does not compare check expressions or trigger bodies.
+
+**`.Fake` changes the ledger without executing or validating the SQL.** Use it only after confirming the physical schema and any required data changes independently. A fake rollback leaves all tables and rows intact. A later real migration checks its starting schema. Each returned `MigrationStep.faked` tells the caller whether SQL was skipped.
+
+## Intentional drops
+
+A missing table or field alone cannot authorize a drop. On a named step, use `retire_models: ["temporary_imports"]` and `retire_fields: [("books","legacy_flag")]` to identify objects removed from the previous snapshot. Each removed column must be nullable or have a database default for rollback. A retirement step cannot include renames. **Rolling back restores the definitions and default values only. Retired data is lost.** Back up the database before applying these operations.
+
 ## Checks and boundaries
 
 - `named_plan` reads the ledger without creating it. `migrate_named` recalculates the plan under an immediate writer transaction. The schema and ledger commit together. The executor checks foreign keys after each step and restores the connection's foreign key setting. Start outside a transaction.
-- `MigrationRecorder.applied_migrations(mut db)` returns keys in application order. The ledger stores the full serialized definition. An edited or missing applied definition causes a mismatch. A manually recorded key without a definition cannot be used to fake a completed migration.
+- `MigrationRecorder.applied_migrations(mut db)` returns keys in application order. The ledger stores the full serialized definition. An edited or missing applied definition causes a mismatch, except for retired originals covered by a declared replacement. A manually recorded key without a definition cannot be used to fake a completed migration.
 - Keep table and index ownership within an app. Both ends of a table rename must belong to consecutive snapshots of that app. Conflicting targets are rejected before DDL. When a migration is needed, the executor checks the current column names against the ledger before modifying tables. Use a single migration system for each set of tables. The Polls CLI continues to use the numbered snapshots and ledger described in the database guide. There is no automatic conversion from a numbered ledger or Django's migration table.
 - The standalone graph supports branches, joins, replacement nodes, consistency checks, prefix lookup and iterative forward and backward plans. The SQLite snapshot executor requires a single chain per app and one direction per call. It rejects competing versions. Resolve branch conflicts in the source history before applying it.
-- Schema changes have the same limits as numbered snapshots. This API has no arbitrary Python data migrations, automatic squashing, schema drift repair or PostgreSQL execution.
+- Schema changes follow the numbered snapshot rules with the explicit retirements described above. This API has no arbitrary Python data migrations, automatic squashing, schema drift repair or PostgreSQL execution.
 
 ## Planning operations
 

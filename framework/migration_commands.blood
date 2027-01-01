@@ -20,6 +20,7 @@ pub struct MigrationRequest {
     pub prune: bool = false,
     pub backwards: bool = false,
     pub syncdb: bool = false,
+    pub mode: MigrationMode = .Apply,
     pub verbosity: u8 = 1,
 }
 
@@ -86,13 +87,13 @@ priv fn migration_show(graph: MigrationGraph, history: [NamedMigration], labels:
     result
 }
 
-priv fn migration_prune(mut db: bsqlite.Database, graph: MigrationGraph, history: [NamedMigration], label: str, verbosity: u8)
+priv fn migration_prune(mut db: bsqlite.Database, history: [NamedMigration], label: str, verbosity: u8)
     -> CommandResult needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate(|mut tx: bsqlite.Database| -> CommandResult {
         let reply = CommandResult {}
         let deleted: Vec<MigrationKey> = []
         for key in MigrationRecorder.applied_migrations(mut tx)? {
-            if key.app == label && !graph.contains(key) { deleted.push(key.clone()) }
+            if key.app == label && named_find(history,key).is_none() { deleted.push(key.clone()) }
         }
         deleted.sort_by { a,b => graph_order(a,b) }
         if verbosity > 0 {
@@ -133,7 +134,7 @@ priv fn MigrationCommands.previous(catalog: MigrationCommands, graph: MigrationG
 /// definitions. Squashing is per app, with cross-app dependencies left intact.
 pub fn MigrationCommands.draft(catalog: MigrationCommands, key: MigrationKey, squash: bool = false)
     -> OptimizedChanges fails { GraphError,bsqlite.Error } {
-    let graph = named_graph(catalog.history)?
+    let graph = named_disk_graph(catalog.history)?
     let ops: Vec<SchemaChange> = []
     for node in graph.forwards_plan(key)? {
         if node.app != key.app || (!squash && node != key) { continue }
@@ -154,7 +155,8 @@ priv fn migration_sql_preview(catalog: MigrationCommands, graph: MigrationGraph,
     named_validate(graph,chain)?
     let step = named_state(catalog.history,path,key)?
     let before = named_state(catalog.history,path[0..path.len()-1],migration_key("",""))?
-    let statements = step.plan_after(before,backwards,.SQLite)?
+    let definition = catalog.history[named_index(catalog.history,key)?]
+    let statements = named_sql(definition,step,before,backwards)?
     let out = CommandResult {}
     if statements.is_empty() { out.write("No operations found.",true); return out }
     // The executor disables foreign keys before acquiring the writer
@@ -292,7 +294,13 @@ pub fn MigrationCommands.run(catalog: MigrationCommands, mut db: bsqlite.Databas
         let loaded = MigrationLoader.from_history(catalog.history).build(applied)?
         return migration_show(loaded.graph,catalog.history,selected,request,loaded.applied)?
     }
-    let graph = named_graph(catalog.history)?
+    if request.mode != .Apply && (kind != .Migrate || request.prune || request.syncdb) {
+        return migration_problem("Use fake or fake-initial only with migration execution.")
+    }
+    let loader = MigrationLoader.from_history(catalog.history)
+    let graph = if kind == .Migrate || kind == .Make {
+        loader.build(applied)?.graph
+    } else { named_disk_graph(catalog.history)? }
     if kind != .Make && request.apps.len() > 1 { return migration_problem("Specify a single app.") }
     let label = request.apps.get_cloned(0) ?? ""
     let prefix = request.prefix.clone()
@@ -313,7 +321,7 @@ pub fn MigrationCommands.run(catalog: MigrationCommands, mut db: bsqlite.Databas
         if request.prune {
             if label.is_empty() { return migration_problem("Migrations can be pruned only when an app is specified.") }
             if graph.leaf_nodes(label).is_empty() { return migration_problem("App '$label' does not have migrations.") }
-            return migration_prune(mut db,graph,catalog.history,label,request.verbosity)?
+            return migration_prune(mut db,catalog.history,label,request.verbosity)?
         }
         let app = catalog.lookup(label) ?? return migration_problem("Specify the app to synchronize.")
         return migration_sync(mut db,app,request.verbosity)?
@@ -327,7 +335,11 @@ pub fn MigrationCommands.run(catalog: MigrationCommands, mut db: bsqlite.Databas
         if label.is_empty() { return migration_problem("Specify an app for the migration prefix.") }
         if prefix == "zero" && kind == .Migrate { targets = [migration_key(label,"")] }
         else {
-            let key = graph.by_prefix(label,prefix) catch {
+            // Match on-disk keys, including hidden originals. The executor
+            // switches to the correct historical branch for explicit targets.
+            let names = MigrationGraph.new()
+            for item in catalog.history { names.add_node(item.key)? }
+            let key = names.by_prefix(label,prefix) catch {
                 GraphError.Invalid(_) => return migration_problem("More than one migration matches '$prefix' in app '$label'. Please be more specific."),
                 GraphError.Missing(_) => return migration_problem("Cannot find a migration matching '$prefix' from app '$label'."),
                 _ => ?,
@@ -346,10 +358,12 @@ pub fn MigrationCommands.run(catalog: MigrationCommands, mut db: bsqlite.Databas
         }
         return result
     }
-    graph.check_history(applied)?
+    let loaded = loader.for_targets(applied,targets)?
+    loaded.check_consistent_history()?
+    graph = loaded.graph.clone()
     let preview = request.check || request.plan
-    let work = if preview { named_plan(mut db,catalog.history,targets)? }
-        else { migrate_named(mut db,catalog.history,targets)? }
+    let work = if preview { named_plan(mut db,catalog.history,targets,request.mode)? }
+        else { migrate_named(mut db,catalog.history,targets,request.mode)? }
     if request.check && !work.is_empty() { result.code = 1 }
     if request.verbosity == 0 || (request.check && !request.plan) { return result }
     if request.plan { result.write("Planned operations:") }
@@ -368,7 +382,8 @@ pub fn MigrationCommands.run(catalog: MigrationCommands, mut db: bsqlite.Databas
             for change in changes { result.write("    ${change.describe()}") }
         } else {
             let action = if item.action.backwards { "Unapplying" } else { "Applying" }
-            result.write("  $action ${key.label()}... OK")
+            let status = if item.faked { "FAKED" } else { "OK" }
+            result.write("  $action ${key.label()}... $status")
         }
     }
     result
