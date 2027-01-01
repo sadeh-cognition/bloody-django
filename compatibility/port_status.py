@@ -202,10 +202,28 @@ def check_source(root, version):
         if not labels:
             raise ValueError("No matching native ports")
         # Stay under the platform command-line length with room for environment variables.
-        for start in range(0, len(labels), 800):
-            batch = [runnable(n) for n in labels[start:start + 800]]
-            p = subprocess.run([sys.executable, "tests/runtests.py", "--parallel", "1", "--verbosity", "2", *batch],
-                               check=False, cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        # On Jan 1 between 00:00 and 06:00 UTC, Django's default TIME_ZONE (America/Chicago)
+        # is still in the prior year while timezone.now().year is in the new year. Run that
+        # single ExtractYear(Now()) check under TIME_ZONE="UTC" while keeping all other tests
+        # on Django's stock test_sqlite settings.
+        import os
+
+        utc_only = {"field_defaults.tests.DefaultTests.test_bulk_create_mixed_db_defaults_function"}
+        stock_labels = [n for n in labels if runnable(n) not in utc_only]
+        utc_labels = [n for n in labels if runnable(n) in utc_only]
+        runs = [(stock_labels[start:start + 800], None) for start in range(0, len(stock_labels), 800)]
+        if utc_labels:
+            runs.append((utc_labels, "sqlite_utc"))
+        for chunk, custom_settings in runs:
+            batch = [runnable(n) for n in chunk]
+            cmd = [sys.executable, "tests/runtests.py", "--parallel", "1", "--verbosity", "2"]
+            env = dict(os.environ)
+            if custom_settings:
+                cmd.extend(["--settings", custom_settings])
+                env["PYTHONPATH"] = str(HOME) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            cmd.extend(batch)
+            p = subprocess.run(cmd, check=False, cwd=root, env=env, text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             print(p.stdout[-700:])
             if p.returncode or not re.search(rf"Ran {len(batch)} tests? in ", p.stdout) or not re.search(r"^OK$", p.stdout, re.MULTILINE):
                 for line in p.stdout.splitlines():
