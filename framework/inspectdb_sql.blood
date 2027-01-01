@@ -1,0 +1,295 @@
+namespace briar
+
+// SQLite does not expose a column's COLLATE clause or JSON validity checks
+// in table_xinfo. Scan only those hints from schema SQL. Do not execute it.
+priv struct InspectSqlToken {
+    value: str,
+    quoted: bool = false,
+    symbol: bool = false,
+}
+
+priv fn inspectdb_identifier_byte(c: u8) -> bool {
+    std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_' || c == '$' || c >= 128
+}
+
+priv fn inspectdb_tokens(sql: str) -> Vec<InspectSqlToken> {
+    let tokens: Vec<InspectSqlToken> = []
+    let i = 0u64
+    while i < sql.len() {
+        let start = i
+        let c = sql.byte(i)
+        i += 1
+        if std.text.is_ascii_space(c) { continue }
+        if c == '-' && i < sql.len() && sql.byte(i) == '-' {
+            i = sql.find_from("\n",i+1) ?? sql.len()
+            continue
+        }
+        if c == '/' && i < sql.len() && sql.byte(i) == '*' {
+            let end = sql.find_from("*/",i+1) ?? break
+            i = end+2
+            continue
+        }
+        if c == 39 || c == 34 || c == 96 || c == '[' {
+            let end = if c == '[' { 93u8 } else { c }
+            let name = ""
+            let part = i
+            while i < sql.len() {
+                if sql.byte(i) != end { i += 1; continue }
+                name.push(sql[part..i])
+                i += 1
+                if end == 93 || i >= sql.len() || sql.byte(i) != end { break }
+                name.push(sql[i..i+1])
+                i += 1
+                part = i
+            }
+            tokens.push(InspectSqlToken { value: move name, quoted: true })
+        } else if inspectdb_identifier_byte(c) {
+            while i < sql.len() && inspectdb_identifier_byte(sql.byte(i)) { i += 1 }
+            tokens.push(InspectSqlToken { value: sql[start..i].clone() })
+        } else {
+            tokens.push(InspectSqlToken { value: sql[start..i].clone(), symbol: true })
+        }
+    }
+    tokens
+}
+
+priv struct InspectHints {
+    collations: Map<str,str> = Map.new(),
+    json: Vec<str> = [],
+}
+
+priv fn inspectdb_schema_hints(sql: str) -> InspectHints {
+    let tokens = inspectdb_tokens(sql)
+    let hints = InspectHints {}
+    let depth = 0u64
+    let at_start = false
+    let checking = false
+    let current = ""
+    for i in 0..tokens.len() {
+        let token = tokens[i].clone()
+        if token.symbol {
+            if token.value == "(" {
+                depth += 1
+                if depth == 1 { at_start = true }
+            } else if token.value == ")" && depth > 0 {
+                depth -= 1
+                if depth <= 1 { checking = false }
+            } else if token.value == "," && depth == 1 {
+                at_start = true
+                checking = false
+                current = ""
+            }
+            continue
+        }
+        let word = std.text.ascii_lower_str(token.value)
+        if depth == 1 && at_start {
+            at_start = false
+            if token.quoted || (word != "constraint" && word != "unique" && word != "check" && word != "foreign" && word != "primary") {
+                current = word.clone()
+                continue
+            }
+        }
+        if token.quoted { continue }
+        if depth == 1 && word == "collate" && !current.is_empty() && i+1 < tokens.len() && !tokens[i+1].symbol {
+            let _ = hints.collations.insert(current.clone(),tokens[i+1].value.clone())
+        }
+        if depth == 1 && word == "check" { checking = true }
+        if checking && depth > 1 && word == "json_valid" && i+3 < tokens.len() &&
+            tokens[i+1].symbol && tokens[i+1].value == "(" && !tokens[i+2].symbol &&
+            tokens[i+3].symbol && tokens[i+3].value == ")" {
+            hints.json.push(std.text.ascii_lower_str(tokens[i+2].value))
+        }
+    }
+    hints
+}
+
+/// Quote exactly one catalog identifier. Dots are part of the name.
+priv fn inspectdb_sql_name(name: str) -> str fails { bsqlite.Error } {
+    if name.contains("\0") { fail bsqlite.Error.Usage }
+    let quoted = name.replace("\"","\"\"")
+    "\"$quoted\""
+}
+
+priv struct InspectUnique {
+    singles: Vec<str> = [],
+    groups: Vec<Vec<str>> = [],
+    unsupported: bool = false,
+}
+
+priv fn inspectdb_unique(mut db: bsqlite.Database, quoted: str) -> InspectUnique
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let unique = InspectUnique {}
+    for idx in db_rows(mut db,"PRAGMA index_list($quoted)",[])? {
+        if idx.len() < 5 { fail bsqlite.Error.Corrupt }
+        if idx[2] != "1" || idx[3] == "pk" { continue }
+        if idx[4] == "1" { unique.unsupported = true; continue }
+        let index = inspectdb_sql_name(idx[1])?
+        let fields: Vec<str> = []
+        let unsupported = for term in db_rows(mut db,"PRAGMA index_xinfo($index)",[])? {
+            if term.len() < 6 { fail bsqlite.Error.Corrupt }
+            if term[5] != "1" { continue }
+            if term[1].starts_with("-") || term[2].is_empty() { break true }
+            fields.push(term[2].clone())
+        } else { false }
+        if unsupported || fields.is_empty() { unique.unsupported = true }
+        else if fields.len() == 1 { unique.singles.push(fields[0].clone()) }
+        else { unique.groups.push(move fields) }
+    }
+    unique
+}
+
+priv fn inspectdb_pk(columns: [Vec<str>]) -> Vec<str> fails { bsqlite.Error } {
+    let positions: Map<str,str> = Map.new()
+    for col in columns {
+        if col.len() < 7 { fail bsqlite.Error.Corrupt }
+        if col[5] != "0" { let _ = positions.insert(col[5].clone(),col[1].clone()) }
+    }
+    let ordered: Vec<str> = []
+    for i in 0..positions.len() {
+        let pos = i+1
+        ordered.push(positions.get_cloned("$pos") ?? fail bsqlite.Error.Corrupt)
+    }
+    ordered
+}
+
+priv fn inspectdb_relation(keys: [Vec<str>], column: str) -> Option<Vec<str>> fails { bsqlite.Error } {
+    let candidate: Option<Vec<str>> = .None
+    for key in keys {
+        if key.len() < 7 { fail bsqlite.Error.Corrupt }
+        if std.text.ascii_lower_str(key[3]) == std.text.ascii_lower_str(column) {
+            if candidate.is_some() { return .None }
+            candidate = .Some(key.clone())
+        }
+    }
+    if candidate is .Some(row) {
+        for key in keys { if key[0] == row[0] && key[1] != row[1] { return .None } }
+    }
+    candidate
+}
+
+priv fn inspectdb_load(mut db: bsqlite.Database, table: str, model_name: str, is_view: bool,
+    ddl: str, options: InspectDbOptions, known: [str], names: Map<str,str>) -> InspectedModel
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let quoted = inspectdb_sql_name(table)?
+    let columns = db_rows(mut db,"PRAGMA table_xinfo($quoted)",[])?
+    if columns.is_empty() { fail bsqlite.Error.Usage }
+    let pk = inspectdb_pk(columns)?
+    let keys = db_rows(mut db,"PRAGMA foreign_key_list($quoted)",[])?
+    let unique = inspectdb_unique(mut db,quoted)?
+    let model = InspectedModel { table: table.clone(), name: model_name.clone(), is_view, unsupported_unique: unique.unsupported }
+    let hints = if is_view { InspectHints {} } else { inspectdb_schema_hints(ddl) }
+    let used: Vec<str> = []
+    if pk.len() > 1 { used.push("pk") }
+    let related: Vec<str> = []
+    let attrs: Map<str,str> = Map.new()
+    let resolved = 0u64
+    for col in columns {
+        if col[6] == "1" { continue }
+        let column = col[1].clone()
+        let key = inspectdb_relation(keys,column)?
+        let (name,db_column,notes) = inspectdb_attribute(column,used,key.is_some())
+        used.push(name.clone())
+        let _ = attrs.insert(column.clone(),name.clone())
+        let primary = pk.len() == 1 && pk[0] == column
+        let single = !primary && unique.singles.contains(column)
+        let field = InspectedField {
+            column: column.clone(), name: name.clone(), declared_type: col[2].clone(), field_type: "",
+            primary_key: primary, unique: single, nullable: col[3] == "0" && !primary,
+            db_column, generated: col[6] != "0", notes: notes.clone(),
+        }
+        if key is .Some(fk) {
+            resolved += 1
+            let parent = fk[2].clone()
+            let self_ref = std.text.ascii_lower_str(parent) == std.text.ascii_lower_str(table)
+            let target = if self_ref { "self" } else if names.get_cloned(std.text.ascii_lower_str(parent)) is .Some(value) {
+                value.clone()
+            } else { inspectdb_class_name(parent,options)? }
+            let forward = for earlier in known { if target == earlier { break false } } else { true }
+            let link = InspectedRelation { table: parent.clone(), column: fk[4].clone(), model: target.clone(), forward }
+            if primary || single { field.field_type = "OneToOneField" }
+            else {
+                field.field_type = "ForeignKey"
+                let other = inspectdb_sql_name(parent)?
+                let remote = inspectdb_pk(db_rows(mut db,"PRAGMA table_xinfo($other)",[])?)?
+                if remote.len() == 1 && !fk[4].is_empty() && fk[4] != remote[0] { link.to_field = .Some(fk[4].clone()) }
+            }
+            if related.contains(target) { link.related_name = .Some("${std.text.ascii_lower_str(model_name)}_${name}_set") }
+            related.push(target.clone())
+            field.relation = .Some(move link)
+        } else {
+            let (kind,guess) = inspectdb_scalar(col[2],options)?
+            field.field_type = kind.clone()
+            if primary && (kind == "IntegerField" || kind == "BigIntegerField" || kind == "SmallIntegerField") {
+                field.field_type = "AutoField"
+            } else if hints.json.contains(std.text.ascii_lower_str(column)) { field.field_type = "JSONField" }
+            else if guess { field.notes.push("This field type is a guess.") }
+            if field.field_type == "CharField" { field.max_length = inspectdb_size(col[2]) }
+            if field.field_type == "TextField" || field.field_type == "CharField" {
+                field.collation = hints.collations.get_cloned(std.text.ascii_lower_str(column))
+            }
+            if field.field_type == "DecimalField" {
+                field.notes.push("max_digits and decimal_places have been guessed, as this database handles decimal fields as float")
+            }
+        }
+        if field.generated { field.notes.push("Generated column. Review the expression before writing.") }
+        model.fields.push(move field)
+    }
+    model.unsupported_relation = resolved != keys.len()
+    for part in pk { model.primary_key.push(attrs.get_cloned(part) ?? fail bsqlite.Error.Corrupt) }
+    for group in unique.groups {
+        let mapped: Vec<str> = []
+        for part in group { mapped.push(attrs.get_cloned(part) ?? fail bsqlite.Error.Corrupt) }
+        model.unique_together.push(move mapped)
+    }
+    model
+}
+
+/// Inspect the SQLite main schema without querying application rows. Missing
+/// tables and per-table errors produce Problem entries, leaving other models
+/// available to callers. Reading the catalog itself must succeed.
+pub fn inspectdb_catalog(mut db: bsqlite.Database, options: InspectDbOptions = InspectDbOptions {}) -> InspectDbCatalog
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let catalog = InspectDbCatalog {}
+    let schema: Map<str,(str,str,str)> = Map.new()
+    let tables = options.tables.clone()
+    let sql = "SELECT name,type,sql FROM sqlite_schema WHERE type IN ('table','view') ORDER BY name"
+    for row in db_rows(mut db,sql,[])? {
+        if row.len() != 3 { fail bsqlite.Error.Corrupt }
+        if row[0].starts_with("sqlite_") || (row[1] == "view" && !options.include_views) { continue }
+        let _ = schema.insert(std.text.ascii_lower_str(row[0]),(row[0].clone(),row[1].clone(),row[2].clone()))
+        if options.tables.is_empty() { tables.push(row[0].clone()) }
+    }
+    let selected: Vec<str> = []
+    let names: Map<str,str> = Map.new()
+    let used: Vec<str> = []
+    for requested in tables {
+        if options.table_name_filter is .Some(allow) && !allow(requested) { continue }
+        let lookup = std.text.ascii_lower_str(requested)
+        if selected.contains(lookup) { continue }
+        selected.push(lookup.clone())
+        let .Some((table,_,_)) = schema.get_cloned(lookup) else { continue }
+        let original = inspectdb_class_name(table,options)?
+        let name = original.clone()
+        let suffix = 2u64
+        while used.contains(name) { name = "$original$suffix"; suffix += 1 }
+        used.push(name.clone())
+        let _ = names.insert(lookup.clone(),move name)
+    }
+    let known: Vec<str> = []
+    for lookup in selected {
+        let .Some((table,kind,ddl)) = schema.get_cloned(lookup) else {
+            catalog.entries.push(.Problem(lookup.clone(),"No such table in the selected schema."))
+            continue
+        }
+        let name = names.get_cloned(lookup) ?? fail bsqlite.Error.Corrupt
+        let result = try inspectdb_load(mut db,table,name,kind == "view",ddl,options,known,names)
+        match result {
+            .Ok(model) => {
+                catalog.entries.push(.Model(model.clone()))
+                known.push(name.clone())
+            },
+            .Err(_) => catalog.entries.push(.Problem(table.clone(),"SQLite could not describe this table.")),
+        }
+    }
+    catalog
+}
