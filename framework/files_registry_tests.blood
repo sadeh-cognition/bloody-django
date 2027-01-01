@@ -1,0 +1,167 @@
+namespace briar
+
+// Adapted from tests/file_storage/tests.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+test "django file_storage.tests.StorageHandlerTests.test_defaults" {
+    let handler = StorageHandler.new("/app")
+    assert handler.backends() == [
+        StorageDefinition { alias: "default",backend: "django.core.files.storage.FileSystemStorage" },
+        StorageDefinition { alias: "staticfiles",backend: "django.contrib.staticfiles.storage.StaticFilesStorage" },
+    ]
+}
+
+test "django file_storage.tests.StorageHandlerTests.test_nonexistent_alias" {
+    provide { std.sys.Host } {
+        let handler = StorageHandler.new("/app")
+        assert (try handler.get("nonexistent")) is .Err(.Configuration(message)) &&
+            message == "Could not find config for 'nonexistent' in settings.STORAGES."
+    }
+}
+
+test "django file_storage.tests.StorageHandlerTests.test_nonexistent_backend" {
+    provide { std.sys.Host } {
+        let handler = StorageHandler.new("/app",[
+            StorageDefinition { alias: "invalid_backend",backend: "django.nonexistent.NonexistentBackend" },
+        ])
+        assert (try handler.get("invalid_backend")) is .Err(.Configuration(message)) &&
+            message == "Could not find backend 'django.nonexistent.NonexistentBackend': No module named 'django.nonexistent'"
+    }
+}
+
+test "django file_storage.tests.StorageHandlerTests.test_same_instance" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-handler")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let handler = StorageHandler.new(tmp.join("private")?,[
+            StorageDefinition { alias: "custom_storage",backend: "django.core.files.storage.FileSystemStorage" },
+        ])
+        let first = handler.get("custom_storage")?
+        let second = handler.get("custom_storage")?
+        assert first == second
+        let key = handler.save(first,"sample",ContentFile.text("example")?)?
+        let file = handler.open(second,key)?
+        assert file.read_text()? == "example"
+    }
+}
+
+test "registry isolates mutable in-memory backend instances and rejects foreign handles" {
+    provide { std.sys.Host } {
+        let defs = [
+            StorageDefinition { alias: "custom",backend: "django.core.files.storage.InMemoryStorage" },
+            StorageDefinition { alias: "secondary",backend: "django.core.files.storage.InMemoryStorage" },
+        ]
+        let handler = StorageHandler.new("/app",defs)
+        let other = StorageHandler.new("/app",defs)
+        let first = handler.get("custom")?
+        let key = handler.save(first,"name",ContentFile.text("persisted")?)?
+        let same = handler.get("custom")?
+        let second = handler.get("secondary")?
+        assert first == same && second != first
+        let file = handler.open(same,key)?
+        assert file.read_text()? == "persisted"
+        assert (try handler.open(second,key)) is .Err(.NotFound)
+        let foreign = other.get("custom")?
+        assert foreign != first
+        assert (try other.open(first,key)) is .Err(.NotFound)
+    }
+}
+
+priv fn file_alias_numbered(key: str,n: u64) -> str {
+    let (parent,leaf) = storage_tail(key)
+    let dot = leaf.rfind(".") ?? leaf.len()
+    let stem = leaf[0..dot].clone()
+    let extension = leaf[dot..leaf.len()].clone()
+    "$parent$stem.$n$extension"
+}
+
+test "django file_storage.tests.CustomStorageTests.test_custom_get_available_name" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-alternative")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = FileStorage.new(tmp.join("files")?)?
+        let policy = StoragePolicy { alternative: .Some(file_alias_numbered) }
+        let first = store.save_with("custom_storage",ContentFile.text("custom contents")?,policy)?
+        assert first == "custom_storage"
+        let second = store.save_with("custom_storage",ContentFile.text("more contents")?,policy)?
+        assert second == "custom_storage.2"
+        store.delete(.Some(first.clone()))?
+        store.delete(.Some(second.clone()))?
+    }
+}
+
+priv fn file_has_name(content: ContentFile) -> bool { !(content.name ?? "").is_empty() }
+
+test "django file_storage.tests.DiscardingFalseContentStorageTests.test_custom_storage_discarding_empty_content" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-content-name")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = FileStorage.new(tmp.join("files")?)?
+        let output = ContentFile.text("content")?
+        assert !file_has_name(output)
+        let policy = StoragePolicy { accept: .Some(file_has_name) }
+        let _ = store.save_with("tests/stringio",output,policy)?
+        assert store.exists("tests/stringio")?
+        let file = store.open("tests/stringio")?
+        assert file.read_bytes()? == std.bytes.of_str("content")
+        file.close()
+    }
+}
+
+priv fn file_slow_save(store: FileStorage) -> str
+    needs { std.sys.Fs,std.sys.Random,std.tasks.Tasks } fails { FileError } {
+    let name = store.available_name("conflict")?
+    std.tasks.sleep(std.time.seconds(1)) catch { _ => fail FileError.Io }
+    store.save(.Some(name.clone()),ContentFile.new("Data")?)?
+}
+
+test "django file_storage.tests.FileSaveRaceConditionTest.test_race_condition" {
+    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-concurrent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = FileStorage.new(tmp.join("files")?)?
+        let (first,second) = scope {
+            let item = fork { try file_slow_save(store) }
+            let other = try file_slow_save(store)
+            (item.join_ok(),move other)
+        }
+        let .Ok(one) = first else { fail FileError.Io }
+        let .Ok(two) = second else { fail FileError.Io }
+        assert one != two
+        let files = store.listdir()?.1
+        assert files.len() == 2 && files[0] == "conflict"
+        verify_saved_suffix(files[1],"conflict_","")
+        for key in files {
+            let file = store.open(key)?
+            assert file.read_bytes()? == std.bytes.of_str("Data")
+        }
+    }
+}
+
+priv fn storage_server_root(req: LiveRequest) -> LiveReply {
+    if req.path != "/" || req.method != "GET" { return LiveReply { status: 404 } }
+    LiveReply { body: "example view" }
+}
+
+priv fn storage_chunks(mut input: ContentFile,amount: u64) -> Result<Option<Vec<u8>>,FileError> {
+    try input.next_chunk(amount)
+}
+
+test "django file_storage.tests.FileLikeObjectTestCase.test_urllib_request_urlopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-loopback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = FileStorage.new(tmp.join("files")?)?
+        let server = LiveTestServer.bind()?
+        defer LiveTestServer.close(move server)
+        let first = server.exchange([LiveRequest { path: "/" }],storage_server_root)?
+        assert first[0].status == 200
+        let remote = ContentFile.new(std.bytes.of_str(first[0].body))?
+        let name = store.named("remote_file.html")?.save_chunks(mut remote,storage_chunks,4)?
+        let second = server.exchange([LiveRequest { path: "/" }],storage_server_root)?
+        assert second[0].status == 200
+        let file = store.open(name)?
+        assert file.read_bytes()? == std.bytes.of_str(second[0].body)
+        file.close()
+    }
+}

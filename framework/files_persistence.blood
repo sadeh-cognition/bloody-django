@@ -1,0 +1,100 @@
+namespace briar
+
+/// Save a bounded regular file through an already-open descriptor. The
+/// caller retains ownership. No pathname is reopened to read the source.
+pub fn FileStorage.save_file(store: FileStorage,name: str,fd: std.os.Fd) -> str
+    needs { std.sys.Fs,std.sys.Random } fails { FileError } {
+    let source = std.sys.Fs.read_regular_bounded_fd(fd,store.max_bytes) catch { error => fail file_io_error(error) }
+    store.save(.Some(name.clone()),ContentFile.new(source.view_of(),.Some(name.clone()),store.max_bytes)?)?
+}
+
+/// Trusted application hooks for wrapping an unnamed input and proposing a
+/// different key after a collision. Every proposed key passes normal path
+/// validation. The final exclusive save still protects concurrent callers.
+@derive(Copy)
+pub struct StoragePolicy {
+    pub alternative: Option<fn(str,u64) -> str> = .None,
+    pub accept: Option<fn(ContentFile) -> bool> = .None,
+}
+
+pub fn FileStorage.save_with(store: FileStorage,name: str,source: ContentFile,policy: StoragePolicy)
+    -> str needs { std.sys.Fs,std.sys.Random } fails { FileError } {
+    let key = storage_key(name,false,true)?
+    if !source.readable() { fail FileError.Closed }
+    if source.size() > store.max_bytes { fail FileError.Limit }
+    let file = source.clone()
+    if file.name.is_none() { file.name = .Some(key.clone()) }
+    if policy.accept is .Some(allow) && !allow(file) { return "" }
+    if policy.alternative is .Some(rename) && !store.allow_overwrite && store.exists(key)? {
+        for i in 2..1026 {
+            let path = storage_key(rename(key,i).clone(),false,true)?
+            if !store.exists(path)? { return store.save(.Some(path.clone()),file)? }
+        }
+        fail FileError.FileExists
+    }
+    store.save(.Some(key.clone()),file)?
+}
+
+pub fn StoredFile.open_writer(file: StoredFile) -> StorageWriter fails { FileError } {
+    if file.pending.is_some() || file.key.is_empty() || file.id.is_none() { fail FileError.NoName }
+    file.spec.storage.named(file.key)?.open_writer()?
+}
+
+// A trusted application cache holds an encoded snapshot of a committed
+// file field. The model and storage definitions come from the caller.
+@derive(std.Json)
+priv struct FileCacheEntry { table: str,column: str,id: i64,name: str }
+
+pub fn StoredFile.cache(file: StoredFile,mut cache: LocMemCache,key: str,timeout: CacheTimeout = .Default)
+    needs { std.sys.Clock } fails { FileError } {
+    let id = file.id ?? fail FileError.NotFound
+    if file.pending.is_some() || file.key.is_empty() { fail FileError.NoName }
+    let state = FileCacheEntry { table: file.model.table.clone(),column: file.spec.column.clone(),id,name: file.key.clone() }
+    cache.set(key,.Json(std.json.encode(state)),timeout)
+}
+
+pub fn StoredFileField.from_cache(spec: StoredFileField,model: Model,mut cache: LocMemCache,key: str)
+    -> Option<StoredFile> needs { std.sys.Clock } fails { FileError } {
+    let .Some(.Json(raw)) = cache.get(key) else { return .None }
+    let state = std.json.decode<FileCacheEntry>(raw) ?? return .None
+    if state.table != model.table || state.column != spec.column || state.id <= 0 ||
+        std.text.char_count(state.name) > spec.max_length { return .None }
+    let record = spec.bind(model)?
+    record.key = storage_key(state.name,false,true)?
+    record.id = .Some(state.id)
+    .Some(move record)
+}
+
+/// A model field backed by the application's in-memory storage. Persist
+/// the chosen key in a real model row. Its bytes live only in this process.
+pub struct MemoryFileField {
+    pub column: str = "file",
+    pub upload_to: str = "",
+    pub max_length: u64 = 100,
+}
+
+pub struct MemoryStoredFile { pub id: i64, pub name: str }
+
+pub fn MemoryFileField.field(spec: MemoryFileField) -> Field {
+    Field { name: spec.column.clone(),kind: .Text,max_length: spec.max_length }
+}
+
+pub fn MemoryFileField.create(spec: MemoryFileField,model: Model,mut db: bsqlite.Database,
+    mut store: InMemoryStorage,content: ContentFile) -> MemoryStoredFile
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { bsqlite.Error,FileError } {
+    if db.is_in_transaction() { fail bsqlite.Error.Usage }
+    if model.field(spec.column) != .Some(spec.field()) { fail FileError.NoName }
+    let name = content.name ?? fail FileError.NoName
+    let leaf = storage_key(name,false,true)?
+    let path = if spec.upload_to.is_empty() { leaf.clone() } else { "${spec.upload_to}/$leaf" }
+    let pending = store.clone()
+    let key = pending.save(generate_filename(path)?,content,spec.max_length)?
+    let id = model.insert(mut db,[(spec.column.clone(),key.clone())])?
+    store = move pending
+    MemoryStoredFile { id,name: move key }
+}
+
+pub fn MemoryStoredFile.open(file: MemoryStoredFile,mut store: InMemoryStorage)
+    -> ContentFile needs { std.sys.Clock } fails { FileError } {
+    store.open(file.name)?
+}
