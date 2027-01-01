@@ -1,0 +1,203 @@
+namespace briar
+
+/// A privileged management operation for trusted operators only. A missing
+/// schema selects the standard UserManager and profile. Alternate models must
+/// be migrated separately and paired with an appropriate authentication backend.
+pub struct UserCreationCommand {
+    pub manager: UserManager = UserManager {},
+    pub custom: Option<CreationModel> = .None,
+    /// Optional interactive warnings. Only these may be acknowledged by an
+    /// operator. Required UserManager rules always apply when storing a secret.
+    pub advisory_rules: Vec<PasswordRule> = [],
+}
+
+/// Public (non-secret) command options. Repeat a key for multiple related IDs.
+pub struct UserCreationOptions {
+    pub values: Vec<(str,str)> = [],
+    pub verbosity: u8 = 1,
+}
+
+priv fn creation_options(options: UserCreationOptions, name: str) -> Vec<str> {
+    let values: Vec<str> = []
+    for (field,raw) in options.values { if name == field { values.push(raw.clone()) } }
+    values
+}
+
+priv fn creation_config(cmd: UserCreationCommand, schema: CreationModel, options: UserCreationOptions) -> Option<str>
+    fails { bsqlite.Error } {
+    if !auth_valid_minimum(cmd.manager.minimum_password_bytes) ||
+        schema.fields.is_empty() || (cmd.custom.is_some() && std.text.lower(schema.model.table) == "auth_user") {
+        fail bsqlite.Error.Usage
+    }
+    let names: Vec<str> = []
+    let reserved: Vec<str> = ["id","password","is_staff","is_active","is_admin","is_superuser"]
+    for field in schema.fields {
+        let name = field.name.clone()
+        let _ = db_name(name)?
+        if names.contains(name) || reserved.contains(std.text.lower(name)) {
+            fail bsqlite.Error.Usage
+        }
+        if field.kind is .Through(_) {
+            return .Some("Required field '$name' specifies a many-to-many relation through model, which is not supported.")
+        }
+        if field.kind is .Multiple(_,_) {
+            if names.is_empty() || field.target_label.is_empty() { fail bsqlite.Error.Usage }
+        } else if cmd.custom.is_some() {
+            let column = schema.model.field(name) ?? fail bsqlite.Error.Usage
+            if field.kind is .Reference(target,key) {
+                if field.target_label.is_empty() || (key == "id" && column.kind != .Foreign(target.table.clone())) ||
+                    (key != "id" && column.kind != .Text) { fail bsqlite.Error.Usage }
+            } else if column.kind != .Text { fail bsqlite.Error.Usage }
+        }
+        names.push(move name)
+    }
+    for (name,_) in options.values {
+        if !names.contains(name) { return .Some("Unknown createsuperuser option.") }
+    }
+    .None
+}
+
+priv fn creation_commit(cmd: UserCreationCommand, mut db: bsqlite.Database, options: UserCreationOptions,
+    data: CreationData, secret: Option<str>, move output: CommandResult) -> CommandResult
+    needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error, UserManagerError } {
+    if cmd.custom is .Some(schema) {
+        creation_save_custom(schema,cmd.manager,mut db,data,secret)?
+    } else {
+        let (_,username) = data.values[0].clone()
+        let (_,email) = data.values[1].clone()
+        let _ = cmd.manager.create_superuser(mut db,username,.Some(move email),secret)?
+    }
+    if options.verbosity > 0 { output.write("Superuser created successfully.") }
+    output
+}
+
+/// DJANGO_SUPERUSER_* is read only in non-interactive mode, and only for
+/// declared fields not supplied by option. Never put passwords in arguments.
+pub fn UserCreationCommand.no_input(cmd: UserCreationCommand, mut db: bsqlite.Database,
+    options: UserCreationOptions = UserCreationOptions {}) -> CommandResult
+    needs { std.sys.Env, std.sys.Fs, PasswordEngine } fails { bsqlite.Error, UserManagerError } {
+    if db.is_in_transaction() { fail UserManagerError.NestedTransaction }
+    let schema = cmd.custom.clone() ?? creation_standard()
+    let output = CommandResult {}
+    if creation_config(cmd,schema,options)? is .Some(issue) {
+        return password_command_failure(move output,issue)
+    }
+    let data = CreationData {}
+    for field in schema.fields {
+        let name = field.name.clone()
+        let raw = creation_options(options,name)
+        if raw.is_empty() {
+            if std.sys.Env.var("DJANGO_SUPERUSER_${std.text.upper(name)}") is .Some(value) {
+                raw.push(value.clone())
+            }
+        }
+        if raw.is_empty() || (raw.len() == 1 && raw[0].is_empty() && !field.blank) {
+            return password_command_failure(move output,"You must use --$name with --noinput.")
+        }
+        if creation_clean(schema,mut db,field,raw,mut data)? is .Some(issue) {
+            return password_command_failure(move output,issue)
+        }
+    }
+    let secret: Option<str> = .None
+    if schema.model.field("password").is_some() { secret = std.sys.Env.var("DJANGO_SUPERUSER_PASSWORD") }
+    if secret is .Some(value) && (value.trim().is_empty() || value.len() > 4096 ||
+        !validate_password(value,cmd.advisory_rules,data.values).is_empty()) {
+        return password_command_failure(move output,"Password does not meet the configured requirements.")
+    }
+    creation_commit(cmd,mut db,options,data,secret,move output) catch {
+        UserManagerError.Invalid(_) => return password_command_failure(CommandResult {},"Invalid account or credential."),
+        e => fail e,
+    }
+}
+
+priv fn creation_safe_issue(message: str) -> str {
+    match message {
+        "The password is too similar to the first name." => "The password is too similar to the first name.",
+        "The password is too similar to the last name." => "The password is too similar to the last name.",
+        "The password is too similar to the email address." => "The password is too similar to the email address.",
+        _ => provision_error(message),
+    }
+}
+
+priv fn creation_secret(cmd: UserCreationCommand, data: CreationData, mut output: CommandResult) -> Option<str>
+    needs { PasswordConsole, ProvisioningConsole } {
+    for _ in 0..32 {
+        let .Some(first) = PasswordConsole.read_secret("Password: ") else { return .None }
+        let .Some(second) = PasswordConsole.read_secret("Password (again): ") else { return .None }
+        if first != second {
+            output.write("Error: Your passwords didn't match.",true)
+            continue
+        }
+        if first.trim().is_empty() {
+            output.write("Error: Blank passwords aren't allowed.",true)
+            continue
+        }
+        if first.len() < cmd.manager.minimum_password_bytes || first.len() > 4096 {
+            output.write("Invalid password length.",true)
+            continue
+        }
+        let problems = validate_password(first,cmd.manager.rules,data.values)
+        if !problems.is_empty() {
+            for problem in problems { output.write(creation_safe_issue(problem.message),true) }
+            continue
+        }
+        let warnings = validate_password(first,cmd.advisory_rules,data.values)
+        if !warnings.is_empty() {
+            for warning in warnings { output.write(creation_safe_issue(warning.message),true) }
+            let .Some(answer) = ProvisioningConsole.read_field("Bypass password validation and create user anyway? [y/N]: ") else { return .None }
+            if std.text.lower(answer) != "y" { continue }
+        }
+        return .Some(first.clone())
+    }
+    .None
+}
+
+/// No environment capability is required or consulted here. A missing answer
+/// (EOF or interrupt) cancels without persisting an account.
+pub fn UserCreationCommand.interactive(cmd: UserCreationCommand, mut db: bsqlite.Database,
+    options: UserCreationOptions = UserCreationOptions {}) -> CommandResult
+    needs { std.sys.Fs, PasswordEngine, PasswordConsole, ProvisioningConsole }
+    fails { bsqlite.Error, UserManagerError } {
+    if db.is_in_transaction() { fail UserManagerError.NestedTransaction }
+    let schema = cmd.custom.clone() ?? creation_standard()
+    let output = CommandResult {}
+    if creation_config(cmd,schema,options)? is .Some(issue) {
+        return password_command_failure(move output,issue)
+    }
+    if !ProvisioningConsole.is_terminal() {
+        output.write("Superuser creation skipped due to not running in a TTY.")
+        return output
+    }
+    let data = CreationData {}
+    for field in schema.fields {
+        let values = creation_options(options,field.name)
+        if !values.is_empty() {
+            if creation_clean(schema,mut db,field,values,mut data)? is .Some(issue) {
+                return password_command_failure(move output,issue)
+            }
+            continue
+        }
+        let suggestion = if cmd.custom.is_none() && field.name == "username" { suggested_username(mut db)? } else { "" }
+        let prompt = creation_prompt(field,suggestion)
+        let accepted = for _ in 0..32 {
+            let .Some(value) = ProvisioningConsole.read_field(prompt) else { return provision_cancel(move output) }
+            let raw = if value.is_empty() { suggestion.clone() } else { value.clone() }
+            if creation_clean(schema,mut db,field,[raw],mut data)? is .Some(issue) {
+                if issue.starts_with("Error: ") { output.write(issue,true) }
+                else { output.write("Error: $issue",true) }
+                continue
+            }
+            break true
+        } else { false }
+        if !accepted { return provision_cancel(move output) }
+    }
+    let password: Option<str> = .None
+    if schema.model.field("password").is_some() {
+        password = creation_secret(cmd,data,mut output)
+        if password.is_none() { return provision_cancel(move output) }
+    }
+    creation_commit(cmd,mut db,options,data,password,move output) catch {
+        UserManagerError.Invalid(_) => return password_command_failure(CommandResult {},"Invalid account or credential."),
+        e => fail e,
+    }
+}

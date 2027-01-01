@@ -1,0 +1,114 @@
+namespace briar
+
+test "creation command never acknowledges a mandatory validator or writes its secret to the transcript" {
+    let prompts: Vec<(str,str)> = []
+    let answers: Vec<str> = ["123456789012","123456789012"]
+    provide { std.sys.Host, PasswordEngine, ProfilePrompts(true,move prompts), CredentialPrompts(move answers) } {
+        let db = manager_db()?
+        defer bsqlite.Database.close(move db)
+        let command = UserCreationCommand { advisory_rules: [PasswordRule.numeric()] }
+        let options = UserCreationOptions { values: [("username","joe"),("email","")] }
+        let result = command.interactive(mut db,options)?
+        assert result.code == 1 && result.stdout.is_empty()
+        assert result.stderr == "This password is entirely numeric.\n\nOperation cancelled.\n"
+        assert user_model().objects().count(mut db)? == 0
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("DJANGO_SUPERUSER_PASSWORD","short")
+            let denied = UserCreationCommand {}.no_input(mut db,options)?
+            assert denied.code == 1 && !denied.stderr.contains("short")
+            assert user_model().objects().count(mut db)? == 0
+        }
+    }
+}
+
+test "creation command routes parsed flags to a real selected database" {
+    let fields: Vec<(str,str)> = []
+    provide { std.sys.Host, PasswordEngine, ProfilePrompts(false,move fields), CommandPrompt("","","") } {
+        let temp = std.r#test.TempDir.with_prefix("creation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let main = temp.join("default.db")?
+        let other = temp.join("other.db")?
+        install_provisioning_db(main)?
+        install_provisioning_db(other)?
+        let connections = command_connections(main,other)
+        let cmd = UserCreationCommand {}
+        provide { std.sys.Env.Test } {
+            let result = cmd.run_on(connections,["--no-input","--database","other","--username=joe","--email","","-v","0"])?
+            assert result.code == 0 && result.stdout.is_empty() && result.stderr.is_empty()
+        }
+        check_provisioned(other,"joe","",false)?
+        let db = open_database(main)?
+        defer bsqlite.Database.close(move db)
+        assert user_model().objects().count(mut db)? == 0
+        let parsed: Option<UserCreationInvocation> = try cmd.parse(["--password","forbidden"])
+        assert parsed.is_none()
+    }
+}
+
+test "custom provisioning validates dates and authenticates a saved account by its registered identity" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = manager_db()?
+        defer bsqlite.Database.close(move db)
+        let command = creation_birthday(mut db)?
+        command.manager = UserManager {}
+        let fields = command.custom.clone() ?? fail bsqlite.Error.Corrupt
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("DJANGO_SUPERUSER_PASSWORD","Strong sample secret")
+            let input = UserCreationOptions { values: [
+                ("email","a@example.org"),("date_of_birth","2021-02-29"),("first_name","Alice"),
+            ] }
+            assert command.no_input(mut db,input)?.code == 1
+            assert fields.model.objects().count(mut db)? == 0
+            input.values[1] = ("date_of_birth","2020-02-29")
+            provision_assert_success(command.no_input(mut db,input)?)
+        }
+        let spec = AuthUserSchema { label: "auth_tests.CustomUser", schema: fields.model.constraints(),
+            username_field: "email", required_fields: ["date_of_birth","first_name"] }
+        let lookup = IdentityLookup { model: spec }
+        let credentials: Vec<(str,str)> = [("email","a@example.org"),("password","Strong sample secret")]
+        assert lookup.authenticate(mut db,credentials)?.is_some()
+        assert user_model().objects().count(mut db)? == 0
+    }
+}
+
+test "creation rolls back the principal and first join if the second join fails" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = manager_db()?
+        defer bsqlite.Database.close(move db)
+        let (command,orgs,relation) = creation_organizations(mut db)?
+        let one = orgs.insert(mut db,[("name","First")])?
+        let two = orgs.insert(mut db,[("name","Second")])?
+        let _ = db.exec("CREATE TRIGGER reject_second BEFORE INSERT ON principal_orgs WHEN NEW.target_id=$two BEGIN SELECT RAISE(ABORT,'no'); END")?
+        let invocation = command.parse(["--noinput","--username=joe","--orgs","$one","--orgs=$two"])?
+        assert !invocation.interactive && invocation.options.values.len() == 3
+        provide { std.sys.Env.Test } {
+            let rejected: Option<CommandResult> = try command.no_input(mut db,invocation.options)
+            assert rejected.is_none()
+            assert db_rows(mut db,"SELECT id FROM principal",[])?.is_empty()
+            assert relation.through().objects().count(mut db)? == 0
+            let _ = db.exec("DROP TRIGGER reject_second")?
+            provision_assert_success(command.no_input(mut db,invocation.options)?)
+            creation_org_assert(mut db,relation,[one,two])?
+        }
+    }
+}
+
+priv fn creation_unsafe_validator(secret: str, _profile: [(str,str)]) -> Option<PasswordIssue> {
+    .Some(PasswordIssue { code: "custom", message: "Invalid input '$secret'." })
+}
+
+test "creation command never echoes a custom validator diagnostic containing the password" {
+    let fields: Vec<(str,str)> = []
+    let answers: Vec<str> = ["Test redaction 000","Test redaction 000"]
+    provide { std.sys.Host, PasswordEngine, ProfilePrompts(true,move fields), CredentialPrompts(move answers) } {
+        let db = manager_db()?
+        defer bsqlite.Database.close(move db)
+        let command = UserCreationCommand {}
+        command.manager.rules.push(PasswordRule.custom("Redaction test",creation_unsafe_validator))
+        let opts = UserCreationOptions { values: [("username","joe"),("email","")] }
+        let result = command.interactive(mut db,opts)?
+        assert result.code == 1 && result.stdout.is_empty()
+        assert result.stderr == "Password does not meet the configured requirements.\n\nOperation cancelled.\n"
+        assert user_model().objects().count(mut db)? == 0
+    }
+}

@@ -1,0 +1,182 @@
+namespace briar
+
+/// Trusted operator-supplied metadata. Foreign keys name the actual target
+/// column. An implicit join uses ManyToMany.new and its migrated through table.
+pub enum CreationFieldKind {
+    Username,
+    Text,
+    Email,
+    Date,
+    Reference(Model,str),
+    Multiple(Model,str),
+    Through(ManyToMany),
+}
+
+pub struct CreationField {
+    pub name: str,
+    pub kind: CreationFieldKind = .Text,
+    pub label: str = "",
+    pub target_label: str = "",
+    pub blank: bool = false,
+}
+
+/// The first field is the login identifier. Remaining fields correspond to
+/// REQUIRED_FIELDS, in prompt order. Set rules to the installed constraints.
+pub struct CreationModel {
+    pub model: Model,
+    pub fields: Vec<CreationField>,
+    pub rules: Vec<DbConstraint> = [],
+}
+
+priv fn creation_standard() -> CreationModel {
+    CreationModel { model: user_model(), fields: [
+        CreationField { name: "username", kind: .Username },
+        CreationField { name: "email", kind: .Email, blank: true, label: "Email address" },
+    ] }
+}
+
+priv fn creation_unique(schema: CreationModel) -> bool {
+    let name = schema.fields[0].name.clone()
+    if schema.model.field(name) is .Some(field) && field.unique { return true }
+    for rule in schema.rules {
+        if rule.kind == .Unique && rule.condition.is_none() && rule.expressions.is_empty() &&
+            rule.fields.len() == 1 && rule.fields[0] == name { return true }
+    }
+    false
+}
+
+priv fn creation_label(field: CreationField) -> str {
+    if !field.label.is_empty() { return field.label.clone() }
+    let text = field.name.replace("_"," ")
+    if text.is_empty() { return "" }
+    "${std.text.upper(text[0..1])}${text[1..text.len()]}"
+}
+
+priv fn creation_prompt(field: CreationField, suggestion: str) -> str {
+    let label = creation_label(field)
+    if !suggestion.is_empty() { label.push(" (leave blank to use '$suggestion')") }
+    if field.kind is .Reference(_,column) { label.push(" (${field.target_label}.$column)") }
+    if field.kind is .Multiple(_,_) { label.push(" (${field.target_label}.id)") }
+    "$label: "
+}
+
+priv fn creation_relation(mut db: bsqlite.Database, target: Model, key: str, label: str, value: str)
+    -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db_name(target.table)?
+    let column = target.column(key)?
+    let display = "'$value'"
+    if key == "id" {
+        let id = std.num.parse_i64(value) ?? return .Some("Enter a whole number.")
+        if id <= 0 { return .Some("Enter a positive primary key.") }
+        display = "$id"
+    } else {
+        let field = target.field(key) ?? fail bsqlite.Error.Usage
+        if !field.unique || field.kind != .Text { fail bsqlite.Error.Usage }
+    }
+    let rows = db_rows(mut db,"SELECT id FROM $table WHERE $column=? LIMIT 2",[value.clone()])?
+    if rows.len() == 1 { return .None }
+    .Some("${std.text.lower(label)} instance with $key $display is not a valid choice.")
+}
+
+priv struct CreationData {
+    values: Vec<(str,str)> = [],
+    joins: Vec<(ManyToMany,Vec<i64>)> = [],
+}
+
+priv fn creation_clean(schema: CreationModel, mut db: bsqlite.Database, field: CreationField,
+    raw: [str], mut data: CreationData) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if raw.is_empty() { return .Some("This field cannot be blank.") }
+    if field.kind is .Multiple(target,table) {
+        let ids: Vec<i64> = []
+        for group in raw {
+            for part in group.split(",") {
+                let item = part.trim()
+                if item.is_empty() { return .Some("This field cannot be blank.") }
+                if creation_relation(mut db,target,"id",field.target_label,item)? is .Some(issue) {
+                    return .Some(issue.clone())
+                }
+                let id = std.num.parse_i64(item) ?? fail bsqlite.Error.Usage
+                if !ids.contains(id) { ids.push(id) }
+            }
+        }
+        if ids.is_empty() { return .Some("This field cannot be blank.") }
+        let link = ManyToMany.new(schema.model,target,table)?
+        data.joins.push((move link,move ids))
+        return .None
+    }
+    let value = raw[raw.len()-1].clone()
+    let identity = field.name == schema.fields[0].name
+    if value.contains("\0") || value.contains("\n") || value.contains("\r") || value.len() > 4096 {
+        return .Some("Invalid field value.")
+    }
+    if value.trim().is_empty() && (identity || !field.blank) { return .Some("This field cannot be blank.") }
+    match field.kind {
+        .Username => {
+            value = normalize_nfkc(value)
+            if !valid_username(value) {
+                return .Some("Enter a valid username. This value may contain only letters, numbers, and @/./+/-/_ characters.")
+            }
+        },
+        .Email => {
+            if !provision_email(value) { return .Some("Enter a valid email address.") }
+            value = normalize_email(value)
+        },
+        .Date => {
+            if (try std.time.parse_date(value)).is_err() { return .Some("Enter a valid date.") }
+        },
+        .Reference(target,key) => {
+            if creation_relation(mut db,target,key,field.target_label,value)? is .Some(issue) {
+                return .Some(issue.clone())
+            }
+        },
+        .Text => {},
+        _ => fail bsqlite.Error.Usage,
+    }
+    if schema.model.field(field.name) is .Some(column) && column.max_length > 0 && value.len() > column.max_length {
+        return .Some("This value is too long.")
+    }
+    if identity && creation_unique(schema) {
+        let table = db_name(schema.model.table)?
+        let column = schema.model.column(field.name)?
+        if !db_rows(mut db,"SELECT id FROM $table WHERE $column=? LIMIT 1",[value.clone()])?.is_empty() {
+            return .Some("Error: That ${std.text.lower(creation_label(field))} is already taken.")
+        }
+    }
+    data.values.push((field.name.clone(),move value))
+    .None
+}
+
+priv fn creation_save_custom(schema: CreationModel, manager: UserManager, mut db: bsqlite.Database,
+    data: CreationData, secret: Option<str>) needs { std.sys.Fs, PasswordEngine }
+    fails { bsqlite.Error, UserManagerError } {
+    let columns = data.values.clone()
+    if schema.model.field("password").is_some() {
+        let digest = "!"
+        if secret is .Some(password) {
+            if password.len() < manager.minimum_password_bytes || password.len() > 4096 {
+                fail UserManagerError.Invalid("Invalid password length.")
+            }
+            if !validate_password(password,manager.rules,data.values).is_empty() {
+                fail UserManagerError.Invalid("Password does not meet the configured requirements.")
+            }
+            digest = hash_password(password) ?? fail bsqlite.Error.Io
+        }
+        columns.push(("password",move digest))
+    }
+    for flag in ["is_admin","is_staff","is_superuser"] {
+        if schema.model.field(flag) is .Some(field) {
+            if field.kind != .Boolean { fail bsqlite.Error.Usage }
+            columns.push((flag.clone(),"1"))
+        }
+    }
+    db_atomic(mut db,|mut tx: bsqlite.Database| {
+        let pk = schema.model.insert(mut tx,columns)?
+        for (relation,ids) in data.joins {
+            let _ = relation.add(mut tx,pk,ids)?
+        }
+    })?
+    if secret is .Some(value) {
+        let state = Record.new()
+        password_changed(value,manager.rules,data.values,mut state)
+    }
+}
