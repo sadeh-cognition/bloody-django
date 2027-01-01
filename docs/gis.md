@@ -9,11 +9,11 @@ Use the project's Blood 0.0.26 toolchain on Linux x86-64. On Ubuntu 24.04, insta
 ~~~sh
 python3 compatibility/gis_ports.py --prepare /tmp/briar-gis-workspace
 (cd /tmp/briar-gis-workspace && blood pkg fetch && blood test --frozen --engine native)
-(cd compatibility && uv run --locked --extra postgres python gis_ports.py)
+(cd compatibility && uv run --locked --extra postgres --extra gis python gis_ports.py)
 python3 scripts/test_gis_ports.py
 ~~~
 
-Choose a fresh workspace for `--prepare`. The last two commands replay the original Django cases and both Blood modes, then test the evidence checks. Pass `--archive` to use a local Django source distribution matching `compatibility/uv.lock`. Use `--reports` with a dedicated directory to keep raw native JSON. The [GIS report](../compatibility/reports/gis-ports.json) records distinct definitions, actual Django invocations, the complete Blood manifest and a digest over the source and build inputs.
+Choose a fresh workspace for `--prepare`. Both preparation and replay obtain seven GeoIP test databases from the hash-verified Django archive. To prepare offline, pass `--archive /path/to/django-5.2.20.tar.gz` to the first command as well as the replay. The last two commands replay the original Django cases and both Blood modes, then test the evidence checks. Pass `--archive` to use a local Django source distribution matching `compatibility/uv.lock`. Use `--reports` with a dedicated directory to keep raw native JSON. The [GIS report](../compatibility/reports/gis-ports.json) records distinct definitions, actual Django invocations, the complete Blood manifest and a digest over the source and build inputs.
 
 ## What the public methods do
 
@@ -65,6 +65,23 @@ The optional Blood package creates temporary SQLite databases, loads SpatiaLite 
 * [SpatialSession](../gis/spatial_session.blood) groups operations into an isolated transaction. Collection input uses WKT on the model creation path. Native reads use structural WKB validation without the write-side depth setting. [SpatialSchema](../gis/spatial_schema.blood) replays typed create, add, remove and drop operations for inspection. Its equality check rebuild targets an indexed 2D WGS84 MultiPolygon. Test against a copy before adapting this API for persistent data.
 * [Layer mapping](../gis/spatial_3d_layer.blood) handles selected 2D and 3D geometry, inheritance and relationships. The adapter limits inputs to eight geometry columns, UTF-8 data, 4,096 records and 16 MiB per batch. A router chooses a snapshot. [Catalog inspection](../gis/spatial_inspect.blood) accepts trusted standalone SQLite images up to 32 MiB without a WAL. [OGR inspection](../gis/spatial_inspect_ogr.blood) generates model text from bounded local data.
 * [GeoJSON](../gis/spatial_export.blood), [feeds](../gis/spatial_export_feeds.blood) and [sitemaps](../gis/spatial_sitemaps.blood) use local typed inputs and in-process routing. [KMZ](../gis/spatial_export_kmz.blood) uses one built-in template and verifies the single `doc.kml` member before reading a generated archive. [Map admin](../gis/spatial_admin.blood) accepts grants from a host and renders change-list fields. Authorization, URL dispatch and browser integration with a deployed admin require separate work.
+
+## GeoIP lookup
+
+[GeoIp2](../gis/geoip.blood) reads trusted local MaxMind DB v2 City and Country data in Blood. It accepts GeoLite2, GeoIP2 and DB-IP Lite editions. An explicit database path takes precedence. For a directory, the configured city file takes priority over the country file. The application supplies the data and any hostname resolver.
+
+~~~blood
+let database = GeoIp2.new(GeoIpOptions { path: "/var/lib/geoip" })?
+let answer = database.country(.Text("2.125.160.216"))?
+let code = answer.country_code
+database.close()
+~~~
+
+Run this code in a scope with `std.sys.Fs` and handle `GeoIpError`. The query accepts literal IPv4 and IPv6 addresses. The `Address` variant bypasses hostname resolution. [City results](../gis/geoip_records.blood) include English names, coordinates and a country record. Missing fields are optional. A coordinate method needs both latitude and longitude. `geos` additionally needs `TopologyApi` and returns a point with SRID 4326.
+
+[The decoder](../gis/mmdb.blood) reads one owned snapshot up to 512 MiB. Allow additional memory during loading. All supported cache flags use the same in-memory policy. Its node sizes are 24, 28 and 32 bits. Record decoding limits nesting, total values and payload bytes. Records are decoded on demand, so opening the file does not establish that every record is valid. Only use application-owned paths and a trusted database provider.
+
+[The original cases](https://github.com/django/django/blob/5.2.20/tests/gis_tests/test_geoip2.py) run against all three database families for each inherited method. The native tests also check an explicit close and two warnings. Those checks cannot establish Python destructor behavior or automatic source attribution. The [fixture provenance](https://github.com/django/django/blob/5.2.20/tests/gis_tests/data/geoip2/README.md) is in Django. The package does not include the MMDB databases.
 
 ## Limits
 

@@ -23,6 +23,7 @@ CORE = ports.FRAMEWORK / "gis_engine_ext.blood"
 EVIDENCE = ports.FILES / "gis-ports.json"
 LIST = "gis_tests.geos_tests.test_mutable_list.ListMixinTest."
 SCOPES = (
+    "gis_tests.test_geoip2.",
     "gis_tests.layermap.tests.",
     "gis_tests.inspectapp.tests.",
     "gis_tests.geo3d.tests.",
@@ -131,6 +132,9 @@ def selection(index, sources):
         raise ValueError("Empty GIS port selection")
     originals = {name: name for name in entries}
     for name in entries:
+        if name.startswith("gis_tests.test_geoip2.GeoLite2Test."):
+            for subclass in ("GeoIP2Test", "DBIPLiteTest"):
+                originals[name.replace(".GeoLite2Test.", f".{subclass}.")] = name
         if name.startswith(LIST):
             originals[name.replace(".ListMixinTest.", ".ListMixinTestSingle.")] = name
         if name.startswith("gis_tests.geoadmin.tests.GeoAdminTest."):
@@ -233,13 +237,22 @@ def verify_outcomes(originals):
         raise ValueError("GIS reference did not pass every requested test exactly once")
 
 
-def reference(archive, originals):
-    import django
+GEOIP_FILES = (
+    "GeoLite2-City-Test.mmdb", "GeoLite2-Country-Test.mmdb", "GeoLite2-ASN-Test.mmdb",
+    "GeoIP2-City-Test.mmdb", "GeoIP2-Country-Test.mmdb",
+    "dbip-city-lite-test.mmdb", "dbip-country-lite-test.mmdb",
+)
 
+
+def reference(archive, originals=None):
+    """Use only the test databases from the hash-verified source distribution."""
     lock = tomllib.loads((ports.HOME / "uv.lock").read_text(encoding="utf-8"))
     package = next(p for p in lock["package"] if p["name"] == "django")
-    if django.get_version() != package["version"]:
-        raise ValueError("Django version differs from uv.lock")
+    if originals is not None:
+        import django
+
+        if django.get_version() != package["version"]:
+            raise ValueError("Django version differs from uv.lock")
     sdist = package["sdist"]
     with tempfile.TemporaryDirectory(prefix="briar-gis-") as directory:
         if not archive:
@@ -266,7 +279,10 @@ def reference(archive, originals):
             fixture = root / "tests/gis_tests" / app / "fixtures/initial.json"
             if fixture.read_bytes() != (GIS / "fixtures" / f"{app}.json").read_bytes():
                 raise ValueError(f"{app} fixture differs from Django")
-        run_originals(root, originals)
+        datasets = {name: (rasters.parent / "geoip2" / name).read_bytes() for name in GEOIP_FILES}
+        if originals is not None:
+            run_originals(root, originals)
+        return datasets
 
 
 def verify_native(directory, entries, manifest):
@@ -289,18 +305,20 @@ def build_bridge(path, sanitize=False):
     subprocess.run(["ar", "rcs", native / "libbriargis.a", *objects], check=True)
 
 
-def prepare(path):
+def prepare(path, datasets):
     path.mkdir(parents=True, exist_ok=False)
     for source in [CORE, *sorted(GIS.glob("*.blood")), GIS / "package.lock"]:
         if (path / source.name).exists():
             raise ValueError(f"Duplicate GIS source: {source.name}")
         shutil.copyfile(source, path / source.name)
     shutil.copytree(GIS / "fixtures", path / "fixtures")
+    for name in GEOIP_FILES:
+        (path / "fixtures" / name).write_bytes(datasets[name])
     build_bridge(path)
 
 
-def native(entries, manifest, reports, workspace):
-    prepare(workspace)
+def native(entries, manifest, reports, workspace, datasets):
+    prepare(workspace, datasets)
     env = {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1", "PROJ_NETWORK": "OFF"}
     for args in (["pkg", "fetch"], ["check", "--frozen"], ["lint", "--frozen"]):
         subprocess.run(["blood", *args], cwd=workspace, env=env, check=True)
@@ -344,14 +362,14 @@ def main():
     parser.add_argument("--prepare", type=Path, help="Assemble a new standalone Blood workspace and exit")
     args = parser.parse_args()
     if args.prepare:
-        prepare(args.prepare)
+        prepare(args.prepare, reference(args.archive))
         return
     os.environ["PROJ_NETWORK"] = "OFF"
     digest = source_hash()
     entries, originals, manifest = plan()
-    reference(args.archive, originals)
+    datasets = reference(args.archive, originals)
     with tempfile.TemporaryDirectory(prefix="briar-gis-reports-") as directory:
-        native(entries, manifest, args.reports or Path(directory), Path(directory) / 'source')
+        native(entries, manifest, args.reports or Path(directory), Path(directory) / 'source', datasets)
     if digest != source_hash():
         raise ValueError("GIS source changed during verification")
     result = summary(digest, entries, originals, manifest)

@@ -1,0 +1,133 @@
+namespace briar
+
+// A one-node IPv4 tree exercises the bit widths independently of the
+// upstream examples. Its left branch is a record and its right is empty.
+priv fn mmdb_field(mut bytes: Vec<u8>,name: str,value: [u8]) {
+    bytes.push(64u8+name.len().to_u8())
+    bytes.append_cloned(std.bytes.of_str(name))
+    for byte in value { bytes.push(byte) }
+}
+
+priv fn mmdb_minimal(width: u8,link: u8 = 17) -> Vec<u8> {
+    let count = width.to_u64()/4
+    let bytes: Vec<u8> = Vec.filled(count+16,0)
+    bytes[if width == 32 { 3u64 } else { 2u64 }] = link
+    bytes[count-1] = 1
+    // A data record, the metadata marker, then a map of nine entries.
+    bytes.append_cloned([0xe1,0x41,0x6b,0xa1,0x01,0xab,0xcd,0xef])
+    bytes.append_cloned(std.bytes.of_str("MaxMind.com"))
+    bytes.push(0xe9)
+    mmdb_field(mut bytes,"binary_format_major_version",[0xa1,2])
+    mmdb_field(mut bytes,"binary_format_minor_version",[0xa0])
+    mmdb_field(mut bytes,"build_epoch",[0x01,2,1])
+    mmdb_field(mut bytes,"database_type",[0x41,65])
+    mmdb_field(mut bytes,"description",[0xe1,0x42,101,110,0x41,65])
+    mmdb_field(mut bytes,"ip_version",[0xa1,4])
+    mmdb_field(mut bytes,"languages",[1,4,0x42,101,110])
+    mmdb_field(mut bytes,"node_count",[0xc1,1])
+    mmdb_field(mut bytes,"record_size",[0xa1,width])
+    bytes
+}
+
+test "MMDB IPv4 tree uses the documented separator and all record widths" {
+    let widths: Vec<u8> = [24,28,32]
+    for width in widths {
+        let data = mmdb_minimal(width)
+        let db = Mmdb.read(data)?
+        assert db.edition == "A" && db.major == 2 && db.minor == 0
+        assert db.lookup("1.2.3.4")?.get("k")?.as_u64() == .Some(1)
+        assert db.lookup("::ffff:7fff:ffff")?.get("k")?.as_u64() == .Some(1)
+        assert (try db.lookup("128.0.0.0")) is .Err(.NotFound)
+        assert (try db.lookup("2001:db8::")) is .Err(.NotFound)
+    }
+    let tree: Vec<u8> = [0x12,0x34,0x56,0xab,0x78,0x9a,0xbc]
+    assert mmdb_child(tree,0,28,false)? == 0xa123456
+    assert mmdb_child(tree,0,28,true)? == 0xb789abc
+}
+
+test "MMDB malformed images stop at file tree and section boundaries" {
+    let data = mmdb_minimal(32)
+    for end in 0..data.len() {
+        assert (try Mmdb.read(data[0..end])).is_err()
+    }
+    let bad_width = data.clone()
+    bad_width[bad_width.len()-1] = 31
+    assert (try Mmdb.read(bad_width)) is .Err(.Invalid)
+    let separator = data.clone()
+    separator[8] = 7
+    assert (try Mmdb.read(separator)) is .Err(.Invalid)
+    let marker = data.clone()
+    marker[29] = 0
+    assert (try Mmdb.read(marker)) is .Err(.Invalid)
+    let links: Vec<u8> = [0,2,16,22,23,255]
+    for link in links {
+        let db = Mmdb.read(mmdb_minimal(32,link))?
+        assert (try db.lookup("0.0.0.0")) is .Err(.Invalid)
+    }
+    // A payload claiming more bytes than remain cannot consume the next
+    // section's metadata marker, even when they share an owning buffer.
+    let truncated = data.clone()
+    truncated[27] = 0x42
+    let db = Mmdb.read(truncated)?
+    assert (try db.lookup("0.0.0.0")) is .Err(.Invalid)
+}
+
+test "MMDB value pointers use independent cursors and correct size-dependent offsets" {
+    let data: Vec<u8> = [0xe1,0x20,5,0x20,7,0x41,107,0x41,118]
+    assert mmdb_record(data,0)?.get("k")?.as_str() == .Some("v")
+    let at = 0u64
+    let words: Vec<u8> = [255,0,0,0,0,0,0,0,0,31]
+    assert mmdb_pointer(words,mut at,7)? == 2047
+    assert mmdb_pointer(words,mut at,8)? == 2048
+    assert mmdb_pointer(words,mut at,16)? == 526336
+    assert mmdb_pointer(words,mut at,24)? == 31
+    assert at == words.len()
+    let extra: Vec<u8> = [1,0,1,0,0,1]
+    at = 0
+    assert mmdb_length(extra,mut at,29)? == 30
+    assert mmdb_length(extra,mut at,30)? == 286
+    assert mmdb_length(extra,mut at,31)? == 65822
+    assert at == extra.len()
+}
+
+test "MMDB rejects malformed key types duplicates pointer chains and invalid UTF-8" {
+    let malformed: Vec<Vec<u8>> = [
+        [0xe1,0xa0,0xa0],
+        [0xe2,0x41,97,0xa0,0x41,97,0xa1,1],
+        [0xe1,0x41,97,0x20,5,0x20,7,0xe0],
+        [0xe1,0x41,97,0x20,255],
+        [0xe1,0x41,97,0x41,255],
+        [0xe1,0x41,97,0x02,7],
+        [0xe1,0x41,97,0x67,1,2,3,4,5,6,7],
+        [0xe1,0x41,97,0x68,127,240,0,0,0,0,0,0],
+        [0xe1,0x41,97,0xa3,0,0,1],
+        [0xe1,0x41,97,0x00,0],
+        [0xe1,0x41,97,0x41],
+    ]
+    for bytes in malformed {
+        assert (try mmdb_record(bytes,0)) is .Err(.Invalid)
+    }
+}
+
+test "MMDB recharges reused data against payload value and depth limits" {
+    let repeated: Vec<u8> = [2,4,0x20,6,0x20,6,0x42,97,98]
+    let at = 0u64
+    let tight = MmdbBudget { payload: 3 }
+    assert (try mmdb_value(repeated,mut at,mut tight,0,false)) is .Err(.Limit)
+    let values = MmdbBudget { values: 2 }
+    at = 0
+    assert (try mmdb_value(repeated,mut at,mut values,0,false)) is .Err(.Limit)
+    let cycle: Vec<u8> = [0xe1,0x41,107,0x20,0]
+    assert (try mmdb_record(cycle,0)) is .Err(.Limit)
+    let huge: Vec<u8> = [0xff,255,255,255]
+    assert (try mmdb_record(huge,0)) is .Err(.Limit)
+}
+
+test "MMDB JSON numbers preserve signed integers binary floats and full uint128" {
+    let values: Vec<u8> = [0xe3,0x41,97,4,1,255,255,255,255,0x41,98,4,8,63,192,0,0,0x41,99,16,3]
+    for _ in 0..16 { values.push(255) }
+    let row = mmdb_record(values,0)?
+    assert row.get("a")?.as_i64() == .Some(-1)
+    assert row.get("b")?.as_f64() == .Some(1.5)
+    assert std.json.encode(row.get("c")?) == "340282366920938463463374607431768211455"
+}

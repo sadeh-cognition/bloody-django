@@ -1,0 +1,158 @@
+namespace briar
+
+// MaxMind DB binary format v2. Each decode is confined to one borrowed
+// section. Offsets and nested pointers are relative to that section only.
+// Shared targets consume the budget again on every expansion.
+@derive(Copy)
+priv struct MmdbBudget {
+    values: u64 = 65536,
+    payload: u64 = 2097152,
+}
+
+priv fn mmdb_uint(data: [u8],mut at: u64,size: u64) -> u64 fails { MmdbError } {
+    if size > 8 || at > data.len || size > data.len-at { fail MmdbError.Invalid }
+    let n = 0u64
+    for _ in 0..size {
+        n = (n << 8) | data[at].to_u64()
+        at += 1
+    }
+    n
+}
+
+// Preserve 128-bit unsigned integers exactly in the JSON number token.
+// Only the rare values wider than a machine word take this path.
+priv fn mmdb_wide_uint(bytes: [u8]) -> std.json.Value {
+    let digits: Vec<u64> = [0]
+    for b in bytes {
+        let carry = b.to_u64()
+        for i in 0..digits.len() {
+            let number = digits[i]*256 + carry
+            digits[i] = number%10
+            carry = number/10
+        }
+        while carry > 0 { digits.push(carry%10); carry = carry/10 }
+    }
+    let text = ""
+    for i in 0..digits.len() { text.push("${digits[digits.len()-1-i]}") }
+    .Number { value: std.json.Number { text } }
+}
+
+priv fn mmdb_numeric(data: [u8],mut at: u64,kind: u64,size: u64)
+    -> std.json.Value fails { MmdbError } {
+    if kind == 3 || kind == 15 {
+        if (kind == 3 && size != 8) || (kind == 15 && size != 4) { fail MmdbError.Invalid }
+        let raw = mmdb_uint(data,mut at,size)?
+        let real = if kind == 3 { std.f64.from_bits(raw) } else { std.f32.from_bits(raw.to_u32()).to_f64() }
+        if !real.is_finite() { fail MmdbError.Invalid }
+        return .Number { value: std.json.Number { text: std.json.encode(real) } }
+    }
+    let width: u64 = match kind {
+        5 => 2,
+        6 | 8 => 4,
+        9 => 8,
+        10 => 16,
+        _ => fail MmdbError.Invalid,
+    }
+    if size > width || at > data.len || size > data.len-at { fail MmdbError.Invalid }
+    if size > 8 {
+        let start = at
+        at += size
+        return mmdb_wide_uint(data[start..at])
+    }
+    let raw = mmdb_uint(data,mut at,size)?
+    if kind == 8 && raw >= 2147483648u64 {
+        let n = raw.to_i64()-4294967296i64
+        return .Number { value: std.json.Number { text: "$n" } }
+    }
+    .Number { value: std.json.Number { text: "$raw" } }
+}
+
+priv fn mmdb_length(data: [u8],mut at: u64,token: u64) -> u64 fails { MmdbError } {
+    match token {
+        29 => 29 + mmdb_uint(data,mut at,1)?,
+        30 => 285 + mmdb_uint(data,mut at,2)?,
+        31 => 65821 + mmdb_uint(data,mut at,3)?,
+        _ => token,
+    }
+}
+
+priv fn mmdb_pointer(data: [u8],mut at: u64,token: u64) -> u64 fails { MmdbError } {
+    let bytes = (token >> 3)+1
+    let low = mmdb_uint(data,mut at,bytes)?
+    if bytes == 4 { return low }
+    let high = (token & 7u64) << (bytes*8)
+    let base: u64 = if bytes == 1 { 0 } else if bytes == 2 { 2048 } else { 526336 }
+    base + high + low
+}
+
+/// Decode the JSON-compatible subset needed by City and Country databases.
+/// Raw binary fields have no equivalent JSON scalar and are rejected.
+priv fn mmdb_value(data: [u8],mut at: u64,mut budget: MmdbBudget,depth: u64,pointed: bool)
+    -> std.json.Value fails { MmdbError } {
+    if depth >= 64 || budget.values == 0 { fail MmdbError.Limit }
+    budget.values -= 1
+    let header = mmdb_uint(data,mut at,1)?
+    let kind = header >> 5
+    let token = header & 31u64
+    if kind == 1 {
+        if pointed { fail MmdbError.Invalid }
+        let offset = mmdb_pointer(data,mut at,token)?
+        if offset >= data.len { fail MmdbError.Invalid }
+        return mmdb_value(data,mut offset,mut budget,depth+1,true)?
+    }
+    if kind == 0 {
+        let extended = mmdb_uint(data,mut at,1)?
+        if extended == 0 { fail MmdbError.Invalid }
+        kind = extended+7
+    }
+    let size = mmdb_length(data,mut at,token)?
+    if kind == 14 {
+        if size > 1 { fail MmdbError.Invalid }
+        return .Bool { value: size == 1 }
+    }
+    if kind == 2 {
+        if size > data.len-at { fail MmdbError.Invalid }
+        if size > budget.payload { fail MmdbError.Limit }
+        budget.payload -= size
+        let start = at
+        at += size
+        let text = std.text.from_utf8_slice(data[start..at]) ?? fail MmdbError.Invalid
+        return .Str { value: text }
+    }
+    if kind == 11 {
+        if size > budget.values { fail MmdbError.Limit }
+        if size > data.len-at { fail MmdbError.Invalid }
+        let items: Vec<std.json.Value> = []
+        for _ in 0..size {
+            let value = mmdb_value(data,mut at,mut budget,depth+1,false)?
+            items.push(move value)
+        }
+        return .List { items: move items.items }
+    }
+    if kind == 7 {
+        if size > budget.values/2 { fail MmdbError.Limit }
+        if size > (data.len-at)/2 { fail MmdbError.Invalid }
+        let names: Set<str> = Set.new()
+        let keys: Vec<str> = []
+        let values: Vec<std.json.Value> = []
+        for _ in 0..size {
+            let key = mmdb_value(data,mut at,mut budget,depth+1,false)?
+            let .Str { value: name } = key else { fail MmdbError.Invalid }
+            if names.contains(name) { fail MmdbError.Invalid }
+            let _ = names.insert(name.clone())
+            keys.push(name.clone())
+            let value = mmdb_value(data,mut at,mut budget,depth+1,false)?
+            values.push(move value)
+        }
+        return .Object { keys: move keys.items,values: move values.items }
+    }
+    mmdb_numeric(data,mut at,kind,size)?
+}
+
+priv fn mmdb_record(section: [u8],offset: u64) -> std.json.Value fails { MmdbError } {
+    let pos = offset
+    let budget = MmdbBudget {}
+    let value = mmdb_value(section,mut pos,mut budget,0,false)?
+    if !value.is_object() { fail MmdbError.Invalid }
+    value
+}

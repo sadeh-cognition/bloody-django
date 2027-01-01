@@ -1,0 +1,141 @@
+namespace briar
+
+/// Upper bound for an owned MMDB image. Apply the same cap when loading it
+/// from the filesystem. Input outside this range is rejected before copying.
+pub const MMDB_MAX_FILE_BYTES: u64 = 536870912
+
+@derive(Copy,std.Eq,std.Show)
+pub enum MmdbError { Invalid, NotFound, BadAddress, Limit }
+
+/// Read-only snapshot of a MaxMind DB v2 City or Country database. A valid
+/// header can also be inspected for unsupported editions such as ASN.
+/// Data pointers are validated on lookup, not by scanning the entire file.
+pub struct Mmdb {
+    pub edition: str,
+    pub major: u64,
+    pub minor: u64,
+    priv image: Vec<u8>,
+    priv nodes: u64,
+    priv width: u64,
+    priv version: u64,
+    priv data_start: u64,
+    priv data_end: u64,
+}
+
+priv fn mmdb_metadata_offset(data: [u8]) -> u64 fails { MmdbError } {
+    let marker: Vec<u8> = [0xab,0xcd,0xef,77,97,120,77,105,110,100,46,99,111,109]
+    if data.len < marker.len() { fail MmdbError.Invalid }
+    let lower = if data.len > 131072 { data.len-131072 } else { 0u64 }
+    let start = data.len-marker.len()
+    loop {
+        if data[start] == marker[0] {
+            let matched = for i in 1..marker.len() {
+                if data[start+i] != marker[i] { break false }
+            } else { true }
+            if matched { return start }
+        }
+        if start == lower { break }
+        start -= 1
+    }
+    fail MmdbError.Invalid
+}
+
+priv fn mmdb_metadata_number(metadata: std.json.Value,key: str) -> u64 fails { MmdbError } {
+    let field = metadata.get(key) ?? fail MmdbError.Invalid
+    field.as_u64() ?? fail MmdbError.Invalid
+}
+
+priv fn mmdb_metadata_strings(metadata: std.json.Value) fails { MmdbError } {
+    let labels = metadata.get("description") ?? fail MmdbError.Invalid
+    let .Object { keys: _,values } = labels else { fail MmdbError.Invalid }
+    for i in 0..values.len() {
+        if values.get(i).as_str().is_none() { fail MmdbError.Invalid }
+    }
+    let languages = metadata.get("languages") ?? fail MmdbError.Invalid
+    let .List { items } = languages else { fail MmdbError.Invalid }
+    for i in 0..items.len() {
+        if items.get(i).as_str().is_none() { fail MmdbError.Invalid }
+    }
+}
+
+pub fn Mmdb.read(data: [u8]) -> Mmdb fails { MmdbError } {
+    if data.len > MMDB_MAX_FILE_BYTES { fail MmdbError.Limit }
+    let end = mmdb_metadata_offset(data)?
+    let metadata = mmdb_record(data[end+14..data.len],0)?
+    let name = metadata.get("database_type") ?? fail MmdbError.Invalid
+    let edition = name.as_str() ?? fail MmdbError.Invalid
+    let major = mmdb_metadata_number(metadata,"binary_format_major_version")?
+    let minor = mmdb_metadata_number(metadata,"binary_format_minor_version")?
+    let version = mmdb_metadata_number(metadata,"ip_version")?
+    let nodes = mmdb_metadata_number(metadata,"node_count")?
+    let width = mmdb_metadata_number(metadata,"record_size")?
+    let _ = mmdb_metadata_number(metadata,"build_epoch")?
+    mmdb_metadata_strings(metadata)?
+    if edition.is_empty() || edition.contains("\0") || major != 2 || minor > 65535 ||
+        (version != 4 && version != 6) || nodes > 4294967295u64 ||
+        (width != 24 && width != 28 && width != 32) {
+        fail MmdbError.Invalid
+    }
+    // node_count is uint32, with two entries of at most 32 bits per node.
+    let tree = nodes*(width/4)
+    if tree+16 > end { fail MmdbError.Invalid }
+    for i in tree..tree+16 {
+        if data[i] != 0 { fail MmdbError.Invalid }
+    }
+    Mmdb { edition: edition.clone(),major,minor,version,nodes,width,image: data.to_vec(),
+        data_start: tree+16,data_end: end }
+}
+
+/// 28-bit records share byte three. The high nibble extends the left
+/// record above its first three bytes, the low nibble extends the right.
+priv fn mmdb_child(tree: [u8],node: u64,width: u64,right: bool) -> u64 fails { MmdbError } {
+    let start = node*(width/4)
+    if width == 28 {
+        if start+7 > tree.len { fail MmdbError.Invalid }
+        let shared = tree[start+3].to_u64()
+        let upper = if right { shared & 15u64 } else { shared >> 4 }
+        let offset = if right { start+4 } else { start }
+        return (upper << 24) | mmdb_uint(tree,mut offset,3)?
+    }
+    let bytes = width/8
+    let pos = if right { start+bytes } else { start }
+    mmdb_uint(tree,mut pos,bytes)?
+}
+
+priv fn mmdb_key(address: str,version: u64) -> Vec<u8> fails { MmdbError } {
+    let bytes = mmdb_address(address)?
+    if bytes.len() == 4 && version == 6 {
+        let padded: Vec<u8> = Vec.filled(12,0)
+        padded.append_cloned(bytes)
+        return padded
+    }
+    if bytes.len() == 16 && version == 4 {
+        for i in 0..10 { if bytes[i] != 0 { fail MmdbError.NotFound } }
+        if bytes[10] != 255 || bytes[11] != 255 { fail MmdbError.NotFound }
+        return bytes[12..16].to_vec()
+    }
+    bytes
+}
+
+/// Follow the address bits most significant first. IPv4 lookups in an IPv6
+/// database start at the all-zero /96 subtree. Actual IPv6 literals retain
+/// their prefix, including the IPv4-mapped prefix used by GeoIP databases.
+pub fn Mmdb.lookup(db: Mmdb,address: str) -> std.json.Value fails { MmdbError } {
+    let bytes = mmdb_key(address,db.version)?
+    let tree = db.image.view_of()[0..db.data_start-16]
+    let seen: Set<u64> = Set.new()
+    let node = 0u64
+    for bit in 0..bytes.len()*8 {
+        if node >= db.nodes { break }
+        if seen.contains(node) { fail MmdbError.Invalid }
+        let _ = seen.insert(node)
+        let right = ((bytes[bit/8].to_u64() >> (7-bit%8)) & 1u64) != 0
+        node = mmdb_child(tree,node,db.width,right)?
+    }
+    if node == db.nodes { fail MmdbError.NotFound }
+    // Tree links are relative to the tree end, including a 16-byte zero
+    // separator. Value pointers are relative to the first data byte.
+    if node < db.nodes+16 { fail MmdbError.Invalid }
+    let section = db.image.view_of()[db.data_start..db.data_end]
+    mmdb_record(section,node-db.nodes-16)?
+}

@@ -57,7 +57,7 @@ if [[ " $* " == *"--postgres"* ]]; then
   python3 ../postgres/test_pg.py --upstream --version 16
   python3 ../postgres/test_pg.py --upstream --version 17
   export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
-  uv run --locked --extra postgres python gis_ports.py
+  uv run --locked --extra postgres --extra gis python gis_ports.py
   python3 ../scripts/postgres_report.py --write
 fi
 if [[ " $* " == *"--load"* ]]; then

@@ -66,6 +66,15 @@ class TestGISVerification(unittest.TestCase):
         _, actual, _ = gis.selection(index, {PATH: TEST.replace(NAME, method)})
         self.assertEqual(actual, {method: method, method.replace("GeoAdminTest", "GISAdminTests"): method})
 
+    def test_geoip_requires_all_three_databases(self):
+        method = "gis_tests.test_geoip2.GeoLite2Test.test_city"
+        index = {method: ("pending-related", "gis_related_tests.blood", 2)}
+        _, actual, _ = gis.selection(index, {PATH: TEST.replace(NAME, method)})
+        self.assertEqual(actual, {
+            method.replace("GeoLite2Test", name): method
+            for name in ("GeoLite2Test", "GeoIP2Test", "DBIPLiteTest")
+        })
+
     def test_bad_labels_and_unsupported_methods(self):
         for body in ("", TEST + "\n" + TEST, TEST.replace("django", "pending"),
                      TEST.replace("coords.get(0)? == 5", "true"), TEST.replace(NAME, "other.test_name"),

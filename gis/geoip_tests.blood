@@ -1,0 +1,316 @@
+namespace briar
+
+// Adapted from tests/gis_tests/test_geoip2.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+// Each inherited method runs once for each of the three original database pairs.
+// All lookups use local MMDB files. The only substitute is upstream's DNS mock.
+
+priv fn geoip_test_resolve(_host: str) -> Option<str> { .Some("2.125.160.216") }
+
+priv fn geoip_test_options() -> Vec<GeoIpOptions> {
+    let rows: Vec<GeoIpOptions> = []
+    for (city,country) in [
+        ("GeoLite2-City-Test.mmdb","GeoLite2-Country-Test.mmdb"),
+        ("GeoIP2-City-Test.mmdb","GeoIP2-Country-Test.mmdb"),
+        ("dbip-city-lite-test.mmdb","dbip-country-lite-test.mmdb"),
+    ] {
+        rows.push(GeoIpOptions { path: "fixtures", city: city.clone(), country: country.clone(),
+            resolve: .Some(geoip_test_resolve) })
+    }
+    rows
+}
+
+priv fn geoip_test_queries() -> Vec<GeoIpQuery> {
+    [
+        .Text("sky.uk"),.Text("2.125.160.216"),.Text("::ffff:027d:a0d8"),
+        .Address("2.125.160.216"),.Address("::ffff:027d:a0d8"),
+    ]
+}
+
+priv fn geoip_test_country_fields(country: GeoIpCountry) {
+    assert country.continent_code == .Some("EU")
+    assert country.continent_name == .Some("Europe")
+    assert country.country_code == .Some("GB")
+    assert country.country_name == .Some("United Kingdom")
+    assert !country.is_in_european_union
+}
+
+priv fn geoip_test_country_queries(db: GeoIp2, query: GeoIpQuery) fails { GeoIpError } {
+    geoip_test_country_fields(db.country(query)?)
+    assert db.country_code(query)? == .Some("GB")
+    assert db.country_name(query)? == .Some("United Kingdom")
+}
+
+priv fn geoip_test_city_fields(city: GeoIpCity, dbip: bool) {
+    geoip_test_country_fields(city.country)
+    assert city.region_name == .Some("England")
+    assert city.metro_code.is_none()
+    assert city.dma_code.is_none()
+    if dbip {
+        assert city.accuracy_radius.is_none()
+        assert city.city == .Some("London (Shadwell)")
+        assert city.latitude == .Some(51.5181)
+        assert city.longitude == .Some(-0.0714189)
+        assert city.postal_code.is_none()
+        assert city.region_code.is_none()
+        assert city.r#region.is_none()
+        assert city.time_zone.is_none()
+    } else {
+        assert city.accuracy_radius == .Some(100)
+        assert city.city == .Some("Boxford")
+        assert city.latitude == .Some(51.75)
+        assert city.longitude == .Some(-1.25)
+        assert city.postal_code == .Some("OX1")
+        assert city.region_code == .Some("ENG")
+        assert city.r#region == .Some("ENG")
+        assert city.time_zone == .Some("Europe/London")
+    }
+}
+
+priv fn geoip_test_reader(db: GeoIp2, city: bool) fails { GeoIpError } {
+    assert !db.closed()
+    assert db.is_city() == city && db.is_country() == !city
+    // Exercise the underlying reader rather than trusting a nonempty path.
+    geoip_test_country_fields(db.country(.Text("2.125.160.216"))?)
+}
+
+test "django gis_tests.test_geoip2.GeoLite2Test.test_init" {
+    provide { std.sys.Host } {
+        for options in geoip_test_options() {
+            geoip_test_reader(GeoIp2.new(options)?,true)?
+            let path = GeoIpArg.Path(options.path.clone())
+            geoip_test_reader(GeoIp2.new_dynamic(options,.Some(move path),.Some(.Integer(0)))?,true)?
+            geoip_test_reader(GeoIp2.new_dynamic(options,.Some(.Text(options.path.clone())))?,true)?
+            let only_city = options.clone()
+            only_city.country = ""
+            geoip_test_reader(GeoIp2.new(only_city,"${options.path}/${options.city}")?,true)?
+            let only_country = options.clone()
+            only_country.city = ""
+            geoip_test_reader(GeoIp2.new(only_country,"${options.path}/${options.country}")?,false)?
+            let bad: Vec<GeoIpArg> = [.Integer(23),.Text("foo"),.Real(15.23)]
+            for value in bad {
+                let cache = try GeoIp2.new_dynamic(options,.None,.Some(value.clone()))
+                assert cache is .Err(.Config(_))
+                let supplied = try GeoIp2.new_dynamic(options,.Some(value.clone()),.Some(.Integer(0)))
+                if value is .Text(_) { assert supplied is .Err(.Config(_)) }
+                else { assert supplied is .Err(.TypeError(_)) }
+            }
+        }
+    }
+}
+
+test "django gis_tests.test_geoip2.GeoLite2Test.test_no_database_file" {
+    provide { std.sys.Host } {
+        for options in geoip_test_options() {
+            let result = try GeoIp2.new(options,"fixtures/invalid")
+            assert result is .Err(.Config(reason)) && reason == "Path must be a valid database or directory containing databases."
+        }
+    }
+}
+
+// Keep the two error domains distinct: a GEOS failure must never satisfy an
+// expected query-type or database-configuration error.
+priv fn geoip_test_geos_error(db: GeoIp2, query: GeoIpQuery) -> GeoIpError
+    needs { TopologyApi } fails { GeoIpError,GisError } {
+    let _ = db.geos(query) catch {
+        GeoIpError.Config(reason) => return .Config(reason.clone()),
+        GeoIpError.TypeError(reason) => return .TypeError(reason.clone()),
+        unexpected => fail unexpected,
+    }
+    fail GeoIpError.InvalidData
+}
+
+test "django gis_tests.test_geoip2.GeoLite2Test.test_bad_query" {
+    provide { std.sys.Host,TopologyApi } {
+        for row in geoip_test_options() {
+            let options = row.clone()
+            options.city = "<invalid>"
+            let db = GeoIp2.new(options)?
+            let name = GeoIpQuery.Text("example.com")
+            let bad_city = GeoIpError.Config("Invalid GeoIP city data file: ${db.path}")
+            assert (try db.city(name)) is .Err(err) && err == bad_city
+            assert geoip_test_geos_error(db,name)? == bad_city
+            assert (try db.lat_lon(name)) is .Err(err) && err == bad_city
+            assert (try db.lon_lat(name)) is .Err(err) && err == bad_city
+
+            // Type tags of 123, 123.45, b"", (), [], {}, set(), frozenset(),
+            // and the GeoIP2 class, at the dynamic query boundary.
+            for kind in ["int","float","bytes","tuple","list","dict","set","frozenset","type"] {
+                let query = GeoIpQuery.Invalid(kind.clone())
+                let expected = GeoIpError.TypeError("GeoIP query must be a string or instance of IPv4Address or IPv6Address, not type $kind")
+                assert (try db.city(query)) is .Err(err) && err == expected
+                assert geoip_test_geos_error(db,query)? == expected
+                assert (try db.lat_lon(query)) is .Err(err) && err == expected
+                assert (try db.lon_lat(query)) is .Err(err) && err == expected
+                assert (try db.country(query)) is .Err(err) && err == expected
+                assert (try db.country_code(query)) is .Err(err) && err == expected
+                assert (try db.country_name(query)) is .Err(err) && err == expected
+            }
+        }
+    }
+}
+
+test "django gis_tests.test_geoip2.GeoLite2Test.test_country" {
+    provide { std.sys.Host } {
+        for row in geoip_test_options() {
+            let options = row.clone()
+            options.city = "<invalid>"
+            let db = GeoIp2.new(options)?
+            assert !db.is_city() && db.is_country()
+            for query in geoip_test_queries() { geoip_test_country_queries(db,query)? }
+        }
+    }
+}
+
+test "django gis_tests.test_geoip2.GeoLite2Test.test_country_using_city_database" {
+    provide { std.sys.Host } {
+        for row in geoip_test_options() {
+            let options = row.clone()
+            options.country = "<invalid>"
+            let db = GeoIp2.new(options)?
+            assert db.is_city() && !db.is_country()
+            for query in geoip_test_queries() { geoip_test_country_queries(db,query)? }
+        }
+    }
+}
+
+test "django gis_tests.test_geoip2.GeoLite2Test.test_city" {
+    provide { std.sys.Host,TopologyApi } {
+        for row in geoip_test_options() {
+            let options = row.clone()
+            options.country = "<invalid>"
+            let db = GeoIp2.new(options)?
+            assert db.is_city() && !db.is_country()
+            let dbip = row.city == "dbip-city-lite-test.mmdb"
+            let latitude: f64 = if dbip { 51.5181 } else { 51.75 }
+            let longitude: f64 = if dbip { -0.0714189 } else { -1.25 }
+            for query in geoip_test_queries() {
+                geoip_test_city_fields(db.city(query)?,dbip)
+                let geom: Topology = db.geos(query)?
+                assert geom.geom_type == "Point" && geom.srid == .Some(4326)
+                let values = geom.point_tuple()?
+                assert values.len() == 2 && values[0] == longitude && values[1] == latitude
+                assert db.lat_lon(query)? == (latitude,longitude)
+                assert db.lon_lat(query)? == (longitude,latitude)
+                geoip_test_country_queries(db,query)?
+            }
+        }
+    }
+}
+
+test "django gis_tests.test_geoip2.GeoLite2Test.test_not_found" {
+    provide { std.sys.Host } {
+        for row in geoip_test_options() {
+            let country_options = row.clone()
+            country_options.city = "<invalid>"
+            let country_db = GeoIp2.new(country_options)?
+            let city_options = row.clone()
+            city_options.country = "<invalid>"
+            let city_db = GeoIp2.new(city_options)?
+            for address in ["127.0.0.1","::1"] {
+                let query = GeoIpQuery.Text(address.clone())
+                let expected = GeoIpError.AddressNotFound("The address $address is not in the database.")
+                assert (try country_db.country(query)) is .Err(err) && err == expected
+                assert (try city_db.city(query)) is .Err(err) && err == expected
+            }
+        }
+    }
+}
+
+test "django gis_tests.test_geoip2.GeoLite2Test.test_repr" {
+    provide { std.sys.Host } {
+        for options in geoip_test_options() {
+            let db = GeoIp2.new(options)?
+            let version = "${db.major}.${db.minor}"
+            assert db.repr() == "<GeoIP2 [v$version] _path='${db.path}'>"
+        }
+    }
+}
+
+test "django gis_tests.test_geoip2.ErrorTest.test_missing_path" {
+    provide { std.sys.Host } {
+        let missing = try GeoIp2.new(GeoIpOptions {})
+        assert missing is .Err(.Config(reason)) && reason == "GeoIP path must be provided via parameter or the GEOIP_PATH setting."
+    }
+}
+
+test "django gis_tests.test_geoip2.ErrorTest.test_unsupported_database" {
+    provide { std.sys.Host } {
+        let result = try GeoIp2.new(GeoIpOptions { path: "fixtures/GeoLite2-ASN-Test.mmdb" })
+        assert result is .Err(.Config(reason)) && reason == "Unable to handle database edition: GeoLite2-ASN"
+    }
+}
+
+// These are native lifetime and warning checks only. Explicit close and an
+// application-supplied filename do not test Python destruction or stacklevel.
+test "GeoIP close releases the owned reader and rejects later lookups" {
+    provide { std.sys.Host } {
+        for options in geoip_test_options() {
+            let db = GeoIp2.new(options)?
+            assert !db.closed()
+            db.close()
+            assert db.closed()
+            assert (try db.country(.Text("2.125.160.216"))) is .Err(.Closed)
+        }
+    }
+}
+
+test "GeoIP coords reports the supplied location and returns longitude then latitude" {
+    provide { std.sys.Host } {
+        for options in geoip_test_options() {
+            let db = GeoIp2.new(options)?
+            let query = GeoIpQuery.Text("2.125.160.216")
+            let coords: (f64,f64) = db.coords(query,"geoip_tests.blood")?
+            assert coords == db.lon_lat(query)?
+            assert db.warnings.len() == 1
+            assert db.warnings[0].category == "RemovedInDjango60Warning"
+            assert db.warnings[0].message == "GeoIP2.coords() is deprecated. Use GeoIP2.lon_lat() instead."
+            assert db.warnings[0].filename == "geoip_tests.blood"
+        }
+    }
+}
+
+test "GeoIP open loads a real reader and records the supplied deprecation location" {
+    provide { std.sys.Host } {
+        for options in geoip_test_options() {
+            let db = GeoIp2.open(options,"geoip_tests.blood")?
+            geoip_test_reader(db,true)?
+            assert db.warnings.len() == 1
+            assert db.warnings[0].category == "RemovedInDjango60Warning"
+            assert db.warnings[0].message == "GeoIP2.open() is deprecated. Use GeoIP2() instead."
+            assert db.warnings[0].filename == "geoip_tests.blood"
+        }
+    }
+}
+
+test "GeoIP resolves only text hostnames through an explicitly configured resolver" {
+    provide { std.sys.Host } {
+        for row in geoip_test_options() {
+            let options = row.clone()
+            options.resolve = .None
+            let local = GeoIp2.new(options)?
+            assert (try local.country(.Text("sky.uk"))) is .Err(.Config(_))
+            geoip_test_country_fields(local.country(.Text("2.125.160.216"))?)
+            geoip_test_country_fields(local.country(.Text("::ffff:027d:a0d8"))?)
+            let configured = GeoIp2.new(row)?
+            geoip_test_country_fields(configured.country(.Text("sky.uk"))?)
+            // Even the permissive test resolver must not rescue a broken
+            // typed IP address or a hostname containing a NUL byte.
+            assert (try configured.country(.Address("sky.uk"))) is .Err(.InvalidData)
+            assert (try configured.country(.Text("sky.uk\0example.net"))) is .Err(.InvalidData)
+        }
+    }
+}
+
+test "GeoIP directory lookup forbids traversal in per-database names" {
+    provide { std.sys.Host } {
+        for row in geoip_test_options() {
+            let options = row.clone()
+            options.city = "../fixtures/${row.city}"
+            options.country = "../fixtures/${row.country}"
+            assert (try GeoIp2.new(options)) is .Err(.Config(_))
+            options.country = row.country.clone()
+            assert GeoIp2.new(options)?.is_country()
+        }
+    }
+}
