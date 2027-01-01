@@ -75,7 +75,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 
 ### Areas with native adaptations
 
-**2,961 unresolved** across 208 areas. The inventory includes 13,841 named ports, 28 partial, 2,933 unreviewed and 0 known gaps. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
+**2,957 unresolved** across 208 areas. The inventory includes 13,845 named ports, 28 partial, 2,929 unreviewed and 0 known gaps. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
 
 | Django area | Named ports | Partial | Remaining | Source definitions |
 | --- | ---: | ---: | ---: | ---: |
@@ -165,12 +165,12 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `handlers` | 38 | 0 | 0 | 38 |
 | `httpwrappers` | 84 | 0 | 0 | 84 |
 | `humanize_tests` | 15 | 0 | 0 | 15 |
-| `i18n` | 150 | 0 | 89 | 239 |
+| `i18n` | 151 | 0 | 88 | 239 |
 | `indexes` | 13 | 0 | 18 | 31 |
 | `inline_formsets` | 13 | 0 | 0 | 13 |
 | `inspectdb` | 22 | 0 | 6 | 28 |
 | `introspection` | 19 | 0 | 2 | 21 |
-| `invalid_models_tests` | 289 | 0 | 18 | 307 |
+| `invalid_models_tests` | 290 | 0 | 17 | 307 |
 | `known_related_objects` | 20 | 0 | 0 | 20 |
 | `logging_tests` | 51 | 0 | 3 | 54 |
 | `lookup` | 91 | 0 | 10 | 101 |
@@ -197,7 +197,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `migrations` | 716 | 0 | 68 | 784 |
 | `model_enums` | 22 | 0 | 0 | 22 |
 | `model_fields` | 359 | 1 | 43 | 402 |
-| `model_forms` | 182 | 0 | 3 | 185 |
+| `model_forms` | 183 | 0 | 2 | 185 |
 | `model_formsets` | 79 | 0 | 2 | 81 |
 | `model_formsets_regress` | 22 | 0 | 0 | 22 |
 | `model_indexes` | 28 | 0 | 2 | 30 |
@@ -253,7 +253,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `sites_framework` | 5 | 0 | 0 | 5 |
 | `sites_tests` | 27 | 0 | 0 | 27 |
 | `sphinx` | 18 | 0 | 0 | 18 |
-| `staticfiles_tests` | 122 | 0 | 11 | 133 |
+| `staticfiles_tests` | 123 | 0 | 10 | 133 |
 | `str` | 2 | 0 | 0 | 2 |
 | `string_lookup` | 4 | 0 | 0 | 4 |
 | `swappable_models` | 2 | 0 | 0 | 2 |
