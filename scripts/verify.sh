@@ -5,6 +5,7 @@ ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT"
 python3 scripts/test_native_reports.py
 python3 scripts/test_pending.py
+python3 scripts/test_postgres_ports.py
 python3 compatibility/port_status.py --check-index
 python3 scripts/outstanding.py
 cd "$ROOT/framework"
@@ -50,6 +51,7 @@ fi
 if [[ " $* " == *"--postgres"* ]]; then
   python3 ../postgres/test_pg.py --upstream --version 16
   python3 ../postgres/test_pg.py --upstream --version 17
+  python3 ../scripts/postgres_report.py --write
 fi
 if [[ " $* " == *"--load"* ]]; then
   python3 ../scripts/check_load.py --seconds "${BRIAR_LOAD_DURATION:-120}" --report reports/load.json

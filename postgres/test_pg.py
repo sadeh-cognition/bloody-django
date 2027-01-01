@@ -4,18 +4,24 @@ import os
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "compatibility"))
+
+import postgres_ports
+
 
 
 def output(*args: str, **kwargs) -> str:
     return subprocess.check_output(args, text=True, **kwargs).strip()
 
 
-def test_db(work: Path, image: str, upstream: bool, archive: Path | None, inventory: Path | None = None) -> None:
+def test_db(work: Path, image: str, upstream: bool, archive: Path | None, digest: str,
+            inventory: Path | None = None) -> None:
     size = "1536m" if inventory else "256m"
     password = secrets.token_hex(24)
     cid = output(
@@ -52,11 +58,34 @@ def test_db(work: Path, image: str, upstream: bool, archive: Path | None, invent
                 **os.environ,
                 "UV_PROJECT_ENVIRONMENT": str(Path.home() / ".cache/briar/pg-reference"),
                 "BRIAR_REFERENCE_PORT": address.split(":")[1],
+                "BRIAR_PG_ORIGINALS": str(work / "originals.csv"),
                 "BRIAR_REFERENCE_PASSWORD": password,
             })
         url = f"postgres://postgres:{password}@{address}/postgres?sslmode=disable"
-        subprocess.run(["blood", "test", "--frozen", "postgres_tests.blood"], cwd=work,
-                       env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1", "BRIAR_PG_TEST_URL": url}, check=True)
+        version = output("docker", "exec", cid, "psql", "-U", "postgres", "-Atc",
+                         "SHOW server_version_num")
+        major = str(int(version) // 10000)
+        if major != image.split(":")[-1]:
+            raise RuntimeError("Unexpected PostgreSQL server version")
+        env = {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1", "BRIAR_PG_TEST_URL": url}
+        if upstream:
+            for mode, flags in (("release", ["--release", "--trials", "100"]), ("asan", ["--asan"])):
+                path = work / f"{mode}.json"
+                with path.open("wb") as stream:
+                    result = subprocess.run(
+                        ["blood", "test", "--frozen", "--engine", "native", *flags, "--json"],
+                        cwd=work, env=env, stdout=stream, check=False,
+                    )
+                if result.returncode:
+                    import json
+                    report = json.loads(path.read_bytes())
+                    for choice in report.get("choices", []):
+                        if (choice.get("observation") or {}).get("stop") != "Complete":
+                            print(choice["name"], "did not complete", file=sys.stderr)
+                    raise RuntimeError(f"Native PostgreSQL {mode} run failed")
+            postgres_ports.record(work, major, digest)
+        else:
+            subprocess.run(["blood", "test", "--frozen", "--engine", "native"], cwd=work, env=env, check=True)
     finally:
         subprocess.run(["docker", "stop", "--timeout", "3", cid], check=True)
 
@@ -70,20 +99,15 @@ def main() -> None:
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="briar-postgres-") as tmp:
         work = Path(tmp)
-        for file in ("package.blood", "package.lock", "postgres.blood", "postgres_tests.blood"):
-            shutil.copyfile(HERE / file, work / file)
-        for path in (HERE.parent / "framework").glob("db*.blood"):
-            # The standalone adapter shares the ORM, not the SQLite runtime,
-            # form adapters, or per-connection debugging layer. Those depend
-            # on the full framework and run in the native workspace suite.
-            if path.name.endswith("_tests.blood") or path.name.startswith(
-                ("db_sqlite_", "db_backend", "db_wrapper")
-            ):
-                continue
-            shutil.copyfile(path, work / path.name)
+        digest = postgres_ports.source_hash()
+        for path in postgres_ports.adapter_files():
+            target = work / path.name
+            if target.exists():
+                raise RuntimeError(f"PostgreSQL adapter input collision: {path.name}")
+            shutil.copyfile(path, target)
         for command in (["pkg", "fetch"], ["check", "--frozen"], ["lint", "--frozen"]):
             subprocess.run(["blood", *command], cwd=work, check=True)
-        test_db(work, f"postgres:{args.version}", args.upstream, args.archive, args.runtime_inventory)
+        test_db(work, f"postgres:{args.version}", args.upstream, args.archive, digest, args.runtime_inventory)
 
 
 if __name__ == "__main__":

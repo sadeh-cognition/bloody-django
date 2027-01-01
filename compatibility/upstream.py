@@ -90,28 +90,23 @@ def main():
             import os
             import re
 
-            from port_status import port_index, runnable
+            from postgres_ports import check_originals, selection
 
-            # Exclude tests that explicitly assert a backend lacks PostgreSQL features
-            # (supports_select_intersection / supports_slicing_ordering_in_compound).
-            non_pg_unsupported = {
-                "queries.test_qs_combinators.QuerySetSetOperationTests.test_unsupported_intersection_raises_db_error",
-                "queries.test_qs_combinators.QuerySetSetOperationTests.test_unsupported_ordering_slicing_raises_db_error",
-            }
-            names = sorted(runnable(n) for n in port_index() if n.startswith(
-                ("queries.test_qs_combinators.", "aggregation.tests.AggregateTestCase.",
-                 "model_fields.test_decimalfield.DecimalFieldTests.")
-            ) and n not in non_pg_unsupported)
+            _, selection_map = selection()
+            names = sorted(selection_map)
             if not names or not os.environ.get("BRIAR_REFERENCE_PORT"):
                 parser.error("Use postgres/test_pg.py --upstream with a disposable test instance")
+            output = Path(os.environ.get("BRIAR_PG_ORIGINALS", str(Path(work) / "originals.csv"))).resolve()
             run = subprocess.run(
-                [sys.executable, "tests/runtests.py", "--parallel", "1", "--settings", "pg_reference", *names],
-                check=False, cwd=root, env={**os.environ, "PYTHONPATH": str(ROOT)}, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                [sys.executable, "tests/runtests.py", "--parallel", "1", "--settings", "runtime_postgres", *names],
+                check=False, cwd=root, env={**os.environ, "PYTHONPATH": str(ROOT), "BRIAR_RUNTIME_CSV": str(output)},
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )
             print(run.stdout[-1800:])
-            if run.returncode or not re.search(rf"Ran {len(names)} tests? in ", run.stdout) or not re.search(r"^OK$", run.stdout, re.MULTILINE):
+            if (run.returncode or not re.search(rf"Ran {len(names)} tests? in ", run.stdout)
+                    or not re.search(r"^OK$", run.stdout, re.MULTILINE)):
                 raise SystemExit("PostgreSQL reference did not pass every requested test")
+            check_originals(output, selection_map)
             print(f"Passed all {len(names)} original Django query tests on PostgreSQL")
             return 0
         if options.ports:

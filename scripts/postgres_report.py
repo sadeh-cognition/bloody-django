@@ -1,0 +1,67 @@
+"""Cross-check backend-specific results and derive the cross-backend open list."""
+import argparse
+from collections import Counter
+import csv
+import io
+
+import outstanding
+from port_report import ports, audit as audit_primary
+import postgres_ports
+
+
+def combine(open_text, postgres):
+    source = csv.DictReader(io.StringIO(open_text))
+    if not source.fieldnames or "method" not in source.fieldnames:
+        raise ValueError("Invalid baseline columns")
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, source.fieldnames, lineterminator="\n")
+    writer.writeheader()
+    covered = set()
+    seen = set()
+    counts = Counter()
+    for row in source:
+        name = row["method"]
+        if name in seen:
+            raise ValueError(f"Duplicate unresolved method {name}")
+        seen.add(name)
+        if name in postgres:
+            if row["django_sqlite"] == "passed" or row["django_postgres"] != "passed":
+                raise ValueError(f"Not a PostgreSQL-only passing original: {name}")
+            covered.add(name)
+            continue
+        writer.writerow(row)
+        counts["open"] += 1
+        counts["applicable"] += int("passed" in (row["django_sqlite"], row["django_postgres"]))
+    if covered != set(postgres):
+        raise ValueError("PostgreSQL labels absent from the open baseline")
+    return output.getvalue(), counts
+
+
+def verify(write=False):
+    primary = audit_primary()
+    areas, baseline, _ = outstanding.current()
+    if primary != areas or baseline != (ports.FILES / "outstanding.csv").read_text(encoding="utf-8"):
+        raise ValueError("Outdated baseline. Rebuild the method reports")
+    labels = postgres_ports.audit()
+    combined, counts = combine(baseline, labels)
+    dest = ports.FILES / "combined-outstanding.csv"
+    if write:
+        dest.write_text(combined, encoding="utf-8", newline="")
+    elif dest.read_text(encoding="utf-8") != combined:
+        raise ValueError("Stale combined list. Run python3 scripts/postgres_report.py --write")
+    totals = sum(primary.values(), Counter())
+    direct = totals["ported"] + len(labels)
+    if direct + counts["open"] != sum(totals.values()):
+        raise ValueError("Combined port accounting mismatch")
+    print(f"{direct:,} named adaptations, including {len(labels):,} PostgreSQL-only cases. "
+          f"{counts['open']:,} unresolved, of which {counts['applicable']:,} passed in Django.")
+    return counts["open"]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--write", action="store_true")
+    parser.add_argument("--require-complete", action="store_true")
+    args = parser.parse_args()
+    if verify(write=args.write) and args.require_complete:
+        raise SystemExit("Incomplete Django coverage. See compatibility/reports/combined-outstanding.csv")

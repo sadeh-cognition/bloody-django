@@ -1,0 +1,89 @@
+"""Backend claims need successful live and native runs on both supported versions."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+import postgres_report as report
+from postgres_report import postgres_ports as pg
+
+METHOD = "queries.test_example.Cases.test_one"
+LABELS = {METHOD: ("pg_sample_tests.blood", 2)}
+SELECTION = {METHOD: METHOD}
+NAMES = ["briar.postgres " + METHOD, "briar.smoke"]
+
+
+class PostgresEvidence(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.directory = Path(work.name)
+
+    def test_only_unique_executable_backend_ports(self):
+        body = f'test "postgres {METHOD}" {{ assert pg_result()? == expected }}'
+        path = self.directory / "pg_sample_tests.blood"
+        index = {METHOD: ("pending-related", "stub_tests.blood", 5)}
+        self.assertEqual(pg.read_labels({path: "\n" + body}, index, {METHOD}), LABELS)
+        for text in (body + "\n" + body, body.replace("pg_result()? == expected", "true"),
+                     body.replace(METHOD, "other.test"), " " + body):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                pg.read_labels({path: text}, index, {METHOD})
+        for kind in ("django", "pending"):
+            with self.assertRaises(ValueError):
+                pg.read_labels({path: body}, {METHOD: (kind, "file", 2)}, {METHOD})
+        with self.assertRaises(ValueError):
+            pg.read_labels({path: body}, index, set())
+
+    def test_match_exact_python_methods_and_outcomes(self):
+        csv_path = self.directory / "originals.csv"
+        header = "runtime_name,defining_method,python\n"
+        row = f"{METHOD},{METHOD},passed\n"
+        csv_path.write_text(header + row)
+        pg.check_originals(csv_path, SELECTION)
+        for bad in ("", row * 2, row.replace("passed", "skipped"), row.replace(METHOD, "other", 1),
+                    row.replace("passed", "expected failure")):
+            csv_path.write_text(header + bad)
+            with self.assertRaises(ValueError):
+                pg.check_originals(csv_path, SELECTION)
+
+    def test_release_and_asan_exact_test_sets(self):
+        for release, sanitized in ((NAMES[1:], NAMES[1:]), (NAMES, NAMES[:1]), (NAMES, NAMES[1:])):
+            with mock.patch.object(pg.ports, "validate_report", side_effect=[set(release), set(sanitized)]), \
+                    self.assertRaises(ValueError):
+                pg.check_blood(self.directory, LABELS)
+        with mock.patch.object(pg.ports, "validate_report", return_value=set(NAMES)):
+            self.assertEqual(pg.check_blood(self.directory, LABELS), NAMES)
+
+    def test_stale_source_or_version_is_rejected(self):
+        def dest(version):
+            return self.directory / f"{version}.json"
+
+        with mock.patch.object(pg, "report_path", side_effect=dest), \
+                mock.patch.object(pg, "selection", return_value=(LABELS, SELECTION)), \
+                mock.patch.object(pg, "source_hash", return_value="source"):
+            for version in pg.VERSIONS:
+                dest(version).write_text(json.dumps(pg.summary(version, "source", LABELS, SELECTION, NAMES)))
+            self.assertEqual(pg.audit(), LABELS)
+            good = json.loads(dest("16").read_text())
+            for key, value in (("source_sha256", "stale"), ("asan_passed", 0), ("postgres", "17"),
+                               ("methods", []), ("native_tests", NAMES[1:])):
+                dest("16").write_text(json.dumps({**good, key: value}))
+                with self.assertRaises(ValueError):
+                    pg.audit()
+
+    def test_combined_totals_do_not_claim_sqlite_or_missing_cases(self):
+        header = "method,django_sqlite,django_postgres\n"
+        pg_only = f"{METHOD},skipped,passed\n"
+        other = "example.other,passed,passed\n"
+        result, counts = report.combine(header + pg_only + other, LABELS)
+        self.assertEqual(result, header + other)
+        self.assertEqual(counts, {"open": 1, "applicable": 1})
+        for source in (header, header + pg_only * 2, header + pg_only.replace("skipped", "passed"),
+                       header + pg_only.replace("passed", "skipped")):
+            with self.assertRaises(ValueError):
+                report.combine(source, LABELS)
+
+
+if __name__ == "__main__":
+    unittest.main()
