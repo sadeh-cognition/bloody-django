@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -141,6 +142,9 @@ def validate_report(path, index, mode):
     result = json.loads(path.read_text())
     if not result["ok"] or result["failed"] or result["skipped"] or result["refused"] or result["omitted"]:
         raise ValueError(f"Incomplete or failing Blood run in {path}")
+    if (result.get("cached") != 0 or result.get("executed") != result["picked"]
+            or result.get("exit_code") != 0 or not result["picked"]):
+        raise ValueError(f"Expected a fresh execution of every selected test in {path}")
     engine = "release" if mode == "release" else "native"
     if result["requested_engine"] != engine or result["scope"].lower() != "workspace":
         raise ValueError("A full native workspace run is required")
@@ -186,7 +190,8 @@ def native(destination, modes=PRIMARY):
         print(f"Native Blood {mode}", flush=True)
         with path.open("wb") as stream:
             p = subprocess.run(["blood", "test", "--frozen", "--engine", "native", *flags, "--json"],
-                               check=False, stdout=stream, cwd=FRAMEWORK)
+                               check=False, stdout=stream, cwd=FRAMEWORK,
+                               env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"})
         if p.returncode:
             try:
                 result = json.loads(path.read_text())

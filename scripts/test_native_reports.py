@@ -49,13 +49,14 @@ class WorkspaceReports(unittest.TestCase):
                 {"name": name, "observation": {"stop": "Complete", "ran": 1}, "engine": engine}
                 for name in ("briar.django example.one", "briar.extra coverage")
             ]
-            report = dict(ok=True, failed=0, skipped=0, refused=0, omitted=0, picked=2, passed=2,
+            report = dict(ok=True, failed=0, skipped=0, refused=0, omitted=0, picked=2, passed=2, executed=2, cached=0, exit_code=0,
                           requested_engine=engine, scope="Workspace", release=mode == "release",
                           sanitizer="none" if mode == "release" else mode, choices=rows)
             (self.root / f"{mode}.json").write_text(json.dumps(report))
 
     def test_full_command_matrix(self):
-        def compiler(argv, *, check, stdout, cwd):
+        def compiler(argv, *, check, stdout, cwd, env):
+            self.assertEqual(env["BLOOD_NO_VERDICT_CACHE"], "1")
             mode = argv[argv.index("native") + 1][2:]
             self.assertIn(mode, ports.ALL_MODES)
             self.assertEqual(stdout.name, str(target / f"{mode}.json"))
@@ -89,7 +90,7 @@ class WorkspaceReports(unittest.TestCase):
                 with self.subTest(mode=mode, kind=kind), self.assertRaisesRegex(ValueError, "coverage changed"):
                     ports.validate_report(path, index, mode)
             result["choices"].pop(0)
-            result.update(picked=1, passed=1)
+            result.update(picked=1, passed=1, executed=1)
             path.write_text(json.dumps(result))
         self.assertEqual(ports.validate_native(self.root, index, ports.ALL_MODES), 1)
         (self.root / "django-ports.json").write_text(json.dumps({
@@ -134,7 +135,7 @@ class WorkspaceReports(unittest.TestCase):
     def test_reject_partial_workspace_or_nonpassing_verdict(self):
         path = self.root / "tsan.json"
         original = json.loads(path.read_text())
-        for field in ("skipped", "failed", "omitted", "refused", "scope"):
+        for field in ("skipped", "failed", "omitted", "refused", "scope", "cached", "executed", "exit_code"):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 path.write_text(json.dumps({**original, field: "module" if field == "scope" else 1}))
                 ports.validate_native(self.root, self.index, ports.ALL_MODES)
