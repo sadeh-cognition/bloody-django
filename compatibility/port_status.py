@@ -209,7 +209,10 @@ def check_source(root, version):
         # on Django's stock test_sqlite settings.
         import os
 
-        utc_only = {"field_defaults.tests.DefaultTests.test_bulk_create_mixed_db_defaults_function"}
+        utc_only = {
+            "field_defaults.tests.DefaultTests.test_bulk_create_mixed_db_defaults_function",
+            "field_defaults.tests.DefaultTests.test_db_default_function",
+        }
         stock_labels = [n for n in labels if runnable(n) not in utc_only]
         utc_labels = [n for n in labels if runnable(n) in utc_only]
         runs = [(stock_labels[start:start + 800], None) for start in range(0, len(stock_labels), 800)]
