@@ -1,0 +1,231 @@
+namespace briar
+
+/// Obtain this once per database selected for model validation. The alias
+/// labels diagnostics, while the provided sql.Db selects the connection.
+@derive(std.Eq,std.Show)
+pub struct PgCheckDatabase {
+    pub alias: str,
+    pub identifier_limit: u64,
+    pub supports_include: bool,
+}
+
+pub fn pg_check_database(alias: str) -> PgCheckDatabase needs { sql.Db } fails { sql.Error } {
+    let rows = pg_read(.Query,"SELECT current_setting('max_identifier_length')::bigint, current_setting('server_version_num')::bigint >= 110000",[])?
+    if rows.items.len() != 1 || rows.items[0].vals.len() != 2 { fail sql.Error.Decode }
+    let .Int(maximum) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+    let .Bool(covering) = rows.items[0].vals[1] else { fail sql.Error.Decode }
+    if maximum <= 0 { fail sql.Error.Decode }
+    PgCheckDatabase { alias: alias.clone(),identifier_limit: maximum.to_u64(),supports_include: covering }
+}
+
+@derive(std.Eq,std.Show)
+pub struct PgModelIssue {
+    pub id: str,
+    pub message: str,
+    pub hint: str = "",
+    pub model: str,
+    pub field: str = "",
+}
+
+/// Legacy declarations encountered when importing historical metadata.
+/// These types cannot be added to a current PostgreSQL schema.
+@derive(Copy,std.Eq)
+pub enum PgRemovedField { Json, CIChar, CIEmail, CIText }
+
+pub struct PgCheckJoinColumn {
+    pub name: str,
+    pub column: Option<str> = .None,
+}
+
+pub enum PgMemberKind {
+    Local,
+    Foreign,
+    Parent,
+    Composite(Vec<str>),
+    Many { target: str,through: Vec<PgCheckJoinColumn> },
+    Removed(PgRemovedField),
+    RemovedArray(PgRemovedField),
+}
+
+/// The name is the model-facing field name. An explicit database column
+/// overrides the generated name but doesn't change FK attribute aliases.
+pub struct PgModelMember {
+    pub name: str,
+    pub kind: PgMemberKind = .Local,
+    pub column: Option<str> = .None,
+}
+
+pub struct PgCoveringRule {
+    pub name: str,
+    pub fields: Vec<str>,
+    pub include: Vec<str> = [],
+    pub unique: bool = false,
+}
+
+/// Supplemental metadata for fields that don't map one-to-one to local
+/// table columns. Use from_model() for ordinary concrete Model declarations.
+pub struct PgModelRules {
+    pub name: str,
+    pub members: Vec<PgModelMember> = [],
+    pub indexes: Vec<PgCoveringRule> = [],
+}
+
+pub fn PgModelRules.from_model(name: str,model: Model) -> PgModelRules {
+    let rules = PgModelRules { name: name.clone() }
+    for field in model.fields {
+        let local = PgModelMember { name: field.name.clone() }
+        if field.kind is .Foreign(_) {
+            local.kind = .Foreign
+            local.column = .Some(field.name.clone())
+            if field.name.ends_with("_id") { local.name = field.name[0..field.name.len()-3].clone() }
+        }
+        rules.members.push(move local)
+    }
+    rules
+}
+
+priv fn PgModelMember.physical(field: PgModelMember) -> str {
+    if field.column is .Some(name) { return name.clone() }
+    if field.kind is .Foreign { return "${field.name}_id" }
+    field.name.clone()
+}
+
+priv fn PgModelRules.lookup(rules: PgModelRules,field: str) -> Option<PgModelMember> {
+    let composite = false
+    for member in rules.members {
+        if member.kind is .Composite(_) { composite = true }
+        if member.name == field { return .Some(member.clone()) }
+    }
+    for member in rules.members {
+        if member.kind is .Foreign && field == "${member.name}_id" { return .Some(member.clone()) }
+    }
+    if !composite && field == "id" { return .Some(PgModelMember { name: "id" }) }
+    .None
+}
+
+priv fn pg_removed_issue(model: str,field: str,kind: PgRemovedField,array: bool) -> PgModelIssue {
+    let (type_name,code,replacement) = match kind {
+        .Json => ("JSONField","fields.E904",""),
+        .CIChar => ("CICharField","fields.E905","CharField"),
+        .CIEmail => ("CIEmailField","fields.E906","EmailField"),
+        .CIText => ("CITextField","fields.E907","TextField"),
+    }
+    let message = "django.contrib.postgres.fields.$type_name is removed except for support in historical migrations."
+    if array {
+        return PgModelIssue {
+            model: model.clone(),field: field.clone(),id: "postgres.E001",
+            message: "Base field for array has errors:\n    $message ($code)",
+        }
+    }
+    let hint = if kind == .Json { "Use django.db.models.JSONField instead." }
+        else { "Use $replacement(db_collation=\"…\") with a case-insensitive non-deterministic collation instead." }
+    PgModelIssue { model: model.clone(),field: field.clone(),id: code.clone(),message: move message,hint: move hint }
+}
+
+priv fn PgModelRules.check_reference(rules: PgModelRules,key: str,owner: str) -> Option<PgModelIssue> {
+    let prefix = "'$owner' refers to"
+    let member = rules.lookup(key)
+    let id = ""
+    let hint = ""
+    let text = if member is .None {
+        id = "models.E012"
+        "$prefix the nonexistent field '$key'."
+    } else if member is .Some(item) && item.kind is .Many { .. } {
+        id = "models.E013"
+        "$prefix a ManyToManyField '$key', but ManyToManyFields are not permitted in '$owner'."
+    } else if member is .Some(item) && item.kind is .Parent {
+        id = "models.E016"
+        hint = "This issue may be caused by multi-table inheritance."
+        "$prefix field '$key' which is not local to model '${rules.name}'."
+    } else if member is .Some(item) && item.kind is .Composite(_) {
+        id = "models.E048"
+        "$prefix a CompositePrimaryKey '$key', but CompositePrimaryKeys are not permitted in '$owner'."
+    } else { return .None }
+    .Some(PgModelIssue { model: rules.name.clone(),id: move id,message: move text,hint: move hint })
+}
+
+priv fn pg_check_generated(mut issues: Vec<PgModelIssue>,model: str,column: str,
+    db: PgCheckDatabase,join: bool) {
+    if std.text.char_count(column) <= db.identifier_limit { return }
+    let noun = if join { "M2M field" } else { "field" }
+    let message = "Autogenerated column name too long for $noun \"$column\". Maximum length is \"${db.identifier_limit}\" for database \"${db.alias}\"."
+    let hint = if join { "Use 'through' to create a separate model for M2M and then set column_name using 'db_column'." }
+        else { "Set the column name manually using 'db_column'." }
+    issues.push(PgModelIssue { model: model.clone(),id: if join { "models.E019" } else { "models.E018" },
+        message: move message,hint: move hint })
+}
+
+/// Check model declarations independently of table creation. Only configured
+/// databases participate in length checks. The first shortest limit wins.
+pub fn PgModelRules.check(rules: PgModelRules,databases: [PgCheckDatabase] = []) -> Vec<PgModelIssue> {
+    let issues: Vec<PgModelIssue> = []
+    let strict: Option<PgCheckDatabase> = .None
+    for db in databases {
+        if strict is .Some(previous) && previous.identifier_limit <= db.identifier_limit { continue }
+        strict = .Some(db.clone())
+    }
+    for item in rules.members {
+        match item.kind {
+            .Removed(kind) => issues.push(pg_removed_issue(rules.name,item.name,kind,false)),
+            .RemovedArray(kind) => issues.push(pg_removed_issue(rules.name,item.name,kind,true)),
+            _ => {},
+        }
+    }
+    for index in rules.indexes {
+        let owner = if index.unique { "constraints" } else { "indexes" }
+        for reference in [index.fields.clone(),index.include.clone()] {
+            for field in reference {
+                if rules.check_reference(field,owner) is .Some(issue) { issues.push(issue.clone()) }
+            }
+        }
+    }
+    if strict is .Some(db) {
+        for member in rules.members {
+            if member.column.is_some() { continue }
+            if member.kind is .Local || member.kind is .Foreign {
+                pg_check_generated(mut issues,rules.name,member.physical(),db,false)
+            }
+        }
+        for member in rules.members {
+            if member.kind is .Many { target,through } {
+                if through.is_empty() {
+                    let source = std.text.lower(rules.name)
+                    let dest = std.text.lower(target)
+                    let left = if source == dest { "from_$source" } else { source.clone() }
+                    let right = if source == dest { "to_$dest" } else { dest.clone() }
+                    pg_check_generated(mut issues,rules.name,"${left}_id",db,true)
+                    pg_check_generated(mut issues,rules.name,"${right}_id",db,true)
+                } else {
+                    for ref in through {
+                        if ref.column.is_none() { pg_check_generated(mut issues,rules.name,"${ref.name}_id",db,true) }
+                    }
+                }
+            }
+        }
+    }
+    issues
+}
+
+/// Resolve validated model names and FK aliases to the physical index API.
+/// Existing PgIndexSpec validation still checks duplicates and SQL names.
+pub fn PgModelRules.covering_indexes(rules: PgModelRules,model: Model,db: PgCheckDatabase)
+    -> Vec<PgIndexSpec> fails { sql.Error } {
+    if !rules.check([db.clone()]).is_empty() { fail sql.Error.Usage }
+    let result: Vec<PgIndexSpec> = []
+    for declaration in rules.indexes {
+        if !db.supports_include && !declaration.include.is_empty() { fail sql.Error.Usage }
+        let spec = PgIndexSpec { index: DbIndex { table: model.table.clone(),name: declaration.name.clone(),
+            fields: [],unique: declaration.unique } }
+        for key in declaration.fields {
+            let item = rules.lookup(key) ?? fail sql.Error.Usage
+            spec.index.fields.push(item.physical())
+        }
+        for key in declaration.include {
+            let item = rules.lookup(key) ?? fail sql.Error.Usage
+            spec.include.push(item.physical())
+        }
+        let _ = spec.create_sql(model) ?? fail sql.Error.Usage
+        result.push(move spec)
+    }
+    result
+}

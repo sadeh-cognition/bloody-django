@@ -1,0 +1,115 @@
+namespace briar
+
+/// Parameterized PostgreSQL timestamptz I/O for instants representable by
+/// std.time.Timestamp. Reject sub-microsecond precision rather than let the
+/// database silently round the instant.
+pub struct PgAwareParameter {
+    priv text: str,
+    priv instant: std.time.Timestamp,
+}
+
+pub fn PgAwareParameter.parse(rfc3339: str) -> PgAwareParameter fails { sql.Error } {
+    let point = std.time.parse_rfc3339(rfc3339) ?? fail sql.Error.Usage
+    if point.ns % 1000 != 0 { fail sql.Error.Usage }
+    PgAwareParameter { text: rfc3339.clone(),instant: point }
+}
+
+pub fn PgAwareParameter.from_timestamp(point: std.time.Timestamp) -> PgAwareParameter fails { sql.Error } {
+    PgAwareParameter.parse(std.time.format_rfc3339(point))?
+}
+
+pub fn PgAwareParameter.instant(value: PgAwareParameter) -> std.time.Timestamp { value.instant }
+
+pub fn PgAwareParameter.bind(value: PgAwareParameter) -> sql.Val { .Text(value.text.clone()) }
+
+/// Read local fields with a stable six-digit fractional component. A legacy
+/// read has no zone or instant. Attaching a fixed offset is explicit.
+pub struct PgZonedResult {
+    pub wall_time: str,
+    pub tzinfo: Option<str>,
+    pub instant: Option<std.time.Timestamp>,
+}
+
+pub fn PgZonedResult.attach_offset(value: PgZonedResult,offset: str) -> std.time.Timestamp fails { sql.Error } {
+    if value.tzinfo.is_some() || value.instant.is_some() { fail sql.Error.Usage }
+    PgAwareParameter.parse("${value.wall_time}$offset")?.instant()
+}
+
+/// Configured inside sql.tx with sql.InTx. PostgreSQL resets the time
+/// zone at transaction end. Reading verifies the active connection zone.
+pub struct PgZonedCursor {
+    priv zone: str,
+    priv aware: bool,
+}
+
+pub fn PgZonedCursor.configure(name: str,aware: bool = true) -> PgZonedCursor needs { sql.Db } fails { sql.Error } {
+    if name.is_empty() || name.len() > 255 || name.contains("\0") { fail sql.Error.Usage }
+    let rows = pg_read(.Query,"SELECT set_config('TimeZone',name,true) FROM pg_catalog.pg_timezone_names WHERE name=CAST(? AS text)",
+        [.Text(name.clone())])?
+    if rows.items.len() != 1 || rows.items[0].vals[0] != .Text(name.clone()) { fail sql.Error.Usage }
+    PgZonedCursor { zone: name.clone(),aware }
+}
+
+/// Decode one driver timestamp from a cursor or model row. Let PostgreSQL
+/// interpret its own timestamp syntax, including historical offset rules.
+pub fn PgZonedCursor.decode(cursor: PgZonedCursor,raw: sql.Val) -> PgZonedResult needs { sql.Db } fails { sql.Error } {
+    let .Text(text) = raw else { fail sql.Error.Decode }
+    let projection = r#"SELECT to_char(t.value,'YYYY-MM-DD"T"HH24:MI:SS.US'),
+        to_char(t.value AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),current_setting('TimeZone')
+        FROM (SELECT CAST(? AS timestamptz) AS value) t"#
+    let rows = pg_read(.Query,projection,[.Text(text.clone())])?
+    if rows.items.len() != 1 || rows.items[0].vals.len() != 3 { fail sql.Error.Decode }
+    let .Text(local) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+    let .Text(utc) = rows.items[0].vals[1] else { fail sql.Error.Decode }
+    let .Text(zone) = rows.items[0].vals[2] else { fail sql.Error.Decode }
+    if zone != cursor.zone { fail sql.Error.Usage }
+    let point = std.time.parse_rfc3339(utc) ?? fail sql.Error.Decode
+    PgZonedResult {
+        wall_time: local.clone(),
+        tzinfo: if cursor.aware { .Some(zone.clone()) } else { .None },
+        instant: if cursor.aware { .Some(point) } else { .None },
+    }
+}
+
+pub fn PgZonedCursor.current_timestamp(cursor: PgZonedCursor) -> PgZonedResult needs { sql.Db } fails { sql.Error } {
+    let rows = pg_read(.Query,"SELECT CURRENT_TIMESTAMP",[])?
+    if rows.items.len() != 1 || rows.items[0].vals.len() != 1 { fail sql.Error.Decode }
+    cursor.decode(rows.items[0].vals[0])?
+}
+
+/// Bind a PostgreSQL timestamptz column to a model using its physical
+/// identifiers. The backing column must be an actual timestamptz field.
+pub struct PgZonedColumn {
+    priv model: Model,
+    priv field: str,
+}
+
+pub fn Model.pg_zoned_column(model: Model,field: str) -> PgZonedColumn needs { sql.Db } fails { sql.Error } {
+    let table = pg_ix_name(model.table) ?? fail sql.Error.Usage
+    let _ = pg_ix_name(field) ?? fail sql.Error.Usage
+    if model.field(field).is_none() || field == "id" { fail sql.Error.Usage }
+    let rows = pg_read(.Query,r#"SELECT a.atttypid = 'pg_catalog.timestamptz'::regtype
+        FROM pg_catalog.pg_attribute a WHERE a.attrelid=pg_catalog.to_regclass(?)
+        AND a.attname=CAST(? AS text) AND a.attnum>0 AND NOT a.attisdropped"#,[.Text(table.clone()),.Text(field.clone())])?
+    if rows.items.len() != 1 || rows.items[0].vals[0] != .Bool(true) { fail sql.Error.Usage }
+    PgZonedColumn { model: model.clone(),field: field.clone() }
+}
+
+pub fn PgZonedColumn.insert(column: PgZonedColumn,value: PgAwareParameter) -> i64 needs { sql.Db } fails { sql.Error } {
+    let table = pg_ix_name(column.model.table) ?? fail sql.Error.Usage
+    let key = pg_ix_name(column.field) ?? fail sql.Error.Usage
+    let rows = pg_read(.Returning,"INSERT INTO $table ($key) VALUES (CAST(? AS timestamptz)) RETURNING id",[value.bind()])?
+    if rows.items.len() != 1 || rows.items[0].vals.len() != 1 { fail sql.Error.Decode }
+    let .Int(id) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+    id
+}
+
+pub fn PgZonedColumn.get(column: PgZonedColumn,cursor: PgZonedCursor,id: i64)
+    -> Option<PgZonedResult> needs { sql.Db } fails { sql.Error } {
+    let query = column.model.objects()
+    query.filter("id",.Eq,"$id")
+    let rows = query.pg_select([column.field.clone()])?
+    if rows.items.is_empty() { return .None }
+    if rows.items.len() != 1 || rows.items[0].vals.len() != 1 { fail sql.Error.Decode }
+    .Some(cursor.decode(rows.items[0].vals[0])?)
+}
