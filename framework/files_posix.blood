@@ -1,0 +1,179 @@
+namespace briar
+
+/// Local uploads in a trusted, application-owned hierarchy. A creation mask
+/// is explicit so one request never changes the process umask of another.
+/// Restrictive defaults apply independently to files and directories.
+@derive(Copy)
+pub struct UploadModes {
+    pub file: Option<u32> = .None,
+    pub directory: Option<u32> = .None,
+    pub creation_mask: u32 = 63,
+}
+
+pub fn UploadModes.from_settings(settings: StorageDefaults,creation_mask: u32 = 63) -> UploadModes {
+    UploadModes { file: settings.file_mode,directory: settings.directory_mode,creation_mask }
+}
+
+pub struct StorageFlagWarning {
+    pub category: str,
+    pub message: str,
+    pub filename: str,
+}
+
+pub enum UploadPathIssue { FileExistsError(str), InvalidMode, InvalidOpenFlags, DifferentStore }
+
+pub struct PosixFileStorage {
+    priv store: FileStorage,
+    priv file_mode: u32,
+    priv dir_mode: u32,
+    pub warnings: Vec<StorageFlagWarning> = [],
+}
+
+pub fn PosixFileStorage.new(root: str,modes: UploadModes = UploadModes {},allow_overwrite: bool = false,
+        base_url: str = "",max_bytes: u64 = 8388608) -> PosixFileStorage
+        needs { std.sys.Fs } fails { FileError,UploadPathIssue } {
+    if modes.creation_mask > 511 { fail UploadPathIssue.InvalidMode }
+    let mask = 511u32 - modes.creation_mask
+    let file_mode = modes.file ?? (438u32 & mask)
+    let dir_mode = modes.directory ?? mask
+    if file_mode > 511 || dir_mode > 511 { fail UploadPathIssue.InvalidMode }
+    let store = FileStorage.new(root,base_url,allow_overwrite,max_bytes)?
+    PosixFileStorage { store,file_mode,dir_mode }
+}
+
+/// The compatibility adapter accepts only the original create/write flags,
+/// with or without exclusive creation. Never pass arbitrary flags to open().
+/// source names the caller's configuration file for diagnostics.
+pub fn PosixFileStorage.legacy(root: str,base_url: str,flags: i32,source: str) -> PosixFileStorage
+        needs { std.sys.Fs } fails { FileError,UploadPathIssue } {
+    let overwrite = std.os.O_WRONLY | std.os.O_CREAT
+    if flags != overwrite && flags != (overwrite | std.os.O_EXCL) { fail UploadPathIssue.InvalidOpenFlags }
+    let adapter = PosixFileStorage.new(root,UploadModes {},flags == overwrite,base_url)?
+    adapter.warnings.push(StorageFlagWarning {
+        category: "RemovedInDjango60Warning",filename: source.clone(),
+        message: "Overriding OS_OPEN_FLAGS is deprecated. Use the allow_overwrite parameter instead.",
+    })
+    adapter
+}
+
+pub fn PosixFileStorage.storage(storage: PosixFileStorage) -> FileStorage { storage.store.clone() }
+
+priv fn posix_upload_dir(path: str,mode: u32) needs { std.sys.Fs,std.os.Libc }
+        fails { FileError,UploadPathIssue } {
+    if storage_stat(path)?.is_none() {
+        let created = try std.os.mkdir(path,448)
+        if created is .Err(reason) {
+            if reason.name() == "EACCES" || reason.name() == "EPERM" || reason.name() == "EROFS" {
+                fail FileError.PermissionDenied
+            }
+            if reason.name() != "EEXIST" { fail FileError.Io }
+        } else {
+            let fresh = std.sys.Fs.lstat(path) catch { e => fail file_io_error(e) }
+            if fresh.kind != .Dir { fail FileError.Traversal(path.clone()) }
+            let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) catch { e => fail file_io_error(e) }
+            defer std.sys.Fs.close_quiet(move fd)
+            let opened = std.sys.Fs.stat_fd(fd) catch { e => fail file_io_error(e) }
+            if opened.kind != .Dir || fresh.dev != opened.dev || fresh.inode != opened.inode { fail FileError.Io }
+            std.os.fchmod(fd.borrow().raw_fd(),mode) ?? fail FileError.Io
+        }
+    }
+    let meta = storage_stat(path)? ?? fail FileError.NotFound
+    if meta.kind == .Symlink { fail FileError.Traversal(path.clone()) }
+    if meta.kind != .Dir { fail UploadPathIssue.FileExistsError("$path exists and is not a directory.") }
+}
+
+priv fn posix_require_writable(dir: str) needs { std.os.Libc } fails { FileError } {
+    let stat = std.os.lstat(dir) ?? fail FileError.Io
+    // Also honor a deliberately read-only root when a privileged service
+    // account could otherwise ignore ordinary DAC permission checks.
+    if (std.sys.stat_mode(stat) & 146) == 0 { fail FileError.PermissionDenied }
+}
+
+priv fn posix_upload_parent(storage: PosixFileStorage,key: str) -> str
+        needs { std.sys.Fs,std.os.Libc } fails { FileError,UploadPathIssue } {
+    let dir = storage.store.root.clone()
+    if !storage_dir(dir,false)? { fail FileError.NotFound }
+    let (parent,_) = storage_tail(key)
+    for part in parent.split("/") {
+        if part.is_empty() { continue }
+        let next = std.path.join(dir,part)
+        if storage_stat(next)?.is_none() { posix_require_writable(dir)? }
+        posix_upload_dir(next,storage.dir_mode)?
+        dir = move next
+    }
+    posix_require_writable(dir)?
+    dir
+}
+
+/// Write only through the descriptor obtained by exclusive creation. Setting
+/// permissions on a path after closing the file could chmod another inode.
+priv fn posix_create(path: str,bytes: [u8],mode: u32) needs { std.sys.Fs,std.os.Libc } fails { FileError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384) catch { e => fail file_io_error(e) }
+    errdefer { let _ = try std.sys.Fs.remove(path) }
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,bytes) catch { e => fail file_io_error(e) }
+        let opened = std.sys.Fs.stat_fd(fd) catch { e => fail file_io_error(e) }
+        if opened.kind != .File || opened.nlink != 1 { fail FileError.Traversal(path.clone()) }
+        std.os.fchmod(fd.borrow().raw_fd(),mode) ?? fail FileError.Io
+        std.sys.Fs.sync(fd,.Stable) catch { e => fail file_io_error(e) }
+        let meta = std.sys.Fs.lstat(path) catch { e => fail file_io_error(e) }
+        if opened.dev != meta.dev || opened.inode != meta.inode || meta.nlink != 1 { fail FileError.Io }
+    }
+    std.sys.Fs.close(move fd) catch { e => fail file_io_error(e) }
+}
+
+priv fn posix_replace(dir: str,path: str,bytes: [u8],mode: u32)
+        needs { std.sys.Fs,std.sys.Random,std.os.Libc } fails { FileError } {
+    let token = std.enc.hex_str(std.sys.Random.bytes(20) ?? fail FileError.Io)
+    let stage = std.path.join(dir,".upload-$token")
+    posix_create(stage,bytes,mode)?
+    errdefer { let _ = try std.sys.Fs.remove(stage) }
+    std.sys.Fs.rename(stage,path) catch { e => fail file_io_error(e) }
+}
+
+pub fn PosixFileStorage.save(storage: PosixFileStorage,name: str,content: ContentFile,max_length: u64 = 4096)
+        -> str needs { std.sys.Fs,std.sys.Random,std.os.Libc } fails { FileError,UploadPathIssue } {
+    if !content.readable() { fail FileError.Closed }
+    if content.size() > storage.store.max_bytes { fail FileError.Limit }
+    let key = storage_key(name,false,true)?
+    let alternate = !storage.store.allow_overwrite && std.text.char_count(key) > max_length
+    for _ in 0..16 {
+        let suffix = ""
+        if alternate {
+            let token = random_token() ?? fail FileError.Io
+            suffix.push("_")
+            suffix.push(token[0..7])
+        }
+        let candidate = storage_candidate(key,max_length,suffix)?
+        let parent = posix_upload_parent(storage,candidate)?
+        let (_,leaf) = storage_tail(candidate)
+        let path = std.path.join(parent,leaf)
+        let exists = storage_stat(path)?
+        if exists is .Some(entry) {
+            // A final symlink is an occupied name. Never open its target.
+            if entry.kind == .Symlink && !storage.store.allow_overwrite { alternate = true;continue }
+            if entry.kind == .Dir { fail FileError.Directory }
+            if entry.kind != .File || entry.nlink != 1 { fail FileError.Traversal(candidate.clone()) }
+            if !storage.store.allow_overwrite { alternate = true;continue }
+        }
+        if storage.store.allow_overwrite {
+            posix_replace(parent,path,content.data,storage.file_mode)?
+            return candidate
+        }
+        let result = try posix_create(path,content.data,storage.file_mode)
+        if result is .Ok(_) { return candidate }
+        if result is .Err(err) && err != .FileExists { fail err.clone() }
+        alternate = true
+    }
+    fail FileError.FileExists
+}
+
+/// Store a field upload without implicitly inserting a model row. Respect the
+/// field's upload_to and name-length policy, and require a matching root.
+pub fn StoredFileField.save_upload(field: StoredFileField,store: PosixFileStorage,upload: UploadedFile)
+        -> str needs { std.sys.Fs,std.sys.Random,std.os.Libc } fails { FileError,UploadPathIssue } {
+    if field.storage.root != store.store.root { fail UploadPathIssue.DifferentStore }
+    let name = field.generate(upload.name)?
+    store.save(name,upload.content(store.store.max_bytes)?,field.max_length)?
+}

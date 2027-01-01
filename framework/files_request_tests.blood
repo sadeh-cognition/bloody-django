@@ -1,0 +1,212 @@
+namespace briar
+
+// Django 5.2.20 tests/file_uploads/tests.py, views.py and uploadhandler.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+priv fn upload_fixture_fd(root: str,field: str,name: str,data: str = "") -> UploadedFile
+        needs { std.sys.Fs } fails { UploadError,std.sys.IoError } {
+    let path = std.path.join(root,name)
+    std.sys.Fs.write(path,std.bytes.of_str(data))?
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    UploadedFile.fixture(field,fd,name,"application/octet-stream")?
+}
+
+priv fn request_upload_post(route_name: str,form: Multipart) -> WebRequest fails { UploadError } {
+    let opts = ClientOptions.multipart(form,"TestBoundary")?
+    let request = generic_request(.Post,route_name)
+    request.content_type = opts.content_type.clone()
+    request.body = opts.body.clone()
+    request
+}
+
+priv fn request_upload_example(root: str,access: str) -> UploadRequest
+        needs { std.sys.Fs } fails { UploadError,RequestBodyError,std.sys.IoError } {
+    let payload = Multipart { files: [
+        upload_fixture_fd(root,"file","one.tmp")?,
+        upload_fixture_fd(root,"file2","two.tmp")?,
+        upload_fixture_fd(root,"file2","three.tmp")?,
+    ] }
+    UploadRequest.from_post(request_upload_post("/fd_closing/$access/",payload)?)?
+}
+
+test "django file_uploads.tests.FileUploadTests.test_fileuploads_closed_at_request_end" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("request-files")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("source")?
+        std.sys.Fs.create_dir(root)?
+        let req = request_upload_example(root,"t")?
+        let reply = req.dispatch(|mut request: UploadRequest| -> http.Response {
+            let uploads = request.files()?
+            assert uploads.len() == 3
+            for upload in uploads { assert !upload.closed }
+            http.Response.empty(200)
+        })?
+        assert reply.status == 200
+        assert req.phase() == .Complete && req.closed()
+        let single = req.status("file")
+        assert single.len() == 1 && single[0].closed
+        let multiple = req.status("file2")
+        assert multiple.len() == 2 && multiple[0].closed && multiple[1].closed
+    }
+}
+
+test "django file_uploads.tests.FileUploadTests.test_no_parsing_triggered_by_fd_closing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("request-unread")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("source")?
+        std.sys.Fs.create_dir(root)?
+        let req = request_upload_example(root,"f")?
+        let bytes = req.remaining()
+        assert bytes > 0
+        let reply = req.dispatch(|mut _request: UploadRequest| -> http.Response { http.Response.empty(200) })?
+        assert reply.status == 200
+        assert req.closed() && req.phase() == .Unread && req.remaining() == bytes
+        assert req.status().is_empty()
+    }
+}
+
+priv fn upload_fixture_reject(_chunk: UploadChunk,_bytes: [u8]) -> UploadChunkDecision { .Reject("Oops!") }
+
+test "django file_uploads.tests.FileUploadTests.test_file_error_blocking" {
+    provide { std.sys.Host } {
+        let probe = LimitedStream.new(b"a")
+        let overread = try probe.read_exact(2)
+        assert overread is .Err(.Overread(_))
+        let temp = std.r#test.TempDir.with_prefix("request-errors")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("source")?
+        std.sys.Fs.create_dir(root)?
+        let data = Multipart { pairs: [("name","Ringo")],files: [
+            upload_fixture_fd(root,"file_field","tests.py","def test_upload_error(): pass")?,
+        ] }
+        let post = request_upload_post("/upload_errors/",data)?
+        let req = UploadRequest.from_post(post,.Memory,.Some(upload_fixture_reject))?
+        let result = try req.dispatch(|mut request: UploadRequest| -> http.Response {
+            let _ = request.files() catch {
+                original => {
+                    // Reenter the same request while processing the upload error.
+                    assert request.phase() == .Failed && request.remaining() == 0
+                    let retry = request.post()?
+                    assert retry.pairs.is_empty() && request.remaining() == 0
+                    fail original
+                },
+            }
+            http.Response.empty(200)
+        })
+        let .Err(.CustomUploadError(message)) = result else { fail FileError.Io }
+        assert message == "Oops!" && req.closed()
+    }
+}
+
+priv fn upload_fixture_stop(_chunk: UploadChunk,_bytes: [u8]) -> UploadChunkDecision { .Stop }
+
+@derive(std.Json)
+priv struct RequestUploadPath { temp_path: str }
+
+priv fn upload_remove_example(directory: str,interrupted: bool) needs { std.sys.Fs,std.sys.Random }
+        fails { UploadRequestError,RequestBodyError,UploadError,std.sys.IoError,FileError } {
+    let payload = Multipart { files: [upload_fixture_fd(directory,"file","one.tmp","a")?] }
+    let endpoint = if interrupted { "/temp_file/upload_interrupted/" } else { "/temp_file/stop_upload/" }
+    let request = request_upload_post(endpoint,payload)?
+    let handler: Option<fn(UploadChunk,[u8]) -> UploadChunkDecision> = .Some(upload_fixture_stop)
+    if interrupted {
+        let end = std.bytes.find(request.body,0,request.body.len(),"\r\n--TestBoundary--")
+        assert end < request.body.len()
+        request.body = request.body[0..end].to_vec()
+        handler = .None
+    }
+    let target = std.path.OsPath.from_str("$directory/temporary")
+    let req = UploadRequest.from_post(request,.Temporary(target),handler)?
+    let response = req.dispatch(|mut input: UploadRequest| -> http.Response {
+        assert input.files()?.is_empty()
+        let files = input.status("file")
+        assert files.len() == 1 && files[0].size == 1 && files[0].closed
+        let path = files[0].temporary_path ?? fail FileError.NotFound
+        let body = std.json.encode(RequestUploadPath { temp_path: path.clone() })
+        http.Response.ok(body).with_content_type("application/json")
+    })?
+    assert response.status == 200 && req.closed()
+    if interrupted { assert req.phase() == .Interrupted }
+    else { assert req.phase() == .Stopped }
+    let data = std.text.from_utf8_lossy(response.body.as_bytes())
+    let decoded = std.json.decode<RequestUploadPath>(data) ?? fail FileError.Encoding
+    assert decoded.temp_path.starts_with("$directory/temporary/")
+    assert !std.sys.Fs.exists(decoded.temp_path)?
+    assert std.sys.Fs.list("$directory/temporary")?.is_empty()
+}
+
+test "django file_uploads.tests.FileUploadTests.test_stop_upload_temporary_file_handler" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("request-stop")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let directory = temp.join("request")?
+        std.sys.Fs.create_dir(directory)?
+        upload_remove_example(directory,false)?
+    }
+}
+
+test "django file_uploads.tests.FileUploadTests.test_upload_interrupted_temporary_file_handler" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("request-interrupted")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let directory = temp.join("request")?
+        std.sys.Fs.create_dir(directory)?
+        upload_remove_example(directory,true)?
+    }
+}
+
+test "temporary multipart reader exposes verified bytes only within request scope" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("request-complete")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("source")?
+        std.sys.Fs.create_dir(root)?
+        let payload = Multipart { pairs: [("name","Ringo")],files: [
+            upload_fixture_fd(root,"sample","first","one")?,upload_fixture_fd(root,"sample","second","two")?,
+        ] }
+        let post = request_upload_post("/files/",payload)?
+        let req = UploadRequest.from_post(post,.Temporary(std.path.OsPath.from_str(temp.join("spool")?)))?
+        let paths = req.dispatch(|mut input: UploadRequest| -> Vec<str> {
+            assert input.post()?.get("name") == .Some("Ringo")
+            let files = input.files("sample")?
+            assert files.len() == 2 && input.phase() == .Complete
+            let active: Vec<str> = []
+            for part in files {
+                let path = part.temporary_path ?? fail FileError.NotFound
+                assert !part.closed && std.sys.Fs.exists(path)?
+                active.push(path.clone())
+            }
+            assert input.read("sample")? == std.bytes.of_str("one")
+            assert input.read("sample",1)? == std.bytes.of_str("two")
+            active
+        })?
+        assert req.closed() && req.status().len() == 2
+        for path in paths { assert !std.sys.Fs.exists(path)? }
+        assert (try req.read("sample")) is .Err(.Closed)
+        req.close()?
+    }
+}
+
+test "temporary multipart cleanup leaves a replaced path alone" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("request-replaced")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("source")?
+        std.sys.Fs.create_dir(root)?
+        let payload = Multipart { files: [upload_fixture_fd(root,"file","one","a")?] }
+        let post = request_upload_post("/files/",payload)?
+        let req = UploadRequest.from_post(post,.Temporary(std.path.OsPath.from_str(temp.join("spool")?)))?
+        let part = req.files()?[0].clone()
+        let path = part.temporary_path ?? fail FileError.NotFound
+        std.sys.Fs.rename(path,temp.join("kept")?)?
+        std.sys.Fs.write(path,b"unrelated")?
+        assert (try req.read("file")) is .Err(.Storage(.Io))
+        assert (try req.close()) is .Err(.Storage(.Io))
+        assert std.sys.Fs.lstat(path)?.len == 9
+        std.sys.Fs.remove(path)?
+        req.close()?
+        assert req.closed()
+    }
+}

@@ -1,0 +1,295 @@
+namespace briar
+
+/// Buffered multipart request with explicit ownership of in-memory streams
+/// and temporary files. Use dispatch() for cleanup on both exit paths.
+/// Only application-controlled directories outside public roots are safe.
+pub enum UploadDestination { Memory, Temporary(std.path.OsPath) }
+pub enum UploadChunkDecision { Accept, Stop, Reject(str) }
+
+pub struct UploadChunk {
+    pub field: str,
+    pub filename: str,
+    pub media_type: str,
+    pub offset: u64,
+}
+
+pub enum UploadRequestError {
+    Parse(UploadError), Storage(FileError), CustomUploadError(str),
+    Overread(str), Closed, NotFound, AlreadyReading,
+}
+
+@derive(Copy,std.Eq)
+pub enum UploadPhase { Unread, Reading, Complete, Stopped, Interrupted, Failed }
+
+/// A diagnostic snapshot. The path is never inferred from the submitted
+/// filename and should not be exposed in a public response.
+pub struct RequestFileStatus {
+    pub field: str,
+    pub name: str,
+    pub size: u64,
+    pub closed: bool,
+    pub temporary_path: Option<str> = .None,
+}
+
+priv struct RequestFilePart {
+    field: str,
+    filename: str,
+    size: u64,
+    buffer: ContentFile,
+    temporary: Option<TemporaryUploadedFile> = .None,
+    device: u64 = 0,
+    inode: u64 = 0,
+    path: Option<str> = .None,
+}
+
+pub struct UploadRequest {
+    priv input: RequestBody,
+    priv destination: UploadDestination,
+    priv handler: Option<fn(UploadChunk,[u8]) -> UploadChunkDecision>,
+    priv state: UploadPhase = .Unread,
+    priv finished: bool = false,
+    priv parts: Vec<RequestFilePart> = [],
+    priv fields: QueryDict = QueryDict {},
+}
+
+pub fn UploadRequest.new(content_type: str,body: [u8],destination: UploadDestination = .Memory,
+        handler: Option<fn(UploadChunk,[u8]) -> UploadChunkDecision> = .None,max_bytes: u64 = 1048576,
+        limits: RequestLimits = RequestLimits {}) -> UploadRequest fails { RequestBodyError } {
+    let input = RequestBody.new(.Post,content_type,body,.None,1000,max_bytes,limits)?
+    UploadRequest { input,destination: destination.clone(),handler }
+}
+
+pub fn UploadRequest.phase(req: UploadRequest) -> UploadPhase { req.state }
+pub fn UploadRequest.closed(req: UploadRequest) -> bool { req.finished }
+pub fn UploadRequest.remaining(req: UploadRequest) -> u64 { req.input.stream.remaining() }
+
+/// Exact reads fail before consuming a partial block. The request input
+/// uses this contract to distinguish a short read from an upload callback error.
+pub fn LimitedStream.read_exact(mut stream: LimitedStream,size: u64) -> Vec<u8> fails { UploadRequestError } {
+    if size > stream.remaining() { fail UploadRequestError.Overread("Cannot read more than the available bytes.") }
+    stream.read(size)
+}
+
+pub fn UploadRequest.status(req: UploadRequest,field: str = "") -> Vec<RequestFileStatus> {
+    let files: Vec<RequestFileStatus> = []
+    for part in req.parts {
+        if !field.is_empty() && field != part.field { continue }
+        let closed = if part.temporary is .Some(disk) { disk.closed } else { !part.buffer.readable() }
+        files.push(RequestFileStatus { field: part.field.clone(),name: part.filename.clone(),size: part.size,
+            closed,temporary_path: part.path.clone() })
+    }
+    files
+}
+
+priv fn request_file_matches(part: RequestFilePart,path: str) -> bool needs { std.sys.Fs } fails { FileError } {
+    let .Some(stat) = storage_stat(path)? else { return false }
+    if stat.kind != .File || stat.dev != part.device || stat.inode != part.inode || stat.nlink != 1 {
+        fail FileError.Io
+    }
+    true
+}
+
+priv fn close_request_disk(part: RequestFilePart,file: TemporaryUploadedFile) -> TemporaryUploadedFile
+        needs { std.sys.Fs } fails { FileError } {
+    let current = file.clone()
+    if current.closed { return current }
+    if request_file_matches(part,current.path)? {
+        current.close()?
+    } else {
+        // The application may already have moved the temporary upload.
+        current.closed = true
+    }
+    current
+}
+
+priv fn finish_request_files(mut req: UploadRequest) needs { std.sys.Fs } fails { UploadRequestError } {
+    let error: Option<FileError> = .None
+    for i in 0..req.parts.len() {
+        req.parts[i].buffer.close()
+        if req.parts[i].temporary is .Some(file) {
+            let result = try close_request_disk(req.parts[i],file)
+            if result is .Err(reason) { error = .Some(reason.clone()) }
+            if result is .Ok(closed) { req.parts[i].temporary = .Some(closed.clone()) }
+        }
+    }
+    if error is .Some(reason) { fail UploadRequestError.Storage(reason.clone()) }
+}
+
+/// Does not access POST or trigger parsing on an unread request.
+pub fn UploadRequest.close(mut req: UploadRequest) needs { std.sys.Fs } fails { UploadRequestError } {
+    if req.finished { return }
+    finish_request_files(mut req)?
+    req.finished = true
+}
+
+pub fn UploadRequest.dispatch<T>(mut req: UploadRequest,view: |mut UploadRequest| -> T from { view } fails E)
+        -> T needs { std.sys.Fs } fails { UploadRequestError,E } {
+    if req.finished { fail UploadRequestError.Closed }
+    errdefer { let _ = try req.close() }
+    let response = view(mut req)?
+    req.close()?
+    response
+}
+
+priv fn write_request_file(part: RequestFilePart,path: str,data: [u8]) needs { std.sys.Fs } fails { FileError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.ReadWriteCreateNoFollow,384) catch { error => fail file_io_error(error) }
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        let meta = std.sys.Fs.stat_fd(fd) catch { error => fail file_io_error(error) }
+        if meta.kind != .File || meta.nlink != 1 || meta.len != 0 || meta.dev != part.device || meta.inode != part.inode {
+            fail FileError.Io
+        }
+        std.sys.Fs.write_all(fd,data) catch { error => fail file_io_error(error) }
+    }
+    std.sys.Fs.close(move fd) catch { error => fail file_io_error(error) }
+}
+
+priv fn receive_request_file(mut req: UploadRequest,upload: UploadedFile)
+        needs { std.sys.Fs,std.sys.Random } fails { UploadRequestError } {
+    let buffer = ContentFile.new([],.Some(upload.name.clone()),req.input.max_bytes) catch {
+        error => fail UploadRequestError.Storage(error.clone()),
+    }
+    let part = RequestFilePart { field: upload.field.clone(),filename: upload.name.clone(),size: upload.data.len(),buffer }
+    if req.destination is .Temporary(folder) {
+        let header = UploadedFile { field: upload.field.clone(),name: upload.name.clone(),content_type: upload.content_type.clone(),data: [] }
+        let file = TemporaryUploadedFile.create(header,folder,req.input.max_bytes) catch {
+            error => fail UploadRequestError.Storage(error.clone()),
+        }
+        let meta = std.sys.Fs.lstat(file.path) catch {
+            e => {
+                file.close() catch { cleanup => fail UploadRequestError.Storage(cleanup) }
+                fail UploadRequestError.Storage(file_io_error(e))
+            },
+        }
+        if meta.kind != .File || meta.nlink != 1 { fail UploadRequestError.Storage(.Io) }
+        part.device = meta.dev
+        part.inode = meta.inode
+        part.path = .Some(file.path.clone())
+        part.temporary = .Some(move file)
+    }
+    let index = req.parts.len()
+    req.parts.push(move part)
+    if req.handler is .Some(receive) {
+        let offset: u64 = 0
+        while offset < upload.data.len() {
+            let chunk = UploadChunk { field: upload.field.clone(),filename: upload.name.clone(),
+                media_type: upload.content_type.clone(),offset }
+            let end = offset+std.num.min<u64>(65536,upload.data.len()-offset)
+            let decision = receive(chunk,upload.data[offset..end])
+            if decision is .Stop { req.state = .Stopped;return }
+            if decision is .Reject(reason) { fail UploadRequestError.CustomUploadError(reason.clone()) }
+            offset = end
+        }
+    }
+    if req.parts[index].path is .Some(path) {
+        write_request_file(req.parts[index],path,upload.data) catch { error => fail UploadRequestError.Storage(error.clone()) }
+    } else {
+        req.parts[index].buffer.write(upload.data) catch { error => fail UploadRequestError.Storage(error.clone()) }
+        req.parts[index].buffer.seek(0) catch { error => fail UploadRequestError.Storage(error.clone()) }
+    }
+}
+
+/// Process only complete headers. A missing final delimiter after a file
+/// starts an interrupted upload and invokes cleanup, never a successful file.
+priv fn parse_request_files(mut req: UploadRequest,body: [u8]) needs { std.sys.Fs,std.sys.Random }
+        fails { UploadRequestError } {
+    let boundary = upload_boundary(req.input.media) catch { e => fail UploadRequestError.Parse(e) }
+    let lead = "--$boundary"
+    let delimiter = "\r\n$lead"
+    if !std.bytes.starts_with(body,lead) { fail UploadRequestError.Parse(.Invalid) }
+    let budget = new_form_budget(req.input.limits)
+    let slices = UploadSlices {}
+    let at = lead.len()
+    let count: u64 = 0
+    loop {
+        let rest = body[at..body.len]
+        if std.bytes.eq(rest,"--") || std.bytes.starts_with(rest,"--\r\n") { req.state = .Complete;return }
+        if !std.bytes.starts_with(rest,"\r\n") { fail UploadRequestError.Parse(.Invalid) }
+        if count >= req.input.max_fields { fail UploadRequestError.Parse(.Limit) }
+        count += 1
+        let start = at+2
+        let cap = std.num.min<u64>(body.len,start+1024)
+        let end = std.bytes.find(body,start,cap,"\r\n\r\n")
+        if end == cap { fail UploadRequestError.Parse(.HeaderSize) }
+        let headers = std.text.from_utf8_slice(body[start..end]) ?? fail UploadRequestError.Parse(.Invalid)
+        let next = upload_next(body,end+4,delimiter) ?? body.len
+        let part = Multipart {}
+        upload_part(mut part,headers,body[end+4..next],end+4,mut slices,default_upload_receiver(),mut budget) catch { e => fail UploadRequestError.Parse(e) }
+        for file in part.files {
+            receive_request_file(mut req,file)?
+            if req.state == .Stopped { return }
+        }
+        if next == body.len {
+            if part.files.is_empty() { fail UploadRequestError.Parse(.Invalid) }
+            req.state = .Interrupted
+            return
+        }
+        for pair in part.pairs { req.fields.pairs.push(pair.clone()) }
+        at = next+delimiter.len()
+    }
+}
+
+priv fn ensure_request_files(mut req: UploadRequest) needs { std.sys.Fs,std.sys.Random } fails { UploadRequestError } {
+    if req.finished { fail UploadRequestError.Closed }
+    if req.state == .Reading { fail UploadRequestError.AlreadyReading }
+    if req.state != .Unread { return }
+    req.state = .Reading
+    errdefer {
+        req.state = .Failed
+        req.fields = QueryDict {}
+        let _ = try finish_request_files(mut req)
+    }
+    let data = req.input.stream.read_exact(req.input.declared)?
+    parse_request_files(mut req,data)?
+    if req.state != .Complete {
+        req.fields = QueryDict {}
+        finish_request_files(mut req)?
+    }
+}
+
+pub fn UploadRequest.post(mut req: UploadRequest) -> QueryDict
+        needs { std.sys.Fs,std.sys.Random } fails { UploadRequestError } {
+    ensure_request_files(mut req)?
+    req.fields.clone()
+}
+
+pub fn UploadRequest.files(mut req: UploadRequest,field: str = "") -> Vec<RequestFileStatus>
+        needs { std.sys.Fs,std.sys.Random } fails { UploadRequestError } {
+    ensure_request_files(mut req)?
+    if req.state != .Complete { return [] }
+    req.status(field)
+}
+
+pub fn UploadRequest.read(mut req: UploadRequest,field: str,index: u64 = 0) -> Vec<u8>
+        needs { std.sys.Fs,std.sys.Random } fails { UploadRequestError } {
+    ensure_request_files(mut req)?
+    if req.state != .Complete { fail UploadRequestError.NotFound }
+    let at: u64 = 0
+    for part in req.parts {
+        if part.field != field { continue }
+        if at == index {
+            if part.path is .Some(path) {
+                let present = request_file_matches(part,path) catch { e => fail UploadRequestError.Storage(e) }
+                if !present { fail UploadRequestError.NotFound }
+                let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,req.input.max_bytes) catch {
+                    e => fail UploadRequestError.Storage(file_io_error(e)),
+                }
+                return std.bytes.Bytes.into_vec(move bytes)
+            }
+            return part.buffer.data.clone()
+        }
+        at += 1
+    }
+    fail UploadRequestError.NotFound
+}
+
+/// Adapt a buffered POST whose original body is available. The outer
+/// controller remains responsible for CSRF checks and authorization.
+pub fn UploadRequest.from_post(request: WebRequest,destination: UploadDestination = .Memory,
+        handler: Option<fn(UploadChunk,[u8]) -> UploadChunkDecision> = .None,max_bytes: u64 = 1048576,
+        limits: RequestLimits = RequestLimits {}) -> UploadRequest fails { RequestBodyError } {
+    if request.method != .Post || request_media(request.content_type) != "multipart/form-data" {
+        fail RequestBodyError.Upload(.Invalid)
+    }
+    UploadRequest.new(request.content_type,request.body,destination,handler,max_bytes,limits)?
+}
