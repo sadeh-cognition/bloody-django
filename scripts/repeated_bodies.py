@@ -14,6 +14,25 @@ END = re.compile(r'^\}[ \t]*$', re.MULTILINE)
 HEADER = ("body_sha256", "group_size", "method", "source", "line", "upstream")
 
 
+# Deliberately narrow. Look for checks consisting only of literals, local
+# aliases, operators and elementary string/collection methods. Calls into
+# the framework (including test helpers) require separate semantic review.
+LITERALS = re.compile(
+    r'"(?:[^"\\]|\\.)*"|//[^\n]*|\b(?:true|false|assert|contains|starts_with|ends_with|'
+    r'len|is_empty|None|Some|Ok|Err|to_string|to_int|is_some|is_none|is_err|is_ok|trim|'
+    r'to_uppercase|to_lowercase|not|and|or|as|u64|i64|f64|i32|usize)\b'
+)
+
+
+def literal_only(body):
+    if re.search(r'\$\{[^}]*\(', body):
+        return False
+    source = LITERALS.sub(" ", body)
+    bindings = set(re.findall(r"\blet\s+(\w+)\s*(?::\s*)?=", source))
+    names = set(re.findall(r"\b[a-zA-Z_]\w*\b", source))
+    return not names - bindings - {"let"}
+
+
 def bodies(path, source):
     """Use the project's standalone closing brace or single-line test convention."""
     consumed = 0
@@ -46,6 +65,8 @@ def inventory(sources, upstream, expected):
         for name, line, body in bodies(path, source):
             if name in seen or name not in upstream:
                 raise ValueError(f"{path}:{line} unknown or duplicate method {name}")
+            if literal_only(body):
+                raise ValueError(f"{path}:{line} literal-only check for {name}")
             seen.add(name)
             groups[body].append((name, path, line, upstream[name]))
     if expected != seen:

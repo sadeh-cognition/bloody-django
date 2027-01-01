@@ -1,0 +1,92 @@
+namespace briar
+
+/// Safe subset of Django GeneratedField expressions. Terms must resolve to
+/// real columns on the same table and are always quoted as SQL identifiers.
+pub enum MigrationExpression { Sum(Vec<str>), Concat(Vec<str>) }
+
+pub fn MigrationField.computed(name: str,expression: MigrationExpression,persist: bool) -> MigrationField {
+    let field = MigrationField { field_type: "GeneratedField",column: Field { name: name.clone(),kind: .Integer },
+        attributes: if persist { "STORED" } else { "VIRTUAL" } }
+    match expression {
+        .Sum(terms) => { field.from_fields = terms.clone() },
+        .Concat(terms) => { field.column.kind = .Text; field.from_fields = terms.clone() },
+    }
+    field
+}
+
+priv fn computed_ddl(owner: HistoricalModel,field: MigrationField) -> str fails { StateError,bsqlite.Error } {
+    let name = db_name(operation_column(field))?
+    let text = field.column.kind == .Text
+    if (!text && field.column.kind != .Integer) || field.from_fields.is_empty() || field.primary_key ||
+        (field.attributes != "STORED" && field.attributes != "VIRTUAL") || field.column.default_value.is_some() ||
+        field.column.unique || field.column.nullable { fail StateError.Invalid(field.column.name.clone()) }
+    let parts: Vec<str> = []
+    for term in field.from_fields {
+        let column = for candidate in owner.definition.fields {
+            if candidate.column.name != term && operation_column(candidate) != term { continue }
+            if candidate.field_type == "GeneratedField" || is_many(candidate) || candidate.field_type == "ForeignObject" {
+                fail StateError.Invalid(term.clone())
+            }
+            break db_name(operation_column(candidate))?
+        } else { fail StateError.Missing(term.clone()) }
+        if text { parts.push("COALESCE(CAST($column AS TEXT), '')") }
+        else { parts.push(column.clone()) }
+    }
+    let sql = std.text.join(parts,if text { " || " } else { " + " })
+    let affinity = if text { "TEXT" } else { "INTEGER" }
+    "$name $affinity GENERATED ALWAYS AS ($sql) ${field.attributes} NOT NULL"
+}
+
+priv fn migration_direct(before: ProjectState,after: ProjectState,up: [str],down: [str]) -> MigrationOperation {
+    MigrationOperation { before: before.clone(),after: after.clone(),
+        forward: OperationDDL { statements: up.to_vec() },reverse: OperationDDL { statements: down.to_vec() } }
+}
+
+/// SQLite supports adding stored columns only on empty tables. The backend
+/// verifies this restriction before committing the change. Renames use the
+/// native ALTER TABLE so references in computed expressions follow the column.
+pub fn ProjectState.computed_operation(state: ProjectState,app: str,change: SchemaChange)
+    -> MigrationOperation fails { StateError,bsqlite.Error } {
+    let key = "$app.${std.text.lower(change.model)}"
+    let next = state.project(app,[change.clone()])?
+    let model = next.get(key) ?? fail StateError.Missing(key.clone())
+    let table = db_name(historical_table(model,true))?
+    if change.kind == .CreateModel {
+        let local = model.clone()
+        local.definition.fields = []
+        let generated: Vec<MigrationField> = []
+        for field in change.fields {
+            if field.field_type == "GeneratedField" { generated.push(field.clone()) }
+            else { local.definition.fields.push(field.clone()) }
+        }
+        let layout = operation_table(next,local,MigrationScope {})?
+        if !layout.indexes.is_empty() { fail StateError.Unsupported(key.clone()) }
+        for field in generated {
+            let ddl = computed_ddl(model,field)?
+            layout.fields.push(OperationColumn { name: operation_column(field),field: field.column.name.clone(),ddl,affinity: "" })
+        }
+        return migration_direct(state,next,[operation_create(layout,layout.table)?],["DROP TABLE $table"])
+    }
+    let prior = state.get(key) ?? fail StateError.Missing(key.clone())
+    if change.kind == .AddField && change.fields[0].field_type == "GeneratedField" {
+        let field = change.fields[0].clone()
+        let ddl = computed_ddl(model,field)?
+        let column = db_name(operation_column(field))?
+        return migration_direct(state,next,["ALTER TABLE $table ADD COLUMN $ddl"],["ALTER TABLE $table DROP COLUMN $column"])
+    }
+    let old = prior.get_field(change.name) ?? fail StateError.Missing(change.name.clone())
+    if change.kind == .RenameField {
+        let renamed = model.get_field(change.target) ?? fail StateError.Missing(change.target.clone())
+        let source = db_name(operation_column(old))?
+        let target = db_name(operation_column(renamed))?
+        if source == target { return migration_direct(state,next,[],[]) }
+        return migration_direct(state,next,["ALTER TABLE $table RENAME COLUMN $source TO $target"],
+            ["ALTER TABLE $table RENAME COLUMN $target TO $source"])
+    }
+    if change.kind == .AlterField && (old.field_type == "GeneratedField" || change.fields[0].field_type == "GeneratedField") {
+        if old == change.fields[0] { return migration_direct(state,next,[],[]) }
+        let path = "$app.${model.definition.model}.${change.name}"
+        fail StateError.Invalid("Modifying GeneratedFields is not supported - the field $path must be removed and re-added with the new definition.")
+    }
+    fail StateError.Unsupported(change.describe())
+}

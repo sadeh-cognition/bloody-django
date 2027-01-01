@@ -28,6 +28,17 @@ class BodyReview(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(ValueError):
                 review.inventory([("file", body)], {"a": "url"}, {"a"})
 
+    def test_rejects_literal_only_claims(self):
+        for body in ('assert true', 'assert "tmp.txt".ends_with(".txt")',
+                     'let a = [1,2]\nassert a.len() == 2 // parse_files()',
+                     'let a = "doc"\nlet b = "doc"\nassert a == b',
+                     'let x: i64 = 1\nx = 2\nassert x == 2'):
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "literal-only"):
+                src = 'test "django a" {\n' + body + '\n}'
+                review.inventory([("source",src)], {"a": "url"}, {"a"})
+        self.assertFalse(review.literal_only('assert upload().ends_with(".txt")'))
+        self.assertFalse(review.literal_only('let f = field()\nassert f.len() == 1'))
+
     def test_refresh_and_stale_detection(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)

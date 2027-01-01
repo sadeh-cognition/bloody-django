@@ -1,0 +1,167 @@
+namespace briar
+
+pub fn ProjectState.concrete_key(state: ProjectState,key: str) -> str fails { StateError } {
+    let current = key.clone()
+    let seen: Vec<str> = []
+    loop {
+        if seen.contains(current) { fail StateError.Invalid(current.clone()) }
+        seen.push(current.clone())
+        let .Some(model) = state.get(current) else { fail StateError.Missing(current.clone()) }
+        if !model.proxy { return current.clone() }
+        if model.definition.options.bases.len() != 1 { fail StateError.Invalid(current.clone()) }
+        current = state_target(model,model.definition.options.bases[0])
+    }
+}
+
+/// Record accepted structural renames first, so that comparison of the
+/// referring types uses rewritten from_fields and to_fields.
+priv fn project_renames(mut source: ProjectState,dest: ProjectState,app: str)
+    -> Vec<SchemaChange> fails { StateError } {
+    let ops: Vec<SchemaChange> = []
+    for model in dest.models {
+        if model.app != app { continue }
+        let .Some(original) = source.get(model.key()) else { continue }
+        let used: Vec<str> = []
+        for field in original.definition.fields {
+            if model.get_field(field.column.name).is_some() { continue }
+            for other in model.definition.fields {
+                let name = other.column.name.clone()
+                if original.get_field(name).is_some() || used.contains(name) || !same_definition(field,other) { continue }
+                let op = SchemaChange { kind: .RenameField,model: std.text.lower(model.definition.model),
+                    name: field.column.name.clone(),target: name.clone() }
+                source.apply(app,op)?
+                ops.push(move op)
+                used.push(move name)
+                break
+            }
+        }
+        let .Some(changed) = source.get(model.key()) else { continue }
+        if original.definition.options.together != model.definition.options.together &&
+            changed.definition.options.together == model.definition.options.together {
+            ops.push(SchemaChange { kind: .AlterUniqueTogether,model: std.text.lower(model.definition.model),
+                options: MigrationOptions { together: model.definition.options.together.clone() } })
+        }
+    }
+    ops
+}
+
+priv fn project_swap(settings: [(str,str)],key: str) -> Option<str> {
+    for (name,target) in settings { if migration_eq(key,target) { return .Some(name.clone()) } }
+    .None
+}
+
+priv fn project_dependency(mut program: MigrationProgram,dep: MigrationKey) {
+    if dep != program.key && !program.dependencies.contains(dep) { program.dependencies.push(dep.clone()) }
+}
+
+priv fn project_proxy_changes(source: ProjectState,dest: ProjectState,app: str,mut ops: Vec<SchemaChange>) fails { StateError } {
+    for model in dest.models {
+        if model.app != app { continue }
+        let .Some(old) = source.get(model.key()) else { continue }
+        if old.proxy != model.proxy {
+            ops.push(SchemaChange { kind: .DeleteModel,model: old.definition.model.clone() })
+            let create = model.definition.clone()
+            if model.proxy { create.options.metadata.push(("proxy","True")) }
+            ops.push(move create)
+            continue
+        }
+        for field in model.definition.fields {
+            let .Foreign(target) = field.column.kind else { continue }
+            if old.get_field(field.column.name) != .Some(field.clone()) { continue }
+            let key = state_target(model,target)
+            if source.concrete_key(key)? != dest.concrete_key(key)? {
+                ops.push(SchemaChange { kind: .AlterField,model: std.text.lower(model.definition.model),
+                    name: field.column.name.clone(),fields: [field.clone()] })
+            }
+        }
+    }
+}
+
+priv fn project_collect(mut first: MigrationProgram,mut second: MigrationProgram,source: ProjectState,
+    dest: ProjectState,settings: [(str,str)],ops: [SchemaChange]) fails { StateError } {
+    let app = first.key.app.clone()
+    let later: Vec<SchemaChange> = []
+    let relations = state_links(dest)
+    let created: Vec<str> = []
+    for op in ops {
+        let item = op.clone()
+        let key = "$app.${std.text.lower(op.model)}"
+        let .Some(owner) = dest.get(key) else { first.operations.push(move item); continue }
+        item.fields = []
+        for field in op.fields {
+            let .Foreign(name) = field.column.kind else { item.fields.push(field.clone()); continue }
+            let target = state_target(owner,name)
+            let .Some(remote) = dest.get(target) else { fail StateError.Missing(target.clone()) }
+            let add = SchemaChange { kind: .AddField,model: std.text.lower(op.model),
+                name: field.column.name.clone(),fields: [field.clone()] }
+            if app == remote.app {
+                if op.kind == .CreateModel && target != key && !created.contains(target) && source.get(target).is_none() {
+                    later.push(move add)
+                    continue
+                }
+            } else {
+                let dependency = migration_key(remote.app,"auto_1")
+                if project_swap(settings,target) is .Some(setting) { dependency = migration_key("__setting__",setting) }
+                let split = false
+                if op.kind == .CreateModel && app < remote.app {
+                    for link in relations {
+                        if link.source.starts_with("${remote.app}.") && link.target.starts_with("$app.") &&
+                            source.get(link.source).is_none() { split = true }
+                    }
+                }
+                if split {
+                    project_dependency(mut second,dependency)
+                    second.operations.push(move add)
+                    continue
+                }
+                project_dependency(mut first,dependency)
+            }
+            item.fields.push(field.clone())
+        }
+        if op.kind == .CreateModel {
+            created.push(key.clone())
+            if owner.proxy && !item.options.metadata.contains(("proxy","True")) { item.options.metadata.push(("proxy","True")) }
+        }
+        if op.kind == .AddField && op.fields.len() == 1 && op.fields[0].field_type == "CompositePrimaryKey" {
+            item.preserve_default = true
+        }
+        first.operations.push(move item)
+    }
+    first.operations.append_move(move later)
+    if !second.operations.is_empty() { project_dependency(mut second,first.key) }
+}
+
+/// Logical changes for a project. Settings map swappable names to model
+/// labels. Handles cyclic pairs by delaying relation installation, including
+/// cycles between apps with no model-level cycle. Not an SQL executor.
+pub fn ProjectState.detect_project(before: ProjectState,dest: ProjectState,settings: [(str,str)] = [],
+    accept_renames: bool = false) -> Vec<MigrationProgram> fails { StateError,GraphError } {
+    let source = before.clone()
+    let apps: Vec<str> = []
+    for model in before.models { if !apps.contains(model.app) { apps.push(model.app.clone()) } }
+    for model in dest.models { if !apps.contains(model.app) { apps.push(model.app.clone()) } }
+    apps.sort()
+    let result: Vec<MigrationProgram> = []
+    for app in apps {
+        let ops: Vec<SchemaChange> = []
+        if accept_renames { ops = project_renames(mut source,dest,app)? }
+        let defs = dest.snapshot(app)
+        defs.sort_by { a,b => std.Ord.cmp(a.model,b.model) }
+        let sorted: Vec<SchemaChange> = []
+        for swapped in [true,false] {
+            for model in defs {
+                if project_swap(settings,"$app.${model.model}").is_some() == swapped { sorted.push(model.clone()) }
+            }
+        }
+        let diff = detect_changes(source.snapshot(app),sorted,Detection { app: app.clone() })?
+        ops.append_move(move diff)
+        project_proxy_changes(source,dest,app,mut ops)?
+        if ops.is_empty() { continue }
+        let first = MigrationProgram { key: migration_key(app,"auto_1") }
+        let second = MigrationProgram { key: migration_key(app,"auto_2") }
+        project_collect(mut first,mut second,source,dest,settings,ops)?
+        result.push(move first)
+        if !second.operations.is_empty() { result.push(move second) }
+    }
+    result
+}
