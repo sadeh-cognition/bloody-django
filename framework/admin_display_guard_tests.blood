@@ -1,0 +1,184 @@
+namespace briar
+
+// Integration checks for AdminDisplay's scalar editor. These exercise the
+// protected handler, SQLite writer lock and persistence of admin history.
+priv fn display_editable_fixture(mut db: bsqlite.Database) -> AdminDisplay
+    needs { std.sys.Fs } fails { AdminError,bsqlite.Error } {
+    let site = display_fixture(mut db)?
+    site.models.push(AdminDisplayModel { table: "section",writable: ["name"] })
+    site
+}
+
+test "display add and change persist one audit event each and history renders the edited name" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_editable_fixture(mut db)?
+        let key = display_force_login(mut db)?
+        let actor = session_user(mut db,key)? ?? fail bsqlite.Error.Usage
+        let saved = display_test(site,mut db,key,"admin_views/section/add/",[("name","First")])?
+        assert saved.response.status == 302
+        let update = display_test(site,mut db,key,"admin_views/section/1/change/",[("name","A & B"),("_popup","1")])?
+        assert update.response.status == 200 && update.html().contains("A &amp; B")
+        let log = site.portal.registry().recent_actions(mut db,actor)?
+        assert log.len() == 2
+        for item in log {
+            assert item.content_type == "section" && item.object_id == "1"
+            assert item.user_id == db_integer(actor.id)?
+        }
+        assert log[1].object_repr == "First" && log[1].action_flag == ADMIN_ADDITION
+        assert log[0].object_repr == "A & B" && log[0].action_flag == ADMIN_CHANGE
+        assert log[0].change_message == r#"[{"changed":{"fields":["Name"]}}]"#
+        let history = display_test(site,mut db,key,"admin_views/section/1/history/")?
+        let html = display_ok(history)
+        assert html.contains("First") && html.contains("A &amp; B")
+    }
+}
+
+test "display rollback removes the insert and log if the configured popup template fails" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_editable_fixture(mut db)?
+        let key = display_force_login(mut db)?
+        site.names.push(("popup_response","missing/response.html"))
+        let attempt: Option<AdminPortalPage> = try display_test(site,mut db,key,"admin_views/section/add/",
+            [("name","Rejected"),("_popup","1")])
+        assert attempt.is_none()
+        assert db_rows(mut db,"SELECT name FROM section",[])?.is_empty()
+        assert db_rows(mut db,"SELECT object_id FROM briar_admin_log",[])?.is_empty()
+        assert !db.is_in_transaction()
+    }
+}
+
+test "display invalid redirect rolls back the update and its log inside a surrounding transaction" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_editable_fixture(mut db)?
+        let key = display_force_login(mut db)?
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        assert display_test(site,mut db,key,"admin_views/section/add/",[("name","Original")])?.response.status == 302
+        let req = display_request(site,"admin_views/section/1/change/",key,[("name","Rejected"),("_continue","1")])
+        req.raw_query = .Some("invalid\r\nquery")
+        let attempt: Option<AdminPortalPage> = try site.dispatch(req,mut db)
+        assert attempt.is_none() && db.is_in_transaction()
+        let _ = db.exec("COMMIT")?
+        assert db_rows(mut db,"SELECT name FROM section",[])? == [["Original"]]
+        assert db_rows(mut db,"SELECT object_repr FROM briar_admin_log",[])? == [["Original"]]
+    }
+}
+
+test "display audit failure rolls back the model insert" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_editable_fixture(mut db)?
+        let key = display_force_login(mut db)?
+        let _ = db.exec("CREATE TRIGGER reject_display_log BEFORE INSERT ON briar_admin_log BEGIN SELECT RAISE(ABORT, 'no'); END")?
+        let attempt: Option<AdminPortalPage> = try display_test(site,mut db,key,"admin_views/section/add/",[("name","Rejected")])
+        assert attempt.is_none()
+        assert db_rows(mut db,"SELECT name FROM section",[])?.is_empty()
+        assert db_rows(mut db,"SELECT object_id FROM briar_admin_log",[])?.is_empty()
+    }
+}
+
+test "display rechecks a revoked session inside the write lock" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_editable_fixture(mut db)?
+        let key = display_force_login(mut db)?
+        let req = display_request(site,"admin_views/section/add/",key,[("name","Stale")])
+        let ctx = site.portal.each_context(req,mut db)?
+        assert ctx.has_permission
+        let route = site.portal.resolve(req.path) ?? fail bsqlite.Error.Usage
+        end_session(mut db,key)?
+        let denied = display_save(site,req,route,ctx,mut db)?
+        assert denied.response.status == 403
+        assert db_rows(mut db,"SELECT name FROM section",[])?.is_empty()
+        assert db_rows(mut db,"SELECT object_id FROM briar_admin_log",[])?.is_empty()
+    }
+}
+
+test "display add-only user gets a local redirect and loses writes when the permission is removed" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_editable_fixture(mut db)?
+        site.portal.entry_permission = .Some("section.add")
+        let id = user_model().insert(mut db,[("username","author"),("password","!")])?
+        let actor = find_user(mut db,"author")? ?? fail bsqlite.Error.Usage
+        assert grant_user(mut db,id,"section.add")?
+        let key = start_session(mut db,actor,"")?
+        let req = display_request(site,"admin_views/section/add/",key,[("name","Draft"),("_continue","1")])
+        let ctx = site.portal.each_context(req,mut db)?
+        let route = site.portal.resolve(req.path) ?? fail bsqlite.Error.Usage
+        let page = site.dispatch(req,mut db)?
+        assert page.response.status == 302 && page.response.header("Location") == .Some(site.portal.root.clone())
+        assert revoke_user(mut db,id,"section.add")?
+        let denied = display_save(site,req,route,ctx,mut db)?
+        assert denied.response.status == 403
+        assert db_rows(mut db,"SELECT name FROM section",[])? == [["Draft"]]
+        assert db_rows(mut db,"SELECT user_id FROM briar_admin_log",[])? == [["$id"]]
+    }
+}
+
+test "display slug metadata prefixes only selectors and defaults an unspecified maximum to fifty" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db)?
+        let key = display_force_login(mut db)?
+        let cfg = AdminDisplayModel { table: "section",lines: [[AdminDisplayField { name: "entry-0-title" },
+            AdminDisplayField { name: "entry-0-slug" }]],dependencies: [AdminDisplaySlug {
+                field: "slug",prefix: "entry-0-",dependencies: ["title"],allow_unicode: true }] }
+        site.models.push(move cfg)
+        let out = display_test(site,mut db,key,"admin_views/section/add/")?
+        let expected = "[{\"id\": \"#id_entry-0-slug\", \"name\": \"slug\", \"dependency_ids\": [\"#id_entry-0-title\"], \"dependency_list\": [\"title\"], \"maxLength\": 50, \"allowUnicode\": true}]"
+        let attribute = "data-prepopulated-fields=\"${html_escape(expected)}\""
+        assert display_ok(out).contains(attribute)
+    }
+}
+
+test "display renders separate readonly children, scopes by parent and escapes line contents" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_editable_fixture(mut db)?
+        let key = display_force_login(mut db)?
+        let _ = db.exec("INSERT INTO section(name) VALUES('One'),('Two')")?
+        let model = Model { table: "note",fields: [Field { name: "section",kind: .Foreign("section") },
+            Field { name: "body",kind: .Text }] }
+        model.create(mut db)?
+        for (parent,text) in [("1","<b>unsafe</b>\r\nLine two"),("2","other parent"),("1","next\nnote")] {
+            let _ = model.insert(mut db,[("section",parent.clone()),("body",text.clone())])?
+        }
+        let panel = InlinePanel { model: model.clone(),layout: .Stacked,columns: [InlineColumn { name: "body" }] }
+        site.models[0].inlines = [panel]
+        let html = display_ok(display_test(site,mut db,key,"admin_views/section/1/change/")?)
+        assert html.contains(r#"name="note_set-INITIAL_FORMS" value="2""#)
+        assert html.contains(r#"id="note_set-0""#) && html.contains(r#"id="note_set-1""#)
+        assert !html.contains(r#"id="note_set-2""#) && !html.contains("other parent")
+        assert html.contains("&lt;b&gt;unsafe&lt;/b&gt;<br>Line two") && !html.contains("<b>unsafe</b>")
+        assert html.contains("next<br>note") && !html.contains(r#"name="note_set-0-body""#)
+    }
+}
+
+test "display prepopulation excludes existing child forms and uses generated extra indices" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db)?
+        let key = display_force_login(mut db)?
+        display_test_prepopulate(mut site,mut db,false,false)?
+        let _ = db.exec("UPDATE prepopulatedpost SET published=0 WHERE id=1")?
+        let _ = db.exec("INSERT INTO prepopulatedsubpost(post,subtitle,subslug) VALUES(1,'Existing item','existing-item')")?
+        let html = display_ok(display_test(site,mut db,key,"admin_views/prepopulatedpost/1/change/")?)
+        assert html.contains(r#"id="id_prepopulatedsubpost_set-0-subslug""#)
+        assert !html.contains("&quot;id&quot;: &quot;#id_prepopulatedsubpost_set-0-subslug&quot;")
+        assert html.contains("&quot;id&quot;: &quot;#id_prepopulatedsubpost_set-1-subslug&quot;")
+        assert html.contains("&quot;name&quot;: &quot;subslug&quot;")
+        assert html.contains("&quot;dependency_ids&quot;: [&quot;#id_prepopulatedsubpost_set-1-subtitle&quot;]")
+    }
+}
