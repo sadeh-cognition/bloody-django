@@ -1,0 +1,162 @@
+namespace briar
+
+// Adapted from RemoteTestResult and ParallelTestSuite in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq)
+pub struct RunnerException {
+    pub kind: str,
+    pub message: str,
+    pub frames: Vec<str> = [],
+}
+
+pub fn RunnerException.render(error: RunnerException) -> str {
+    let output = "Traceback (most recent call last):\n"
+    for frame in error.frames { output.push("  $frame\n") }
+    output.push("${error.kind}: ${error.message}\n")
+    output
+}
+
+@derive(std.Eq)
+pub enum WorkerEvent {
+    Start(u64),
+    Stop(u64),
+    Success(u64),
+    Failure(u64,RunnerException),
+    Error(u64,RunnerException),
+    Subtest(u64,str,RunnerException),
+    Skip(u64,str),
+    ExpectedFailure(u64,RunnerException),
+    UnexpectedSuccess(u64),
+    Duration(str,f64),
+}
+
+pub struct RemoteTestResult {
+    pub events: Vec<WorkerEvent> = [],
+    pub collected_durations: Vec<(str,f64)> = [],
+    priv current: Option<u64> = .None,
+    priv started: u64 = 0,
+}
+
+pub fn RemoteTestResult.start_test(mut result: RemoteTestResult) fails { RunnerError } {
+    if result.current.is_some() { fail RunnerError.InvalidSuite }
+    result.current = .Some(result.started)
+    result.events.push(.Start(result.started))
+    result.started += 1
+}
+
+pub fn RemoteTestResult.stop_test(mut result: RemoteTestResult) fails { RunnerError } {
+    let i = result.current ?? fail RunnerError.InvalidSuite
+    result.events.push(.Stop(i))
+    result.current = .None
+}
+
+pub fn RemoteTestResult.add_duration(mut result: RemoteTestResult,test_name: Option<str>,seconds: f64)
+    fails { RunnerError } {
+    if !seconds.is_finite() || seconds < 0.0 { fail RunnerError.InvalidSuite }
+    let label = test_name ?? "None"
+    result.collected_durations.push((label.clone(),seconds))
+    result.events.push(.Duration(label.clone(),seconds))
+}
+
+pub fn RemoteTestResult.add_outcome(mut result: RemoteTestResult,outcome: RunnerOutcome,
+    detail: Option<RunnerException> = .None) fails { RunnerError } {
+    let i = result.current ?? fail RunnerError.InvalidSuite
+    match outcome {
+        .Success => result.events.push(.Success(i)),
+        .UnexpectedSuccess => result.events.push(.UnexpectedSuccess(i)),
+        .Skip(reason) => result.events.push(.Skip(i,reason.clone())),
+        .ExpectedFailure(message) => result.events.push(.ExpectedFailure(i,detail.clone() ??
+            RunnerException { kind: "AssertionError",message: message.clone() })),
+        .Failure(message) => result.events.push(.Failure(i,detail.clone() ??
+            RunnerException { kind: "AssertionError",message: message.clone() })),
+        .Error(message) => result.events.push(.Error(i,detail.clone() ??
+            RunnerException { kind: "Error",message: message.clone() })),
+    }
+}
+
+pub fn RemoteTestResult.subtest(mut result: RemoteTestResult,label: str,check: fn(str) -> Option<RunnerException>)
+    fails { RunnerError } {
+    let i = result.current ?? fail RunnerError.InvalidSuite
+    if check(label) is .Some(error) { result.events.push(.Subtest(i,label.clone(),error.clone())) }
+}
+
+pub fn RemoteTestResult.was_successful(result: RemoteTestResult) -> bool {
+    for event in result.events {
+        match event {
+            .Failure(_,_) | .Error(_,_) | .Subtest(_,_,_) | .UnexpectedSuccess(_) => return false,
+            _ => {},
+        }
+    }
+    true
+}
+
+pub struct WorkerReplay {
+    pub errors: Vec<(str,str)> = [],
+    pub failures: Vec<(str,str)> = [],
+    pub summary: RunnerSummary = RunnerSummary {},
+    pub durations: Vec<(str,f64)> = [],
+}
+
+pub fn WorkerReplay.handle_event(mut result: WorkerReplay,tests: [RunnerCase],event: WorkerEvent)
+    fails { RunnerError } {
+    let index = match event {
+        .Start(i) | .Stop(i) | .Success(i) | .UnexpectedSuccess(i) => i,
+        .Failure(i,_) | .Error(i,_) | .Skip(i,_) | .ExpectedFailure(i,_) => i,
+        .Subtest(i,_,_) => i,
+        .Duration(name,elapsed) => {
+            if !elapsed.is_finite() || elapsed < 0.0 { fail RunnerError.InvalidSuite }
+            result.durations.push((name.clone(),elapsed))
+            return
+        },
+    }
+    if index >= tests.len { fail RunnerError.InvalidSuite }
+    let label = tests[index].id()
+    let outcome: RunnerOutcome = match event {
+        .Start(_) | .Stop(_) | .Duration(_,_) => return,
+        .Success(_) => .Success,
+        .Skip(_,why) => .Skip(why.clone()),
+        .ExpectedFailure(_,error) => .ExpectedFailure(error.render()),
+        .UnexpectedSuccess(_) => .UnexpectedSuccess,
+        .Failure(_,error) => {
+            result.failures.push((label.clone(),error.render()))
+            .Failure(error.render())
+        },
+        .Error(_,error) => {
+            result.errors.push((label.clone(),error.render()))
+            .Error(error.render())
+        },
+        .Subtest(_,params,error) => {
+            label.push(" ($params)")
+            if error.kind == "AssertionError" {
+                result.failures.push((label.clone(),error.render()))
+                .Failure(error.render())
+            } else {
+                result.errors.push((label.clone(),error.render()))
+                .Error(error.render())
+            }
+        },
+    }
+    result.summary.outcomes.push((move label,move outcome))
+}
+
+/// Use the same test callbacks as SuiteRunner. A missing callback is an
+/// explicit error. Worker-local indices resolve against the submitted batch.
+pub fn run_worker_batch(items: [RunnerCase],failfast: bool = false)
+    -> RemoteTestResult needs { std.sys.Clock } fails { RunnerError } {
+    let result = RemoteTestResult {}
+    for item in items {
+        result.start_test()?
+        let streams = RunnerStreams {}
+        let started = std.sys.Clock.now()
+        let outcome = if item.body is .Some(run) { run(mut streams).clone() }
+            else { RunnerOutcome.Error("Missing test callback for ${item.id()}") }
+        let finish = std.sys.Clock.now()
+        result.add_outcome(outcome)?
+        let duration = if finish > started { (finish-started).to_f64()/1000000000.0 } else { 0.0 }
+        result.add_duration(.Some(item.id()),duration)?
+        result.stop_test()?
+        if failfast && !result.was_successful() { break }
+    }
+    result
+}
