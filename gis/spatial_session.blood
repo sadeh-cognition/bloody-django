@@ -1,0 +1,151 @@
+namespace briar
+
+pub shareable extern service SpatialSessionApi {
+    priv fn run(@ptr data: [u8],size: u64,@ptr mut result: [u8],capacity: u64) -> i32 = "briar_spatial_session"
+}
+
+/// Each batch executes atomically in its own in-memory SpatiaLite database.
+/// All geometries supplied as WKT to the tables use longitude / latitude.
+pub struct SpatialSession { priv commands: Vec<str> = [] }
+
+pub fn SpatialSession.new() -> SpatialSession { SpatialSession {} }
+
+pub enum PlaceOperation {
+    AddSrs(i64), Srs(i64),
+    Insert(i64,str,str,str,bool), Attach(i64,str,str), Region(i64,str),
+    Read(i64), ReadSecondary(i64), ReadProjected(i64),
+    Value(f64,f64,i64,i64), InitOtherPoints(i64,str), CopyPoint(i64), ProjectPoint(i64),
+    Translate(i64,f64,f64), Update(str,f64,f64),
+    Extent(str), CountsByDistance(i64), OnlyName, DeferName, ContainsSubquery(str),
+    Days, Earliest, Active(i64), AddIndex(str), RemoveIndex(str), ListIndexes,
+}
+
+priv fn place_parameters(op: PlaceOperation) -> Vec<str> {
+    match op {
+        .AddSrs(code) => ["ensure","$code"], .Srs(code) => ["catalog","$code"],
+        .Insert(id,name,point,date,active) => ["insert","$id",name.clone(),point.clone(),date.clone(),if active { "1" } else { "0" }],
+        .Attach(id,point,shape) => ["attach","$id",point.clone(),shape.clone()],
+        .Region(id,polygon) => ["region","$id",polygon.clone()],
+        .Read(id) => ["read","$id"], .ReadSecondary(id) => ["secondary","$id"],
+        .ReadProjected(id) => ["projected","$id"],
+        .Value(x,y,src,dst) => ["value","$x","$y","$src","$dst"],
+        .InitOtherPoints(id,wkt) => ["points","$id",wkt.clone()],
+        .CopyPoint(id) => ["copy","$id"], .ProjectPoint(id) => ["project","$id"],
+        .Translate(id,x,y) => ["translate","$id","$x","$y"],
+        .Update(name,x,y) => ["update",name.clone(),"$x","$y"],
+        .Extent(name) => ["extent",name.clone()], .CountsByDistance(id) => ["group","$id"],
+        .OnlyName => ["only"], .DeferName => ["defer"],
+        .ContainsSubquery(name) => ["subcount",name.clone()],
+        .Days => ["day"], .Earliest => ["min"], .Active(id) => ["boolean","$id"],
+        .AddIndex(name) => ["index",name.clone()], .RemoveIndex(name) => ["drop",name.clone()],
+        .ListIndexes => ["indexes"],
+    }
+}
+
+pub fn SpatialSession.add(mut batch: SpatialSession,op: PlaceOperation) fails { GisError } {
+    let parts = place_parameters(op)
+    for part in parts {
+        if part.contains("\t") || part.contains("\n") || part.contains("\r") || part.contains("\u{0}") || part == "\\N" {
+            fail GisError.ValueError("Invalid spatial parameter.")
+        }
+    }
+    batch.commands.push(std.text.join(parts,"\t"))
+}
+
+pub fn SpatialSession.query(batch: SpatialSession) -> Vec<Vec<str>> needs { SpatialSessionApi } fails { GisError } {
+    let input = std.bytes.of_str(std.text.join(batch.commands,"\n"))
+    let cap = 524288u64
+    let bytes: Vec<u8> = Vec.filled(cap,0)
+    let n = SpatialSessionApi.run(input,input.len(),mut bytes.items.slice_mut(0,cap),cap)
+    if n < 0 || n.to_u64() > cap { fail GisError.ValueError("SpatiaLite transaction failed.") }
+    let text = std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? fail GisError.ValueError("Invalid result encoding.")
+    let rows: Vec<Vec<str>> = []
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let row: Vec<str> = []
+        for value in line.split("\t") { row.push(value.clone()) }
+        rows.push(move row)
+    }
+    rows
+}
+
+pub struct SpatialRecord {
+    pub srid: i64,
+    pub auth_name: str,
+    pub auth_srid: i64,
+    pub wkt: str,
+    pub proj: str,
+}
+
+pub fn SpatialRecord.load(code: i64) -> SpatialRecord needs { SpatialSessionApi } fails { GisError } {
+    let session = SpatialSession.new()
+    session.add(.AddSrs(code))?
+    session.add(.Srs(code))?
+    let rows = session.query()?
+    let bad = GisError.ValueError("Missing or invalid spatial reference.")
+    if rows.len() != 1 || rows[0].len() != 5 { fail bad.clone() }
+    let row = rows[0]
+    SpatialRecord { srid: std.num.parse_i64(row[0]) ?? fail bad.clone(),auth_name: row[1].clone(),
+        auth_srid: std.num.parse_i64(row[2]) ?? fail bad.clone(),wkt: row[3].clone(),proj: row[4].clone() }
+}
+
+pub fn SpatialRecord.srs(record: SpatialRecord) -> SpatialReference needs { SrsApi } fails { GisError } {
+    SpatialReference.new(record.wkt)?
+}
+
+pub fn SpatialRecord.ellipsoid(record: SpatialRecord) -> Vec<f64> needs { SrsApi } fails { GisError } {
+    let srs = record.srs()?
+    let bad = GisError.ValueError("Invalid ellipsoid.")
+    let a = std.num.parse_f64(srs.attr_value("SPHEROID",1)? ?? "") ?? fail bad.clone()
+    let inverse = std.num.parse_f64(srs.attr_value("SPHEROID",2)? ?? "") ?? fail bad.clone()
+    let b = if inverse == 0.0 { a } else { a*(1.0-1.0/inverse) }
+    [a,b,inverse]
+}
+
+pub fn SpatialRecord.spheroid(record: SpatialRecord) -> str fails { GisError } {
+    let bad = GisError.ValueError("Missing spheroid.")
+    let start = record.wkt.find("SPHEROID[") ?? fail bad.clone()
+    let rest = record.wkt[start..record.wkt.len()]
+    let depth = 0i64
+    let quoted = false
+    for i in 0..rest.len() {
+        if rest.byte(i) == 34 { quoted = !quoted }
+        if quoted { continue }
+        if rest.byte(i) == 91 { depth += 1 }
+        if rest.byte(i) == 93 {
+            depth -= 1
+            if depth == 0 { return rest[0..i+1].clone() }
+        }
+    }
+    fail bad
+}
+
+pub fn SpatialSession.as_bool(value: str) -> bool fails { GisError } {
+    match value {
+        "1" => true,"0" => false,
+        _ => fail GisError.ValueError("Invalid SQLite Boolean value."),
+    }
+}
+
+/// Convert the naive, second-precision SQLite date-time used by place rows.
+pub fn SpatialSession.as_datetime(value: str) -> std.time.DateTime fails { GisError } {
+    let bad = GisError.ValueError("Invalid SQLite datetime.")
+    if value.len() != 19 || value.byte(10) != 32 || value.byte(13) != 58 || value.byte(16) != 58 {
+        fail bad.clone()
+    }
+    let date = std.time.parse_date(value[0..10]) ?? fail bad.clone()
+    let h = std.num.parse_u64(value[11..13]) ?? fail bad.clone()
+    let m = std.num.parse_u64(value[14..16]) ?? fail bad.clone()
+    let s = std.num.parse_u64(value[17..19]) ?? fail bad.clone()
+    if h >= 24 || m >= 60 || s >= 60 { fail bad.clone() }
+    std.time.DateTime { date,time: std.time.TimeOfDay { hour: std.time.Hour(h.to_u8()),minute: std.time.Minute(m.to_u8()),second: std.time.Second(s.to_u8()),nano: 0 } }
+}
+
+pub fn SpatialSession.as_point(row: [str]) -> Topology needs { TopologyApi } fails { GisError } {
+    let bad = GisError.ValueError("Expected X, Y, SRID.")
+    if row.len != 3 { fail bad.clone() }
+    let x = std.num.parse_f64(row[0]) ?? fail bad.clone()
+    let y = std.num.parse_f64(row[1]) ?? fail bad.clone()
+    let srid = std.num.parse_i64(row[2]) ?? fail bad.clone()
+    Topology.point_with_srid([x,y],.Some(srid))?
+}

@@ -1,6 +1,7 @@
 """Verify the standalone GIS utilities against the locked, unmodified Django tests."""
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -22,6 +23,20 @@ CORE = ports.FRAMEWORK / "gis_engine_ext.blood"
 EVIDENCE = ports.FILES / "gis-ports.json"
 LIST = "gis_tests.geos_tests.test_mutable_list.ListMixinTest."
 SCOPES = (
+    "gis_tests.layermap.tests.",
+    "gis_tests.inspectapp.tests.",
+    "gis_tests.geo3d.tests.",
+    "gis_tests.distapp.tests.",
+    "gis_tests.relatedapp.tests.",
+    "gis_tests.geoapp.tests.",
+    "gis_tests.geoapp.test_functions.",
+    "gis_tests.geoapp.test_serializers.",
+    "gis_tests.geoapp.test_feeds.",
+    "gis_tests.geoapp.test_expressions.",
+    "gis_tests.geoapp.test_regress.",
+    "gis_tests.geoapp.test_indexes.",
+    "gis_tests.geoapp.test_sitemaps.",
+    "gis_tests.test_spatialrefsys.",
     "gis_tests.test_gis_tests_utils.FuncTestMixinTests.",
     "gis_tests.test_checks.GISChecksTests.",
     "gis_tests.test_fields.",
@@ -61,15 +76,22 @@ def fixture_names(root):
 
 
 def check_vector_fixtures(data, fixtures):
-    expected = {"texas.dbf"}
-    for name in ("test_point", "test_poly", "test_vrt", "has_nulls", "cities"):
+    expected = {"texas.dbf", *(f"invalid/emptypoints.{ext}" for ext in ("dbf", "shp", "shx"))}
+    for name in ("test_point", "test_poly", "test_vrt", "has_nulls", "cities",
+                             "ch-city", "counties", "interstates", "gas_lines"):
         expected.update(f"{name}/{path}" for path in fixture_names(data / name))
-    actual = set(fixture_names(fixtures)) - {"raster.tif", "raster.u8"}
+    actual = set(fixture_names(fixtures)) - {"raster.tif", "raster.u8", "geoapp.json", "distapp.json", "relatedapp.json"}
     if actual != expected:
         raise ValueError(f"GIS vector fixture inventory differs: {sorted(actual ^ expected)}")
     for name in sorted(expected):
         if (fixtures / name).read_bytes() != (data / name).read_bytes():
             raise ValueError(f"GIS fixture differs from Django's test data: {name}")
+
+
+def check_geoapp_fixture(archive, fixture):
+    with gzip.open(archive, "rb") as stream:
+        if stream.read() != fixture.read_bytes():
+            raise ValueError("GIS application fixture differs from the original Django data")
 
 
 def source_hash():
@@ -116,19 +138,78 @@ def plan():
     })
 
 
+SPATIAL_SCOPES = ("gis_tests.geoapp.", "gis_tests.test_spatialrefsys.",
+                  "gis_tests.distapp.", "gis_tests.relatedapp.", "gis_tests.geo3d.",
+                  "gis_tests.layermap.", "gis_tests.inspectapp.")
+
+
 def run_originals(root, originals):
+    # The utility tests include non-spatial-backend checks. Django settings
+    # and application state must not leak between the two environments.
+    def application(label):
+        if not label.startswith(SPATIAL_SCOPES):
+            return None
+        if label.startswith("gis_tests.test_spatialrefsys."):
+            return "gis_tests.geoapp"
+        return ".".join(label.split(".")[:2])
+
+    # The applications define different fixtures sharing the name "initial".
+    for spatial in dict.fromkeys(map(application, sorted(originals))):
+        labels = sorted(n for n in originals if application(n) == spatial)
+        if not labels:
+            continue
+        command = ("import gis_ports, json, sys; from pathlib import Path; "
+                   "gis_ports.run_environment(Path(sys.argv[1]), *json.load(sys.stdin))")
+        subprocess.run([sys.executable, "-B", "-c", command, str(root)], cwd=ports.HOME,
+                       input=json.dumps([labels, spatial]), text=True, check=True)
+
+
+def run_environment(root, originals, spatial):
     import django
     from django.conf import settings
 
     sys.path.insert(0, str(root / "tests"))
     libraries = {key: os.environ[key] for key in ("GDAL_LIBRARY_PATH", "GEOS_LIBRARY_PATH")
                  if key in os.environ}
-    settings.configure(SECRET_KEY="gis-test-only", INSTALLED_APPS=["django.contrib.gis"],
-                       # FuncTestMixin selects the SQL compiler by vendor.
-                       DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3",
-                                              "NAME": ":memory:"}},
-                       STATIC_URL="/static/", **libraries)
+    if not spatial:
+        settings.configure(SECRET_KEY="gis-test-only", INSTALLED_APPS=["django.contrib.gis"],
+                           DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3",
+                                                  "NAME": ":memory:"}},
+                           STATIC_URL="/static/", **libraries)
+        django.setup()
+        verify_outcomes(originals)
+        return
+
+    from django.test.utils import (
+        setup_databases, setup_test_environment, teardown_databases, teardown_test_environment,
+    )
+
+    libraries = {key: os.environ[key] for key in ("GDAL_LIBRARY_PATH", "GEOS_LIBRARY_PATH",
+                 "SPATIALITE_LIBRARY_PATH") if key in os.environ}
+    aliases = ("default", "other") if spatial == "gis_tests.layermap" else ("default",)
+    settings.configure(
+        SECRET_KEY="gis-test-only",
+        INSTALLED_APPS=["django.contrib.gis", "django.contrib.sites",
+                        "django.contrib.sitemaps", spatial],
+        DATABASES={alias: {"ENGINE": "django.contrib.gis.db.backends.spatialite",
+                           "NAME": ":memory:"} for alias in aliases},
+        STATIC_URL="/static/", SITE_ID=1, DEFAULT_AUTO_FIELD="django.db.models.AutoField",
+        # Match the source distribution's tests/test_sqlite.py.
+        USE_TZ=False,
+        TEMPLATES=[{"BACKEND": "django.template.backends.django.DjangoTemplates", "APP_DIRS": True}],
+        **libraries,
+    )
     django.setup()
+    setup_test_environment()
+    databases = setup_databases(verbosity=0, interactive=False)
+    try:
+        verify_outcomes(originals)
+    finally:
+        teardown_databases(databases, verbosity=0)
+        teardown_test_environment()
+
+
+def verify_outcomes(originals):
     suite = unittest.defaultTestLoader.loadTestsFromNames(sorted(originals))
 
     class Outcomes(unittest.TextTestResult):
@@ -170,6 +251,12 @@ def reference(archive, originals):
         if values != list((GIS / "fixtures/raster.u8").read_bytes()):
             raise ValueError("Raster samples differ from Django's expected output")
         check_vector_fixtures(rasters.parent, GIS / "fixtures")
+        check_geoapp_fixture(root / "tests/gis_tests/geoapp/fixtures/initial.json.gz",
+                             GIS / "fixtures/geoapp.json")
+        for app in ("distapp", "relatedapp"):
+            fixture = root / "tests/gis_tests" / app / "fixtures/initial.json"
+            if fixture.read_bytes() != (GIS / "fixtures" / f"{app}.json").read_bytes():
+                raise ValueError(f"{app} fixture differs from Django")
         run_originals(root, originals)
 
 

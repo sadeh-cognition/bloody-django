@@ -1,0 +1,514 @@
+namespace briar
+
+// Adapted from django/contrib/gis/db/models/{functions,lookups}.py and
+// django/contrib/gis/db/backends/spatialite/operations.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Only the closed measurement compiler constructs a query. Its arguments are
+/// transmitted separately and bound to the private connection as SQLite values.
+pub shareable extern service SpatialDistanceApi {
+    priv fn run(source: [u8],related: [u8],properties: [u8],query: [u8],args: [u8],projection: i32,
+        mut out: [u8]) -> i32 = "briar_spatial_distances"
+}
+
+@derive(std.Eq,std.Show)
+pub enum SpatialMetricError {
+    ValueError(str),NotSupportedError(str),InvalidGeometry(str),Limit,Database,
+}
+
+@derive(Copy,std.Eq)
+pub enum SpatialMetric { Distance,Area,Length,Perimeter }
+
+/// Transform projects the table geometry in SQL. Reference reads the
+/// companion reference geometry. Outer is valid only in an EXISTS query.
+pub enum MeasureOperand { Field,Literal(Topology),Transform(i32),UnionSelf,Reference,Outer }
+
+/// The left operand defines the result units. The right operand of a
+/// distance expression is transformed to that SRID when necessary.
+pub struct MeasureExpression {
+    pub metric: SpatialMetric = .Distance,
+    pub left: MeasureOperand = .Field,
+    pub right: MeasureOperand = .Field,
+    pub spheroid: Option<bool> = .None,
+}
+
+pub fn MeasureExpression.distance(point: Topology,spheroid: Option<bool> = .None) -> MeasureExpression {
+    MeasureExpression { right: .Literal(point.clone()),spheroid }
+}
+
+/// Radius(factor) evaluates the row's radius multiplied by a bound scalar.
+@derive(Copy)
+pub enum DistanceThreshold { Number(f64),Length(Distance),Radius(f64),AllowedDistance }
+
+@derive(Copy,std.Eq)
+pub enum DistanceLookup { Lt,Lte,Gt,Gte,Exact,DWithin }
+
+pub struct DistanceClause {
+    pub expression: MeasureExpression,
+    pub lookup: DistanceLookup,
+    pub threshold: DistanceThreshold,
+}
+
+pub fn DistanceClause.compare(point: Topology,lookup: DistanceLookup,threshold: DistanceThreshold,
+    spheroid: Option<bool> = .None) -> DistanceClause {
+    DistanceClause { expression: MeasureExpression.distance(point,spheroid),lookup,threshold }
+}
+
+pub enum DistancePart { Geometry(MeasureOperand),Limit(DistanceThreshold),Text(str),Band(i64),Null }
+
+priv fn DistanceLookup.name(lookup: DistanceLookup) -> str {
+    match lookup {
+        .Lt => "distance_lt",.Lte => "distance_lte",.Gt => "distance_gt",.Gte => "distance_gte",
+        .Exact => "distance",.DWithin => "dwithin",
+    }
+}
+
+/// Parse dynamic lookup tuples at the boundary. SpatiaLite has no raster
+/// band support. Check the directive and tuple arity before resolving geometry.
+pub fn DistanceClause.from_tuple(lookup: DistanceLookup,parts: [DistancePart])
+    -> DistanceClause needs { TopologyApi } fails { SpatialMetricError } {
+    if parts.len < 2 || parts.len > 4 {
+        let key = lookup.name()
+        fail SpatialMetricError.ValueError("2, 3, or 4-element tuple required for '$key' lookup.")
+    }
+    let spheroid = parts[parts.len-1] is .Text("spheroid")
+    if parts.len == 4 && !spheroid {
+        fail SpatialMetricError.ValueError("For 4-element tuples the last argument must be the 'spheroid' directive.")
+    }
+    if parts.len == 4 || (parts.len == 3 && !spheroid) {
+        fail SpatialMetricError.NotSupportedError("SpatiaLite distance lookups do not support raster bands.")
+    }
+    let target: MeasureOperand = match parts[0] {
+        .Geometry(arg) => arg.clone(),
+        .Text(text) => .Literal(Topology.from_ewkt(text) ?? fail SpatialMetricError.InvalidGeometry("Invalid geometry.")),
+        _ => fail SpatialMetricError.ValueError("A geometry is required."),
+    }
+    let .Limit(threshold) = parts[1] else { fail SpatialMetricError.ValueError("A distance is required.") }
+    let expression = MeasureExpression { right: move target,spheroid: .Some(spheroid) }
+    DistanceClause { expression,lookup,threshold }
+}
+
+/// Row attributes are installed on the connection before compiling the
+/// SELECT. Attribute values and geometries are never SQL fragments.
+pub struct DistanceAttributes {
+    pub id: i64,
+    pub radius: f64,
+    pub allowed_distance: f64 = 0.0,
+    pub reference: Option<Topology> = .None,
+}
+
+@derive(Copy,std.Eq)
+pub enum DistanceOrder { Id,Name,FirstMeasurement }
+
+@derive(Copy,std.Eq)
+pub enum DistanceJunction { All,Any }
+
+pub struct DistanceQuery {
+    /// Optional source metadata, useful for an empty or all-NULL column.
+    /// Non-null rows are checked against this declaration.
+    pub field_srid: Option<i32> = .None,
+    pub annotations: Vec<MeasureExpression> = [],
+    pub predicates: Vec<DistanceClause> = [],
+    pub junction: DistanceJunction = .All,
+    pub negate: bool = false,
+    pub exclude_id: Option<i64> = .None,
+    pub exclude_name: Option<str> = .None,
+    pub names: Vec<str> = [],
+    pub order: DistanceOrder = .Id,
+    pub first: bool = false,
+    pub attributes: Vec<DistanceAttributes> = [],
+}
+
+pub struct MeasurementRow {
+    pub id: i64,
+    pub name: str,
+    pub values: Vec<SpatialMeasure>,
+}
+
+pub fn MeasurementRow.distance(row: MeasurementRow,index: u64 = 0) -> Distance fails { SpatialMetricError } {
+    if index < row.values.len() && row.values[index] is .Distance(value) { return value }
+    fail SpatialMetricError.ValueError("Expected a non-null distance.")
+}
+
+pub fn MeasurementRow.area(row: MeasurementRow,index: u64 = 0) -> Area fails { SpatialMetricError } {
+    if index < row.values.len() && row.values[index] is .Area(value) { return value }
+    fail SpatialMetricError.ValueError("Expected a non-null area.")
+}
+
+@derive(Copy)
+priv struct DistanceContext {
+    srid: i64,
+    outer_srid: Option<i64> = .None,
+    attributes: bool = false,
+}
+
+priv fn distance_srid(table: SpatialTable,declared: Option<i32> = .None) -> i64 fails { SpatialMetricError } {
+    let source: Option<i64> = .None
+    if declared is .Some(code) {
+        if code <= 0 { fail SpatialMetricError.ValueError("A measurement column requires one positive SRID.") }
+        source = .Some(code.to_i64())
+    }
+    for row in table.rows {
+        if row.geom is .Some(shape) {
+            let code = shape.srid ?? 4326i64
+            if code <= 0 || code > 2147483647 || (source is .Some(prior) && prior != code) {
+                fail SpatialMetricError.ValueError("A measurement column requires one positive SRID.")
+            }
+            source = .Some(code)
+        }
+    }
+    source ?? 4326i64
+}
+
+priv fn distance_properties(rows: [DistanceAttributes],srid: i64) -> Vec<u8> fails { SpatialMetricError } {
+    if rows.len > 4096 { fail SpatialMetricError.Limit }
+    let out = std.bytes.Bytes.new()
+    let keys: Set<i64> = Set.new()
+    for row in rows {
+        if row.id < 1 || keys.contains(row.id) || !row.radius.is_finite() || !row.allowed_distance.is_finite() {
+            fail SpatialMetricError.ValueError("Invalid distance attributes.")
+        }
+        let _ = keys.insert(row.id)
+        out.push_u64_le(row.id.to_u64())
+        out.push_u64_le(row.radius.to_bits())
+        out.push_u64_le(row.allowed_distance.to_bits())
+        out.push_u64_le(srid.to_u64())
+        if row.reference is .Some(shape) {
+            if shape.srid is .Some(code) && code != srid {
+                fail SpatialMetricError.ValueError("Reference geometry has a different SRID.")
+            }
+            if shape.encoded.len() > TOPOLOGY_MAX_BYTES || shape.encoded.len()+out.view_of().len+8 > 16777216 {
+                fail SpatialMetricError.Limit
+            }
+            out.push_u64_le(shape.encoded.len())
+            for b in shape.encoded { out.push_byte(b) }
+        } else { out.push_u64_le(0) }
+    }
+    if out.view_of().len > 16777216 { fail SpatialMetricError.Limit }
+    out.view_of().to_vec()
+}
+
+priv struct DistanceBindings {
+    params: std.bytes.Bytes = std.bytes.Bytes.new(),
+    count: u64 = 0,
+    project: bool = false,
+}
+
+priv fn DistanceBindings.push(mut binds: DistanceBindings,kind: u8,n: u64,raw: [u8] = [])
+    -> str fails { SpatialMetricError } {
+    if binds.count == 128 || raw.len > TOPOLOGY_MAX_BYTES || binds.params.view_of().len+9+raw.len > 33554432 {
+        fail SpatialMetricError.Limit
+    }
+    binds.params.push_byte(kind)
+    binds.params.push_u64_le(n)
+    for byte in raw { binds.params.push_byte(byte) }
+    binds.count += 1
+    "?${binds.count}"
+}
+
+priv fn distance_integer(mut stmt: DistanceBindings,n: i64) -> str fails { SpatialMetricError } {
+    if n < 0 { fail SpatialMetricError.ValueError("Expected a nonnegative integer.") }
+    stmt.push(1,n.to_u64())?
+}
+
+priv fn distance_number(mut stmt: DistanceBindings,n: f64) -> str fails { SpatialMetricError } {
+    if !n.is_finite() { fail SpatialMetricError.ValueError("Expected a finite distance.") }
+    stmt.push(2,n.to_bits())?
+}
+
+priv fn distance_name(mut stmt: DistanceBindings,name: str) -> str fails { SpatialMetricError } {
+    if name.len() > 4096 { fail SpatialMetricError.Limit }
+    stmt.push(3,name.len(),std.bytes.of_str(name))?
+}
+
+priv fn distance_transform(term: str,code: i64,mut stmt: DistanceBindings) -> str fails { SpatialMetricError } {
+    if code <= 0 || code > 2147483647 { fail SpatialMetricError.ValueError("Invalid target SRID.") }
+    stmt.project = true
+    let token = distance_integer(mut stmt,code)?
+    "Transform($term,$token)"
+}
+
+priv fn distance_operand(operand: MeasureOperand,ctx: DistanceContext,mut stmt: DistanceBindings)
+    -> (str,i64) fails { SpatialMetricError } {
+    match operand {
+        .Field => ("geo.geom",ctx.srid),
+        .Reference => {
+            if !ctx.attributes { fail SpatialMetricError.ValueError("Reference geometry column not supplied.") }
+            ("geo.ref_point",ctx.srid)
+        },
+        .Outer => {
+            let id = ctx.outer_srid ?? fail SpatialMetricError.ValueError("Missing outer table.")
+            ("outer_geo.geom",id)
+        },
+        .Transform(srid) => (distance_transform("geo.geom",srid.to_i64(),mut stmt)?,srid.to_i64()),
+        .UnionSelf => ("ST_Union(geo.geom,geo.geom)",ctx.srid),
+        .Literal(shape) => {
+            let code = shape.srid ?? ctx.srid
+            if code <= 0 || code > 2147483647 { fail SpatialMetricError.ValueError("Invalid SRID.") }
+            let raw = stmt.push(4,shape.encoded.len(),shape.encoded)?
+            let srid = distance_integer(mut stmt,code)?
+            ("ST_GeomFromWKB($raw,$srid)",code)
+        },
+    }
+}
+
+priv struct MeasurementSql {
+    expression: str,
+    unit: DistanceUnit,
+    area: bool,
+}
+
+priv fn distance_threshold(value: DistanceThreshold,unit: DistanceUnit,ctx: DistanceContext,
+    mut stmt: DistanceBindings) -> str fails { SpatialMetricError } {
+    if (value is .Radius(_) || value is .AllowedDistance) && !ctx.attributes {
+        fail SpatialMetricError.ValueError("Missing distance attributes.")
+    }
+    match value {
+        .Number(n) => distance_number(mut stmt,n)?,
+        .Length(measure) => distance_number(mut stmt,measure.to(unit).value())?,
+        .Radius(factor) => {
+            if factor == 1.0 { return "geo.radius" }
+            let multiple = distance_number(mut stmt,factor)?
+            "(geo.radius*$multiple)"
+        },
+        .AllowedDistance => "geo.allowed_distance",
+    }
+}
+
+priv fn measurement_sql(call: MeasureExpression,ctx: DistanceContext,mut stmt: DistanceBindings,
+    within: Option<DistanceThreshold> = .None) -> MeasurementSql needs { SrsApi } fails { SpatialMetricError } {
+    if call.metric != .Distance && !(call.right is .Field) {
+        fail SpatialMetricError.ValueError("Only distance accepts a second geometry.")
+    }
+    let (a,code) = distance_operand(call.left,ctx,mut stmt)?
+    let srs = SpatialReference.epsg(code) ?? fail SpatialMetricError.ValueError("Unknown source SRID.")
+    let geographic = srs.geographic() ?? fail SpatialMetricError.ValueError("Expected a coordinate system.")
+    let unit: DistanceUnit = if geographic { .Metre } else {
+        let known = spatial_projected_unit(srs) ?? fail SpatialMetricError.ValueError("Unknown distance units.")
+        known ?? fail SpatialMetricError.ValueError("Missing coordinate system units.")
+    }
+    if geographic { stmt.project = true }
+    let expression = match call.metric {
+        .Distance => {
+            let (source,other) = distance_operand(call.right,ctx,mut stmt)?
+            let b = if other == code { source.clone() } else { distance_transform(source,code,mut stmt)? }
+            if within is .Some(limit) {
+                if geographic && limit is .Length(_) {
+                    fail SpatialMetricError.ValueError("Only numeric values of degree units are allowed on geographic DWithin queries.")
+                }
+                let radius = distance_threshold(limit,unit,ctx,mut stmt)?
+                "PtDistWithin($a,$b,$radius)"
+            } else if geographic {
+                // SpatiaLite represents coincident geographic distances as NULL.
+                let mode = if call.spheroid == .Some(true) { 1i64 } else { 0i64 }
+                "COALESCE(Distance($a,$b,$mode),0)"
+            } else { "Distance($a,$b)" }
+        },
+        .Length => {
+            if !geographic { "ST_Length($a)" }
+            else if call.spheroid == .Some(false) { "GreatCircleLength($a)" }
+            else { "GeodesicLength($a)" }
+        },
+        .Perimeter => {
+            if geographic { fail SpatialMetricError.NotSupportedError("Perimeter cannot use a non-projected field.") }
+            "Perimeter($a)"
+        },
+        .Area => if geographic { "Area($a,1)" } else { "Area($a)" },
+    }
+    MeasurementSql { expression,unit,area: call.metric == .Area }
+}
+
+priv fn distance_clause(clause: DistanceClause,ctx: DistanceContext,mut stmt: DistanceBindings)
+    -> str needs { SrsApi } fails { SpatialMetricError } {
+    if clause.expression.metric == .Area { fail SpatialMetricError.ValueError("Use an area threshold for areas.") }
+    if clause.lookup == .DWithin {
+        if clause.expression.metric != .Distance { fail SpatialMetricError.ValueError("DWithin requires two geometries.") }
+        let term = measurement_sql(clause.expression,ctx,mut stmt,.Some(clause.threshold))?.expression
+        return "($term > 0)"
+    }
+    let left = measurement_sql(clause.expression,ctx,mut stmt)?
+    let op = match clause.lookup {
+        .Lt => "<",.Lte => "<=",.Gt => ">",.Gte => ">=",.Exact => "=", .DWithin => fail SpatialMetricError.Database,
+    }
+    let right = distance_threshold(clause.threshold,left.unit,ctx,mut stmt)?
+    "(${left.expression} $op $right)"
+}
+
+@derive(Copy)
+priv enum DistanceMode { Rows,Count,Buckets(i64,i64) }
+
+priv struct DistanceOutput {
+    rows: Vec<MeasurementRow> = [],
+    count: i64 = 0,
+    buckets: Vec<(i64,i64)> = [],
+}
+
+priv fn distance_statement(query: DistanceQuery,ctx: DistanceContext,mode: DistanceMode,
+    mut stmt: DistanceBindings,mut outputs: Vec<MeasurementSql>) -> str needs { SrsApi } fails { SpatialMetricError } {
+    if query.annotations.len() > 16 || query.predicates.len() > 16 || query.names.len() > 64 {
+        fail SpatialMetricError.Limit
+    }
+    let correlated = ctx.outer_srid.is_some()
+    let source = if correlated { "outer_geo" } else { "geo" }
+    if correlated && !query.annotations.is_empty() {
+        fail SpatialMetricError.ValueError("An EXISTS subquery projects only the outer records.")
+    }
+    let conditions: Vec<str> = []
+    if query.exclude_id is .Some(id) { conditions.push("$source.id <> ${distance_integer(mut stmt,id)?}") }
+    if query.exclude_name is .Some(name) { conditions.push("$source.name <> ${distance_name(mut stmt,name)?}") }
+    if !query.names.is_empty() {
+        let tokens: Vec<str> = []
+        for name in query.names { tokens.push(distance_name(mut stmt,name)?) }
+        conditions.push("$source.name IN (${std.text.join(tokens,",")})")
+    }
+    let predicates: Vec<str> = []
+    for filter in query.predicates { predicates.push(distance_clause(filter,ctx,mut stmt)?) }
+    let condition = if predicates.is_empty() { "1" } else {
+        let joiner = if query.junction == .Any { " OR " } else { " AND " }
+        std.text.join(predicates,joiner)
+    }
+    if correlated { condition = "EXISTS (SELECT 1 FROM geo WHERE $condition)" }
+    if query.negate { condition = "NOT ($condition)" }
+    let selection: Vec<str> = []
+    if mode is .Buckets(yes,no) {
+        if query.predicates.is_empty() || !query.annotations.is_empty() || query.first {
+            fail SpatialMetricError.ValueError("Grouping requires a condition and no other projections.")
+        }
+        let matched = distance_integer(mut stmt,yes)?
+        let other = distance_integer(mut stmt,no)?
+        selection.push("CASE WHEN $condition THEN $matched ELSE $other END AS bucket")
+        selection.push("COUNT($source.id)")
+    } else {
+        conditions.push("($condition)")
+        if mode is .Count {
+            selection.push("COUNT($source.id)")
+        } else {
+            selection.push("$source.id")
+            for call in query.annotations {
+                let col = measurement_sql(call,ctx,mut stmt)?
+                selection.push(col.expression.clone())
+                outputs.push(move col)
+            }
+        }
+    }
+    let sql = "SELECT ${std.text.join(selection,",")} FROM $source"
+    if conditions.len() != 0 { sql.push(" WHERE ${std.text.join(conditions," AND ")}") }
+    if mode is .Buckets(_,_) { sql.push(" GROUP BY 1 ORDER BY 1") }
+    if mode is .Rows {
+        match query.order {
+            .Id => sql.push(" ORDER BY $source.id"),
+            .Name => sql.push(" ORDER BY $source.name,$source.id"),
+            .FirstMeasurement => {
+                if outputs.is_empty() { fail SpatialMetricError.ValueError("Ordering requires a measurement.") }
+                sql.push(" ORDER BY 2,$source.id")
+            },
+        }
+        if query.first { sql.push(" LIMIT 1") }
+    }
+    if sql.len() > 16384 { fail SpatialMetricError.Limit }
+    sql
+}
+
+priv fn distance_integer_result(data: [u8],mut at: u64) -> i64 fails { SpatialMetricError } {
+    let (kind,n) = geo_column(data,mut at) ?? fail SpatialMetricError.Database
+    if kind != 1 || n > 0x7fffffffffffffffu64 { fail SpatialMetricError.Database }
+    n.to_i64()
+}
+
+priv fn distance_value(data: [u8],mut at: u64,field: MeasurementSql) -> SpatialMeasure fails { SpatialMetricError } {
+    let (kind,n) = geo_column(data,mut at) ?? fail SpatialMetricError.Database
+    if kind == 5 { return .Null }
+    if kind == 1 && n > 0x7fffffffffffffffu64 { fail SpatialMetricError.Database }
+    let value = match kind {
+        1 => n.to_f64(),
+        2 => std.f64.from_bits(n),
+        _ => fail SpatialMetricError.Database,
+    }
+    if !value.is_finite() || value < 0.0 { fail SpatialMetricError.Database }
+    if field.area { .Area(Area.of(value,.Square(field.unit))) } else { .Distance(Distance.of(value,field.unit)) }
+}
+
+priv fn distance_output(table: SpatialTable,mode: DistanceMode,data: [u8],fields: [MeasurementSql])
+    -> DistanceOutput fails { SpatialMetricError } {
+    let output = DistanceOutput {}
+    let at = 0u64
+    if mode is .Count {
+        output.count = distance_integer_result(data,mut at)?
+        if at != data.len { fail SpatialMetricError.Database }
+        return move output
+    }
+    let names: Map<i64,str> = Map.new()
+    for row in table.rows { names.insert(row.id,row.name.clone()) }
+    while at < data.len {
+        let key = distance_integer_result(data,mut at)?
+        if mode is .Buckets(_,_) {
+            output.buckets.push((key,distance_integer_result(data,mut at)?))
+        } else {
+            let name = names.get_cloned(key) ?? fail SpatialMetricError.Database
+            let values: Vec<SpatialMeasure> = []
+            for field in fields { values.push(distance_value(data,mut at,field)?) }
+            output.rows.push(MeasurementRow { id: key,name: move name,values: move values })
+        }
+    }
+    move output
+}
+
+priv fn distance_rows(table: SpatialTable) -> Vec<u8> fails { SpatialMetricError } {
+    table.encode() catch {
+        SpatialError.Invalid(message) => fail SpatialMetricError.InvalidGeometry(message.clone()),
+        SpatialError.Limit => fail SpatialMetricError.Limit,
+        SpatialError.Database => fail SpatialMetricError.Database,
+    }
+}
+
+priv fn measure_table(table: SpatialTable,query: DistanceQuery,mode: DistanceMode,related: Option<SpatialTable>)
+    -> DistanceOutput needs { SrsApi,SpatialDistanceApi } fails { SpatialMetricError } {
+    let data = distance_rows(table)?
+    let ctx = DistanceContext { srid: distance_srid(table,query.field_srid)?,attributes: !query.attributes.is_empty() }
+    let inner: Vec<u8> = []
+    if related is .Some(other) {
+        inner = distance_rows(other)?
+        ctx.outer_srid = .Some(ctx.srid)
+        ctx.srid = distance_srid(other)?
+    }
+    let stmt = DistanceBindings {}
+    let fields: Vec<MeasurementSql> = []
+    let sql = distance_statement(query,ctx,mode,mut stmt,mut fields)?
+    let attrs = distance_properties(query.attributes,ctx.srid)?
+    let size = std.num.max(36u64,(fields.len()+1)*9*table.rows.len())
+    let output: Vec<u8> = Vec.filled(size,0)
+    let rc = SpatialDistanceApi.run(data,inner,attrs,std.bytes.of_str(sql),stmt.params.view_of(),
+        if stmt.project { 1 } else { 0 },mut output.items.slice_mut(0,size))
+    if rc < 0 || rc.to_u64() > size { fail SpatialMetricError.Database }
+    distance_output(table,mode,output[0..rc.to_u64()],fields)?
+}
+
+/// Execute the projections and predicates against this private SpatiaLite
+/// snapshot. Numeric thresholds retain the field units. Distance thresholds
+/// are converted from their declared units to the units of the left operand.
+pub fn SpatialTable.measurements(table: SpatialTable,query: DistanceQuery)
+    -> Vec<MeasurementRow> needs { SrsApi,SpatialDistanceApi } fails { SpatialMetricError } {
+    measure_table(table,query,.Rows,.None)?.rows
+}
+
+/// Count rows matching all selection predicates before ordering and LIMIT.
+/// Annotation expressions do not participate in this query.
+pub fn SpatialTable.measure_count(table: SpatialTable,query: DistanceQuery = DistanceQuery {})
+    -> i64 needs { SrsApi,SpatialDistanceApi } fails { SpatialMetricError } {
+    measure_table(table,query,.Count,.None)?.count
+}
+
+/// SQL CASE with nonnegative integer labels. Returns sorted (label, count)
+/// pairs and omits groups that have no matching rows.
+pub fn SpatialTable.measure_groups(table: SpatialTable,query: DistanceQuery,matched: i64,other: i64)
+    -> Vec<(i64,i64)> needs { SrsApi,SpatialDistanceApi } fails { SpatialMetricError } {
+    measure_table(table,query,.Buckets(matched,other),.None)?.buckets
+}
+
+/// Apply distance predicates to the related rows in a correlated EXISTS
+/// subquery. Outer geometry references and name selection use this table.
+/// Row attributes and regular geometry operands belong to the related table.
+pub fn SpatialTable.measure_exists(table: SpatialTable,related: SpatialTable,query: DistanceQuery)
+    -> Vec<MeasurementRow> needs { SrsApi,SpatialDistanceApi } fails { SpatialMetricError } {
+    measure_table(table,query,.Rows,.Some(related.clone()))?.rows
+}

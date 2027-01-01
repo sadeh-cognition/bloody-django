@@ -1,0 +1,89 @@
+namespace briar
+
+test "Spatial export handles null geometry, restricted fields, quotes and empty sets" {
+    provide { SpatialExportApi,TopologyApi,GeosCodecApi,MapProjectionApi } {
+        let quoted = "L'Île \"City\"\n<>"
+        let table = SpatialTable { rows: [SpatialRow { id: 21,name: quoted.clone() }] }
+        let rows = table.features()?
+        let data = rows.geojson()?
+        assert data.contains("\"geometry\":null")
+        assert data.contains(std.json.encode(quoted))
+        let scoped = rows.geojson(GeoJsonOptions { fields: .Some(["pk"]) })?
+        assert scoped.contains("\"pk\":\"21\"") && !scoped.contains("\"name\"")
+        let empty = SpatialTable {}
+        assert empty.features()?.geojson()? == "{\"type\":\"FeatureCollection\",\"features\":[]}"
+    }
+}
+
+priv fn export_missing_parent(table: SpatialTable)
+    -> bool needs { SpatialExportApi,TopologyApi } fails { SpatialError,GisError } {
+    let bad = SpatialExtension { parent: 99 }
+    let _ = table.features(.Inherited([bad])) catch { SpatialError.Database => return true,err => fail err }
+    false
+}
+
+test "Spatial export enforces foreign keys and carries intact row data across a buffer resize" {
+    provide { SpatialExportApi,TopologyApi } {
+        let long_name = std.text.repeat("X",4096)
+        let table = SpatialTable { rows: [SpatialRow { id: 7,name: long_name.clone() }] }
+        assert export_missing_parent(table)?
+        let features = table.features()?
+        assert features.total == 1
+        assert features.rows[0].properties.get_cloned("name") is .Some(.Str { value: name }) && name == long_name
+    }
+}
+
+priv fn export_custom_writer(rows: SpatialFeatures,_options: GeoJsonOptions) -> Result<str,SpatialSerializerError> {
+    .Ok("${rows.rows.len()} features")
+}
+
+test "Spatial export internal codecs are selectable without being publicly listed" {
+    provide { SpatialExportApi,TopologyApi,GeosCodecApi,MapProjectionApi } {
+        let registry = SpatialSerializers {}
+        registry.codecs.push(SpatialCodec { name: "count",internal: true,writer: .Custom(export_custom_writer) })
+        assert registry.formats().contains("count") && !registry.public_formats().contains("count")
+        let table = SpatialTable { rows: [SpatialRow { id: 1,name: "Test" }] }
+        assert registry.serialize("count",table.features()?)? == "1 features"
+    }
+}
+
+test "GeoRSS serializes line coordinates and the exterior ring, rejecting projected and non-geographic values" {
+    provide { TopologyApi } {
+        let line = GeoFeedGeometry.Shape(Topology.from_ewkt("LINESTRING(1 2,3 4)")?)
+        assert line.xml(.Rss)? == "<georss:line>2.000000 1.000000 4.000000 3.000000</georss:line>"
+        let poly = GeoFeedGeometry.Shape(Topology.from_ewkt("POLYGON((0 0,0 6,6 6,6 0,0 0),(2 2,3 2,3 3,2 3,2 2))")?)
+        let polygon = poly.xml(.Atom)?
+        assert polygon.starts_with("<georss:polygon>0.000000 0.000000 6.000000 0.000000")
+        assert !polygon.contains("2.000000")
+        let metres = GeoFeedGeometry.Shape(Topology.from_ewkt("SRID=3857;POINT(1 2)")?)
+        assert (try metres.xml(.Rss)) is .Err(.ValueError(_))
+        let outside = GeoFeedGeometry.Point((1.0,91.0))
+        assert (try outside.xml(.Atom)) is .Err(.ValueError(_))
+    }
+}
+
+priv fn external_geo_link(_row: SpatialFeature) -> str { "//elsewhere.invalid/" }
+
+test "GeoFeedSite keeps local item links and escapes database names as plain text" {
+    provide { std.sys.Host,TopologyApi,SpatialExportApi } {
+        let table = SpatialTable { rows: [SpatialRow { id: 1,name: "A & <b>name</b>" }] }
+        let site = export_feeds(table)?
+        assert site.get("/feeds/notfound/")?.status == 404
+        let text = site.get("/feeds/atom1/")?.body
+        assert text.contains("<title>A &amp;amp; &amp;lt;b&amp;gt;name&amp;lt;/b&amp;gt;</title>")
+        assert text.contains("http://example.com/city/1/") && !text.contains("<b>")
+        let unsafe_route = GeoFeed { link: "/places/",title: "Places",table: table.clone(),item_link: .Some(external_geo_link) }
+        site.feeds.push(("unsafe",move unsafe_route))
+        assert assert_geo_feed_rejected(site,"/feeds/unsafe/")? == "Expected a local feed path."
+    }
+}
+
+test "KML export rejects non-scalar fragments and escapes place text" {
+    let bad = "<Point><coordinates>1,2</coordinates><Link/></Point>"
+    assert (try KmlGeometry.from_point(bad)) is .Err(.ValueError(_))
+    let point = KmlGeometry.Point(GeoPoint { x: 15.0,y: -0.5 })
+    let place = KmlPlacemark { name: "X & Y",description: "<x/>",geometry: move point }
+    let xml = render_to_kml([place])?
+    assert xml.contains("<name>X &amp; Y</name>") && xml.contains("<description>&lt;x/&gt;</description>")
+    assert xml.contains("<coordinates>15.0,-0.5</coordinates>")
+}

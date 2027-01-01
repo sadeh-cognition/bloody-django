@@ -1,0 +1,218 @@
+namespace briar
+
+// Adapted from django/contrib/gis/{feeds,views}.py and django/utils/feedgenerator.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(Copy,std.Eq)
+pub enum GeoFeedKind { Rss, Atom, W3C }
+
+pub enum GeoFeedGeometry {
+    Absent,
+    Point((f64,f64)),
+    Extent((f64,f64,f64,f64)),
+    Corners(((f64,f64),(f64,f64))),
+    Shape(Topology),
+}
+
+priv fn geo_feed_coord(number: f64,limit: f64) -> str fails { GisError } {
+    if !number.is_finite() || number.abs() > limit { fail GisError.ValueError("Expected geographic coordinates.") }
+    let units = std.f64.round_ties_even(number.abs()*1000000.0).to_u64()
+    let sign = if number < 0.0 { "-" } else { "" }
+    let fraction = "000000${units%1000000}"
+    "$sign${units/1000000}.${fraction[fraction.len()-6..]}"
+}
+
+priv fn geo_feed_point(pair: (f64,f64),kind: GeoFeedKind) -> str fails { GisError } {
+    let (x,y) = pair
+    let lat = geo_feed_coord(y,90.0)?
+    let lon = geo_feed_coord(x,180.0)?
+    if kind == .W3C { return "<geo:lat>$lat</geo:lat><geo:lon>$lon</geo:lon>" }
+    "<georss:point>$lat $lon</georss:point>"
+}
+
+priv fn geo_feed_path(tag: str,coords: [(f64,f64)]) -> str fails { GisError } {
+    if coords.len == 0 || coords.len > 65536 { fail GisError.ValueError("Invalid path length.") }
+    let values: Vec<str> = []
+    for (x,y) in coords {
+        values.push(geo_feed_coord(y,90.0)?)
+        values.push(geo_feed_coord(x,180.0)?)
+    }
+    let text = std.text.join(values," ")
+    "<georss:$tag>$text</georss:$tag>"
+}
+
+priv fn geo_feed_box(kind: GeoFeedKind,a: (f64,f64),b: (f64,f64)) -> str fails { GisError } {
+    if kind == .W3C { fail GisError.ValueError("Cannot use simple GeoRSS box in W3C Geo feeds.") }
+    geo_feed_path("box",[a,b])?
+}
+
+/// Coordinates provided by the caller are (longitude, latitude). XML uses
+/// latitude first, six decimal places and the polygon exterior ring only.
+pub fn GeoFeedGeometry.xml(value: GeoFeedGeometry,kind: GeoFeedKind) -> str fails { GisError } {
+    match value {
+        .Absent => "",
+        .Point(pair) => geo_feed_point(pair,kind)?,
+        .Extent(bounds) => {
+            let (x,y,right,top) = bounds
+            geo_feed_box(kind,(x,y),(right,top))?
+        },
+        .Corners(bounds) => {
+            let (a,b) = bounds
+            geo_feed_box(kind,a,b)?
+        },
+        .Shape(shape) => {
+            if (shape.srid ?? 4326) != 4326 { fail GisError.ValueError("GeoRSS expects WGS84 coordinates.") }
+            if shape.geom_type == "Point" {
+                let point = shape.position()?
+                return geo_feed_point((point.x,point.y),kind)?
+            }
+            if kind == .W3C { fail GisError.ValueError("W3C Geo only supports Point geometries.") }
+            if shape.num_coords > 65536 { fail GisError.ValueError("Invalid path length.") }
+            match shape.geom_type {
+                "LineString" | "LinearRing" => geo_feed_path("line",shape.read_xy()?)?,
+                "Polygon" => {
+                    let rings = shape.rings()?
+                    if rings.is_empty() { fail GisError.ValueError("Missing polygon shell.") }
+                    geo_feed_path("polygon",rings[0])?
+                },
+                _ => fail GisError.ValueError("Geometry type \"${shape.geom_type}\" not supported."),
+            }
+        },
+    }
+}
+
+pub enum GeoFeedItemGeometry {
+    Field,
+    Fixed(GeoFeedGeometry),
+    Map(fn(SpatialFeature) -> Result<GeoFeedGeometry,GisError>),
+}
+
+pub struct GeoFeed {
+    pub title: str,
+    pub link: str,
+    pub table: SpatialTable,
+    pub kind: GeoFeedKind = .Rss,
+    pub description: str = "",
+    pub language: str = "en-us",
+    pub geometry: GeoFeedGeometry = .Absent,
+    pub item_geometry: GeoFeedItemGeometry = .Field,
+    pub item_link: Option<fn(SpatialFeature) -> str> = .None,
+}
+
+pub struct GeoFeedResponse {
+    pub status: u16,
+    pub content_type: str,
+    pub body: str,
+}
+
+pub struct GeoFeedSite {
+    /// Configure an explicit application origin. Request headers aren't used.
+    pub origin: str,
+    pub prefix: str = "/feeds/",
+    pub feeds: Vec<(str,GeoFeed)> = [],
+}
+
+priv fn geo_feed_escape(text: str) -> str fails { GisError } {
+    if text.len() > 65536 { fail GisError.ValueError("XML text is too long.") }
+    for ch in text.chars() {
+        let c: u32 = ch
+        if c == 65534 || c == 65535 || (c < 32 && c != 9 && c != 10 && c != 13) {
+            fail GisError.ValueError("Invalid XML character.")
+        }
+    }
+    text.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&apos;")
+}
+
+priv fn geo_feed_url(origin: str,path: str) -> str fails { GisError } {
+    if !path.starts_with("/") || path.starts_with("//") || path.contains("\\") || path.contains("#") ||
+        path.len() > 8192 { fail GisError.ValueError("Expected a local feed path.") }
+    if origin.len() > 2048 { fail GisError.ValueError("Feed origin is too long.") }
+    let link = "$origin$path"
+    let url = std.url.parse(link) ?? fail GisError.ValueError("Invalid feed link.")
+    if url.origin() != origin || url.href() != link { fail GisError.ValueError("Expected a canonical feed URL.") }
+    geo_feed_escape(link)?
+}
+
+priv fn geo_feed_stamp(kind: GeoFeedKind) -> str needs { std.sys.Clock } fails { GisError } {
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns })
+    if kind == .Atom { return stamp }
+    if stamp.len() < 19 { fail GisError.ValueError("Invalid publication time.") }
+    let date = std.time.parse_date(stamp[0..10]) ?? fail GisError.ValueError("Invalid publication date.")
+    let weekday = std.time.weekday_short(std.time.weekday(date))
+    let month = std.time.month_short(date.month)
+    "$weekday, ${stamp[8..10]} $month ${stamp[0..4]} ${stamp[11..19]} +0000"
+}
+
+pub fn SpatialFeature.feed_geometry(row: SpatialFeature) -> GeoFeedGeometry {
+    if row.geometries.is_empty() { return .Absent }
+    let (_,value) = row.geometries[0]
+    if value is .Some(shape) { return .Shape(shape.clone()) }
+    .Absent
+}
+
+priv fn GeoFeed.entry(feed: GeoFeed,origin: str,row: SpatialFeature) -> str fails { GisError } {
+    let .Some(.Str { value: name }) = row.properties.get_cloned("name") else {
+        fail GisError.ValueError("Expected a text name.")
+    }
+    // Item text is plain text even in HTML-consuming RSS readers.
+    // Escape the HTML text first, then its XML envelope.
+    let title = geo_feed_escape(geo_feed_escape(name)?)?
+    let path = if feed.item_link is .Some(link) { link(row).clone() } else { "${feed.link}${row.pk}/" }
+    let url = geo_feed_url(origin,path)?
+    let value = match feed.item_geometry {
+        .Field => row.feed_geometry(),
+        .Fixed(geometry) => geometry.clone(),
+        .Map(geometry) => geometry(row).clone()?,
+    }
+    let location = value.xml(feed.kind)?
+    if feed.kind == .Atom {
+        return "<entry><title>$title</title><link href=\"$url\" rel=\"alternate\"/><id>$url</id><summary type=\"html\">$title</summary>$location</entry>"
+    }
+    "<item><title>$title</title><link>$url</link><description>$title</description><guid>$url</guid>$location</item>"
+}
+
+/// A path dispatcher for in-process applications. Query the actual spatial
+/// table only after resolving a registered feed. Validation errors propagate.
+pub fn GeoFeedSite.get(site: GeoFeedSite,path: str)
+    -> GeoFeedResponse needs { std.sys.Clock,SpatialExportApi,TopologyApi } fails { GisError,SpatialError } {
+    let missing = GeoFeedResponse { status: 404,content_type: "text/plain",body: "Feed not found." }
+    if path.len() > 8192 || !path.starts_with(site.prefix) || !path.ends_with("/") || path.len() <= site.prefix.len() { return missing }
+    let slug = path[site.prefix.len()..].clone().split("/")[0].clone()
+    for (key,feed) in site.feeds {
+        if slug != key { continue }
+        if !(site.origin.starts_with("https://") || site.origin.starts_with("http://")) {
+            fail GisError.ValueError("Expected an HTTP(S) feed origin.")
+        }
+        let self_url = geo_feed_url(site.origin,path)?
+        let home = geo_feed_url(site.origin,feed.link)?
+        let title = geo_feed_escape(feed.title)?
+        let lang = geo_feed_escape(feed.language)?
+        let stamp = geo_feed_stamp(feed.kind)?
+        let geo = feed.geometry.xml(feed.kind)?
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        let content_type = "application/rss+xml; charset=utf-8"
+        if feed.kind == .Atom {
+            content_type = "application/atom+xml; charset=utf-8"
+            text.push("<feed xmlns=\"http://www.w3.org/2005/Atom\" xmlns:georss=\"http://www.georss.org/georss\" xml:lang=\"$lang\">")
+            text.push("<title>$title</title><link href=\"$home\" rel=\"alternate\"/><link href=\"$self_url\" rel=\"self\"/>")
+            text.push("<id>$home</id><updated>$stamp</updated>")
+        } else {
+            let description = geo_feed_escape(feed.description)?
+            let ns = if feed.kind == .W3C { "xmlns:geo=\"http://www.w3.org/2003/01/geo/wgs84_pos#\"" }
+                else { "xmlns:georss=\"http://www.georss.org/georss\"" }
+            text.push("<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\" $ns><channel>")
+            text.push("<title>$title</title><link>$home</link><description>$description</description>")
+            text.push("<atom:link href=\"$self_url\" rel=\"self\"/><language>$lang</language><lastBuildDate>$stamp</lastBuildDate>")
+        }
+        text.push(geo)
+        let items = feed.table.features()?
+        for row in items.rows {
+            let entry = feed.entry(site.origin,row)?
+            if text.len()+entry.len()+16 > 33554432 { fail GisError.ValueError("Spatial feed exceeds limit.") }
+            text.push(entry)
+        }
+        text.push(if feed.kind == .Atom { "</feed>" } else { "</channel></rss>" })
+        return GeoFeedResponse { status: 200,content_type: move content_type,body: move text }
+    }
+    missing
+}

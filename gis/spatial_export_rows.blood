@@ -1,0 +1,156 @@
+namespace briar
+
+pub shareable extern service SpatialExportApi {
+    priv fn query(rows: [u8],details: [u8],mode: i32,by_name: i32,mut out: [u8]) -> i32 = "briar_spatial_export_query"
+}
+
+/// A feature may have several named geometry columns, including nullable
+/// ones. Column order determines the default geometry in the serializer.
+pub struct SpatialFeature {
+    pub pk: i64,
+    pub properties: Map<str,std.json.Value> = Map.new(),
+    pub geometries: Vec<(str,Option<Topology>)> = [],
+}
+
+pub struct SpatialFeatures {
+    pub total: u64 = 0,
+    pub rows: Vec<SpatialFeature> = [],
+}
+
+pub struct SpatialExtension {
+    pub parent: i64,
+    pub properties: Map<str,std.json.Value> = Map.new(),
+}
+
+pub struct SpatialChild {
+    pub id: i64,
+    pub parent: i64,
+    pub name: str,
+    pub point: Topology,
+    pub poly: Topology,
+    pub properties: Map<str,std.json.Value> = Map.new(),
+}
+
+pub enum SpatialSelection {
+    Rows,
+    Inherited(Vec<SpatialExtension>),
+    Related(str,Vec<SpatialChild>),
+}
+
+@derive(Copy,std.Eq)
+pub enum SpatialExportOrder { PrimaryKey, Name }
+
+@derive(std.Json)
+priv struct SpatialExportRecord {
+    id: i64,
+    parent: i64,
+    attrs: Map<str,std.json.Value>,
+    point: Option<str> = .None,
+    poly: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct SpatialExportResult {
+    id: i64,
+    name: str,
+    parent: Option<i64>,
+    attrs: Map<str,std.json.Value>,
+    point: str,
+    poly: str,
+    srid: i64,
+    total: u64,
+}
+
+priv fn export_details(source: SpatialSelection) -> (i32,str,Vec<u8>,u64)
+    needs { TopologyApi } fails { SpatialError,GisError } {
+    let details = "["
+    let count = 0u64
+    let mode = 0i32
+    let key = ""
+    if source is .Inherited(extra) {
+        mode = 1
+        for row in extra {
+            if row.properties.contains("name") { fail SpatialError.Invalid("Inherited field shadows name.") }
+            if count > 0 { details.push(",") }
+            details.push(std.json.encode(SpatialExportRecord { id: row.parent,parent: row.parent,attrs: row.properties.clone() }))
+            count += 1
+            if count > 4096 || details.len() >= 8388608 { fail SpatialError.Limit }
+        }
+    }
+    if source is .Related(foreign,children) {
+        mode = 2
+        if foreign.is_empty() || foreign.len() > 255 || foreign == "name" || foreign == "pk" { fail SpatialError.Invalid("Invalid foreign key.") }
+        key = foreign.clone()
+        for row in children {
+            if row.id <= 0 || row.name.len() > 4096 || row.name.contains("\0") ||
+                row.properties.contains(key) || row.properties.contains("name") ||
+                row.point.geom_type != "Point" || row.poly.geom_type != "Polygon" ||
+                (row.point.srid ?? 4326) != 4326 || (row.poly.srid ?? 4326) != 4326 {
+                fail SpatialError.Invalid("Invalid child fields or spatial reference.")
+            }
+            let attrs = row.properties.clone()
+            attrs.insert("name",.Str { value: row.name.clone() })
+            if count > 0 { details.push(",") }
+            details.push(std.json.encode(SpatialExportRecord { id: row.id,parent: row.parent,attrs: move attrs,
+                point: .Some(row.point.wkt()?),poly: .Some(row.poly.wkt()?) }))
+            count += 1
+            if count > 4096 || details.len() >= 8388608 { fail SpatialError.Limit }
+        }
+    }
+    details.push("]")
+    (mode,move key,std.bytes.of_str(details),count)
+}
+
+/// Materialize rows in a private SpatiaLite database. A child selection
+/// persists WGS84 point and polygon fields with a real foreign key. An
+/// inherited selection joins attributes to the parent by primary key.
+pub fn SpatialTable.features(table: SpatialTable,selection: SpatialSelection = .Rows,
+    order: SpatialExportOrder = .PrimaryKey,geometry_name: str = "point")
+    -> SpatialFeatures needs { SpatialExportApi,TopologyApi } fails { SpatialError,GisError } {
+    if geometry_name.is_empty() || geometry_name.len() > 255 || geometry_name == "name" || geometry_name == "pk" {
+        fail SpatialError.Invalid("Invalid geometry field name.")
+    }
+    let source = table.encode()?
+    let (mode,key,details,count) = export_details(selection)?
+    if mode == 2 && (key == geometry_name || key == "poly" || geometry_name == "poly") {
+        fail SpatialError.Invalid("Duplicate geometry or foreign key name.")
+    }
+    let ordered = if order == .Name { 1i32 } else { 0i32 }
+    let bytes: Vec<u8> = Vec.filled(4096,0)
+    for _ in 0..2 {
+        let n = bytes.len()
+        let size = SpatialExportApi.query(source,details,mode,ordered,mut bytes.items.slice_mut(0,n))
+        if size < 0 || size > 33554432 { fail SpatialError.Database }
+        if size.to_u64() > n { bytes.resize_u8(size.to_u64(),0); continue }
+        let text = std.text.from_utf8_slice(bytes[0..size.to_u64()]) ?? fail SpatialError.Database
+        let result = SpatialFeatures {}
+        for line in text.split("\n") {
+            if line.is_empty() { continue }
+            let record = std.json.decode<SpatialExportResult>(line) ?? fail SpatialError.Database
+            result.total = record.total
+            let row = SpatialFeature { pk: record.id,properties: record.attrs.clone() }
+            row.properties.insert("name",.Str { value: record.name.clone() })
+            if record.parent is .Some(id) {
+                row.properties.insert(key.clone(),std.json.Value.parse("$id") ?? fail SpatialError.Database)
+            }
+            let point: Option<Topology> = .None
+            if !record.point.is_empty() {
+                let geom = Topology.from_hex(record.point)?
+                geom.srid = .Some(record.srid)
+                point = .Some(move geom)
+            }
+            row.geometries.push((geometry_name.clone(),move point))
+            if mode == 2 {
+                if record.point.is_empty() || record.poly.is_empty() { fail SpatialError.Database }
+                let poly = Topology.from_hex(record.poly)?
+                poly.srid = .Some(4326)
+                row.geometries.push(("poly",.Some(move poly)))
+            }
+            result.rows.push(move row)
+        }
+        let expected = if mode == 0 { table.rows.len() } else { count }
+        if result.total != expected || result.rows.len() != expected { fail SpatialError.Database }
+        return move result
+    }
+    fail SpatialError.Database
+}

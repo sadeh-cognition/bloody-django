@@ -1,0 +1,143 @@
+namespace briar
+
+// Adapted from django/contrib/gis/serializers/geojson.py (Django 5.2.20).
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq,std.Show)
+pub enum SpatialSerializerError {
+    SerializerDoesNotExist(str),
+    InvalidField(str),
+    InvalidGeometry,
+    Limit,
+}
+
+pub struct GeoJsonOptions {
+    pub geometry_field: Option<str> = .None,
+    pub id_field: Option<str> = .None,
+    pub fields: Option<Vec<str>> = .None,
+    pub srid: i32 = 4326,
+}
+
+priv fn GeoJsonOptions.includes(options: GeoJsonOptions,key: str) -> bool {
+    if options.fields is .Some(fields) { return fields.contains(key) }
+    true
+}
+
+@derive(Copy)
+pub enum SpatialWriter {
+    GeoJson,
+    Custom(fn(SpatialFeatures,GeoJsonOptions) -> Result<str,SpatialSerializerError>),
+}
+
+pub struct SpatialCodec {
+    pub name: str,
+    pub writer: SpatialWriter,
+    pub internal: bool = false,
+    pub reader: Option<fn(str) -> Result<SpatialFeatures,SpatialSerializerError>> = .None,
+}
+
+/// Application-local registry for spatial model serializers. Registration
+/// never mutates other applications or process-global state.
+pub struct SpatialSerializers {
+    pub codecs: Vec<SpatialCodec> = [SpatialCodec { name: "geojson",writer: .GeoJson }],
+}
+
+pub fn SpatialSerializers.formats(registry: SpatialSerializers) -> Vec<str> {
+    let names: Vec<str> = []
+    for codec in registry.codecs { names.push(codec.name.clone()) }
+    names
+}
+
+pub fn SpatialSerializers.public_formats(registry: SpatialSerializers) -> Vec<str> {
+    let names: Vec<str> = []
+    for codec in registry.codecs {
+        if !codec.internal { names.push(codec.name.clone()) }
+    }
+    names
+}
+
+pub fn SpatialSerializers.deserialize(registry: SpatialSerializers,format: str,data: str)
+    -> SpatialFeatures fails { SpatialSerializerError } {
+    for codec in registry.codecs {
+        if codec.name != format { continue }
+        if codec.reader is .Some(read) { return read(data).clone()? }
+        fail SpatialSerializerError.SerializerDoesNotExist("$format is a serialization-only serializer")
+    }
+    fail SpatialSerializerError.SerializerDoesNotExist(format.clone())
+}
+
+pub fn SpatialSerializers.serialize(registry: SpatialSerializers,format: str,items: SpatialFeatures,
+    options: GeoJsonOptions = GeoJsonOptions {})
+    -> str needs { MapProjectionApi,GeosCodecApi,TopologyApi } fails { SpatialSerializerError,GisError } {
+    for codec in registry.codecs {
+        if codec.name != format { continue }
+        match codec.writer {
+            .GeoJson => return items.geojson(options)?,
+            .Custom(write) => return write(items,options).clone()?,
+        }
+    }
+    fail SpatialSerializerError.SerializerDoesNotExist(format.clone())
+}
+
+priv fn SpatialFeature.encoded_geojson(row: SpatialFeature,options: GeoJsonOptions,key: str)
+    -> str needs { MapProjectionApi,GeosCodecApi,TopologyApi } fails { SpatialSerializerError,GisError } {
+    let id = "${row.pk}"
+    if options.id_field is .Some(name) && name != "pk" && name != "id" {
+        let item = row.properties.get_cloned(name) ?? fail SpatialSerializerError.InvalidField(name.clone())
+        id = std.json.encode(item)
+    }
+    let properties: Map<str,std.json.Value> = Map.new()
+    for name in row.properties.keys_view() {
+        if options.includes(name) {
+            properties.insert(name.clone(),row.properties.get_cloned(name) ?? fail SpatialSerializerError.InvalidField(name.clone()))
+        }
+    }
+    let geometry = "null"
+    let declared: Set<str> = Set.new()
+    for (name,shape) in row.geometries {
+        if name.is_empty() || row.properties.contains(name) || declared.contains(name) {
+            fail SpatialSerializerError.InvalidField(name.clone())
+        }
+        let _ = declared.insert(name.clone())
+        if !(options.includes(name) || options.geometry_field == .Some(name.clone())) { continue }
+        if name != key {
+            let item: std.json.Value = if shape is .Some(value) { .Str { value: value.ewkt()? } } else { .Null }
+            properties.insert(name.clone(),move item)
+        } else if shape is .Some(value) && value.num_coords > 0 {
+            let source = value.srid ?? 4326
+            if source <= 0 || source > 2147483647 { fail SpatialSerializerError.InvalidGeometry }
+            let geom = GeosGeometry.from_wkb(value.wkb()) ?? fail SpatialSerializerError.InvalidGeometry
+            geom.srid = source.to_i32()
+            geometry = geom.ogr_json(.Some(options.srid))?
+            if (try std.json.Value.parse(geometry)) is .Err(_) { fail SpatialSerializerError.InvalidGeometry }
+        }
+    }
+    if options.includes("pk") && !properties.contains("pk") {
+        properties.insert("pk",.Str { value: "${row.pk}" })
+    }
+    let text = std.json.encode(properties)
+    "{\"type\":\"Feature\",\"id\":$id,\"properties\":$text,\"geometry\":$geometry}"
+}
+
+/// Emit a FeatureCollection. An explicit geometry_field is still selected
+/// when fields narrows the properties. Geometry projection is non-mutating.
+pub fn SpatialFeatures.geojson(items: SpatialFeatures,options: GeoJsonOptions = GeoJsonOptions {})
+    -> str needs { MapProjectionApi,GeosCodecApi,TopologyApi } fails { SpatialSerializerError,GisError } {
+    if items.rows.len() > 4096 { fail SpatialSerializerError.Limit }
+    if options.srid <= 0 { fail SpatialSerializerError.InvalidGeometry }
+    let out = "{\"type\":\"FeatureCollection\",\"features\":["
+    let chosen = options.geometry_field.clone()
+    for i in 0..items.rows.len() {
+        let row = items.rows[i]
+        if chosen.is_none() && !row.geometries.is_empty() {
+            let (name,_) = row.geometries[0]
+            chosen = .Some(name.clone())
+        }
+        if i > 0 { out.push(",") }
+        let feature = row.encoded_geojson(options,chosen.clone() ?? "")?
+        if out.len()+feature.len()+2 > 33554432 { fail SpatialSerializerError.Limit }
+        out.push(feature)
+    }
+    out.push("]}")
+    move out
+}

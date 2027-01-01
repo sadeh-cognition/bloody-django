@@ -1,6 +1,7 @@
 """GIS ports require native results and every inherited Django execution."""
 
 from pathlib import Path
+import gzip
 import tempfile
 import unittest
 from unittest import mock
@@ -17,14 +18,28 @@ LABELS = {NAME: (str(PATH), 1)}
 
 
 class TestGISVerification(unittest.TestCase):
+    def test_geoapp_fixture_requires_exact_uncompressed_bytes(self):
+        with tempfile.TemporaryDirectory() as work:
+            packed, fixture = Path(work) / "data.gz", Path(work) / "data.json"
+            packed.write_bytes(gzip.compress(b"[]"))
+            fixture.write_bytes(b"[]")
+            gis.check_geoapp_fixture(packed, fixture)
+            fixture.write_bytes(b"[ ]")
+            with self.assertRaisesRegex(ValueError, "fixture differs"):
+                gis.check_geoapp_fixture(packed, fixture)
+
     def test_vector_fixture_integrity(self):
         with tempfile.TemporaryDirectory() as work:
             data = Path(work) / "reference"
             fixtures = Path(work) / "fixtures"
             for root in (data, fixtures):
                 root.mkdir()
+                (root / "invalid").mkdir()
+                for suffix in ("shp", "shx", "dbf"):
+                    (root / "invalid" / f"emptypoints.{suffix}").write_bytes(b"fixture")
                 (root / "texas.dbf").write_bytes(b"fixture")
-                for name in ("test_point", "test_poly", "test_vrt", "has_nulls", "cities"):
+                for name in ("test_point", "test_poly", "test_vrt", "has_nulls", "cities",
+                             "ch-city", "counties", "interstates", "gas_lines"):
                     (root / name).mkdir()
                     (root / name / "data.bin").write_bytes(b"\r\n\0")
             gis.check_vector_fixtures(data, fixtures)

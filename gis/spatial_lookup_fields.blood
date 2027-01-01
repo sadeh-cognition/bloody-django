@@ -1,0 +1,156 @@
+namespace briar
+
+// Lookup preparation and assignment semantics adapted from Django 5.2.20,
+// django/contrib/gis/db/models/{fields,proxy}.py and gdal/raster/source.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+pub enum SpatialInput {
+    Null,Shape(Topology),Text(str),Bytes(Vec<u8>),Path(str),Mapping(std.json.Value),Integer(i64),Float(f64),
+}
+
+@derive(std.Eq,std.Show)
+pub enum SpatialInputError {
+    Value(str),Type(str),Suspicious(str),DisallowedRasterLookup(str),Storage(SpatialError),
+}
+
+pub struct SpatialDraft {
+    pub id: i64,
+    pub name: str,
+    pub value: SpatialInput = .Null,
+}
+
+/// Collect parse errors on the object, without writing diagnostics to the
+/// terminal. Suspicious metadata is refused before calling the GDAL codec.
+pub struct SpatialInputGuard {
+    pub field: GeometryField = GeometryField {},
+    pub errors: Vec<str> = [],
+}
+
+priv fn lookup_bytes_error(data: [u8]) -> SpatialInputError {
+    // Limit the displayed prefix even for binary input. Count the escaped
+    // length with O(1) additional space instead of allocating the full repr.
+    let prefix = "b'"
+    let size = 2u64
+    for b in data {
+        let escaped = b < 32 || b >= 127
+        if size < 4096 {
+            if escaped { prefix.push("\\x"); prefix.push(topo_hex([b])) }
+            else {
+                if b == 39 || b == 92 { prefix.push("\\") }
+                prefix.push(std.text.from_utf8_lossy([b]))
+            }
+        }
+        size += if escaped { 4u64 } else if b == 39 || b == 92 { 2u64 } else { 1u64 }
+    }
+    prefix.push("'")
+    size += 1
+    if size > 4096 { prefix = "${prefix[0..4096]}… <trimmed $size bytes string>" }
+    .DisallowedRasterLookup("Cannot use object $prefix for a spatial lookup parameter. If this is a raster, wrap it with GDALRaster() before using it in a lookup to enable writing or fetching.")
+}
+
+priv fn lookup_raster_error(kind: str) -> SpatialInputError {
+    .DisallowedRasterLookup("Cannot use object $kind for a spatial lookup parameter. If this is a raster, wrap it with GDALRaster() before using it in a lookup to enable writing or fetching.")
+}
+
+priv fn lookup_parse_error(err: GisError) -> SpatialInputError {
+    match err {
+        .ValueError(msg) => .Value(msg.clone()),
+        .GEOSException(msg) => .Value(msg.clone()),
+        _ => .Value("Invalid geometry."),
+    }
+}
+
+pub fn SpatialInputGuard.prepare(guard: SpatialInputGuard,value: SpatialInput,assignment: bool = false)
+    -> Option<Topology> needs { TopologyApi,GeosCodecApi,OgrJsonApi } fails { SpatialInputError } {
+    let shape = match value {
+        .Null => return .None,
+        .Shape(g) => g.clone(),
+        .Path(_) => fail lookup_raster_error("a path"),
+        .Mapping(_) => fail lookup_raster_error("a dictionary"),
+        .Text(text) => {
+            if text.starts_with("/vsi") { fail lookup_raster_error("a VSI path") }
+            if text.len() > TOPOLOGY_MAX_BYTES { fail SpatialInputError.Value("Input is too large.") }
+            if text.trim().starts_with("{") {
+                let json = GeoJsonGeometry.from_json(text,guard.field.max_geom_collections) catch {
+                    GeoJsonError.Suspicious(msg) => fail SpatialInputError.Suspicious(msg.clone()),
+                    GeoJsonError.Value(msg) => {
+                        if text.contains("\"bands\"") || text.contains("\"width\"") || text.contains("\"driver\"") {
+                            fail lookup_raster_error("a JSON raster")
+                        }
+                        fail SpatialInputError.Value(msg.clone())
+                    },
+                }
+                json.geometry.to_topology() catch { err => fail lookup_parse_error(err) }
+            } else {
+                let reader = GeometryReader {max_geom_collections: .Some(guard.field.max_geom_collections)}
+                let _ = reader.read_text(text) catch {
+                    e => {
+                        if e is .Invalid(_) && !text.contains("(") && !std.text.upper(text).contains("EMPTY") {
+                            fail SpatialInputError.Value("String input unrecognized as WKT EWKT, and HEXEWKB.")
+                        }
+                        let error = geometry_failure(e)
+                        fail lookup_parse_error(error)
+                    },
+                }
+                Topology.fromstr(text) catch { err => fail lookup_parse_error(err) }
+            }
+        },
+        .Bytes(bytes) => {
+            if bytes.len() > TOPOLOGY_MAX_BYTES { fail SpatialInputError.Value("Input is too large.") }
+            let text = std.text.from_utf8_slice(bytes.view_of()) ?? fail lookup_bytes_error(bytes)
+            let reader = GeometryReader {max_geom_collections: .Some(guard.field.max_geom_collections)}
+            let _ = reader.read_text(text) ?? fail lookup_bytes_error(bytes)
+            Topology.fromstr(text) ?? fail lookup_bytes_error(bytes)
+        },
+        _ => fail SpatialInputError.Type("Cannot set geometry from a numeric value."),
+    }
+    if assignment && guard.field.kind != .Geometry && shape.geom_type != guard.field.kind.name() {
+        fail SpatialInputError.Type("Cannot set ${guard.field.kind.name()} with ${shape.geom_type}.")
+    }
+    if shape.srid.is_none() || shape.srid == .Some(-1) || guard.field.srid == -1 {
+        shape.srid = .Some(guard.field.srid.to_i64())
+    }
+    .Some(move shape)
+}
+
+pub fn SpatialInputGuard.lookup(mut guard: SpatialInputGuard,predicate: SpatialPredicate,value: SpatialInput)
+    -> Result<SpatialQuery,SpatialInputError> needs { TopologyApi,GeosCodecApi,OgrJsonApi } {
+    let geom = guard.prepare(value) catch {
+        error => {
+            if error is .Value(msg) { guard.errors.push(msg.clone()) }
+            return .Err(error.clone())
+        },
+    }
+    let rhs = match geom { .Some(g) => SpatialOperand.Shape(g.clone()),.None => SpatialOperand.Null }
+    .Ok(SpatialQuery { predicate: predicate,rhs: move rhs,srid: guard.field.srid })
+}
+
+pub fn SpatialRow.assign(mut row: SpatialRow,field: GeometryField,input: SpatialInput)
+    needs { TopologyApi,GeosCodecApi,OgrJsonApi } fails { SpatialInputError } {
+    let guard = SpatialInputGuard {field: field.clone()}
+    row.geom = guard.prepare(input,true)?
+}
+
+pub fn SpatialDraft.clean(draft: SpatialDraft,field: GeometryField)
+    -> SpatialRow needs { TopologyApi,GeosCodecApi,OgrJsonApi } fails { SpatialInputError } {
+    let row = SpatialRow {id: draft.id,name: draft.name.clone()}
+    row.assign(field,draft.value)?
+    move row
+}
+
+pub fn SpatialTable.create(table: SpatialTable,field: GeometryField,drafts: [SpatialDraft])
+    -> SpatialTable needs { SpatialSql,TopologyApi,GeosCodecApi,OgrJsonApi } fails { SpatialInputError } {
+    let records: Vec<SpatialRow> = []
+    let text: Map<i64,str> = Map.new()
+    for draft in drafts {
+        let row = draft.clean(field)?
+        if row.geom is .Some(geometry) && geometry.geom_type == "GeometryCollection" {
+            let wkt = geometry.wkt() catch { err => fail lookup_parse_error(err) }
+            let _ = text.insert(row.id,move wkt)
+        }
+        records.push(move row)
+    }
+    let batch = SpatialTable { rows: move records }
+    let patch = lookup_encode_storage(batch,text) catch { err => fail SpatialInputError.Storage(err.clone()) }
+    lookup_apply_changes(table,.Insert,patch,field.srid) catch { err => fail SpatialInputError.Storage(err.clone()) }
+}

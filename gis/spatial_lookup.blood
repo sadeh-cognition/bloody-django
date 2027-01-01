@@ -1,0 +1,274 @@
+namespace briar
+
+/// Execute a closed query plan on an isolated SpatiaLite database. A
+/// SpatialTable is a value snapshot. Mutations return a replacement snapshot
+/// after all writes succeed, avoiding external handles or shared transactions.
+pub shareable extern service SpatialSql {
+    priv fn lookup(rows: [u8],other: [u8],op: i32,mode: i32,projection: i32,
+        flags: i32,limit: i32,srid: i32,arg: [u8],first: [u8],last: [u8],
+        mut out: [u8]) -> i32 = "briar_spatial_lookup"
+    priv fn reduce(rows: [u8],other: [u8],action: i32,srid: i32,
+        mut out: [u8]) -> i32 = "briar_spatial_reduce"
+}
+
+@derive(Copy,std.Eq)
+pub enum SpatialPredicate {
+    All,Equals,Disjoint,Touches,Crosses,Within,Overlaps,Contains,Intersects,
+    Relate,CoveredBy,Covers,Contained,BBContains,BBOverlaps,SameAs,Exact,
+    IsNull,IsValid,
+}
+
+@derive(Copy,std.Eq)
+pub enum SpatialAggregate { Rows,Extent,Union,MakeLine }
+
+@derive(Copy,std.Eq)
+pub enum SpatialChange { Insert,Update,Delete }
+
+pub enum SpatialOperand {
+    Null,Shape(Topology),UnionSelf,SelectName(SpatialTable,str),
+}
+
+pub enum SpatialArgument { Shape(Topology),Pattern(str),Integer(i64),UnionSelf }
+
+/// Filter by up to two names plus a geometry expression. The slice and
+/// distinct apply to source rows before computing any aggregate. SRID is
+/// the target column's coordinate system, including -1 for no projection.
+pub struct SpatialQuery {
+    pub predicate: SpatialPredicate = .All,
+    pub rhs: SpatialOperand = .Null,
+    pub pattern: str = "",
+    pub names: Vec<str> = [],
+    pub order_by_name: bool = false,
+    pub limit: i32 = -1,
+    pub distinct: bool = false,
+    pub exclude: bool = false,
+    pub aggregate: SpatialAggregate = .Rows,
+    pub aggregate_field: str = "geom",
+    pub srid: i32 = 4326,
+}
+
+pub struct SpatialResult {
+    /// Per non-null column, record the actual reader policy for query diagnostics.
+    pub readers: Vec<GeometryReader> = [],
+    pub sql: str,
+    pub table: SpatialTable,
+}
+
+pub fn SpatialQuery.relate(args: [SpatialArgument]) -> SpatialQuery fails { SpatialError } {
+    if args.len == 0 { fail SpatialError.Invalid("Missing relate geometry.") }
+    let operand = match args[0] {
+        .Shape(g) => SpatialOperand.Shape(g.clone()),
+        .UnionSelf => SpatialOperand.UnionSelf,
+        _ => fail SpatialError.Invalid("Expected a geometry for relate."),
+    }
+    let pattern = ""
+    if args.len == 2 && args[1] is .Pattern(value) { pattern = value.clone() }
+    SpatialQuery { predicate: .Relate,rhs: move operand,pattern: move pattern }
+}
+
+priv fn lookup_code(kind: SpatialPredicate) -> i32 {
+    match kind {
+        .All => 0,.Equals => 1,.Disjoint => 2,.Touches => 3,.Crosses => 4,
+        .Within => 5,.Overlaps => 6,.Contains => 7,.Intersects => 8,.Relate => 9,
+        .CoveredBy => 10,.Covers => 11,.Contained => 12,.BBContains => 13,
+        .BBOverlaps => 14,.SameAs => 15,.Exact => 16,.IsNull => 17,.IsValid => 18,
+    }
+}
+
+priv fn lookup_read(data: [u8],pos: u64) -> u64 {
+    let n = 0u64
+    for i in 0..4 { n = n | (data[pos+i].to_u64() << (8*i)) }
+    n
+}
+
+priv fn lookup_decode(data: [u8]) -> SpatialResult fails { SpatialError } {
+    if data.len < 8 { fail SpatialError.Database }
+    let pos = 4+lookup_read(data,0)
+    if pos+4 > data.len { fail SpatialError.Database }
+    let sql = std.text.from_utf8_lossy(data[4..pos])
+    let count = lookup_read(data,pos)
+    pos += 4
+    let table = SpatialTable {}
+    let readers: Vec<GeometryReader> = []
+    for _ in 0..count {
+        if pos+20 > data.len { fail SpatialError.Database }
+        let id = (lookup_read(data,pos) | (lookup_read(data,pos+4)<<32u64)).to_i64()
+        let srid = lookup_read(data,pos+8)
+        let n = lookup_read(data,pos+12)
+        let size = lookup_read(data,pos+16)
+        pos += 20
+        if pos+n+size > data.len { fail SpatialError.Database }
+        let name = std.text.from_utf8_lossy(data[pos..pos+n])
+        pos += n
+        let geom: Option<Topology> = .None
+        if size != 0 {
+            let code = if srid == 4294967295 { -1i64 } else { srid.to_i64() }
+            // The input field caps nested collections on write. For database
+            // values use the iterative structural reader without that input cap.
+            let reader = GeometryReader { max_geom_collections: .None }
+            let decoded = geometry_result(data[pos..pos+size],.Some(code),reader) ?? fail SpatialError.Database
+            readers.push(reader)
+            geom = .Some(move decoded)
+        }
+        pos += size
+        table.rows.push(SpatialRow {id: id,name: move name,geom: move geom})
+    }
+    if pos != data.len { fail SpatialError.Database }
+    SpatialResult { sql: move sql,table: move table,readers: move readers }
+}
+
+priv fn lookup_output(size: i32,buffer: [u8]) -> SpatialResult fails { SpatialError } {
+    if size == -2 { fail SpatialError.Limit }
+    if size < 0 || size.to_u64() > buffer.len { fail SpatialError.Database }
+    lookup_decode(buffer[0..size.to_u64()])?
+}
+
+pub fn SpatialTable.change(table: SpatialTable,action: SpatialChange,changes: [SpatialRow],srid: i32 = 4326)
+    -> SpatialTable needs { SpatialSql } fails { SpatialError } {
+    let batch = SpatialTable { rows: changes.to_vec() }
+    lookup_apply_changes(table,action,batch.encode()?,srid)?
+}
+
+priv fn lookup_apply_changes(table: SpatialTable,action: SpatialChange,patch: Vec<u8>,srid: i32)
+    -> SpatialTable needs { SpatialSql } fails { SpatialError } {
+    let data = table.encode()?
+    let op: i32 = match action { .Insert => 1,.Update => 2,.Delete => 3 }
+    let cap = (data.len()+patch.len()+4096)
+    if cap > 16777216 { cap = 16777216 }
+    let out: Vec<u8> = Vec.filled(cap,0)
+    let size = SpatialSql.reduce(data,patch,op,srid,mut out.items.slice_mut(0,cap))
+    let result = lookup_output(size,out)?
+    result.table.clone()
+}
+
+pub fn SpatialTable.query(table: SpatialTable,q: SpatialQuery = SpatialQuery {})
+    -> SpatialResult needs { SpatialSql } fails { SpatialError } {
+    let code = lookup_code(q.predicate)
+    let data = table.encode()?
+    let arg = std.bytes.of_str(q.pattern)
+    let rhs: Vec<u8> = []
+    let mode = 0i32
+    if q.names.len() > 2 || q.limit < -1 || q.srid < -1 { fail SpatialError.Invalid("Invalid query limits or target SRID.") }
+    if q.predicate == .Relate {
+        if arg.len() != 9 { fail SpatialError.Invalid("Expected a nine-character DE-9IM pattern.") }
+        for b in arg {
+            if b != 84 && b != 70 && b != 42 && (b < 48 || b > 50) { fail SpatialError.Invalid("Invalid DE-9IM pattern.") }
+        }
+    }
+    match q.rhs {
+        .Null => {
+            if q.predicate == .Exact { code = 17 }
+            if code > 0 && code < 17 { fail SpatialError.Invalid("Geometry required.") }
+        },
+        .Shape(g) => {
+            let value = SpatialTable { rows: [SpatialRow { id: 1,name: "",geom: .Some(g.clone()) }] }
+            rhs = value.encode()?
+        },
+        .UnionSelf => { mode = 1 },
+        .SelectName(other,key) => {
+            if q.predicate == .Relate { fail SpatialError.Invalid("Relate requires a shape or expression.") }
+            mode = 2
+            rhs = other.encode()?
+            arg = std.bytes.of_str(key)
+        },
+    }
+    let aggregate: i32 = match q.aggregate { .Rows => 0,.Extent => 1,.Union => 2,.MakeLine => 3 }
+    if aggregate != 0 && q.aggregate_field != "geom" { fail SpatialError.Invalid("Expected a geometry field.") }
+    let flags = 0i32
+    if q.distinct { flags += 1 }
+    if q.exclude { flags += 2 }
+    let first: Vec<u8> = []
+    let last: Vec<u8> = []
+    if q.names.len() >= 1 { flags += 4; first = std.bytes.of_str(q.names[0]) }
+    if q.names.len() == 2 { flags += 8; last = std.bytes.of_str(q.names[1]) }
+    if q.order_by_name { flags += 16 }
+    let cap = (data.len()*2+8192)
+    if cap > 16777216 { cap = 16777216 }
+    for _ in 0..2 {
+        let out: Vec<u8> = Vec.filled(cap,0)
+        let size = SpatialSql.lookup(data,rhs,code,mode,aggregate,flags,q.limit,q.srid,arg,first,last,
+            mut out.items.slice_mut(0,cap))
+        if size == -2 && cap < 16777216 { cap = 16777216; continue }
+        return lookup_output(size,out)?
+    }
+    fail SpatialError.Limit
+}
+
+pub fn SpatialTable.filter(table: SpatialTable,predicate: SpatialPredicate,shape: Topology)
+    -> SpatialTable needs { SpatialSql } fails { SpatialError } {
+    let result = table.query(SpatialQuery { predicate: predicate,rhs: .Shape(shape.clone()) })?
+    result.table.clone()
+}
+
+pub fn SpatialResult.single(result: SpatialResult) -> SpatialRow fails { SpatialError } {
+    if result.table.rows.len() != 1 { fail SpatialError.Invalid("Expected exactly one result.") }
+    result.table.rows[0].clone()
+}
+
+pub fn SpatialTable.get(table: SpatialTable,name: str) -> SpatialRow needs { SpatialSql } fails { SpatialError } {
+    table.query(SpatialQuery { names: [name.clone()] })?.single()?
+}
+
+pub fn SpatialRow.geometry(row: SpatialRow) -> Topology fails { SpatialError } {
+    row.geom.clone() ?? fail SpatialError.Invalid("Geometry is null.")
+}
+
+pub fn SpatialTable.names(table: SpatialTable) -> Vec<str> {
+    let names: Vec<str> = []
+    for row in table.rows { names.push(row.name.clone()) }
+    move names
+}
+
+/// Retrieve a geometry field via a values projection, preserving per-row
+/// reference systems on the detached result.
+pub fn SpatialTable.values(table: SpatialTable,key: str = "geom")
+    -> Vec<Map<str,Option<Topology>>> needs { SpatialSql } fails { SpatialError } {
+    let output: Vec<Map<str,Option<Topology>>> = []
+    for row in table.query()?.table.rows {
+        let fields: Map<str,Option<Topology>> = Map.new()
+        let _ = fields.insert(key.clone(),row.geom.clone())
+        output.push(move fields)
+    }
+    move output
+}
+
+/// Physical name of the private relation inside the in-memory connection.
+pub fn SpatialTable.db_table(_table: SpatialTable) -> str { "geo" }
+
+/// Resolve a related geometry via foreign key. ParentWithin selects child
+/// rows whose parent's geometry lies within a second per-child geometry.
+/// InheritedTransform projects the parent geometry into a new CRS.
+pub enum SpatialRelation {
+    ParentWithin(SpatialTable),InheritedTransform(i32),
+}
+
+pub fn SpatialTable.related(children: SpatialTable,parents: SpatialTable,links: [(i64,i64)],relation: SpatialRelation)
+    -> SpatialResult needs { SpatialSql } fails { SpatialError } {
+    let source = children.encode()?
+    let other = parents.encode()?
+    if links.len > 4096 { fail SpatialError.Limit }
+    let references: Vec<u8> = []
+    for pair in links {
+        for id in [pair.0,pair.1] {
+            if id < 1 { fail SpatialError.Invalid("Invalid foreign key.") }
+            lookup_u32(mut references,id.to_u64())
+            lookup_u32(mut references,id.to_u64()>>32u64)
+        }
+    }
+    let mode = 3i32
+    let srid = 0i32
+    let bounds: Vec<u8> = []
+    match relation {
+        .ParentWithin(shapes) => { bounds = shapes.encode()? },
+        .InheritedTransform(target) => {
+            if target < 1 { fail SpatialError.Invalid("Invalid projection target.") }
+            mode = 4
+            srid = target
+        },
+    }
+    let cap = source.len()+other.len()+8192
+    if cap > 16777216 { cap = 16777216 }
+    let out: Vec<u8> = Vec.filled(cap,0)
+    let size = SpatialSql.lookup(source,other,0,mode,0,0,-1,srid,bounds,references,[],mut out.items.slice_mut(0,cap))
+    lookup_output(size,out)?
+}
