@@ -1,0 +1,114 @@
+namespace briar
+
+/// Parameterized writes for a single physical PostgreSQL column. Range,
+/// hstore and array inputs use PostgreSQL text format, including its quoting.
+@derive(Copy,std.Eq)
+pub enum PgWriteType { Integer, IntegerArray, IntegerMatrix, Hstore, IntRange, DateRange, InetArray, JsonbArray }
+
+pub struct PgTypedWrite {
+    pub model: Model,
+    pub column: str,
+    pub kind: PgWriteType,
+    pub add: Option<i64> = .None,
+}
+
+priv fn pg_write_target(m: Model, name: str) -> (str,str) fails { sql.Error } {
+    if name == "id" || name.len() > 63 { fail sql.Error.Usage }
+    let table = pg_range_ident(m.table)?
+    let field = m.column(name) ?? fail sql.Error.Usage
+    (table,field)
+}
+
+priv fn pg_input_cast(kind: PgWriteType) -> str {
+    let name = match kind {
+        .Integer => "integer", .IntegerArray => "integer[]", .IntegerMatrix => "integer[][]",
+        .Hstore => "hstore", .IntRange => "int4range", .DateRange => "daterange",
+        .InetArray => "inet[]", .JsonbArray => "jsonb[]",
+    }
+    "CAST(? AS text)::$name"
+}
+
+priv fn pg_write_slot(plan: PgTypedWrite) -> str fails { sql.Error } {
+    let raw = pg_input_cast(plan.kind)
+    if plan.add is .Some(delta) {
+        if plan.kind != .Integer { fail sql.Error.Usage }
+        return "($raw + ($delta))"
+    }
+    raw
+}
+
+priv fn pg_write_value(value: Option<str>) -> sql.Val {
+    if value is .Some(text) { return .Text(text.clone()) }
+    .Null
+}
+
+priv fn pg_wrote_ids(rows: sql.Rows) -> Vec<i64> fails { sql.Error } {
+    let ids: Vec<i64> = []
+    for row in rows.items {
+        if row.vals.len() != 1 { fail sql.Error.Decode }
+        let .Int(id) = row.vals[0] else { fail sql.Error.Decode }
+        ids.push(id)
+    }
+    ids
+}
+
+pub fn PgTypedWrite.create_many(plan: PgTypedWrite, values: [Option<str>]) -> Vec<i64>
+    needs { sql.Db } fails { sql.Error } {
+    if values.is_empty() { return [] }
+    if values.len() > 16000 { fail sql.Error.Usage }
+    let (table,column) = pg_write_target(plan.model,plan.column)?
+    let slot = pg_write_slot(plan)?
+    let params: Vec<sql.Val> = []
+    let entries: Vec<str> = []
+    for value in values {
+        entries.push("($slot)")
+        params.push(pg_write_value(value))
+    }
+    let sql_text = "INSERT INTO $table ($column) VALUES ${std.text.join(entries,",")} RETURNING id"
+    pg_wrote_ids(pg_read(.Returning,sql_text,params)?)?
+}
+
+/// Match the first occurrence of each primary key in the supplied batch.
+pub fn PgTypedWrite.update_many(plan: PgTypedWrite, changes: [(i64,Option<str>)]) -> i64
+    needs { sql.Db } fails { sql.Error } {
+    if changes.is_empty() { return 0 }
+    if changes.len() > 16000 { fail sql.Error.Usage }
+    let (table,column) = pg_write_target(plan.model,plan.column)?
+    let slot = pg_write_slot(plan)?
+    let params: Vec<sql.Val> = []
+    let entries: Vec<str> = []
+    let seen: Map<str,bool> = Map.new()
+    for (id,value) in changes {
+        if seen.contains("$id") { continue }
+        seen.insert("$id",true)
+        entries.push("(CAST(? AS bigint),$slot)")
+        params.push(.Int(id))
+        params.push(pg_write_value(value))
+    }
+    let batch = std.text.join(entries,",")
+    sql.exec("UPDATE $table AS t SET $column = v.payload FROM (VALUES $batch) AS v(pk,payload) WHERE t.id = v.pk",params)?
+}
+
+pub fn PgTypedWrite.matching_ids(plan: PgTypedWrite, value: Option<str>) -> Vec<i64>
+    needs { sql.Db } fails { sql.Error } {
+    let (table,column) = pg_write_target(plan.model,plan.column)?
+    let slot = pg_input_cast(plan.kind)
+    let statement = "SELECT id FROM $table WHERE $column IS NOT DISTINCT FROM $slot ORDER BY id"
+    pg_wrote_ids(pg_read(.Query,statement,[pg_write_value(value)])?)?
+}
+
+@derive(Copy,std.Eq)
+pub enum PgGeneratedValue { TransactionNow, RandomUUID }
+
+/// Omitting id explicitly applies the expression to all rows in the table.
+pub fn Model.pg_set_generated(m: Model, name: str, value: PgGeneratedValue, id: Option<i64> = .None)
+    -> i64 needs { sql.Db } fails { sql.Error } {
+    let (table,column) = pg_write_target(m,name)?
+    let expr = match value {
+        .TransactionNow => "CURRENT_TIMESTAMP",
+        .RandomUUID => "pg_catalog.gen_random_uuid()",
+    }
+    let statement = "UPDATE $table SET $column = $expr"
+    if id is .Some(pk) { return sql.exec("$statement WHERE id = ?",[.Int(pk)])? }
+    sql.exec(statement,[])?
+}
