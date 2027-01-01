@@ -1,0 +1,158 @@
+namespace briar
+
+/// A database target descriptor, separate from pool configuration and
+/// credentials. An absent database name selects the maintenance database.
+pub struct PgDatabaseTarget {
+    pub name: Option<str> = .Some(""),
+    pub service: Option<str> = .None,
+}
+
+pub enum PgBackendIssue { Configuration(str), Unsupported(str), Column(str), Database(sql.Error) }
+
+pub fn PgDatabaseTarget.parameters(target: PgDatabaseTarget) -> Map<str,str> fails { PgBackendIssue } {
+    let result: Map<str,str> = Map.new()
+    let .Some(name) = target.name else {
+        result.insert("dbname","postgres")
+        return result
+    }
+    if name.contains("\0") { fail PgBackendIssue.Configuration("Invalid database name.") }
+    if name.len() > 63 {
+        let n = name.len()
+        fail PgBackendIssue.Configuration("The database name '$name' ($n characters) is longer than PostgreSQL's limit of 63 characters. Supply a shorter NAME in settings.DATABASES.")
+    }
+    if !name.is_empty() { result.insert("dbname",name.clone()) }
+    if target.service is .Some(service) && !service.is_empty() {
+        if service.contains("\0") { fail PgBackendIssue.Configuration("Invalid service name.") }
+        result.insert("service",service.clone())
+    }
+    if result.is_empty() {
+        fail PgBackendIssue.Configuration("settings.DATABASES is improperly configured. Please supply the NAME or OPTIONS['service'] value.")
+    }
+    result
+}
+
+pub struct PgDatabaseCreation {
+    pub charset: Option<str> = .None,
+    pub template: Option<str> = .None,
+    pub collation: Option<str> = .None,
+}
+
+pub fn PgDatabaseCreation.suffix(options: PgDatabaseCreation) -> str fails { PgBackendIssue } {
+    if options.collation.is_some() {
+        fail PgBackendIssue.Configuration("PostgreSQL does not support collation setting at database creation time.")
+    }
+    let parts: Vec<str> = []
+    if options.charset is .Some(charset) && !charset.is_empty() {
+        let _ = pg_step_name(charset) ?? fail PgBackendIssue.Configuration("Invalid character set.")
+        parts.push("ENCODING '$charset'")
+    }
+    if options.template is .Some(source) && !source.is_empty() {
+        let name = pg_step_name(source) ?? fail PgBackendIssue.Configuration("Invalid template name.")
+        parts.push("TEMPLATE $name")
+    }
+    if parts.is_empty() { return "" }
+    "WITH ${std.text.join(parts," ")}"
+}
+
+/// PostgreSQL 10 and newer use the low four digits for the patch level.
+@derive(Copy)
+pub struct PgServerVersion { pub number: u64 }
+
+pub fn PgServerVersion.get_database_version(server: PgServerVersion) -> (u64,u64) {
+    (server.number / 10000,server.number % 10000)
+}
+
+pub fn PgServerVersion.require_supported(server: PgServerVersion,minimum: u64 = 14) fails { PgBackendIssue } {
+    let (major,_) = server.get_database_version()
+    if major < minimum {
+        fail PgBackendIssue.Unsupported("PostgreSQL $minimum or later is required (found $major).")
+    }
+}
+
+pub fn pg_server_version() -> PgServerVersion needs { sql.Db } fails { PgBackendIssue } {
+    let source = pg_read(.Query,"SHOW server_version_num",[]) catch { e => fail PgBackendIssue.Database(e) }
+    let rows = pg_strings(source) catch { e => fail PgBackendIssue.Database(e) }
+    if rows.len() != 1 || rows[0].len() != 1 { fail PgBackendIssue.Database(.Decode) }
+    let number = std.num.parse_u64(rows[0][0]) ?? fail PgBackendIssue.Database(.Decode)
+    PgServerVersion { number }
+}
+
+@derive(Copy)
+pub struct PgFlushOptions {
+    pub reset_sequences: bool = false,
+    pub allow_cascade: bool = false,
+}
+
+/// Return one statement for review. Executing it would erase all rows in
+/// every named table. Do not execute it against application data.
+pub fn pg_sql_flush(tables: [str],options: PgFlushOptions = PgFlushOptions {}) -> Vec<str> fails { PgBackendIssue } {
+    if tables.is_empty() { return [] }
+    let quoted: Vec<str> = []
+    for table in tables {
+        let text = pg_step_name(table) ?? fail PgBackendIssue.Configuration("Invalid flush table.")
+        if quoted.contains(text) { fail PgBackendIssue.Configuration("Duplicate flush table.") }
+        quoted.push(move text)
+    }
+    let text = "TRUNCATE ${std.text.join(quoted,", ")}"
+    if options.reset_sequences { text.push(" RESTART IDENTITY") }
+    if options.allow_cascade { text.push(" CASCADE") }
+    ["$text;"]
+}
+
+/// The template uses a single %s position for a previously checked column.
+/// Predicate values must be bound separately.
+pub fn pg_lookup_cast(lookup: str,field_type: str = "") -> str {
+    let cast = "%s"
+    match lookup {
+        "iexact" | "contains" | "icontains" | "startswith" | "istartswith" |
+        "endswith" | "iendswith" | "regex" | "iregex" => {
+            cast = if field_type == "IPAddressField" || field_type == "GenericIPAddressField" {
+                "HOST(%s)"
+            } else { "%s::text" }
+        },
+        _ => {},
+    }
+    match lookup {
+        "iexact" | "icontains" | "istartswith" | "iendswith" => "UPPER($cast)",
+        _ => cast,
+    }
+}
+
+@derive(Copy,std.Eq)
+pub enum PgColumnKind { Text, BigInt }
+
+@derive(std.Eq)
+pub struct PgJoinColumn {
+    pub table: str,
+    pub column: str,
+    pub kind: PgColumnKind,
+    pub cast: Option<PgColumnKind> = .None,
+}
+
+pub fn Model.pg_join_column(model: Model,column: str) -> PgJoinColumn fails { PgBackendIssue } {
+    let _ = pg_step_name(model.table) ?? fail PgBackendIssue.Column(model.table.clone())
+    let _ = pg_step_name(column) ?? fail PgBackendIssue.Column(column.clone())
+    let .Some(field) = model.field(column) else { fail PgBackendIssue.Column(column.clone()) }
+    let kind = if field.kind == .Text { PgColumnKind.Text } else { PgColumnKind.BigInt }
+    PgJoinColumn { table: model.table.clone(),column: column.clone(),kind }
+}
+
+/// Cast the right column when it is stored with a different physical type.
+pub fn pg_prepare_join_on_clause(left: Model,key: str,right: Model,related: str)
+    -> (PgJoinColumn,PgJoinColumn) fails { PgBackendIssue } {
+    let a = left.pg_join_column(key)?
+    let b = right.pg_join_column(related)?
+    if a.kind != b.kind { b.cast = .Some(a.kind) }
+    (move a,move b)
+}
+
+pub fn PgJoinColumn.sql(column: PgJoinColumn) -> str fails { PgBackendIssue } {
+    let table = pg_step_name(column.table) ?? fail PgBackendIssue.Column(column.table.clone())
+    let name = pg_step_name(column.column) ?? fail PgBackendIssue.Column(column.column.clone())
+    let sql = "$table.$name"
+    match column.cast {
+        .Some(.Text) => "($sql)::text",
+        .Some(.BigInt) => "($sql)::bigint",
+        .None => sql,
+    }
+}
