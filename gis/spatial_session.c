@@ -7,8 +7,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+int briar_spatial_ddl(sqlite3 *db,const char *op,char *args);
+
 static const struct { const char *name, *sql; } commands[] = {
     {"ensure", "SELECT InsertEpsgSrid(CAST(?1 AS INTEGER)) WHERE NOT EXISTS (SELECT 1 FROM spatial_ref_sys WHERE srid=?1)"},
+    {"tables", "SELECT name FROM sqlite_master WHERE type='table' AND name=?1"},
+    {"registry", "SELECT name FROM pragma_table_info('geometry_columns') ORDER BY cid"},
+    {"metadata", "SELECT f_geometry_column,geometry_type,coord_dimension,srid,spatial_index_enabled "
+                 "FROM geometry_columns WHERE f_table_name=?1 ORDER BY f_geometry_column"},
+    {"columns", "SELECT name FROM pragma_table_info(?1) ORDER BY cid"},
+    {"spindex", "SELECT CheckSpatialIndex(?1,?2)"},
+    {"definition", "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1"},
     {"catalog", "SELECT srid,auth_name,auth_srid,srtext,proj4text FROM spatial_ref_sys WHERE srid=?1"},
     {"insert", "INSERT INTO places(id,name,point,registered,active) VALUES(?1,?2,GeomFromText(?3,4326),NULLIF(?4,''),?5)"},
     {"attach", "INSERT INTO related(place,point,shape) VALUES(?1,GeomFromText(?2,4326),GeomFromText(?3,4326))"},
@@ -38,6 +47,7 @@ static const struct { const char *name, *sql; } commands[] = {
 static int apply_command(sqlite3 *db, char *line, char *out, size_t cap, size_t *written)
 {
     char *tag = strsep(&line, "\t");
+    if (!strncmp(tag,"ddl.",4)) return briar_spatial_ddl(db,tag+4,line);
     const char *sql = NULL;
     char *generated = NULL;
     sqlite3_stmt *stmt = NULL;

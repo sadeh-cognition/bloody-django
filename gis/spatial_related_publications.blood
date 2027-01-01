@@ -1,0 +1,157 @@
+namespace briar
+
+/// Conventional date and relation projections must continue to work
+/// when executed against a spatial database.
+pub fn SpatialRelations.event_values_list(db: SpatialRelations)
+    -> Vec<std.time.Timestamp> needs { SpatialRelatedApi } fails { SpatialRelationError } {
+    let plan = RelationPlan { sql: "SELECT json_array(at_time) FROM event ORDER BY id" }
+    let dates: Vec<std.time.Timestamp> = []
+    for row in plan.fetch(db)? {
+        dates.push(std.time.parse_rfc3339(row.text(0)?) ?? fail SpatialRelationError.Malformed)
+    }
+    dates
+}
+
+@derive(Copy,std.Eq)
+pub enum PublicationKind { Article, Book }
+
+@derive(Copy,std.Eq)
+pub enum PublicationJoin { Author, AuthorAndArticle }
+
+pub struct PublicationQuery {
+    pub kind: PublicationKind,
+    pub related: PublicationJoin = .Author,
+    pub title: Option<str> = .None,
+}
+
+pub struct RelatedPublication {
+    pub id: i64,
+    pub title: str,
+}
+
+pub struct RelatedAuthor {
+    pub id: i64,
+    pub name: str,
+    pub dob: str,
+    pub article: Option<RelatedPublication> = .None,
+    pub num_books: Option<i64> = .None,
+}
+
+pub struct PublicationWithAuthor {
+    pub publication: RelatedPublication,
+    pub author: Option<RelatedAuthor> = .None,
+}
+
+/// An article has a mandatory unique author. Books retain authors through
+/// a nullable FK, so the join must preserve books with a missing author.
+/// The reverse unique article relation gets its own alias on both paths.
+priv fn PublicationQuery.compile(q: PublicationQuery) -> RelationPlan fails { SpatialRelationError } {
+    let table = if q.kind == .Book { "book" } else { "article" }
+    let join = if q.kind == .Book { "LEFT JOIN" } else { "JOIN" }
+    let columns = "pub.id,pub.title,a.id,a.name,a.dob"
+    let from = "$table pub $join author a ON a.id=pub.author_id"
+    if q.related == .AuthorAndArticle {
+        columns.push(",rev.id,rev.title")
+        from.push(" LEFT JOIN article rev ON rev.author_id=a.id")
+    }
+    let plan = RelationPlan { sql: "SELECT json_array($columns) FROM $from" }
+    if q.title is .Some(title) {
+        related_input(title)?
+        plan.sql.push(" WHERE pub.title=?")
+        plan.params.push(title.clone())
+    }
+    plan.sql.push(" ORDER BY pub.id")
+    move plan
+}
+
+pub fn PublicationQuery.sql(q: PublicationQuery) -> str fails { SpatialRelationError } { q.compile()?.sql.clone() }
+
+pub fn PublicationQuery.list(q: PublicationQuery,db: SpatialRelations)
+    -> Vec<PublicationWithAuthor> needs { SpatialRelatedApi } fails { SpatialRelationError } {
+    let publications: Vec<PublicationWithAuthor> = []
+    for row in q.compile()?.fetch(db)? {
+        let record = RelatedPublication { id: row.number(0)?,title: row.text(1)? }
+        let item = PublicationWithAuthor { publication: move record }
+        if !(row.cell(2)? is .Null) {
+            let author = RelatedAuthor { id: row.number(2)?,name: row.text(3)?,dob: row.text(4)? }
+            if q.related == .AuthorAndArticle && !(row.cell(5)? is .Null) {
+                author.article = .Some(RelatedPublication { id: row.number(5)?,title: row.text(6)? })
+            }
+            item.author = .Some(move author)
+        }
+        publications.push(move item)
+    }
+    publications
+}
+
+pub fn PublicationQuery.get(q: PublicationQuery,db: SpatialRelations)
+    -> PublicationWithAuthor needs { SpatialRelatedApi } fails { SpatialRelationError } {
+    let rows = q.list(db)?
+    if rows.is_empty() { fail SpatialRelationError.Missing }
+    if rows.len() > 1 { fail SpatialRelationError.Multiple }
+    rows[0].clone()
+}
+
+@derive(Copy)
+pub struct AuthorBookCounts {
+    pub more_than: Option<i64> = .None,
+}
+
+@derive(Copy)
+priv enum AuthorProjection { Model, Values, BirthYears }
+
+priv fn AuthorBookCounts.plan(q: AuthorBookCounts,mode: AuthorProjection) -> RelationPlan {
+    let cols = match mode {
+        .Model => "a.id,a.name,a.dob,count(b.id)",
+        .Values => "a.name,count(b.id)",
+        .BirthYears => "a.dob AS birth,count(b.id) AS num_books",
+    }
+    let plan = RelationPlan { sql: "SELECT " }
+    if mode is .BirthYears {
+        plan.sql.push("DISTINCT json_array(strftime('%Y',birth)) FROM (SELECT $cols")
+    } else {
+        plan.sql.push("json_array($cols)")
+    }
+    plan.sql.push(" FROM author a LEFT JOIN book b ON b.author_id=a.id GROUP BY ")
+    plan.sql.push(if mode is .Values { "a.name" } else { "a.id,a.name,a.dob" })
+    if q.more_than is .Some(limit) {
+        plan.sql.push(" HAVING count(b.id)>CAST(? AS INTEGER)")
+        plan.params.push("$limit")
+    }
+    match mode {
+        .Model => plan.sql.push(" ORDER BY a.id"),
+        .Values => plan.sql.push(" ORDER BY a.name"),
+        .BirthYears => plan.sql.push(") ORDER BY 1"),
+    }
+    move plan
+}
+
+pub fn AuthorBookCounts.list(q: AuthorBookCounts,db: SpatialRelations)
+    -> Vec<RelatedAuthor> needs { SpatialRelatedApi } fails { SpatialRelationError } {
+    let authors: Vec<RelatedAuthor> = []
+    for row in q.plan(.Model).fetch(db)? {
+        authors.push(RelatedAuthor { id: row.number(0)?,name: row.text(1)?,dob: row.text(2)?,num_books: .Some(row.number(3)?) })
+    }
+    authors
+}
+
+pub fn AuthorBookCounts.values(q: AuthorBookCounts,db: SpatialRelations)
+    -> Vec<Map<str,std.json.Value>> needs { SpatialRelatedApi } fails { SpatialRelationError } {
+    let values: Vec<Map<str,std.json.Value>> = []
+    for row in q.plan(.Values).fetch(db)? {
+        let fields: Map<str,std.json.Value> = Map.new()
+        fields.insert("name",row.cell(0)?)
+        fields.insert("num_books",row.cell(1)?)
+        values.push(move fields)
+    }
+    values
+}
+
+pub fn AuthorBookCounts.birth_years(q: AuthorBookCounts,db: SpatialRelations)
+    -> Vec<i64> needs { SpatialRelatedApi } fails { SpatialRelationError } {
+    let years: Vec<i64> = []
+    for row in q.plan(.BirthYears).fetch(db)? {
+        years.push(std.num.parse_i64(row.text(0)?) ?? fail SpatialRelationError.Malformed)
+    }
+    years
+}

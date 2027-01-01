@@ -1,0 +1,210 @@
+namespace briar
+
+// Adapted from django/contrib/gis/utils/layermapping.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn layer_uuid(text: str) -> SpatialScalar fails { LayerMapError } {
+    if text.len() != 36 { fail LayerMapError.Value("Invalid UUID.") }
+    for i in 0..36 {
+        let c = text.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != 45 { fail LayerMapError.Value("Invalid UUID.") }
+        } else {
+            let _ = hex_digit(c) ?? fail LayerMapError.Value("Invalid UUID.")
+        }
+    }
+    .Uuid(std.text.lower(text))
+}
+
+priv fn layer_decimal(n: f64,digits: u64,places: u64) -> SpatialScalar fails { LayerMapError } {
+    if digits > 15 || places > digits || !n.is_finite() { fail LayerMapError.InvalidDecimal("Invalid precision.") }
+    let factor = 1.0f64
+    let ceiling = 1.0f64
+    for _ in 0..places { factor *= 10.0 }
+    for _ in 0..digits { ceiling *= 10.0 }
+    let units = (n*factor).round()
+    if units.abs() >= ceiling { fail LayerMapError.InvalidDecimal("Number exceeds the permitted precision.") }
+    .Decimal(units.to_i64(),places)
+}
+
+priv fn layer_related(state: LayerSave,target: str,name: str) -> SpatialScalar fails { LayerMapError } {
+    let source = state.related.get_cloned(target) ?? fail LayerMapError.MissingForeignKey(target.clone())
+    let id: Option<i64> = .None
+    for row in source.rows {
+        if row.name == name {
+            if id is .Some(_) { fail LayerMapError.Mapping("Ambiguous related row.") }
+            id = .Some(row.id)
+        }
+    }
+    .ForeignKey(id ?? fail LayerMapError.MissingForeignKey(name.clone()))
+}
+
+priv fn layer_scalar(field: LayerAttribute,input: OgrFieldValue,config: LayerSave) -> SpatialScalar fails { LayerMapError } {
+    if input is .Null { return .Null }
+    match field.kind {
+        .Char(limit) => {
+            if input is .Text(s) {
+                if std.text.char_count(s) > limit { fail LayerMapError.InvalidString(field.name.clone()) }
+                return .Text(s.clone())
+            }
+        },
+        .Text => { if input is .Text(s) { return .Text(s.clone()) } },
+        .Integer => { if input is .Integer(n) { return .Integer(n) } },
+        .Number => { if input is .Real(n) { return .Number(n) } },
+        .Decimal(digits,places) => { if input is .Real(n) { return layer_decimal(n,digits,places)? } },
+        .Date => { if input is .Date(y,m,d) { return .Date(y,m,d) } },
+        .DateTime => {
+            if input is .DateTime(d) { return .DateTime(d.year,d.month,d.day,d.hour,d.minute,d.second) }
+        },
+        .Boolean => { if input is .Boolean(v) { return .Boolean(v) } },
+        .Uuid => { if input is .Text(s) { return layer_uuid(s)? } },
+        .ForeignKey(model) => { if input is .Text(s) { return layer_related(config,model,s)? } },
+    }
+    fail LayerMapError.Type("Invalid source type for ${field.name}.")
+}
+
+priv fn layer_feature(mapping: LayerMapping,source: OgrFeature,config: LayerSave)
+    -> SpatialStoreFeature needs { TopologyApi,OgrApi } fails { LayerMapError } {
+    let row = SpatialStoreFeature {}
+    for pair in mapping.bindings {
+        let input = source.get(pair.source) ?? fail layer_error()
+        let attribute = layer_scalar(pair.target,input,config)?
+        if pair.target.name == "name" && attribute is .Text(label) { row.name = label.clone() }
+        let _ = row.attrs.insert(pair.target.name.clone(),move attribute)
+    }
+    if source.geometry is .Some(raw) {
+        row.shapes.push(.Some(mapping.verify_geom(raw)?))
+    } else {
+        if !mapping.field.nullable { fail LayerMapError.Storage(.Constraint) }
+        row.shapes.push(.None)
+    }
+    move row
+}
+
+priv fn layer_key_equal(mapping: LayerMapping,a: SpatialStoreFeature,b: SpatialStoreFeature) -> bool {
+    let geometry_key = mapping.field.field.name.clone() ?? "geom"
+    for name in mapping.unique {
+        if name == geometry_key {
+            if a.shapes[0] is .Some(left) {
+                let .Some(right) = b.shapes[0] else { return false }
+                if left.wkb() != right.wkb() || left.srid != right.srid { return false }
+            } else if b.shapes[0] is .Some(_) { return false }
+        } else if a.attrs.get_cloned(name) != b.attrs.get_cloned(name) { return false }
+    }
+    true
+}
+
+priv fn layer_append(mapping: LayerMapping,mut stored: Vec<SpatialStoreFeature>,next: SpatialStoreFeature)
+    needs { TopologyApi } fails { LayerMapError } {
+    if !mapping.unique.is_empty() {
+        for i in 0..stored.len() {
+            if !layer_key_equal(mapping,stored[i],next) { continue }
+            let .Some(new_shape) = next.shapes[0] else { return }
+            if stored[i].shapes[0] is .None { stored[i].shapes[0] = .Some(new_shape.clone());return }
+            let original = stored[i].geometry() ?? fail layer_error()
+            if !original.geom_type.starts_with("Multi") || new_shape.geom_type != original.geom_type ||
+                original.srid != new_shape.srid { fail LayerMapError.Mapping("Unique geometry merge requires compatible multi-geometries.") }
+            let parts = (original.components() ?? fail layer_error()).values()
+            let add = (new_shape.components() ?? fail layer_error()).values()
+            parts.append_move(move add)
+            let combined = Topology.from_parts(original.geom_type,parts,original.srid) ?? fail layer_error()
+            stored[i].shapes[0] = .Some(move combined)
+            return
+        }
+    }
+    stored.push(next.clone())
+}
+
+priv fn layer_records(mapping: LayerMapping,config: LayerSave) -> Vec<OgrFeature> fails { LayerMapError } {
+    if config.step is .Some(_) && !(config.fid_range is .All) {
+        fail LayerMapError.Mapping("Cannot combine step with fid_range.")
+    }
+    match config.fid_range {
+        .All => mapping.layer.features(),
+        .Slice(slice) => mapping.layer.slice(slice) ?? fail layer_error(),
+        .Bounds(start,stop) => mapping.layer.slice(GeoSlice {start: .Some(start),stop: .Some(stop)}) ?? fail layer_error(),
+        _ => fail LayerMapError.Type("Expected a feature slice or pair of indices."),
+    }
+}
+
+/// Import a layer in one transaction per batch. A failed data integrity
+/// check discards the current batch. Non-strict validation skips invalid
+/// individual features. Unique keys append compatible multi-geometry parts.
+pub fn LayerMapping.save_into(mapping: LayerMapping,existing: SpatialDataset,config: LayerSave = LayerSave {})
+    -> SpatialDataset needs { SpatialStorageApi,TopologyApi,OgrApi } fails { LayerMapError } {
+    if existing.columns.len() != 1 || existing.columns[0].field != mapping.field.field ||
+        existing.columns[0].nullable != mapping.field.nullable { fail LayerMapError.Mapping("Incompatible destination schema.") }
+    if existing.levels != 0 { fail LayerMapError.Mapping("Use LayerHierarchy.load for inherited datasets.") }
+    for row in existing.rows {
+        if row.shapes.len() != 1 { fail LayerMapError.Mapping("Invalid saved row.") }
+    }
+    let records = layer_records(mapping,config)?
+    if records.len() > 4096 { fail LayerMapError.Storage(.Limit) }
+    let step = config.step ?? (records.len()+1)
+    if step == 0 { fail LayerMapError.Value("Expected a positive step.") }
+    let dest = existing.clone()
+    let required: Vec<str> = []
+    for pair in mapping.bindings {
+        if !pair.target.nullable { required.push(pair.target.name.clone()) }
+    }
+    let pos = 0u64
+    while pos < records.len() {
+        let stop = pos+std.num.min<u64>(step,records.len()-pos)
+        let batch = dest.rows.clone()
+        let pending: Vec<SpatialStoreFeature> = []
+        while pos < stop {
+            let record = layer_feature(mapping,records[pos],config) catch {
+                err => {
+                    if config.strict { fail err.clone() }
+                    if err is .Storage(_) { return move dest }
+                    pos += 1
+                    continue
+                },
+            }
+            pending.push(move record)
+            pos += 1
+        }
+        let empty = SpatialDataset {columns: [mapping.field.clone()]}
+        // Unique multi-geometries may span several database batches.
+        // Match and concatenate only after each incoming part has reached
+        // the same target CRS as the previously persisted rows.
+        if mapping.source != mapping.field.field.srid.to_i64() && !mapping.unique.is_empty() {
+            let normalized = empty.bulk_create(pending) catch { error => fail LayerMapError.Storage(error.clone()) }
+            pending = []
+            for item in normalized.rows {
+                let fresh = item.clone()
+                fresh.id = 0
+                pending.push(move fresh)
+            }
+        }
+        for item in pending { layer_append(mapping,mut batch,item)? }
+        empty.required = required.clone()
+        dest = empty.bulk_create(batch) catch {
+            error => {
+                if !config.strict && error is .Constraint { return move dest }
+                fail LayerMapError.Storage(error.clone())
+            },
+        }
+    }
+    move dest
+}
+
+pub fn LayerMapping.save(mapping: LayerMapping,config: LayerSave = LayerSave {})
+    -> SpatialDataset needs { SpatialStorageApi,TopologyApi,OgrApi } fails { LayerMapError } {
+    mapping.save_into(SpatialDataset {columns: [mapping.field.clone()]},config)?
+}
+
+pub fn SpatialStoreFeature.related(row: SpatialStoreFeature,field: str,source: SpatialTable)
+    -> SpatialRow fails { LayerMapError } {
+    let key = row.get(field) ?? fail LayerMapError.Mapping("Missing relation.")
+    let .ForeignKey(id) = key else { fail LayerMapError.Type("Not a foreign key.") }
+    for candidate in source.rows { if candidate.id == id { return candidate.clone() } }
+    fail LayerMapError.MissingForeignKey(field.clone())
+}
+
+pub fn SpatialDataset.ordered_names(data: SpatialDataset) -> Vec<str> {
+    let result: Vec<str> = []
+    for row in data.rows { result.push(row.name.clone()) }
+    result.sort()
+    move result
+}

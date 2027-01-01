@@ -4,7 +4,7 @@ The optional GIS workspace reuses the [core point, geometry and bounding box typ
 
 ## Build and verify
 
-Use the project's Blood 0.0.26 toolchain on Linux x86-64. On Ubuntu 24.04, install `libgdal-dev`, `libgeos-dev`, `binutils` and `clang-18` alongside the standard build dependencies. Run these commands from a checkout.
+Use the project's Blood 0.0.26 toolchain on Linux x86-64. On Ubuntu 24.04, install `libgdal-dev`, `libgeos-dev`, `libspatialite-dev`, `libsqlite3-dev`, `libsqlite3-mod-spatialite`, `binutils` and `clang-18` alongside the standard build dependencies. Run these commands from a checkout.
 
 ~~~sh
 python3 compatibility/gis_ports.py --prepare /tmp/briar-gis-workspace
@@ -54,8 +54,19 @@ The [field adapters](../gis/geo_field_models.blood) retain construction options,
 
 The [version adapters](../gis/geo_versions.blood) read the installed GDAL release and query a supplied scalar connection for a PostGIS version. The runner needs the locked postgres extra to import the PostgreSQL driver. Django's version tests simulate that connection. The expression compiler checks select a vendor through in-memory SQLite. Neither set requires a running spatial database. The native size check targets a 64-bit Linux ABI. [Geometry copies](../gis/geo_ownership.blood) use owned WKB buffers and the tests compare their storage identities without exporting addresses.
 
+## Spatial databases
+
+The [runner](../compatibility/gis_ports.py) verifies the locked Django source archive and compares fixture bytes before testing. It launches a separate Python process for each spatial application because several of them load different fixtures called `initial`. The layer mapping suite uses two database aliases. Ordinary GIS utility tests use a separate SQLite process. Inherited methods in the list and admin suites run under both configurations.
+
+The optional Blood package creates temporary SQLite databases, loads SpatiaLite directly, binds values and returns owned snapshots. No external server or database credentials are required. The in-memory data is discarded at the end of each operation. Apply a mutation by retaining the returned snapshot.
+
+* [SpatialTable](../gis/spatial_lookup.blood) supports typed predicates, subqueries, aggregates, field comparisons and changes to a single geometry column. [GeoCall](../gis/spatial_functions.blood) and [DistanceQuery](../gis/spatial_distances.blood) implement selected projections, transformations, grouped results, unit conversions and correlated distance queries. [Related queries](../gis/spatial_related.blood) use typed joins and aggregates.
+* [SpatialSession](../gis/spatial_session.blood) groups operations into an isolated transaction. Collection input uses WKT on the model creation path. Native reads use structural WKB validation without the write-side depth setting. [SpatialSchema](../gis/spatial_schema.blood) replays typed create, add, remove and drop operations for inspection. Its equality check rebuild targets an indexed 2D WGS84 MultiPolygon. Test against a copy before adapting this API for persistent data.
+* [Layer mapping](../gis/spatial_3d_layer.blood) handles selected 2D and 3D geometry, inheritance and relationships. The adapter limits inputs to eight geometry columns, UTF-8 data, 4,096 records and 16 MiB per batch. A router chooses a snapshot. [Catalog inspection](../gis/spatial_inspect.blood) accepts trusted standalone SQLite images up to 32 MiB without a WAL. [OGR inspection](../gis/spatial_inspect_ogr.blood) generates model text from bounded local data.
+* [GeoJSON](../gis/spatial_export.blood), [feeds](../gis/spatial_export_feeds.blood) and [sitemaps](../gis/spatial_sitemaps.blood) use local typed inputs and in-process routing. [KMZ](../gis/spatial_export_kmz.blood) uses one built-in template and verifies the single `doc.kml` member before reading a generated archive. [Map admin](../gis/spatial_admin.blood) accepts grants from a host and renders change-list fields. Authorization, URL dispatch and browser integration with a deployed admin require separate work.
+
 ## Limits
 
-The verified GDAL 3.8.4 and GEOS 3.12.1 checkpoint includes 356 named methods. Two of Django's spatial-reference tests require GDAL 3.9 or later and remain unclaimed. The adapter tests run without a spatial database. They do not establish PostGIS or SpatiaLite support, spatial migrations, model-field storage, arbitrary reprojection pipelines, multi-band raster processing, arbitrary raster warps or map administration. The [combined list](../compatibility/reports/combined-outstanding.csv) is authoritative for unresolved definitions. Core markers remain in place for adapter-only methods to preserve the SQLite inventory.
+The [GIS report](../compatibility/reports/gis-ports.json) counts only distinct methods whose original executions and both native modes passed. The verified environment uses GDAL 3.8.4 and GEOS 3.12.1. Two spatial-reference tests require GDAL 3.9 or later. SpatiaLite rejects a distance in miles for the geography `DWithin` case. Its original test failed in a separate probe and remains open. Geographic types use SpatiaLite geometry. PostGIS, persistent database integration, general migration inference, arbitrary reprojection pipelines, multi-band raster processing and live browser map behavior remain outside this evidence.
 
-The full verification command with `--postgres` also runs the isolated GIS suite before updating the combined report. The GIS suite itself does not need PostgreSQL or Docker.
+The [combined list](../compatibility/reports/combined-outstanding.csv) is authoritative for unresolved definitions. Core markers remain in place for adapter-only methods to preserve the SQLite inventory. The full verification command with `--postgres` also runs the isolated GIS suite before updating the combined report. Standalone GIS verification needs the PostgreSQL driver for Django imports. It does not need a PostgreSQL service or Docker.

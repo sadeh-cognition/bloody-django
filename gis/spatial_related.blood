@@ -1,0 +1,230 @@
+namespace briar
+
+// Related geographic model operations based on Django's GIS query APIs.
+// See compatibility/LICENSE.Django. The public API accepts typed model rows
+// and closed operations. The underlying SQL compiler is package-private.
+
+pub shareable extern service SpatialRelatedApi {
+    priv fn run(data: [u8],query: [u8],args: [u8],transforms: i32,mut out: [u8]) -> i32 = "briar_spatial_related"
+}
+
+@derive(std.Eq,std.Show)
+pub enum SpatialRelationError {
+    Invalid(str),Missing,Multiple,Limit,Database,Malformed,
+}
+
+@derive(std.Json)
+priv struct StoredPlace { id: i64, point: str }
+
+@derive(std.Json)
+priv struct StoredCity { id: i64, name: str, state: str, location: i64 }
+
+@derive(std.Json)
+priv struct StoredAugmentation { id: i64, extra: str }
+
+@derive(std.Json)
+priv struct StoredListing { id: i64, listing: str, location: i64 }
+
+@derive(std.Json)
+priv struct StoredParcel {
+    id: i64,
+    name: str,
+    city: i64,
+    center1: str,
+    center2: str,
+    point_srid: i64,
+    border1: str,
+    border2: str,
+    area_srid: i64,
+}
+
+@derive(std.Json)
+priv struct StoredAuthor { id: i64, name: str, dob: str }
+
+@derive(std.Json)
+priv struct StoredPublication { id: i64, title: str, author: Option<i64> }
+
+@derive(std.Json)
+priv struct StoredEvent { id: i64, name: str, stamp: str }
+
+@derive(std.Json)
+priv struct RelationSnapshot {
+    locations: Vec<StoredPlace> = [],
+    cities: Vec<StoredCity> = [],
+    augmented: Vec<StoredAugmentation> = [],
+    entries: Vec<StoredListing> = [],
+    parcels: Vec<StoredParcel> = [],
+    authors: Vec<StoredAuthor> = [],
+    articles: Vec<StoredPublication> = [],
+    books: Vec<StoredPublication> = [],
+    events: Vec<StoredEvent> = [],
+}
+
+/// A bounded set of related rows. Each projection materializes the snapshot
+/// in a private SpatiaLite database. FK and uniqueness constraints are
+/// enforced when querying. No native connection outlives a projection.
+pub struct SpatialRelations {
+    priv data: RelationSnapshot = RelationSnapshot {},
+    priv count: u64 = 0,
+    priv bytes: u64 = 0,
+    priv needs_projection: bool = false,
+}
+
+priv fn SpatialRelations.reserve(mut db: SpatialRelations,id: i64,size: u64) fails { SpatialRelationError } {
+    if id <= 0 { fail SpatialRelationError.Invalid("Expected a positive primary key.") }
+    if db.count >= 4096 || db.bytes+size > 8388608 { fail SpatialRelationError.Limit }
+    db.count += 1
+    db.bytes += size
+}
+
+priv fn related_input(text: str) fails { SpatialRelationError } {
+    if text.len() > 4096 || text.contains("\0") { fail SpatialRelationError.Invalid("Invalid related text.") }
+}
+
+priv fn related_shape(shape: Topology,kind: str,target: i64) -> i64 fails { SpatialRelationError } {
+    let source = shape.srid ?? target
+    if shape.geom_type != kind || shape.has_z() || shape.num_coords == 0 || (source != target && !(target == 2276 && source == 4326)) {
+        fail SpatialRelationError.Invalid("Expected nonempty $kind, SRID $target.")
+    }
+    source
+}
+
+pub fn SpatialRelations.add_location(mut db: SpatialRelations,id: i64,point: Topology)
+    needs { TopologyApi } fails { SpatialRelationError,GisError } {
+    let _ = related_shape(point,"Point",4326)?
+    let text = point.wkt()?
+    db.reserve(id,text.len())?
+    db.data.locations.push(StoredPlace { id,point: move text })
+}
+
+pub fn SpatialRelations.add_city(mut db: SpatialRelations,id: i64,name: str,state: str,location: i64)
+    fails { SpatialRelationError } {
+    related_input(name)?
+    related_input(state)?
+    db.reserve(id,name.len()+state.len())?
+    db.data.cities.push(StoredCity { id,name: name.clone(),state: state.clone(),location })
+}
+
+pub fn SpatialRelations.augment_location(mut db: SpatialRelations,id: i64,extra: str)
+    fails { SpatialRelationError } {
+    related_input(extra)?
+    db.reserve(id,extra.len())?
+    db.data.augmented.push(StoredAugmentation { id,extra: extra.clone() })
+}
+
+pub fn SpatialRelations.add_listing(mut db: SpatialRelations,id: i64,listing: str,location: i64)
+    fails { SpatialRelationError } {
+    related_input(listing)?
+    db.reserve(id,listing.len())?
+    db.data.entries.push(StoredListing { id,listing: listing.clone(),location })
+}
+
+pub struct RelatedParcel {
+    pub id: i64,
+    pub name: str,
+    pub city: i64,
+    pub center1: Topology,
+    pub center2: Topology,
+    pub border1: Topology,
+    pub border2: Topology,
+}
+
+/// The second geometry pair is stored as EPSG:2276. Inputs tagged 4326 are
+/// transformed in the database on insert, including polygon geometries.
+pub fn SpatialRelations.add_parcel(mut db: SpatialRelations,item: RelatedParcel)
+    needs { TopologyApi } fails { SpatialRelationError,GisError } {
+    related_input(item.name)?
+    let _ = related_shape(item.center1,"Point",4326)?
+    let _ = related_shape(item.border1,"Polygon",4326)?
+    let point_srid = related_shape(item.center2,"Point",2276)?
+    let area_srid = related_shape(item.border2,"Polygon",2276)?
+    let record = StoredParcel { id: item.id,name: item.name.clone(),city: item.city,
+        center1: item.center1.wkt()?,center2: item.center2.wkt()?,point_srid,
+        border1: item.border1.wkt()?,border2: item.border2.wkt()?,area_srid }
+    db.reserve(item.id,record.name.len()+record.center1.len()+record.center2.len()+record.border1.len()+record.border2.len())?
+    if point_srid != 2276 || area_srid != 2276 { db.needs_projection = true }
+    db.data.parcels.push(move record)
+}
+
+pub fn SpatialRelations.add_author(mut db: SpatialRelations,id: i64,name: str,dob: str) fails { SpatialRelationError } {
+    related_input(name)?
+    let _ = std.time.parse_date(dob) ?? fail SpatialRelationError.Invalid("Expected YYYY-MM-DD.")
+    db.reserve(id,name.len()+dob.len())?
+    db.data.authors.push(StoredAuthor { id,name: name.clone(),dob: dob.clone() })
+}
+
+pub fn SpatialRelations.add_article(mut db: SpatialRelations,id: i64,title: str,author: i64) fails { SpatialRelationError } {
+    related_input(title)?
+    db.reserve(id,title.len())?
+    db.data.articles.push(StoredPublication { id,title: title.clone(),author: .Some(author) })
+}
+
+pub fn SpatialRelations.add_book(mut db: SpatialRelations,id: i64,title: str,author: Option<i64> = .None)
+    fails { SpatialRelationError } {
+    related_input(title)?
+    db.reserve(id,title.len())?
+    db.data.books.push(StoredPublication { id,title: title.clone(),author })
+}
+
+pub fn SpatialRelations.add_event(mut db: SpatialRelations,id: i64,name: str,instant: std.time.Timestamp)
+    fails { SpatialRelationError } {
+    related_input(name)?
+    let stamp = std.time.format_rfc3339(instant)
+    db.reserve(id,name.len()+stamp.len())?
+    db.data.events.push(StoredEvent { id,name: name.clone(),stamp: move stamp })
+}
+
+struct RelationPlan {
+    sql: str,
+    params: Vec<str> = [],
+    transforms: bool = false,
+}
+
+struct RelationResult { cells: Vec<std.json.Value> }
+
+fn RelationPlan.fetch(plan: RelationPlan,db: SpatialRelations)
+    -> Vec<RelationResult> needs { SpatialRelatedApi } fails { SpatialRelationError } {
+    if plan.sql.len() > 65536 || plan.params.len() > 256 { fail SpatialRelationError.Limit }
+    let source = std.bytes.of_str(std.json.encode(db.data))
+    let arguments = std.bytes.of_str(std.json.encode(plan.params))
+    if source.len() > 8388608 || arguments.len() > 8388608 { fail SpatialRelationError.Limit }
+    let sql = std.bytes.of_str(plan.sql)
+    let project = if db.needs_projection || plan.transforms { 1i32 } else { 0i32 }
+    let out: Vec<u8> = Vec.filled(4096,0)
+    for _ in 0..2 {
+        let n = out.len()
+        let size = SpatialRelatedApi.run(source,sql,arguments,project,mut out.items.slice_mut(0,n))
+        if size < 0 || size > 16777216 { fail SpatialRelationError.Database }
+        if size.to_u64() > n { out.resize_u8(size.to_u64(),0); continue }
+        let text = std.text.from_utf8_slice(out[0..size.to_u64()]) ?? fail SpatialRelationError.Malformed
+        let rows: Vec<RelationResult> = []
+        for line in text.split("\n") {
+            if line.is_empty() { continue }
+            let cells = std.json.decode<Vec<std.json.Value>>(line) ?? fail SpatialRelationError.Malformed
+            rows.push(RelationResult { cells: move cells })
+        }
+        return move rows
+    }
+    fail SpatialRelationError.Database
+}
+
+fn RelationResult.cell(row: RelationResult,index: u64) -> std.json.Value fails { SpatialRelationError } {
+    if index >= row.cells.len() { fail SpatialRelationError.Malformed }
+    row.cells[index].clone()
+}
+
+fn RelationResult.text(row: RelationResult,index: u64) -> str fails { SpatialRelationError } {
+    let .Str { value: text } = row.cell(index)? else { fail SpatialRelationError.Malformed }
+    text.clone()
+}
+
+fn RelationResult.number(row: RelationResult,index: u64) -> i64 fails { SpatialRelationError } {
+    std.json.decode<i64>(std.json.encode(row.cell(index)?)) ?? fail SpatialRelationError.Malformed
+}
+
+fn RelationResult.shape(row: RelationResult,index: u64,srid: i64 = 4326)
+    -> Topology needs { TopologyApi } fails { SpatialRelationError,GisError } {
+    let geom = Topology.from_hex(row.text(index)?)?
+    geom.srid = .Some(srid)
+    move geom
+}

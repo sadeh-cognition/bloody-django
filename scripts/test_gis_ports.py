@@ -60,6 +60,12 @@ class TestGISVerification(unittest.TestCase):
         self.assertEqual(originals, {NAME: NAME, NAME.replace("MixinTest", "MixinTestSingle"): NAME})
         self.assertEqual(manifest, ["briar.django " + NAME, "briar.extra"])
 
+    def test_admin_inherited_cases_require_both_sites(self):
+        method = "gis_tests.geoadmin.tests.GeoAdminTest.test_widget_empty_string"
+        index = {method: ("pending-related", "gis_related_tests.blood", 2)}
+        _, actual, _ = gis.selection(index, {PATH: TEST.replace(NAME, method)})
+        self.assertEqual(actual, {method: method, method.replace("GeoAdminTest", "GISAdminTests"): method})
+
     def test_bad_labels_and_unsupported_methods(self):
         for body in ("", TEST + "\n" + TEST, TEST.replace("django", "pending"),
                      TEST.replace("coords.get(0)? == 5", "true"), TEST.replace(NAME, "other.test_name"),

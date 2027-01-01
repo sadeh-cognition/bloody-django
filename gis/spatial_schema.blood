@@ -1,0 +1,201 @@
+namespace briar
+
+pub enum SpatialSchemaError { ImproperlyConfigured(str),Invalid(str) }
+pub enum SpatialMember {
+    Geometry(GeometryField),
+    Raster(RasterField),
+    Reference(str),
+    NullableInteger,
+    Text,
+}
+
+pub struct SpatialSchemaField {
+    pub name: str,
+    pub member: SpatialMember,
+    pub blank: bool = false,
+}
+
+pub struct SpatialSchemaModel {
+    pub table: str,
+    pub unique_name: bool = false,
+    pub fields: Vec<SpatialSchemaField> = [],
+}
+
+/// A typed migration journal for an in-memory schema. Each query replays
+/// the journal in one fresh transaction before reading actual DB metadata.
+pub struct SpatialSchema {
+    priv journal: Vec<str> = [],
+    priv models: Map<str,SpatialSchemaModel> = Map.new(),
+}
+
+pub fn SpatialSchema.new() -> SpatialSchema { SpatialSchema {} }
+
+priv fn valid_spatial_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 80 { return false }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if c >= 'a' && c <= 'z' { continue }
+        if i == 0 || !(c == '_' || std.text.is_ascii_digit(c)) { return false }
+    }
+    true
+}
+
+priv fn schema_flag(value: bool) -> str { if value { "1" } else { "0" } }
+
+pub fn SpatialSchema.add(mut editor: SpatialSchema,table: str,field: SpatialSchemaField)
+    fails { SpatialSchemaError } {
+    let model = editor.models.get_cloned(table) ?? fail SpatialSchemaError.Invalid("Unknown table.")
+    let name = field.name
+    if !valid_spatial_key(name) || name == "id" || (model.unique_name && name == "name") {
+        fail SpatialSchemaError.Invalid("Invalid field.")
+    }
+    for previous in model.fields {
+        if previous.name == name { fail SpatialSchemaError.Invalid("Duplicate field.") }
+    }
+    match field.member {
+        .Raster(_) => fail SpatialSchemaError.ImproperlyConfigured("Raster fields require backends with raster support."),
+        .Geometry(spec) => {
+            if spec.srid < 1 || spec.srid > 999999 || (spec.dim != 2 && spec.dim != 3) {
+                fail SpatialSchemaError.Invalid("Unsupported dimension or CRS.")
+            }
+            let kind = std.text.upper(spec.kind.name())
+            editor.journal.push("ensure\t${spec.srid}")
+            editor.journal.push("ddl.add\t$table\t$name\t${schema_flag(spec.spatial_index)}\t$kind\t${spec.srid}\t${spec.dim}")
+        },
+        .Reference(target) => {
+            if !editor.models.contains(target) { fail SpatialSchemaError.Invalid("Unknown reference.") }
+            editor.journal.push("ddl.reference\t$table\t$name\t$target")
+        },
+        .Text => editor.journal.push("ddl.attribute\t$table\t$name\ttext"),
+        .NullableInteger => editor.journal.push("ddl.attribute\t$table\t$name\tinteger"),
+    }
+    model.fields.push(field.clone())
+    let _ = editor.models.insert(table.clone(),move model)
+}
+
+pub fn SpatialSchema.create(mut editor: SpatialSchema,model: SpatialSchemaModel) fails { SpatialSchemaError } {
+    let table = model.table
+    if !valid_spatial_key(table) || editor.models.contains(table) {
+        fail SpatialSchemaError.Invalid("Invalid table name.")
+    }
+    let next = editor.clone()
+    let prefix = if model.unique_name { "unique" } else { "empty" }
+    next.journal.push("ddl.create\t$table\t$prefix")
+    let _ = next.models.insert(table.clone(),SpatialSchemaModel {table: table.clone(),unique_name: model.unique_name})
+    for field in model.fields { next.add(table,field)? }
+    editor = move next
+}
+
+pub fn SpatialSchema.remove(mut editor: SpatialSchema,table: str,name: str) fails { SpatialSchemaError } {
+    let model = editor.models.get_cloned(table) ?? fail SpatialSchemaError.Invalid("Unknown table.")
+    let kept: Vec<SpatialSchemaField> = []
+    for field in model.fields {
+        if field.name == name {
+            let .Geometry(spec) = field.member else { fail SpatialSchemaError.Invalid("Expected a geometry field.") }
+            editor.journal.push("ddl.remove\t$table\t$name\t${schema_flag(spec.spatial_index)}")
+        } else { kept.push(field.clone()) }
+    }
+    if kept.len() == model.fields.len() { fail SpatialSchemaError.Invalid("No such column.") }
+    model.fields = move kept
+    let _ = editor.models.insert(table.clone(),move model)
+}
+
+pub fn SpatialSchema.drop(mut editor: SpatialSchema,table: str) fails { SpatialSchemaError } {
+    let model = editor.models.get_cloned(table) ?? fail SpatialSchemaError.Invalid("Unknown table.")
+    for field in model.fields {
+        if field.member is .Geometry(_) { editor.remove(table,field.name)? }
+    }
+    editor.journal.push("ddl.drop\t$table")
+    let _ = editor.models.remove(table)
+}
+
+/// SQLite needs a table rebuild. Support the indexed, two-dimensional
+/// WGS84 MultiPolygon case and reject other schemas before replay.
+pub fn SpatialSchema.add_equal_check(mut editor: SpatialSchema,table: str,column: str,name: str,polygon: Topology)
+    needs { TopologyApi } fails { SpatialSchemaError,GisError } {
+    let bad = SpatialSchemaError.Invalid("Unsupported spatial constraint.")
+    let model = editor.models.get_cloned(table) ?? fail bad
+    if !valid_spatial_key(name) || polygon.geom_type != "Polygon" || (polygon.srid ?? 4326) != 4326 {
+        fail bad
+    }
+    for field in model.fields {
+        if field.name == column && field.member is .Geometry(spec) && spec.kind == .MultiPolygon &&
+            spec.dim == 2 && spec.srid == 4326 && spec.spatial_index {
+            editor.journal.push("ddl.check\t$table\t$column\t$name\t${polygon.wkt()?}")
+            return
+        }
+    }
+    fail bad
+}
+
+pub enum SpatialInspection { Tables,Columns,GeometryColumns,Index(str),Definition }
+
+pub fn SpatialSchema.inspect(editor: SpatialSchema,table: str,view: SpatialInspection)
+    -> Vec<Vec<str>> needs { SpatialSessionApi } fails { GisError } {
+    if !valid_spatial_key(table) { fail GisError.ValueError("Invalid spatial table name.") }
+    let batch = SpatialSession { commands: editor.journal.clone() }
+    let query = match view {
+        .Tables => "tables\t$table",
+        .Columns => "columns\t$table",
+        .GeometryColumns => "metadata\t$table",
+        .Definition => "definition\t$table",
+        .Index(column) => {
+            if !valid_spatial_key(column) { fail GisError.ValueError("Invalid field name.") }
+            "spindex\t$table\t$column"
+        },
+    }
+    batch.commands.push(move query)
+    batch.query()?
+}
+
+pub fn SpatialSchema.geometry_column_name() -> str needs { SpatialSessionApi } fails { GisError } {
+    let source = SpatialSession {commands: ["registry"]}
+    for row in source.query()? {
+        if row[0].ends_with("_geometry_column") { return row[0].clone() }
+    }
+    fail GisError.ValueError("Missing geometry registry.")
+}
+
+/// An ordered create-model migration followed by additional fields.
+/// Reversing drops the owned models in reverse order, including indexes.
+pub struct SpatialMigration {
+    pub previous: str,
+    pub version: str,
+    pub create_models: Vec<SpatialSchemaModel>,
+    pub add_fields: Vec<(str,SpatialSchemaField)> = [],
+}
+
+pub fn SpatialMigration.migrate(plan: SpatialMigration,mut editor: SpatialSchema,target: str)
+    fails { SpatialSchemaError } {
+    let next = editor.clone()
+    if plan.version.is_empty() || plan.version == plan.previous { fail SpatialSchemaError.Invalid("Ambiguous version.") }
+    if target == plan.version {
+        let created: Set<str> = Set.new()
+        for model in plan.create_models {
+            next.create(model)?
+            let _ = created.insert(model.table.clone())
+        }
+        for item in plan.add_fields {
+            let (table,field) = item
+            if !created.contains(table) { fail SpatialSchemaError.Invalid("Field outside migration.") }
+            next.add(table,field)?
+        }
+    } else if target == plan.previous {
+        for i in 0..plan.create_models.len() {
+            next.drop(plan.create_models[plan.create_models.len()-i-1].table)?
+        }
+    } else { fail SpatialSchemaError.Invalid("Unknown target version.") }
+    editor = move next
+}
+
+/// Exercise the actual table constraints with a candidate value. The
+/// insert is confined to the replay and never changes the journal.
+pub fn SpatialSchema.validate_sample(editor: SpatialSchema,table: str,column: str,shape: Topology)
+    needs { TopologyApi,SpatialSessionApi } fails { GisError } {
+    if !valid_spatial_key(table) || !valid_spatial_key(column) || (shape.srid ?? 4326) != 4326 {
+        fail GisError.ValueError("Invalid spatial sample.")
+    }
+    let batch = SpatialSession { commands: editor.journal.clone() }
+    batch.commands.push("ddl.sample\t$table\t$column\t${shape.wkt()?}")
+    let _ = batch.query()?
+}

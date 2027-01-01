@@ -1,0 +1,174 @@
+namespace briar
+
+// Adapted from django/contrib/gis/utils/layermapping.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq,std.Show)
+pub enum LayerMapError {
+    Mapping(str),InvalidString(str),InvalidDecimal(str),Type(str),Value(str),
+    MissingForeignKey(str),Encoding(str),Storage(SpatialStoreError),
+}
+
+pub enum LayerType {
+    Char(u64),Text,Integer,Number,Decimal(u64,u64),Date,DateTime,Boolean,Uuid,ForeignKey(str),
+}
+
+pub struct LayerAttribute {
+    pub name: str,
+    pub kind: LayerType,
+    pub nullable: bool = false,
+}
+
+/// Flattened metadata for inherited fields. Geometry and scalar mappings
+/// are resolved against the whole declared chain at construction.
+pub struct LayerModel {
+    pub name: str,
+    pub geometry: SpatialStoreColumn,
+    pub fields: Vec<LayerAttribute> = [],
+}
+
+pub enum LayerSource { Column(str),Related(str,str) }
+pub enum LayerUnique { None,Name(str),Fields(Vec<str>),InvalidNumber(f64) }
+pub enum LayerSrs { Detect,Epsg(i64),Name(str) }
+
+pub struct LayerRouter {
+    pub default_write: str = "default",
+    pub by_model: Map<str,str> = Map.new(),
+}
+
+pub fn LayerRouter.for_write(router: LayerRouter,model: str) -> str {
+    router.by_model.get_cloned(model) ?? router.default_write.clone()
+}
+
+pub struct LayerOptions {
+    pub encoding: str = "utf-8",
+    pub transform: bool = true,
+    pub source: LayerSrs = .Detect,
+    pub unique: LayerUnique = .None,
+    pub router: LayerRouter = LayerRouter {},
+    pub using: Option<str> = .None,
+    pub trust: VectorTrust = .LocalFiles,
+    pub index: i64 = 0,
+}
+
+pub enum LayerRange {
+    All,Slice(GeoSlice),Bounds(i64,i64),Number(f64),Text(str),Path(VectorPath),
+}
+
+pub struct LayerSave {
+    pub strict: bool = false,
+    pub fid_range: LayerRange = .All,
+    pub step: Option<u64> = .None,
+    pub related: Map<str,SpatialTable> = Map.new(),
+}
+
+priv struct LayerBinding {
+    target: LayerAttribute,
+    source: str,
+}
+
+pub struct LayerMapping {
+    pub using: str,
+    priv layer: OgrLayer,
+    priv field: SpatialStoreColumn,
+    priv bindings: Vec<LayerBinding>,
+    priv unique: Vec<str>,
+    priv source: i64,
+    priv multi: bool,
+}
+
+priv fn layer_error() -> LayerMapError { .Mapping("Invalid source geometry or layer.") }
+
+priv fn layer_source_srid(layer: OgrLayer,config: LayerOptions,target: i32)
+    -> i64 needs { SrsApi } fails { LayerMapError } {
+    if !config.transform { return target.to_i64() }
+    let source = match config.source {
+        .Detect => layer.srs.clone() ?? fail LayerMapError.Mapping("Missing source spatial reference."),
+        .Epsg(id) => SpatialReference.epsg(id) ?? fail layer_error(),
+        .Name(name) => SpatialReference.new(name) ?? fail layer_error(),
+    }
+    let value = source.srid() ?? fail layer_error()
+    value ?? fail LayerMapError.Mapping("Expected a recognized source EPSG code.")
+}
+
+priv fn layer_unique_keys(unique: LayerUnique,identifiers: Set<str>) -> Vec<str> fails { LayerMapError } {
+    let keys: Vec<str> = match unique {
+        .None => [],.Name(key) => [key.clone()],.Fields(names) => names.clone(),
+        .InvalidNumber(_) => fail LayerMapError.Type("Expected a field name or sequence of field names."),
+    }
+    for key in keys {
+        if !identifiers.contains(key) { fail LayerMapError.Value("Invalid unique field \"$key\".") }
+    }
+    move keys
+}
+
+pub fn LayerMapping.open(path: str,model: LayerModel,columns: [(str,LayerSource)],config: LayerOptions = LayerOptions {})
+    -> LayerMapping needs { std.sys.Fs,OgrDatasetApi,OgrApi,SrsApi } fails { LayerMapError } {
+    let source = OgrDataSource.open(path,config.trust) ?? fail layer_error()
+    LayerMapping.from_layer(source.layer(config.index) ?? fail layer_error(),model,columns,config)?
+}
+
+pub fn LayerMapping.from_layer(layer: OgrLayer,model: LayerModel,columns: [(str,LayerSource)],
+    config: LayerOptions = LayerOptions {}) -> LayerMapping needs { SrsApi } fails { LayerMapError } {
+    let encoding = std.text.lower(config.encoding)
+    if encoding != "utf-8" && encoding != "utf8" { fail LayerMapError.Encoding(config.encoding.clone()) }
+    let field = model.geometry.field
+    let field_name = field.name.clone() ?? "geom"
+    let identifiers: Set<str> = Set.new()
+    let bindings: Vec<LayerBinding> = []
+    let multi = false
+    for (name,src) in columns {
+        if identifiers.contains(name) { fail LayerMapError.Mapping("Duplicate destination field.") }
+        let _ = identifiers.insert(name.clone())
+        if name == field_name {
+            let .Column(label) = src else { fail LayerMapError.Type("Expected a geometry mapping.") }
+            let expected = OgrGeomType.parse(label) ?? fail layer_error()
+            let actual = ogr_plain_type(layer.geom_type.num)
+            let target = store_code(field.kind).to_i64()
+            let z = layer.geom_type.num < 0 || (layer.geom_type.num >= 1000 && layer.geom_type.num < 2000) ||
+                layer.geom_type.num >= 3000
+            multi = actual >= 1 && actual <= 3 && target == actual+3
+            if (field.dim == 3 && !z) || ogr_plain_type(expected.num) != target ||
+               (actual != target && target != 0 && !multi) {
+                fail LayerMapError.Mapping("Invalid mapping geometry for $field_name.")
+            }
+            continue
+        }
+        let attribute: Option<LayerAttribute> = .None
+        for item in model.fields { if item.name == name { attribute = .Some(item.clone()) } }
+        let target = attribute ?? fail LayerMapError.Mapping("Unknown model field \"$name\".")
+        let key = match target.kind {
+            .ForeignKey(_) => {
+                let .Related(remote,key) = src else { fail LayerMapError.Type("Expected a related field mapping.") }
+                if remote != "name" { fail LayerMapError.Mapping("Unknown related field \"$remote\".") }
+                key.clone()
+            },
+            _ => {
+                let .Column(key) = src else { fail LayerMapError.Type("Expected a scalar field mapping.") }
+                key.clone()
+            },
+        }
+        if !layer.fields().contains(key) { fail LayerMapError.Mapping("Unknown OGR field \"$key\".") }
+        bindings.push(LayerBinding {target: move target,source: move key})
+    }
+    if !identifiers.contains(field_name) { fail LayerMapError.Mapping("Missing geometry mapping.") }
+    let unique = layer_unique_keys(config.unique,identifiers)?
+    let srid = layer_source_srid(layer,config,field.srid)?
+    let using = config.using.clone() ?? config.router.for_write(model.name)
+    LayerMapping {using: move using,layer: layer.clone(),field: model.geometry.clone(),
+        bindings: move bindings,source: srid,multi: multi,unique: move unique}
+}
+
+pub fn LayerMapping.geometry_field(mapping: LayerMapping) -> GeometryField { mapping.field.field.clone() }
+
+pub fn LayerMapping.verify_geom(mapping: LayerMapping,geom: OgrGeometry)
+    -> Topology needs { OgrApi,TopologyApi } fails { LayerMapError } {
+    let converted = geom.clone()
+    if converted.is_measured { converted.set_measured(.Some(false)) ?? fail layer_error() }
+    if mapping.field.field.dim == 2 && converted.is_3d { converted.set_3d(.Some(false)) ?? fail layer_error() }
+    if converted.empty { fail layer_error() }
+    let part = converted.geos() ?? fail layer_error()
+    part.srid = .Some(mapping.source)
+    if !mapping.multi { return move part }
+    Topology.from_parts(mapping.field.field.kind.name(),[part],.Some(mapping.source)) ?? fail layer_error()
+}

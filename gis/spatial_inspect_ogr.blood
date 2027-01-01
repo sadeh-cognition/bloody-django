@@ -1,0 +1,216 @@
+namespace briar
+
+// Adapted from django/contrib/gis/utils/ogrinspect.py and the matching
+// management command in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// No generated code is evaluated. Require plain identifiers so model names,
+/// field aliases and mapping entries cannot inject source lines.
+priv fn inspect_identifier(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 || std.text.is_ascii_digit(name.byte(0)) { return false }
+    for b in std.bytes.of_str(name) {
+        if b != '_' && !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) { return false }
+    }
+    let keywords: Vec<str> = ["False","None","True","and","as","assert","async","await","break","class",
+        "continue","def","del","elif","else","except","finally","for","from","global","if",
+        "import","in","is","lambda","nonlocal","not","or","pass","raise","return","try","while","with","yield"]
+    !keywords.contains(name)
+}
+
+pub enum InspectLayer { Index(i64),Name(str) }
+pub enum InspectFields { None,All,Only(Vec<str>) }
+
+pub struct OgrInspectOptions {
+    pub layer: InspectLayer = .Index(0),
+    pub geom_name: str = "geom",
+    pub name_field: Option<str> = .None,
+    pub multi_geom: bool = false,
+    pub imports: bool = true,
+    pub srid: Option<i64> = .None,
+    pub decimal: InspectFields = .None,
+    pub blank: InspectFields = .None,
+    pub nullable: InspectFields = .None,
+}
+
+priv fn inspect_includes(fields: InspectFields,name: str) -> bool {
+    match fields {
+        .All => true,
+        .None => false,
+        .Only(selected) => {
+            for field in selected { if std.text.eq_ignore_ascii_case(name,field) { return true } }
+            false
+        },
+    }
+}
+
+priv fn inspect_ogr_field(column: OgrColumn,options: OgrInspectOptions) -> str {
+    let params: Vec<str> = []
+    let field = match column.kind {
+        .String => {
+            params.push("max_length=${column.width}")
+            "CharField"
+        },
+        .Real => {
+            if inspect_includes(options.decimal,column.name) {
+                params.push("max_digits=${column.width}")
+                params.push("decimal_places=${column.precision}")
+                "DecimalField"
+            } else { "FloatField" }
+        },
+        .Integer => "IntegerField",.Integer64 => "BigIntegerField",.Date => "DateField",
+        .DateTime => "DateTimeField",.Time => "TimeField",
+    }
+    if inspect_includes(options.nullable,column.name) { params.push("null=True") }
+    if inspect_includes(options.blank,column.name) { params.push("blank=True") }
+    "models.$field(${std.text.join(params,", ")})"
+}
+
+priv fn inspect_field_name(column: OgrColumn) -> str fails { OgrError } {
+    let name = std.text.lower(column.name)
+    if name.ends_with("_") { name.push("field") }
+    if !inspect_identifier(name) {
+        fail OgrError.ValueError("The OGR column cannot be used as a model field: ${column.name}")
+    }
+    name
+}
+
+priv fn inspect_layer(source: OgrDataSource,options: OgrInspectOptions) -> (OgrLayer,OgrGeomType) fails { OgrError } {
+    if !inspect_identifier(options.geom_name) { fail OgrError.ValueError("Invalid geometry field name.") }
+    let layer = match options.layer {
+        .Name(name) => source.named(name)?,
+        .Index(n) => source.layer(n)?,
+    }
+    let names: Set<str> = Set.new()
+    let _ = names.insert(options.geom_name.clone())
+    for col in layer.columns {
+        let field = inspect_field_name(col)?
+        if names.contains(field) { fail OgrError.ValueError("Duplicate model field $field.") }
+        let _ = names.insert(field.clone())
+    }
+    if options.name_field is .Some(field) && !names.contains(field) {
+        fail OgrError.ValueError("Unknown display field.")
+    }
+    let number = layer.geom_type.num
+    // OGR represents 25D as a high bit on the underlying geometry code.
+    let base = ogr_plain_type(number)
+    if options.multi_geom && base >= 1 && base <= 3 {
+        number += 3
+    }
+    (move layer,OgrGeomType.number(number)?)
+}
+
+/// A mapping is ordered so a renderer can preserve source column order.
+pub fn OgrDataSource.layer_mapping(source: OgrDataSource,options: OgrInspectOptions = OgrInspectOptions {})
+    -> Vec<(str,str)> fails { OgrError } {
+    let (layer,kind) = inspect_layer(source,options)?
+    let entries: Vec<(str,str)> = []
+    for field in layer.columns { entries.push((inspect_field_name(field)?,field.name.clone())) }
+    entries.push((options.geom_name.clone(),std.text.upper(kind.name)))
+    move entries
+}
+
+/// Render the GeoDjango model for an already opened OGR dataset. Known WGS84
+/// is implicit. Unknown/absent spatial references generate srid=-1.
+pub fn OgrDataSource.ogrinspect(source: OgrDataSource,model: str,options: OgrInspectOptions = OgrInspectOptions {})
+    -> str needs { SrsApi } fails { OgrError,GisError } {
+    if !inspect_identifier(model) { fail OgrError.ValueError("Invalid model name.") }
+    let (layer,kind) = inspect_layer(source,options)?
+    let lines: Vec<str> = []
+    if options.imports {
+        lines.push("# This is an auto-generated Django model module created by ogrinspect.")
+        lines.push("from django.contrib.gis.db import models")
+        lines.push("")
+        lines.push("")
+    }
+    lines.push("class $model(models.Model):")
+    for field in layer.columns {
+        let name = inspect_field_name(field)?
+        lines.push("    $name = ${inspect_ogr_field(field,options)}")
+    }
+    let code = if options.srid is .Some(override) { override }
+        else if layer.srs is .Some(srs) { srs.srid()? ?? -1i64 }
+        else { -1i64 }
+    let param = if code == 4326 && options.srid.is_none() { "" } else { "srid=$code" }
+    let field_class = kind.django() ?? fail OgrError.TypeError("No matching geometry field.")
+    lines.push("    ${options.geom_name} = models.$field_class($param)")
+    if options.name_field is .Some(display) {
+        lines.push("")
+        lines.push("    def __str__(self): return self.$display")
+    }
+    std.text.join(lines,"\n")
+}
+
+pub fn ogrinspect(path: str,model: str,options: OgrInspectOptions = OgrInspectOptions {})
+    -> str needs { std.sys.Fs,OgrDatasetApi,OgrApi,SrsApi } fails { OgrError,GisError } {
+    OgrDataSource.open(path)?.ogrinspect(model,options)?
+}
+
+priv fn inspect_fields(text: str) -> InspectFields {
+    if std.text.eq_ignore_ascii_case(text,"true") { return .All }
+    .Only(text.split(","))
+}
+
+/// Parse arguments after the command name and return stdout including the
+/// final newline. Uses VectorPath's bounded local file rules. No VRT opt-in.
+pub fn ogrinspect_command(args: [str]) -> str needs { std.sys.Fs,OgrDatasetApi,OgrApi,SrsApi }
+    fails { OgrError,GisError } {
+    if args.len > 64 { fail OgrError.ValueError("Too many ogrinspect arguments.") }
+    let options = OgrInspectOptions {}
+    let mapping = false
+    let positional: Vec<str> = []
+    let at = 0u64
+    while at < args.len {
+        let arg = args[at].clone()
+        at += 1
+        if arg.len() > 4096 { fail OgrError.ValueError("Invalid ogrinspect argument length.") }
+        if !arg.starts_with("--") { positional.push(arg.clone())
+            continue }
+        if arg == "--multi-geom" { options.multi_geom = true
+            continue }
+        if arg == "--no-imports" { options.imports = false
+            continue }
+        if arg == "--mapping" { mapping = true
+            continue }
+        let key = arg.clone()
+        let value = ""
+        let split: Option<u64> = try arg.find("=")
+        if split is .Some(i) {
+            key = arg[0..i].clone()
+            value = arg[i+1..arg.len()].clone()
+        } else {
+            if at >= args.len || args[at].starts_with("--") || args[at].len() > 4096 {
+                fail OgrError.ValueError("Missing argument for $key.")
+            }
+            value = args[at].clone()
+            at += 1
+        }
+        match key {
+            "--blank" => options.blank = inspect_fields(value),
+            "--null" => options.nullable = inspect_fields(value),
+            "--decimal" => options.decimal = inspect_fields(value),
+            "--geom-name" => options.geom_name = value.clone(),
+            "--name-field" => options.name_field = .Some(value.clone()),
+            "--srid" => options.srid = .Some(std.num.parse_i64(value) ?? fail OgrError.ValueError("Invalid SRID.")),
+            "--layer" => {
+                let idx: Option<i64> = try std.num.parse_i64(value)
+                if idx is .Some(n) { options.layer = .Index(n) }
+                else { options.layer = .Name(value.clone()) }
+            },
+            _ => fail OgrError.ValueError("Unknown ogrinspect option: $key"),
+        }
+    }
+    if positional.len() != 2 { fail OgrError.ValueError("Expected a data source and model name.") }
+    let source = OgrDataSource.open(positional[0])?
+    let model = positional[1]
+    let output = source.ogrinspect(model,options)?
+    if mapping {
+        let label = std.text.lower(model)
+        output.push("\n\n\n# Auto-generated \x60LayerMapping\x60 dictionary for $model model\n${label}_mapping = {\n")
+        for (field,original) in source.layer_mapping(options)? {
+            output.push("    '$field': '$original',\n")
+        }
+        output.push("}")
+    }
+    output.push("\n")
+    output
+}

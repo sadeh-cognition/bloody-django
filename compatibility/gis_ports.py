@@ -26,6 +26,10 @@ SCOPES = (
     "gis_tests.layermap.tests.",
     "gis_tests.inspectapp.tests.",
     "gis_tests.geo3d.tests.",
+    "gis_tests.geogapp.tests.",
+    "gis_tests.rasterapp.test_rasterfield.",
+    "gis_tests.gis_migrations.",
+    "gis_tests.geoadmin.tests.",
     "gis_tests.distapp.tests.",
     "gis_tests.relatedapp.tests.",
     "gis_tests.geoapp.tests.",
@@ -80,7 +84,7 @@ def check_vector_fixtures(data, fixtures):
     for name in ("test_point", "test_poly", "test_vrt", "has_nulls", "cities",
                              "ch-city", "counties", "interstates", "gas_lines"):
         expected.update(f"{name}/{path}" for path in fixture_names(data / name))
-    actual = set(fixture_names(fixtures)) - {"raster.tif", "raster.u8", "geoapp.json", "distapp.json", "relatedapp.json"}
+    actual = set(fixture_names(fixtures)) - {"raster.tif", "raster.u8", "geoapp.json", "distapp.json", "relatedapp.json", "geogapp.json"}
     if actual != expected:
         raise ValueError(f"GIS vector fixture inventory differs: {sorted(actual ^ expected)}")
     for name in sorted(expected):
@@ -129,6 +133,8 @@ def selection(index, sources):
     for name in entries:
         if name.startswith(LIST):
             originals[name.replace(".ListMixinTest.", ".ListMixinTestSingle.")] = name
+        if name.startswith("gis_tests.geoadmin.tests.GeoAdminTest."):
+            originals[name.replace(".GeoAdminTest.", ".GISAdminTests.")] = name
     return entries, originals, sorted("briar." + name for name in manifest)
 
 
@@ -140,7 +146,8 @@ def plan():
 
 SPATIAL_SCOPES = ("gis_tests.geoapp.", "gis_tests.test_spatialrefsys.",
                   "gis_tests.distapp.", "gis_tests.relatedapp.", "gis_tests.geo3d.",
-                  "gis_tests.layermap.", "gis_tests.inspectapp.")
+                  "gis_tests.layermap.", "gis_tests.inspectapp.", "gis_tests.gis_migrations.",
+                  "gis_tests.geogapp.", "gis_tests.rasterapp.", "gis_tests.geoadmin.")
 
 
 def run_originals(root, originals):
@@ -187,10 +194,12 @@ def run_environment(root, originals, spatial):
     libraries = {key: os.environ[key] for key in ("GDAL_LIBRARY_PATH", "GEOS_LIBRARY_PATH",
                  "SPATIALITE_LIBRARY_PATH") if key in os.environ}
     aliases = ("default", "other") if spatial == "gis_tests.layermap" else ("default",)
+    admin = ["django.contrib.contenttypes", "django.contrib.auth", "django.contrib.admin",
+             "django.contrib.sessions", "django.contrib.messages"] if spatial == "gis_tests.geoadmin" else []
     settings.configure(
         SECRET_KEY="gis-test-only",
         INSTALLED_APPS=["django.contrib.gis", "django.contrib.sites",
-                        "django.contrib.sitemaps", spatial],
+                        "django.contrib.sitemaps", *admin, spatial],
         DATABASES={alias: {"ENGINE": "django.contrib.gis.db.backends.spatialite",
                            "NAME": ":memory:"} for alias in aliases},
         STATIC_URL="/static/", SITE_ID=1, DEFAULT_AUTO_FIELD="django.db.models.AutoField",
@@ -253,7 +262,7 @@ def reference(archive, originals):
         check_vector_fixtures(rasters.parent, GIS / "fixtures")
         check_geoapp_fixture(root / "tests/gis_tests/geoapp/fixtures/initial.json.gz",
                              GIS / "fixtures/geoapp.json")
-        for app in ("distapp", "relatedapp"):
+        for app in ("distapp", "relatedapp", "geogapp"):
             fixture = root / "tests/gis_tests" / app / "fixtures/initial.json"
             if fixture.read_bytes() != (GIS / "fixtures" / f"{app}.json").read_bytes():
                 raise ValueError(f"{app} fixture differs from Django")

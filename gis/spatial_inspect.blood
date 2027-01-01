@@ -1,0 +1,206 @@
+namespace briar
+
+// Adapted from django/contrib/gis/db/backends/spatialite/introspection.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+pub shareable extern service SpatialInspectApi {
+    priv fn catalog(create: i32,image: [u8],request: [u8],mut result: [u8]) -> i32 = "briar_spatial_inspect"
+}
+
+/// A compact schema builder for small standalone SpatiaLite databases.
+/// Each table receives an integer primary key and non-null scalar or
+/// geometry columns. SpatiaLite stores geography fields as geometry.
+/// This builder creates column metadata only and omits spatial indexes.
+pub enum InspectColumnType {
+    Geometry(GeometryField),Char(u32),Integer,BigInteger,Float,Date,DateTime,Time,
+}
+
+pub struct InspectSchema {
+    pub table: str,
+    pub columns: Vec<(str,InspectColumnType)>,
+}
+
+pub struct InspectedField {
+    pub name: str,
+    pub storage: str,
+    pub required: bool,
+    pub primary_key: bool,
+    pub srid: Option<i64>,
+    pub geometry: Option<OgrGeomType>,
+    pub dimension: Option<i64>,
+}
+
+/// A self-contained, rollback-journal SQLite image. The source is never
+/// modified. Inspect only trusted local snapshots with all writes committed.
+/// WAL databases require a backup snapshot from the original connection.
+pub struct SpatialCatalog { priv image: Vec<u8> }
+
+priv fn inspect_request_name(mut stream: std.bytes.Bytes,name: str) fails { OgrError } {
+    if !inspect_identifier(name) { fail OgrError.ValueError("Invalid spatial schema identifier.") }
+    stream.push_byte(name.len().to_u8())
+    for b in std.bytes.of_str(name) { stream.push_byte(b) }
+}
+
+priv fn inspect_descriptor(kind: InspectColumnType) -> (u8,u32,u8) fails { OgrError } {
+    match kind {
+        .Char(length) => {
+            if length == 0 || length > 1048576 { fail OgrError.ValueError("Invalid character field length.") }
+            (10,length,0)
+        },
+        .Integer => (11,0,0),.BigInteger => (12,0,0),.Float => (13,0,0),
+        .Date => (14,0,0),.DateTime => (15,0,0),.Time => (16,0,0),
+        .Geometry(field) => {
+            if field.srid <= 0 || (field.dim != 2 && field.dim != 3) {
+                fail OgrError.ValueError("Expected XY or XYZ geometry and a positive EPSG code.")
+            }
+            let code = OgrGeomType.parse(field.kind.name())?.num
+            (code.to_u8(),field.srid.to_u32(),field.dim.to_u8())
+        },
+    }
+}
+
+pub fn SpatialCatalog.create(tables: [InspectSchema]) -> SpatialCatalog needs { SpatialInspectApi } fails { OgrError } {
+    if tables.len == 0 || tables.len > 16 { fail OgrError.ValueError("Expected 1 to 16 spatial tables.") }
+    let stream = std.bytes.Bytes.new()
+    let count = 0u64
+    let tables_seen: Set<str> = Set.new()
+    for table in tables {
+        let key = std.text.lower(table.table)
+        if tables_seen.contains(key) { fail OgrError.ValueError("Duplicate table.") }
+        let _ = tables_seen.insert(key)
+        inspect_request_name(mut stream,table.table)?
+        count += table.columns.len()
+        if table.columns.is_empty() || table.columns.len() > 127 || count > 256 {
+            fail OgrError.ValueError("SpatiaLite column limit exceeded.")
+        }
+        stream.push_byte(table.columns.len().to_u8())
+        let labels: Set<str> = Set.new()
+        let _ = labels.insert("id")
+        for (name,column) in table.columns {
+            let label = std.text.lower(name)
+            if labels.contains(label) { fail OgrError.ValueError("Duplicate column.") }
+            let _ = labels.insert(label)
+            inspect_request_name(mut stream,name)?
+            let (kind,param,dim) = inspect_descriptor(column)?
+            stream.push_byte(kind)
+            stream.push_u32_le(param)
+            stream.push_byte(dim)
+        }
+    }
+    let cap = 1048576u64
+    for _ in 0..2 {
+        let bytes: Vec<u8> = Vec.filled(cap,0)
+        let rc = SpatialInspectApi.catalog(1,[],stream.view_of(),mut bytes.items.slice_mut(0,cap))
+        if rc <= 0 || rc > 33554432 { fail OgrError.GDALException("Unable to create SpatiaLite schema.") }
+        if rc.to_u64() <= cap { return SpatialCatalog { image: bytes[0..rc.to_u64()].to_vec() } }
+        cap = rc.to_u64()
+    }
+    fail OgrError.GDALException("Inconsistent SpatiaLite snapshot size.")
+}
+
+pub fn SpatialCatalog.from_image(bytes: [u8]) -> SpatialCatalog fails { OgrError } {
+    if bytes.len < 100 || bytes.len > 33554432 || bytes[18] != 1 || bytes[19] != 1 ||
+        std.text.from_utf8_lossy(bytes[0..16]) != "SQLite format 3\0" {
+        fail OgrError.ValueError("Expected a complete SQLite image using rollback journal mode.")
+    }
+    SpatialCatalog { image: bytes.to_vec() }
+}
+
+/// Open a committed offline snapshot selected by a trusted caller. Do not
+/// pass live database files, WAL sidecars or untrusted upload paths.
+pub fn SpatialCatalog.open(path: str) -> SpatialCatalog needs { std.sys.Fs } fails { OgrError } {
+    let source = std.sys.Fs.read_regular_bounded_nofollow(path,33554432) ??
+        fail OgrError.GDALException("Unable to read SQLite snapshot.")
+    SpatialCatalog.from_image(source.view_of())?
+}
+
+pub fn SpatialCatalog.bytes(db: SpatialCatalog) -> Vec<u8> { db.image.clone() }
+
+/// Use SQLite's actual table metadata joined with geometry_columns. No input
+/// table or column name becomes a SQL fragment in this operation.
+pub fn SpatialCatalog.describe(db: SpatialCatalog,table: str)
+    -> Vec<InspectedField> needs { SpatialInspectApi } fails { OgrError } {
+    let request = std.bytes.Bytes.new()
+    inspect_request_name(mut request,table)?
+    let result: Vec<u8> = Vec.filled(40960,0)
+    let size = SpatialInspectApi.catalog(0,db.image,request.view_of(),mut result.items.slice_mut(0,40960))
+    if size <= 0 || size > 40960 { fail OgrError.GDALException("Cannot inspect the requested spatial table.") }
+    let data = result[0..size.to_u64()]
+    let fields: Vec<InspectedField> = []
+    let at = 0u64
+    while at < data.len {
+        let name = dataset_text(data,mut at,128)?
+        let storage = dataset_text(data,mut at,128)?
+        let required = dataset_int(data,mut at)? == 1
+        let key = dataset_int(data,mut at)? > 0
+        let srid = dataset_int(data,mut at)?
+        let number = dataset_int(data,mut at)?
+        let dim = dataset_int(data,mut at)?
+        let field = InspectedField { name,storage,required,primary_key: key,srid: .None,geometry: .None,dimension: .None }
+        if number >= 0 {
+            if number > 3007 || number%1000 > 7 || dim < 2 || dim > 4 {
+                fail OgrError.ValueError("Invalid geometry_columns metadata.")
+            }
+            let kind = if number > 1000 && number%1000 != 0 { number%1000+OGR_WKB_25BIT } else { number%1000 }
+            field.geometry = .Some(OgrGeomType.number(kind)?)
+            field.srid = .Some(srid)
+            field.dimension = .Some(dim)
+        }
+        fields.push(move field)
+    }
+    move fields
+}
+
+priv fn inspect_model_column(field: InspectedField) -> str fails { OgrError } {
+    let params: Vec<str> = []
+    let kind = ""
+    if field.geometry is .Some(shape) {
+        kind = shape.django() ?? fail OgrError.TypeError("Unknown spatial column.")
+        if field.srid is .Some(srid) && srid != 4326 { params.push("srid=$srid") }
+        if field.dimension == .Some(3) { params.push("dim=3") }
+    } else {
+        let storage = std.text.upper(field.storage)
+        if storage.starts_with("VARCHAR(") && storage.ends_with(")") {
+            let length = std.num.parse_i64(storage[8..storage.len()-1]) ?? fail OgrError.TypeError("Invalid character field length.")
+            if length < 0 { fail OgrError.TypeError("Invalid character field length.") }
+            params.push("max_length=$length")
+            kind = "CharField"
+        } else {
+            kind = match storage {
+                "INTEGER" | "INT" => "IntegerField","BIGINT" => "BigIntegerField","DATE" => "DateField",
+                "REAL" | "FLOAT" | "DOUBLE" => "FloatField","DATETIME" => "DateTimeField","TIME" => "TimeField",
+                "TEXT" => "TextField","BLOB" => "BinaryField",
+                _ => fail OgrError.TypeError("Unknown SQLite column type."),
+            }
+        }
+    }
+    if field.primary_key { params.push("primary_key=True") }
+    else if !field.required { params.push("blank=True")
+        params.push("null=True") }
+    "models.$kind(${std.text.join(params,", ")})"
+}
+
+/// Render the selected table as an unmanaged GeoDjango model. Only trusted
+/// identifiers are emitted. Unknown SQL types produce an explicit error.
+pub fn SpatialCatalog.inspectdb(db: SpatialCatalog,table: str) -> str needs { SpatialInspectApi } fails { OgrError } {
+    let fields = db.describe(table)?
+    let model = ""
+    for part in table.split("_") {
+        if part.is_empty() { continue }
+        model.push(std.text.upper(part[0..1]))
+        model.push(std.text.lower(part[1..part.len()]))
+    }
+    if !inspect_identifier(model) { fail OgrError.ValueError("Invalid generated model name.") }
+    let lines: Vec<str> = ["from django.contrib.gis.db import models","","","class $model(models.Model):"]
+    for field in fields {
+        if !inspect_identifier(field.name) { fail OgrError.ValueError("Invalid generated field name.") }
+        if field.primary_key && field.name == "id" && std.text.upper(field.storage) == "INTEGER" { continue }
+        lines.push("    ${field.name} = ${inspect_model_column(field)?}")
+    }
+    lines.push("")
+    lines.push("    class Meta:")
+    lines.push("        managed = False")
+    lines.push("        db_table = '$table'")
+    lines.push("")
+    std.text.join(lines,"\n")
+}

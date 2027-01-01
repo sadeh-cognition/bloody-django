@@ -1,0 +1,192 @@
+namespace briar
+
+pub struct RelatedLocation {
+    pub id: i64,
+    priv cached: Option<Topology> = .None,
+    pub num_cities: Option<i64> = .None,
+}
+
+pub fn RelatedLocation.loaded(record: RelatedLocation) -> bool { record.cached.is_some() }
+
+/// Deferred access issues a separate lookup and retains the decoded
+/// geometry, so subsequent reads do not touch the database.
+pub fn RelatedLocation.point(mut record: RelatedLocation,db: SpatialRelations)
+    -> Topology needs { SpatialRelatedApi,TopologyApi } fails { SpatialRelationError,GisError } {
+    if record.cached is .Some(point) { return point.clone() }
+    let plan = RelationPlan { sql: "SELECT json_array(hex(AsBinary(point))) FROM location WHERE id=?",params: ["${record.id}"] }
+    let rows = plan.fetch(db)?
+    if rows.len() != 1 { fail SpatialRelationError.Missing }
+    let point = rows[0].shape(0)?
+    record.cached = .Some(point.clone())
+    move point
+}
+
+@derive(Copy,std.Eq)
+pub enum LocationProjection { All, DeferPoint, WithCityCount }
+
+pub fn SpatialRelations.locations(db: SpatialRelations,projection: LocationProjection = .All,id: Option<i64> = .None)
+    -> Vec<RelatedLocation> needs { SpatialRelatedApi,TopologyApi } fails { SpatialRelationError,GisError } {
+    let cols = match projection {
+        .All => "l.id,hex(AsBinary(l.point))",
+        .DeferPoint => "l.id",
+        .WithCityCount => "l.id,hex(AsBinary(l.point)),count(c.id)",
+    }
+    let plan = RelationPlan { sql: "SELECT json_array($cols) FROM location l" }
+    if projection == .WithCityCount { plan.sql.push(" LEFT JOIN city c ON c.location_id=l.id") }
+    if id is .Some(pk) { plan.sql.push(" WHERE l.id=?"); plan.params.push("$pk") }
+    if projection == .WithCityCount { plan.sql.push(" GROUP BY l.id,l.point") }
+    plan.sql.push(" ORDER BY l.id")
+    let records: Vec<RelatedLocation> = []
+    for row in plan.fetch(db)? {
+        let item = RelatedLocation { id: row.number(0)? }
+        if projection != .DeferPoint { item.cached = .Some(row.shape(1)?) }
+        if projection == .WithCityCount { item.num_cities = .Some(row.number(2)?) }
+        records.push(move item)
+    }
+    records
+}
+
+pub enum SpatialColumnValue { Integer(i64),Geometry(Topology) }
+
+pub fn SpatialRelations.location_values(db: SpatialRelations,projection: LocationProjection = .All,id: Option<i64> = .None)
+    -> Vec<Map<str,SpatialColumnValue>> needs { SpatialRelatedApi,TopologyApi } fails { SpatialRelationError,GisError } {
+    let records: Vec<Map<str,SpatialColumnValue>> = []
+    for item in db.locations(projection,id)? {
+        let fields: Map<str,SpatialColumnValue> = Map.new()
+        fields.insert("id",.Integer(item.id))
+        if item.cached is .Some(shape) { fields.insert("point",.Geometry(shape.clone())) }
+        if item.num_cities is .Some(n) { fields.insert("num_cities",.Integer(n)) }
+        records.push(move fields)
+    }
+    records
+}
+
+pub fn SpatialRelations.location_values_list(db: SpatialRelations)
+    -> Vec<(i64,Topology)> needs { SpatialRelatedApi,TopologyApi } fails { SpatialRelationError,GisError } {
+    let plan = RelationPlan { sql: "SELECT json_array(id,hex(AsBinary(point))) FROM location ORDER BY id" }
+    let records: Vec<(i64,Topology)> = []
+    for row in plan.fetch(db)? { records.push((row.number(0)?,row.shape(1)?)) }
+    records
+}
+
+pub struct RelatedCity {
+    pub id: i64,
+    pub name: str,
+    pub state: str,
+    pub location: RelatedLocation,
+}
+
+@derive(Copy,std.Eq)
+pub enum RelatedLoad { Deferred, All, Location }
+
+pub struct RelatedCityQuery {
+    pub name: Option<str> = .None,
+    pub state: Option<str> = .None,
+    pub exclude_state: Option<str> = .None,
+    pub exclude_names: Vec<str> = [],
+    pub within_any: Vec<Topology> = [],
+    pub select_related: RelatedLoad = .Deferred,
+}
+
+/// Union the two location-within filters. A disjunction between a
+/// restricted and unrestricted query would mean all rows, so reject mixed
+/// fields instead of silently changing the meaning of the combination.
+pub fn RelatedCityQuery.or_with(left: RelatedCityQuery,right: RelatedCityQuery) -> RelatedCityQuery fails { SpatialRelationError } {
+    for q in [left.clone(),right.clone()] {
+        if q.name.is_some() || q.state.is_some() || q.exclude_state.is_some() ||
+            !q.exclude_names.is_empty() || q.within_any.is_empty() {
+            fail SpatialRelationError.Invalid("Expected two spatial masks.")
+        }
+    }
+    let combined = left.clone()
+    for shape in right.within_any { combined.within_any.push(shape.clone()) }
+    move combined
+}
+
+fn RelationPlan.cities(mut plan: RelationPlan,filter: RelatedCityQuery)
+    needs { TopologyApi } fails { SpatialRelationError,GisError } {
+    let terms: Vec<str> = []
+    if filter.name is .Some(name) { related_input(name)?;terms.push("c.name=?");plan.params.push(name.clone()) }
+    if filter.state is .Some(state) { related_input(state)?;terms.push("c.state=?");plan.params.push(state.clone()) }
+    if filter.exclude_state is .Some(skip) { related_input(skip)?;terms.push("c.state<>?");plan.params.push(skip.clone()) }
+    if filter.exclude_names.len() > 128 || filter.within_any.len() > 32 { fail SpatialRelationError.Limit }
+    if !filter.exclude_names.is_empty() {
+        let args: Vec<str> = []
+        for name in filter.exclude_names { related_input(name)?;plan.params.push(name.clone());args.push("?") }
+        let slots = std.text.join(args,",")
+        terms.push("c.name NOT IN ($slots)")
+    }
+    if !filter.within_any.is_empty() {
+        let regions: Vec<str> = []
+        let used = 0u64
+        for shape in filter.within_any {
+            let _ = related_shape(shape,"Polygon",4326)?
+            let wkt = shape.wkt()?
+            used += wkt.len()
+            if used > 8388608 { fail SpatialRelationError.Limit }
+            plan.params.push(move wkt)
+            regions.push("ST_Within(l.point,GeomFromText(?,4326))=1")
+        }
+        let condition = std.text.join(regions," OR ")
+        terms.push("($condition)")
+    }
+    if !terms.is_empty() { plan.sql.push(" WHERE ");plan.sql.push(std.text.join(terms," AND ")) }
+}
+
+pub fn SpatialRelations.cities(db: SpatialRelations,filter: RelatedCityQuery = RelatedCityQuery {})
+    -> Vec<RelatedCity> needs { SpatialRelatedApi,TopologyApi } fails { SpatialRelationError,GisError } {
+    let eager = filter.select_related != .Deferred
+    let fields = if eager { "c.id,c.name,c.state,l.id,hex(AsBinary(l.point))" } else { "c.id,c.name,c.state,c.location_id" }
+    let plan = RelationPlan { sql: "SELECT json_array($fields) FROM city c" }
+    if eager || !filter.within_any.is_empty() { plan.sql.push(" JOIN location l ON c.location_id=l.id") }
+    plan.cities(filter)?
+    plan.sql.push(" ORDER BY c.id")
+    let cities: Vec<RelatedCity> = []
+    for row in plan.fetch(db)? {
+        let location = RelatedLocation { id: row.number(3)? }
+        if eager { location.cached = .Some(row.shape(4)?) }
+        cities.push(RelatedCity { id: row.number(0)?,name: row.text(1)?,state: row.text(2)?,location: move location })
+    }
+    cities
+}
+
+pub fn SpatialRelations.city(db: SpatialRelations,name: str) -> RelatedCity
+    needs { SpatialRelatedApi,TopologyApi } fails { SpatialRelationError,GisError } {
+    let cities = db.cities(RelatedCityQuery { name: .Some(name.clone()),select_related: .Location })?
+    if cities.is_empty() { fail SpatialRelationError.Missing }
+    if cities.len() > 1 { fail SpatialRelationError.Multiple }
+    cities[0].clone()
+}
+
+pub fn SpatialRelations.city_keys(db: SpatialRelations)
+    -> Vec<Map<str,i64>> needs { SpatialRelatedApi } fails { SpatialRelationError } {
+    let plan = RelationPlan { sql: "SELECT json_array(c.id,l.id) FROM city c JOIN location l ON l.id=c.location_id ORDER BY c.id" }
+    let rows: Vec<Map<str,i64>> = []
+    for row in plan.fetch(db)? {
+        let ids: Map<str,i64> = Map.new()
+        ids.insert("id",row.number(0)?)
+        ids.insert("location__id",row.number(1)?)
+        rows.push(move ids)
+    }
+    rows
+}
+
+pub struct RelatedListing {
+    pub id: i64,
+    pub listing: str,
+    pub extra_text: str,
+    pub location: RelatedLocation,
+}
+
+/// Join the directory to a subclass that inherits its primary key and
+/// geometry from the location table.
+pub fn SpatialRelations.directory(db: SpatialRelations)
+    -> Vec<RelatedListing> needs { SpatialRelatedApi,TopologyApi } fails { SpatialRelationError,GisError } {
+    let plan = RelationPlan { sql: "SELECT json_array(d.id,d.listing,a.extra_text,l.id,hex(AsBinary(l.point))) FROM directory d JOIN augmented a ON a.id=d.location_id JOIN location l ON l.id=a.id ORDER BY d.id" }
+    let entries: Vec<RelatedListing> = []
+    for row in plan.fetch(db)? {
+        let loc = RelatedLocation { id: row.number(3)?,cached: .Some(row.shape(4)?) }
+        entries.push(RelatedListing { id: row.number(0)?,listing: row.text(1)?,extra_text: row.text(2)?,location: move loc })
+    }
+    entries
+}

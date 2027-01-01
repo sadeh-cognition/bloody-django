@@ -1,0 +1,212 @@
+namespace briar
+
+/// Closed column paths carry both their physical name and storage SRID.
+/// A center2 expression intentionally resolves the column override mycenter.
+@derive(Copy,std.Eq)
+pub enum RelatedGeometry { LocationPoint, Center1, Center2, Border1, Border2 }
+
+priv fn RelatedGeometry.column(field: RelatedGeometry) -> str {
+    match field {
+        .LocationPoint => "l.point",
+        .Center1 => "p.center1",
+        .Center2 => "p.mycenter",
+        .Border1 => "p.border1",
+        .Border2 => "p.border2",
+    }
+}
+
+priv fn RelatedGeometry.srid(field: RelatedGeometry) -> i64 {
+    if field == .Center2 || field == .Border2 { 2276 } else { 4326 }
+}
+
+priv fn RelatedGeometry.path(field: RelatedGeometry) -> str {
+    match field {
+        .LocationPoint => "location__point",
+        .Center1 => "parcel__center1",
+        .Center2 => "parcel__center2",
+        .Border1 => "parcel__border1",
+        .Border2 => "parcel__border2",
+    }
+}
+
+@derive(Copy,std.Eq)
+pub enum RelatedComparison { Equal, Within, Contains }
+
+@derive(Copy)
+pub struct RelatedFieldExpression {
+    pub left: RelatedGeometry,
+    pub comparison: RelatedComparison,
+    pub right: RelatedGeometry,
+}
+
+priv fn RelatedFieldExpression.plan(expr: RelatedFieldExpression) -> RelationPlan {
+    let pred = match expr.comparison { .Equal => "ST_Equals",.Within => "ST_Within",.Contains => "ST_Contains" }
+    let left = expr.left.column()
+    let target = expr.left.srid()
+    let transform = target != expr.right.srid()
+    let raw = expr.right.column()
+    let right = if transform { "ST_Transform($raw,$target)" } else { raw.clone() }
+    let sql = "SELECT json_array(p.id,p.name,p.city_id) FROM parcel p"
+    if expr.left == .LocationPoint || expr.right == .LocationPoint {
+        sql.push(" JOIN city c ON p.city_id=c.id JOIN location l ON c.location_id=l.id")
+    }
+    sql.push(" WHERE $pred($left,$right)=1 ORDER BY p.id")
+    RelationPlan { sql: move sql,transforms: transform }
+}
+
+pub fn RelatedFieldExpression.sql(expr: RelatedFieldExpression) -> str { expr.plan().sql.clone() }
+
+pub struct ParcelIdentity { pub id: i64,pub name: str,pub city: i64 }
+
+pub fn SpatialRelations.filter_parcels(db: SpatialRelations,expr: RelatedFieldExpression) -> Vec<ParcelIdentity>
+    needs { SpatialRelatedApi } fails { SpatialRelationError } {
+    let result: Vec<ParcelIdentity> = []
+    for row in expr.plan().fetch(db)? {
+        result.push(ParcelIdentity { id: row.number(0)?,name: row.text(1)?,city: row.number(2)? })
+    }
+    result
+}
+
+@derive(Copy,std.Eq)
+pub enum RelatedAggregateKind { Extent, Union, Collect, CentroidOfCollect, MakeLine }
+
+pub enum ParcelNameFilter { All, Contains(str), IContains(str), ExcludeIContains(str) }
+
+pub struct RelatedAggregate {
+    pub metric: RelatedAggregateKind,
+    pub field: RelatedGeometry,
+    pub alias: str = "",
+    pub filter: ParcelNameFilter = .All,
+}
+
+pub enum RelatedAggregateValue { Geometry(Topology), Extent(GeoBox), Null }
+
+pub struct CityAnnotation {
+    pub city: Option<i64> = .None,
+    pub name: Option<str> = .None,
+    pub values: Map<str,RelatedAggregateValue> = Map.new(),
+}
+
+pub fn CityAnnotation.geometry(result: CityAnnotation,key: str) -> Option<Topology> fails { SpatialRelationError } {
+    let item = result.values.get_cloned(key) ?? fail SpatialRelationError.Missing
+    match item {
+        .Null => .None,
+        .Geometry(shape) => .Some(shape.clone()),
+        _ => fail SpatialRelationError.Invalid("Not a geometry result."),
+    }
+}
+
+pub fn CityAnnotation.bounds(result: CityAnnotation,key: str) -> Option<GeoBox> fails { SpatialRelationError } {
+    let item = result.values.get_cloned(key) ?? fail SpatialRelationError.Missing
+    match item {
+        .Null => .None,
+        .Extent(value) => .Some(value),
+        _ => fail SpatialRelationError.Invalid("Not an extent result."),
+    }
+}
+
+pub fn RelatedAggregate.key(spec: RelatedAggregate) -> str {
+    if !spec.alias.is_empty() { return spec.alias.clone() }
+    let operation = match spec.metric {
+        .Extent => "extent",.Union => "union",.Collect => "collect",
+        .CentroidOfCollect => "centroid",.MakeLine => "makeline",
+    }
+    "${spec.field.path()}__$operation"
+}
+
+priv fn RelatedAggregate.compile(spec: RelatedAggregate,mut plan: RelationPlan) -> str fails { SpatialRelationError } {
+    let agg = match spec.metric {
+        .Extent => "Extent",.Union => "ST_Union",.Collect | .CentroidOfCollect => "ST_Collect",.MakeLine => "MakeLine",
+    }
+    let field = spec.field.column()
+    let sql = "$agg($field)"
+    match spec.filter {
+        .All => {},
+        .Contains(term) => {
+            related_input(term)?
+            plan.params.push(term.clone())
+            sql.push(" FILTER (WHERE instr(p.name,?)>0)")
+        },
+        .IContains(term) => {
+            related_input(term)?
+            plan.params.push(term.clone())
+            sql.push(" FILTER (WHERE instr(lower(p.name),lower(?))>0)")
+        },
+        .ExcludeIContains(term) => {
+            related_input(term)?
+            plan.params.push(term.clone())
+            sql.push(" FILTER (WHERE instr(lower(p.name),lower(?))=0)")
+        },
+    }
+    if spec.metric == .CentroidOfCollect { return "ST_Centroid($sql)" }
+    move sql
+}
+
+priv fn RelatedAggregate.decode(spec: RelatedAggregate,cell: std.json.Value)
+    -> RelatedAggregateValue needs { TopologyApi } fails { SpatialRelationError,GisError } {
+    if cell is .Null { return .Null }
+    if spec.metric == .Extent {
+        let coords = std.json.decode<Vec<f64>>(std.json.encode(cell)) ?? fail SpatialRelationError.Malformed
+        if coords.len() != 4 { fail SpatialRelationError.Malformed }
+        return .Extent(GeoBox { min_x: coords[0],min_y: coords[1],max_x: coords[2],max_y: coords[3] })
+    }
+    let parts = std.json.decode<Vec<std.json.Value>>(std.json.encode(cell)) ?? fail SpatialRelationError.Malformed
+    let row = RelationResult { cells: move parts }
+    .Geometry(row.shape(0,row.number(1)?)?)
+}
+
+/// Run multiple independent aggregate FILTER clauses in the same SQL
+/// statement. Aliases label the decoded map, never a SQL identifier.
+priv fn city_metrics(db: SpatialRelations,metrics: [RelatedAggregate],filter: RelatedCityQuery,grouped: bool)
+    -> Vec<CityAnnotation> needs { SpatialRelatedApi,TopologyApi } fails { SpatialRelationError,GisError } {
+    if metrics.len == 0 || metrics.len > 32 { fail SpatialRelationError.Limit }
+    let select = if grouped { "c.id AS id,c.name AS name" } else { "NULL AS id,NULL AS name" }
+    let projections = "id,name"
+    let join_parcels = false
+    let plan = RelationPlan { sql: "" }
+    let keys: Set<str> = Set.new()
+    for i in 0..metrics.len {
+        let spec = metrics[i]
+        let key = spec.key()
+        related_input(key)?
+        if keys.contains(key) { fail SpatialRelationError.Invalid("Duplicate aggregate alias.") }
+        let _ = keys.insert(key.clone())
+        if spec.field != .LocationPoint || !(spec.filter is .All) { join_parcels = true }
+        let expr = spec.compile(mut plan)?
+        select.push(",$expr AS a$i")
+        projections.push(",CASE WHEN a$i IS NULL THEN NULL ELSE ")
+        if spec.metric == .Extent {
+            projections.push("json_array(MbrMinX(a$i),MbrMinY(a$i),MbrMaxX(a$i),MbrMaxY(a$i)) END")
+        } else {
+            projections.push("json_array(hex(AsBinary(a$i)),Srid(a$i)) END")
+        }
+    }
+    plan.sql = "SELECT json_array($projections) FROM (SELECT $select FROM city c JOIN location l ON c.location_id=l.id"
+    if join_parcels { plan.sql.push(" LEFT JOIN parcel p ON p.city_id=c.id") }
+    plan.cities(filter)?
+    if grouped { plan.sql.push(" GROUP BY c.id,c.name") }
+    plan.sql.push(")")
+    if grouped { plan.sql.push(" ORDER BY name,id") }
+    let results: Vec<CityAnnotation> = []
+    for row in plan.fetch(db)? {
+        let item = CityAnnotation {}
+        if grouped { item.city = .Some(row.number(0)?);item.name = .Some(row.text(1)?) }
+        for i in 0..metrics.len {
+            item.values.insert(metrics[i].key(),metrics[i].decode(row.cell(i+2)?)?)
+        }
+        results.push(move item)
+    }
+    results
+}
+
+pub fn SpatialRelations.aggregate(db: SpatialRelations,metrics: [RelatedAggregate],filter: RelatedCityQuery = RelatedCityQuery {})
+    -> CityAnnotation needs { SpatialRelatedApi,TopologyApi } fails { SpatialRelationError,GisError } {
+    let rows = city_metrics(db,metrics,filter,false)?
+    if rows.len() != 1 { fail SpatialRelationError.Database }
+    rows[0].clone()
+}
+
+pub fn SpatialRelations.annotate(db: SpatialRelations,metrics: [RelatedAggregate],filter: RelatedCityQuery = RelatedCityQuery {})
+    -> Vec<CityAnnotation> needs { SpatialRelatedApi,TopologyApi } fails { SpatialRelationError,GisError } {
+    city_metrics(db,metrics,filter,true)?
+}

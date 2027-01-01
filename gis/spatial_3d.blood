@@ -1,0 +1,241 @@
+namespace briar
+
+/// Parameterized, in-memory SpatiaLite storage for XY and XYZ models.
+/// The native service only accepts a typed column schema and bounded batches.
+pub shareable extern service SpatialStorageApi {
+    priv fn store(input: [u8],mut result: [u8]) -> i32 = "briar_spatial_store"
+}
+
+@derive(std.Eq,std.Show)
+pub enum SpatialStoreError { Database,Limit,UnknownSrid,Data(str),Constraint }
+
+/// Fixed-point decimals are represented as signed units and a decimal scale.
+/// Persisted alongside the geometry as typed JSON, with explicit SQL NULLs
+/// reserved for nullable spatial columns.
+@derive(std.Json,std.Eq,std.Show)
+pub enum SpatialScalar {
+    Null,Text(str),Integer(i64),Boolean(bool),Number(f64),Decimal(i64,u64),
+    Date(i64,i64,i64),DateTime(i64,i64,i64,i64,i64,i64),Uuid(str),ForeignKey(i64),
+}
+
+pub struct SpatialStoreColumn {
+    pub field: GeometryField,
+    pub nullable: bool = false,
+}
+
+pub struct SpatialStoreFeature {
+    pub id: i64 = 0,
+    pub level: u64 = 0,
+    pub name: str = "",
+    pub shapes: Vec<Option<Topology>> = [],
+    pub attrs: Map<str,SpatialScalar> = Map.new(),
+}
+
+/// A geographically typed, detached model snapshot. Under SpatiaLite both
+/// geometry and geography declarations use geometry columns. The SRID is
+/// assigned on missing input and transformed on explicitly different input.
+pub struct SpatialDataset {
+    pub columns: Vec<SpatialStoreColumn>,
+    pub levels: u64 = 0,
+    pub required: Vec<str> = [],
+    pub rows: Vec<SpatialStoreFeature> = [],
+}
+
+pub fn SpatialStoreFeature.get(row: SpatialStoreFeature,key: str) -> SpatialScalar fails { SpatialStoreError } {
+    row.attrs.get_cloned(key) ?? fail SpatialStoreError.Data("Missing attribute: $key.")
+}
+
+pub fn SpatialStoreFeature.geometry(row: SpatialStoreFeature,index: u64 = 0) -> Topology fails { SpatialStoreError } {
+    if index >= row.shapes.len() { fail SpatialStoreError.Data("Invalid geometry field.") }
+    row.shapes[index].clone() ?? fail SpatialStoreError.Data("Null geometry.")
+}
+
+pub fn SpatialDataset.get(dataset: SpatialDataset,name: str) -> SpatialStoreFeature fails { SpatialStoreError } {
+    let found: Option<u64> = .None
+    for i in 0..dataset.rows.len() {
+        if dataset.rows[i].name != name { continue }
+        if found is .Some(_) { fail SpatialStoreError.Data("More than one matching row.") }
+        found = .Some(i)
+    }
+    let index = found ?? fail SpatialStoreError.Data("No matching row.")
+    dataset.rows[index].clone()
+}
+
+priv fn store_code(kind: SpatialKind) -> u64 {
+    match kind {
+        .Geometry => 0,.Point => 1,.LineString => 2,.Polygon => 3,
+        .MultiPoint => 4,.MultiLineString => 5,.MultiPolygon => 6,.GeometryCollection => 7,
+    }
+}
+
+priv fn store_text(mut bytes: Vec<u8>,text: str,limit: u64) fails { SpatialStoreError } {
+    if text.len() > limit || bytes.len()+4+text.len() > 16777216 { fail SpatialStoreError.Limit }
+    if text.contains("\0") { fail SpatialStoreError.Data("Unexpected null character.") }
+    lookup_u32(mut bytes,text.len())
+    bytes.append_move(std.bytes.of_str(text))
+}
+
+priv fn store_encode(dataset: SpatialDataset,rows: [SpatialStoreFeature]) -> Vec<u8> fails { SpatialStoreError } {
+    if dataset.columns.is_empty() || dataset.columns.len() > 8 || rows.len > 4096 { fail SpatialStoreError.Limit }
+    let bytes: Vec<u8> = []
+    lookup_u32(mut bytes,dataset.columns.len())
+    lookup_u32(mut bytes,rows.len)
+    if dataset.levels > 8 || dataset.required.len() > 64 { fail SpatialStoreError.Limit }
+    lookup_u32(mut bytes,dataset.levels)
+    for column in dataset.columns {
+        let field = column.field
+        if field.dim != 2 && field.dim != 3 { fail SpatialStoreError.Data("Expected XY or XYZ.") }
+        if field.srid < 1 || field.srid > 999999 { fail SpatialStoreError.UnknownSrid }
+        lookup_u32(mut bytes,store_code(field.kind))
+        lookup_u32(mut bytes,field.dim)
+        lookup_u32(mut bytes,field.srid.to_u64())
+        lookup_u32(mut bytes,if column.nullable { 1u64 } else { 0u64 })
+    }
+    for row in rows {
+        if row.id < 0 || row.shapes.len() > dataset.columns.len() { fail SpatialStoreError.Data("Invalid row.") }
+        lookup_u32(mut bytes,row.id.to_u64())
+        lookup_u32(mut bytes,row.id.to_u64()>>32u64)
+        store_text(mut bytes,row.name,4096)?
+        store_text(mut bytes,std.json.encode(row.attrs),65536)?
+        if row.level > dataset.levels { fail SpatialStoreError.Constraint }
+        lookup_u32(mut bytes,row.level)
+        for i in 0..dataset.columns.len() {
+            let column = dataset.columns[i]
+            if i >= row.shapes.len() || row.shapes[i] is .None {
+                if !column.nullable { fail SpatialStoreError.Constraint }
+                lookup_u32(mut bytes,0)
+                lookup_u32(mut bytes,0)
+                continue
+            }
+            let geom = row.geometry(i)?
+            if column.field.kind != .Geometry && geom.geom_type != column.field.kind.name() { fail SpatialStoreError.Constraint }
+            if geom.has_z() != (column.field.dim == 3) { fail SpatialStoreError.Constraint }
+            let source = geom.srid ?? column.field.srid.to_i64()
+            if source < 1 || source > 999999 { fail SpatialStoreError.UnknownSrid }
+            geom.srid = .Some(source)
+            let hex = geom.hexewkb() ?? fail SpatialStoreError.Data("Invalid EWKB.")
+            lookup_u32(mut bytes,source.to_u64())
+            store_text(mut bytes,hex,16777216)?
+        }
+        lookup_u32(mut bytes,dataset.required.len())
+        for field in dataset.required {
+            let value = row.attrs.get_cloned(field) ?? SpatialScalar.Null
+            if value is .Null { lookup_u32(mut bytes,0) }
+            else { store_text(mut bytes,std.json.encode(value),65536)? }
+        }
+    }
+    if bytes.len() > 16777216 { fail SpatialStoreError.Limit }
+    move bytes
+}
+
+priv fn store_read(data: [u8],mut pos: u64) -> str fails { SpatialStoreError } {
+    if pos+4 > data.len { fail SpatialStoreError.Database }
+    let n = lookup_read(data,pos)
+    pos += 4
+    if pos+n > data.len { fail SpatialStoreError.Database }
+    let text = std.text.from_utf8_lossy(data[pos..pos+n])
+    pos += n
+    move text
+}
+
+priv fn store_decode(dataset: SpatialDataset,data: [u8],count: u64)
+    -> SpatialDataset needs { TopologyApi } fails { SpatialStoreError } {
+    if data.len < 4 || lookup_read(data,0) != count { fail SpatialStoreError.Database }
+    let pos = 4u64
+    let restored = SpatialDataset {columns: dataset.columns.clone(),levels: dataset.levels,required: dataset.required.clone()}
+    for _ in 0..count {
+        if pos+8 > data.len { fail SpatialStoreError.Database }
+        let id = (lookup_read(data,pos) | (lookup_read(data,pos+4)<<32u64)).to_i64()
+        pos += 8
+        let name = store_read(data,mut pos)?
+        let raw_attrs = store_read(data,mut pos)?
+        let attrs = std.json.decode<Map<str,SpatialScalar>>(raw_attrs) ?? fail SpatialStoreError.Database
+        if pos+4 > data.len { fail SpatialStoreError.Database }
+        let level = lookup_read(data,pos)
+        pos += 4
+        if level > dataset.levels { fail SpatialStoreError.Database }
+        let row = SpatialStoreFeature {id: id,name: move name,attrs: move attrs,level: level}
+        for column in dataset.columns {
+            let raw = store_read(data,mut pos)?
+            if raw.is_empty() && column.nullable { row.shapes.push(.None);continue }
+            let shape = Topology.from_hex(raw) ?? fail SpatialStoreError.Data("Cannot decode stored EWKB.")
+            if shape.srid != .Some(column.field.srid.to_i64()) || shape.has_z() != (column.field.dim == 3) {
+                fail SpatialStoreError.Data("Unexpected coordinate system or dimension.")
+            }
+            row.shapes.push(.Some(move shape))
+        }
+        restored.rows.push(move row)
+    }
+    if pos != data.len { fail SpatialStoreError.Database }
+    move restored
+}
+
+/// Insert a complete batch in a transaction. Geometry columns are declared
+/// with AddGeometryColumn and rows are read back from SQLite, with assigned
+/// primary keys. Existing snapshots are immutable on failure.
+pub fn SpatialDataset.bulk_create(dataset: SpatialDataset,records: [SpatialStoreFeature])
+    -> SpatialDataset needs { SpatialStorageApi,TopologyApi } fails { SpatialStoreError } {
+    if dataset.rows.len()+records.len > 4096 { fail SpatialStoreError.Limit }
+    let all = dataset.rows.clone()
+    for record in records { all.push(record.clone()) }
+    let bytes = store_encode(dataset,all)?
+    // Each result has the same header and EWKB shape, without the input
+    // column definitions or per-geometry source SRID words.
+    let cap = bytes.len()
+    let output: Vec<u8> = Vec.filled(cap,0)
+    let size = SpatialStorageApi.store(bytes,mut output.items.slice_mut(0,cap))
+    if size == -2 { fail SpatialStoreError.Limit }
+    if size == -3 { fail SpatialStoreError.UnknownSrid }
+    if size == -4 { fail SpatialStoreError.Data("Malformed spatial batch.") }
+    if size == -5 { fail SpatialStoreError.Constraint }
+    if size < 0 || size.to_u64() > cap { fail SpatialStoreError.Database }
+    store_decode(dataset,output[0..size.to_u64()],all.len())?
+}
+
+pub fn SpatialScalar.decimal_value(value: SpatialScalar) -> f64 fails { SpatialStoreError } {
+    let .Decimal(units,scale) = value else { fail SpatialStoreError.Data("Expected a decimal.") }
+    if scale > 15 { fail SpatialStoreError.Data("Unsupported scale.") }
+    let factor = 1.0f64
+    for _ in 0..scale { factor *= 10.0 }
+    units.to_f64()/factor
+}
+
+/// Equality and NULL filtering of typed values read back from SQLite.
+pub fn SpatialDataset.count_value(dataset: SpatialDataset,key: str,expected: SpatialScalar)
+    -> u64 fails { SpatialStoreError } {
+    let count = 0u64
+    for row in dataset.rows { if row.get(key)? == expected { count += 1 } }
+    count
+}
+
+pub fn SpatialDataset.before_date(dataset: SpatialDataset,key: str,year: i64,month: i64,day: i64)
+    -> Vec<SpatialStoreFeature> fails { SpatialStoreError } {
+    let output: Vec<SpatialStoreFeature> = []
+    for row in dataset.rows {
+        let date = row.get(key)?
+        let earlier = match date {
+            .DateTime(y,m,d,_,_,_) | .Date(y,m,d) => y < year || (y == year && (m < month || (m == month && d < day))),
+            .Null => false,
+            _ => fail SpatialStoreError.Data("Expected a date or datetime."),
+        }
+        if earlier { output.push(row.clone()) }
+    }
+    move output
+}
+
+/// Parse a naive, seconds-resolution local timestamp for layer comparisons.
+pub fn SpatialScalar.local_datetime(text: str) -> SpatialScalar fails { SpatialStoreError } {
+    let bad = SpatialStoreError.Data("Expected YYYY-MM-DDTHH:MM:SS.")
+    if text.len() != 19 || text.byte(10) != 84 || text.byte(13) != 58 || text.byte(16) != 58 { fail bad.clone() }
+    for i in 0..19 {
+        if i != 4 && i != 7 && i != 10 && i != 13 && i != 16 && !std.text.is_ascii_digit(text.byte(i)) {
+            fail bad.clone()
+        }
+    }
+    let date = std.time.parse_date(text[0..10]) ?? fail bad.clone()
+    let h = std.num.parse_i64(text[11..13]) ?? fail bad.clone()
+    let m = std.num.parse_i64(text[14..16]) ?? fail bad.clone()
+    let s = std.num.parse_i64(text[17..19]) ?? fail bad.clone()
+    if h > 23 || m > 59 || s > 59 { fail bad.clone() }
+    .DateTime(date.year.to_i64(),date.month.to_i64(),date.day.to_i64(),h,m,s)
+}
