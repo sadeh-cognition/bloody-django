@@ -34,3 +34,12 @@ This example assumes the caller has constructed `settings`. The built-in deploym
 | Templates | `check_template_settings()` combines backend errors, verifies `string_if_invalid` and reports ambiguous template tag library names within each backend. Supply both discovered and explicit library aliases. |
 
 Apps supply explicit typed declarations and callbacks. The registry does not import Python, infer module contents, or introspect Python call signatures. Settings checks return diagnostic text that can include paths or invalid values. Keep this output in administrative tools.
+
+## Optional Pillow dependency
+
+For deployments that use Python's Pillow library, call
+`FieldDeconstructSpec.check_pillow` with a trusted, absolute interpreter path.
+The check imports `PIL.Image` with Python's isolated mode and returns
+`fields.E210` on import failure. It reports an interpreter error on a failed
+launch or timeout. Other field kinds skip the probe. The Blood test uses
+`/usr/bin/python3` on Linux. Ordinary framework startup does not launch Python.
