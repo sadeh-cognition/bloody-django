@@ -1,25 +1,50 @@
 # Django test replacements
 
 The [current replacement report](../compatibility/reports/replacement-status.csv)
-matches each finding in both audits to its current Blood source location
-and verification outcomes. The two audit lists describe different reviews.
+matches each finding in three audits to its current Blood source location
+and verification outcomes. The audit lists describe different reviews.
 Use the [combined open list](../compatibility/reports/combined-outstanding.csv)
 for the number of unresolved methods across the whole project.
 
-The verified checkpoint with 13,941 core, 852 PostgreSQL and 283 GIS
-methods has **15,076 named adaptations out of 16,802**. Of the 1,726
-outstanding definitions, 738 passed in at least one original database run.
-The other 988 still need an applicability decision or another reference
+The verified checkpoint with 13,841 core, 852 PostgreSQL and 356 GIS
+methods has **15,049 named adaptations out of 16,802**. Of the 1,753
+outstanding definitions, 838 passed in at least one original database run.
+The other 915 still need an applicability decision or another reference
 environment. The strict gate fails while any definition is unresolved.
 
 | Review | Adapted | Open |
 | --- | ---: | ---: |
-| 1,929 original placeholders | 1,378 | 551 |
-| 1,843 repeated checks | 1,313 | 530 |
+| 1,929 original placeholders | 1,414 | 515 |
+| 1,843 repeated checks | 1,394 | 449 |
+| 176 literal-only checks | 43 | 133 |
 
-The open counts already contribute to the combined list. A replacement
+The 1,097 distinct open audit findings already contribute to the combined
+list. A replacement
 means the framework has a named test and paired results. Review its source
 and the linked Django assertions before inferring behavioral equivalence.
+
+## Literal-only checks and restored gaps
+
+Compared with [e977d0a](https://github.com/sadeh-cognition/bloody-django/commit/e977d0a),
+1,783 of the 3,386 open methods acquired named adaptations. Another 150 lost
+credit after review, leaving 1,753 open. The largest groups of newly linked
+cases were GIS (356), authentication (132), admin commands (129), admin
+views (116) and utilities (113).
+
+The [third audit](../compatibility/audits/literals-3faacd3.csv)
+identified 176 methods that worked only with constants, simple string and
+collection operations or local aliases. Examples included checking a file
+extension without creating an upload and testing a list of recipients
+without issuing a mail command.
+
+The [new guard](../scripts/repeated_bodies.py) rejects that narrow pattern
+in credited tests. It cannot determine whether a helper performs the
+required action. A test can call real code and still omit an important
+assertion. The remaining 133 findings contribute to the 150 withdrawn
+credits, alongside two content-type warning assertions, two file-field
+checks, six query checks, six forms checks and one UUID migration case.
+
+## Earlier review
 
 At [d1a88c3](https://github.com/sadeh-cognition/bloody-django/commit/d1a88c3),
 **481 of the original 1,929 findings** had executable adaptations and
@@ -42,13 +67,27 @@ file and line, Django source link, number of uses and digest of the body
 after trimming indentation and trailing whitespace on each line. Sort by
 digest to compare the cases side by side.
 
-There are 471 named methods in 193 groups at this checkpoint. They are
+There are 222 named methods in 96 groups at this checkpoint. They are
 already in the named total and separate from the open list. Equal text
 can be legitimate, especially if two names describe the same behavior.
 Other groups reuse a check where Django expects distinct actions or state
 changes. A different body can also be insufficient. Compare the upstream
 inputs, assertions and observable effects before accepting a port. The
 strict gate requires resolution of this queue as well as the open list.
+
+The [source comparison](../scripts/review_matches.py) found 188 methods
+in 80 groups with different Django functions. Another 28 in 14 groups had
+matching functions after removing names and docstrings. The remaining six
+in two groups use serializer registrations. Even matching functions can
+inherit different setup, settings or input data. All 222 remain in the
+review queue.
+
+To repeat the comparison, use the Django source archive pinned in
+`compatibility/uv.lock` and a new output file.
+
+~~~sh
+python3 scripts/review_matches.py --archive /path/to/django-5.2.20.tar.gz --output comparison.csv
+~~~
 
 ## First review checkpoint
 
