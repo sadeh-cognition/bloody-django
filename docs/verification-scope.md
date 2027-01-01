@@ -9,6 +9,8 @@ This is a development build. Keep the release decision separate from the number 
 * The PostgreSQL runner verifies additional methods on both supported major versions. Only the PostgreSQL-only names that pass the two native modes and their Python comparisons are deducted from the core backlog. The two database versions do not multiply the count.
 * The [GIS runner](gis.md) loads the pinned original modules with GDAL and GEOS present. Adapter credit requires the complete native workspace in both modes. Inherited methods exercise both storage strategies but contribute only one definition.
 * The [GNU gettext runner](gettext.md) replays the original command and catalog tests with the missing tools installed. These 88 methods were skipped in the two original inventories. Only a paired run with both native modes can close them.
+* The [admin documentation replay](admin-docs.md) checks all 64 executions including inherited tests for 49 method definitions. A documentation method needs its original execution, a reviewed test location and both core native modes. The core status stays partial because the database inventories skipped those cases. The combined report counts each paired method once.
+* The [SMTP runner](smtp.md) compares the unmodified Django tests with an isolated Blood build containing the production framework sources and the optional transport. A second comparison sends the same messages from each client to a local receiver. It contributes no extra method credit.
 * The [replacement audit](../compatibility/reports/replacement-status.csv) starts from five historical lists of tests flagged for review. Those findings overlap the combined backlog. The audit cannot detect every weak assertion in other files. Review each new port against its upstream fixture, action, result and side effects.
 * The [current repeated-body audit](../compatibility/reports/repeated-bodies.csv) identifies identical checks among credited methods. The strict gate also checks this review queue.
 * The raw native count also includes internal regressions. Use the paired evidence to evaluate a port. A passing suite is insufficient evidence of total compatibility.
@@ -21,7 +23,7 @@ The previous [secret key helper](../framework/web_http_services_ext.blood) used 
 
 | Area | Behavior checked | Limit that still matters |
 | --- | --- | --- |
-| [Mail](mail.md) | Scoped local sessions, iterator delivery, MIME encodings, visible headers and envelope validation | Standard MIME defaults are checked through a shared Blood encoder. This does not reproduce Python global state. SMTP delivery needs an application transport. |
+| [Mail](mail.md) | Scoped local sessions, iterator delivery, MIME encodings, visible headers and envelope validation | Standard MIME defaults are checked through a shared Blood encoder. This does not reproduce Python global state. The [optional SMTP build](smtp.md) supports a local IPv4 relay and experimental implicit TLS. External delivery requires a separate application transport. |
 | [File storage](../framework/files_posix.blood) | POSIX permissions, overwrite behavior, [upload cleanup](../framework/files_request.blood), interruption and request closure | Opt-in Linux implementation for application-owned paths. The per-store mask is explicit. Multipart POST buffers are bounded. |
 | [Generic relations](../framework/generic_content_forms.blood) | Concrete and proxy targets, [tags](../framework/generic_content_tags.blood), asynchronous removal and initial counts | The inline formsets create new rows. Single-owner prefetch and typed proxy hooks are covered. Use the typed target APIs when proxy types share a model. |
 | [Command output](../framework/management_stream.blood) | Explicit flush, failed sinks and check output ordering | Application handlers use typed sinks. Automatic Python destructor behavior and host terminal buffering are unverified. |
@@ -46,14 +48,16 @@ The previous [secret key helper](../framework/web_http_services_ext.blood) used 
 | [Keyed inlines](admin-keyed-inlines.md) | Creating, updating and resaving SQLite child rows, inherited keys, shared parents, uploaded files and rollback | Active staff superusers only. Use private storage. Reconcile orphaned files after failures. Deletion and row-level callbacks remain separate. |
 | [List queries](admin-query-views.md) | Search results, custom keys, query counts, autocomplete and projected rows | The query view requires a staff superuser. Register the SQLite schema and supply the Select2 assets in the host app. |
 | [GNU gettext](gettext.md) | Extraction and compilation, template conversion, missing settings, catalog updates, charset errors and language selection | The separate command package requires trusted project roots, GNU programs and explicit settings. The command does not evaluate Python code. |
-| [Admin display](../framework/admin_display_dispatch.blood) | Named templates, redirects, prepopulated fields, readonly relationships and visible labels | Opt in at the portal. The application supplies host and CSRF middleware. The individual account password page is GET-only. The display layer does not store messages across requests. |
+| [Admin documentation](admin-docs.md) | URL resolution, access control, model, template and view metadata, warnings and selected reStructuredText constructs | Application-supplied metadata and snapshots replace Python object discovery. The renderer supports a subset of Docutils. |
+| [Admin handlers](admin-handlers.md) | Public shortcuts, staff routes, form assets, user and group edits, deletion and related saves | Opt-in SQLite handlers. The account editor requires a staff superuser. Membership and permission choices are read-only. Serve the assets and use the CSRF gateway. |
+| [Admin display](../framework/admin_display_dispatch.blood) | Named templates, redirects, prepopulated fields, readonly relationships and visible labels | Opt in at the portal. The application supplies host and CSRF middleware. This renderer has a GET-only account password page. The separate user editor handles password submission. The display layer does not store messages across requests. |
 | [Admin listing](../framework/admin_listing_portal.blood) | Edits, date hierarchy, retained query parameters and external text keys | Separate from the read-only browser. String identifiers map to unique keys backed by numeric audit IDs. Inherited read fixtures use SQL views. |
 | [Credentials and recovery](../framework/auth_review_credentials.blood) | Backend selection, failure data filtering, validation, account administration and mail rendering | The administrator endpoint requires a superuser and CSRF protection. The local example.com mail preview is a test fixture. Delivery needs a configured application transport. |
 | [Common passwords](../framework/auth_review_validators.blood) | Django's unmodified [5.2.20 validation list](../framework/fixtures/common-passwords.txt.gz) under the [Django license](../compatibility/LICENSE.Django) | Configure the explicit path when enabling this validator. Both the Blood test and package check validate the fixture bytes. The sample does not select policies for production applications. |
 | [Admin change list](admin-browse.md) | Authenticated SQLite browsing, ordering, filters, computed columns and date hierarchies | Read-only. Date navigation uses bounded UTC epoch data. Row actions need handlers. |
 | [GIS](gis.md) | GEOS, OGR, form controls, byte rasters, real SpatiaLite queries, temporary schemas and model snapshots | GIS runs in a separate package. Persistent ORM integration, PostGIS and live browser map controls remain outside this check. |
 | [Admin save events](../framework/admin_inline_history.blood) | Inline changes, audit insert failure, callbacks, in-place session rotation and sibling revocation | Events carry typed value snapshots. Python object identity and arbitrary receiver discovery remain separate. |
-| [Recovery mail](../framework/auth_recovery_mail.blood) | Rechecks registered contacts and routes delivery failures to typed diagnostics | The preview path is restricted to example domains. Real delivery policy and provider configuration require application testing. |
+| [Recovery mail](../framework/auth_recovery_mail.blood) | Rechecks registered contacts and routes delivery failures to typed diagnostics | The preview path is restricted to example domains. International local parts are opt-in and limited to the local outbox. Real delivery policy and provider configuration require application testing. |
 | [Model forms](../framework/model_form_dynamic.blood) | Lazy callback evaluation, model choice binding and canonical comparison of array and JSON fields in inline forms | Callbacks use explicit registrations. The native types limit the supported field shapes. |
 | [Manager methods](../framework/model_method_dispatch.blood) | The manager proxy selector uses 104 source descriptors and checks 62 selected names. Application-provided methods dispatch through a typed callback. | Checking method selection does not verify each queryset operation. Signature and documentation introspection remain open. |
 | [Storage](../framework/files_persistence.blood) | File races, write-through cursors, collision handling and cache restoration | The adapter restores typed JSON snapshots. Python pickle interchange is outside scope. |
@@ -70,6 +74,20 @@ The previous [secret key helper](../framework/web_http_services_ext.blood) used 
 | [PostgreSQL](postgres-columns.md) | Column changes, constraints, transaction rollback, locking from independent connections and query results | Column edits use explicit typed plans. They cannot infer migration graphs. Custom tablespace syntax was checked separately from live DDL using the default tablespace. |
 | [Connection adapter](../postgres/pg_backend_review_cursor.blood) | Physical session state, role and timezone selection, procedure calls and cursor use | The text cursor binds up to four text arguments. Connection cleanup is deterministic. Python garbage collection and implicit caller-frame discovery remain distinct. |
 | [Test runner](../framework/runner_discovery.blood) | Registered suites, tags, process allocation, result reporting, ordering, query counts and rollback | Test discovery uses explicit registrations. Remote event transport uses typed data. Python pickle and interpreter-specific stack visibility remain separate cases. |
+
+## Async cache investigation
+
+An earlier AddressSanitizer run at [1fab34e](https://github.com/sadeh-cognition/bloody-django/commit/1fab34e) reported a 112-byte leak during `cache.tests_async.AsyncDummyCacheTests.test_aget_many`. The next 21 uncached replays of the 22-test async suite passed, as did later full sanitizer runs. At [bbcf7bf](https://github.com/sadeh-cognition/bloody-django/commit/bbcf7bf) all 22 focused tests passed separately under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer. These runs have not established the cause of the initial report. Keep investigating if it recurs. Preserve the failing process diagnostics and exact build, compiler and scheduler settings.
+
+From `framework` in a clean checkout, repeat the three focused checks on Linux.
+
+~~~sh
+for mode in asan ubsan tsan
+do
+    BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=3 ASAN_OPTIONS=allow_addr2line=1 \
+        blood test --frozen --engine native --"$mode" cache_wave_async_tests.blood --json > "async-$mode.json" || exit 1
+done
+~~~
 
 ## Release decision
 
