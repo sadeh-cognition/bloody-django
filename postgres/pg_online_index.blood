@@ -1,0 +1,127 @@
+namespace briar
+
+@derive(std.Copy, std.Eq)
+pub enum PgIndexMethod { Btree, Brin }
+
+@derive(std.Eq)
+pub struct PgOnlineIndex {
+    pub index: DbIndex,
+    pub method: PgIndexMethod = .Btree,
+    pub fillfactor: Option<u64> = .None,
+}
+
+@derive(std.Eq)
+pub struct PgIndexChange {
+    pub model_name: str,
+    pub definition: PgOnlineIndex,
+    pub remove: bool = false,
+}
+
+pub enum PgIndexFailure {
+    Atomic(str), Invalid(str), Database(sql.Error),
+}
+
+pub enum PgNextIndexChange {
+    Remove, RemoveConcurrently, Rename(str),
+}
+
+pub fn PgIndexChange.describe(op: PgIndexChange,formatted: bool = false) -> str {
+    let name = op.definition.index.name
+    let model = op.model_name
+    if op.remove {
+        let marker = if formatted { "- " } else { "" }
+        return "${marker}Concurrently remove index $name from $model"
+    }
+    let marker = if formatted { "+ " } else { "" }
+    let fields = std.text.join(op.definition.index.fields,", ")
+    "${marker}Concurrently create index $name on field(s) $fields of model $model"
+}
+
+@derive(std.Eq)
+pub enum PgIndexDescription {
+    AddIndexConcurrently(str,PgOnlineIndex),
+    RemoveIndexConcurrently(str,str),
+}
+
+pub fn PgIndexChange.deconstruct(op: PgIndexChange) -> PgIndexDescription {
+    if op.remove { return .RemoveIndexConcurrently(op.model_name.clone(),op.definition.index.name.clone()) }
+    .AddIndexConcurrently(op.model_name.clone(),op.definition.clone())
+}
+
+/// Reduce only adjacent operations targeting the same model and index.
+/// None means no rewrite. An empty replacement removes both operations.
+pub fn PgIndexChange.reduce(op: PgIndexChange,model: str,name: str,next: PgNextIndexChange)
+    -> Option<Vec<PgIndexChange>> fails { PgIndexFailure } {
+    if op.remove || op.model_name != model || op.definition.index.name != name { return .None }
+    if next is .Rename(new_name) {
+        if new_name.len() > 63 { fail PgIndexFailure.Invalid(new_name.clone()) }
+        let _ = db_name(new_name) ?? fail PgIndexFailure.Invalid(new_name.clone())
+        let renamed = op.clone()
+        renamed.definition.index.name = new_name.clone()
+        return .Some([move renamed])
+    }
+    .Some([])
+}
+
+priv fn PgOnlineIndex.create_sql(spec: PgOnlineIndex,model: Model) -> str fails { PgIndexFailure } {
+    let index = spec.index
+    if index.table.len() > 63 || index.table != model.table { fail PgIndexFailure.Invalid(index.table.clone()) }
+    let ddl = index.create_sql([model.clone()],.PostgreSQL) ?? fail PgIndexFailure.Invalid(index.name.clone())
+    let table = db_name(index.table) ?? fail PgIndexFailure.Invalid(index.table.clone())
+    for field in index.fields {
+        let desc = field.starts_with("-")
+        let max_len = if desc { 64 } else { 63 }
+        if field.len() > max_len || (desc && spec.method == .Brin) { fail PgIndexFailure.Invalid(field.clone()) }
+    }
+    if spec.method == .Brin && (index.unique || spec.fillfactor.is_some()) {
+        fail PgIndexFailure.Invalid("BRIN does not support uniqueness or fillfactor.")
+    }
+    let method = if spec.method == .Brin { "brin" } else { "btree" }
+    let statement = ddl.replace("INDEX ","INDEX CONCURRENTLY ").replace(" ON $table ("," ON $table USING $method (")
+    if spec.fillfactor is .Some(factor) {
+        if factor < 10 || factor > 100 { fail PgIndexFailure.Invalid("B-tree fillfactor must be 10 through 100.") }
+        statement.push(" WITH (fillfactor = $factor)")
+    }
+    statement
+}
+
+pub fn PgIndexChange.state_forwards(op: PgIndexChange,model: Model,before: [PgOnlineIndex])
+    -> Vec<PgOnlineIndex> fails { PgIndexFailure } {
+    let _ = op.definition.create_sql(model)?
+    let after: Vec<PgOnlineIndex> = []
+    let found = false
+    for current in before {
+        if current.index.name != op.definition.index.name { after.push(current.clone()); continue }
+        if found || !op.remove || current != op.definition { fail PgIndexFailure.Invalid(current.index.name.clone()) }
+        found = true
+    }
+    if op.remove && !found { fail PgIndexFailure.Invalid(op.definition.index.name.clone()) }
+    if !op.remove { after.push(op.definition.clone()) }
+    after
+}
+
+/// Use only with a top-level provider in autocommit. The explicit scope lets
+/// migration executors fail before attempting concurrent DDL inside a transaction.
+pub fn PgIndexChange.apply(op: PgIndexChange,model: Model,scope_id: sql.TxScope,reverse: bool = false)
+    needs { sql.Db } fails { PgIndexFailure } {
+    let kind = if op.remove { "RemoveIndexConcurrently" } else { "AddIndexConcurrently" }
+    if scope_id != .Auto {
+        fail PgIndexFailure.Atomic("The $kind operation cannot be executed inside a transaction (set atomic = False on the migration).")
+    }
+    let create = op.definition.create_sql(model)?
+    if op.remove == reverse {
+        let _ = sql.exec(create,[]) catch { reason => fail PgIndexFailure.Database(reason) }
+        return
+    }
+    let index = op.definition.index
+    let name = db_name(index.name) ?? fail PgIndexFailure.Invalid(index.name.clone())
+    let table = db_name(index.table) ?? fail PgIndexFailure.Invalid(index.table.clone())
+    // Resolve the visible relation and index in the same schema. Refuse to
+    // remove an unrelated object on the connection's search path.
+    let lookup = "SELECT n.nspname::text FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE i.indexrelid = pg_catalog.to_regclass(?) AND i.indrelid = pg_catalog.to_regclass(?)"
+    let catalog = pg_read(.Query,lookup,[.Text(name.clone()),.Text(table)]) catch { reason => fail PgIndexFailure.Database(reason) }
+    let rows = pg_strings(catalog) catch { reason => fail PgIndexFailure.Database(reason) }
+    if rows.len() != 1 { fail PgIndexFailure.Invalid(index.name.clone()) }
+    let schema = db_name(rows[0][0]) ?? fail PgIndexFailure.Invalid(rows[0][0].clone())
+    let _ = sql.exec("DROP INDEX CONCURRENTLY $schema.$name",[]) catch { reason => fail PgIndexFailure.Database(reason) }
+}
