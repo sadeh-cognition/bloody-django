@@ -26,7 +26,23 @@ if signup.is_valid() {
 }
 ```
 
-Every constructor accepts a trailing `AuthFormOptions`. Its default checks a minimum of 12 characters and rejects all-numeric passwords. `account_password_rules(path)` adds similarity and local common-password checks. Passing an empty path omits the denylist. A configured file that cannot be read fails startup. New passwords must always satisfy the existing storage limits of 12 to 4096 bytes. Input preserves password whitespace.
+Every constructor accepts a trailing `AuthFormOptions`. Its default checks a minimum of 12 characters and rejects all-numeric passwords. `account_password_rules(path)` adds similarity and local common-password checks. Passing an empty path omits the denylist. A configured file that cannot be read fails startup. Input preserves password whitespace.
+
+## Password limits
+
+A new credential must pass both the configured validators and a byte-length check. The default `minimum_password_bytes` is 12. The maximum is always 4096 bytes. Binding a password form with a minimum outside 1–4096 fails with `AuthFormError.Invalid`. Existing credentials can still be checked at login and as the old password on a change.
+
+Set both options explicitly when a compatibility test needs shorter inputs. For example, the Django view tests use this per-request configuration with short fixtures.
+
+```blood
+let options = AuthFormOptions {
+    minimum_password_bytes: 8,
+    rules: [PasswordRule.minimum(8), PasswordRule.numeric()],
+}
+let views = AuthViews { form_options: options }
+```
+
+Keep these settings under server control. Choosing a lower minimum weakens the default policy. Changing only the byte minimum leaves the default 12-character validator in place. Changing only the rules leaves the default 12-byte minimum in place. The same per-form policy applies during validation and persistence for creation, password change, password setup and admin forms. To keep an application's policy consistent, configure signup, change and recovery together. The standalone `create_user` and `reset_password` helpers and the Polls member site retain their 12-byte minimum.
 
 ## Lifecycle
 
@@ -41,6 +57,6 @@ Every constructor accepts a trailing `AuthFormOptions`. Its default checks a min
 
 Briar uses SQLite's ASCII case-insensitive comparison for signup duplicate checks, exact username lookup for login and a 150-byte username storage limit. It does not provide Django's full Unicode normalization, arbitrary user models or custom backend dispatch through these forms. Password setup alone confers no proof of reset authority. Never expose `set_password` directly to an unauthenticated route.
 
-The native tests mirror selected Django 5.2.20 `auth_tests.test_forms` methods. Credentials used for successful new-password operations are lengthened where necessary to respect Briar's minimum. Native user identity assertions check persisted names and IDs instead of Python object formatting. Additional native cases cover privilege revocation, signup races, stale password updates, session revocation and callback timing.
+The native tests mirror selected Django 5.2.20 `auth_tests.test_forms` methods. The success cases use the short upstream inputs with explicit test policies. The signup test checks the user representation as well as the persisted identity. Additional native cases cover privilege revocation, signup races, stale password updates, session revocation and callback timing.
 
 From `framework/` run `blood test --frozen --engine native auth_forms_tests.blood auth_login_tests.blood auth_password_forms_tests.blood`.
