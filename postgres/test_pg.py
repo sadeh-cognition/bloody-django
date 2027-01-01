@@ -73,8 +73,14 @@ def main() -> None:
         for file in ("package.blood", "package.lock", "postgres.blood", "postgres_tests.blood"):
             shutil.copyfile(HERE / file, work / file)
         for path in (HERE.parent / "framework").glob("db*.blood"):
-            if not path.name.endswith("_tests.blood"):
-                shutil.copyfile(path, work / path.name)
+            # The standalone adapter shares the ORM, not the SQLite runtime,
+            # form adapters, or per-connection debugging layer. Those depend
+            # on the full framework and run in the native workspace suite.
+            if path.name.endswith("_tests.blood") or path.name.startswith(
+                ("db_sqlite_", "db_backend", "db_wrapper")
+            ):
+                continue
+            shutil.copyfile(path, work / path.name)
         for command in (["pkg", "fetch"], ["check", "--frozen"], ["lint", "--frozen"]):
             subprocess.run(["blood", *command], cwd=work, check=True)
         test_db(work, f"postgres:{args.version}", args.upstream, args.archive, args.runtime_inventory)
