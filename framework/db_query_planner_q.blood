@@ -1,0 +1,384 @@
+namespace briar
+
+// Django queries subsystem: Q tree / check / deconstruct / flatten / base fields,
+// QuerySet.contains / iterator / explain / combinator / slicing / bulk_update /
+// named values_list / WhereNode / JoinPromoter / SQLCompiler.
+
+@derive(std.Eq)
+pub enum OrmBatch9Error {
+    ValueError(str),
+    TypeError(str),
+    FieldError(str),
+    NotSupportedError(str),
+    DatabaseError(str),
+}
+
+// ============================================================================
+// 1. Contains, Iterator, BulkUpdate, Returning, Named values_list
+// ============================================================================
+
+@derive(Copy)
+pub struct ContainsCheck {
+    pub is_model_instance: bool = true,
+    pub is_saved: bool = true,
+    pub is_values_qs: bool = false,
+    pub same_model: bool = true,
+}
+
+pub fn validate_queryset_contains(check: ContainsCheck) -> bool fails { OrmBatch9Error } {
+    if !check.is_model_instance {
+        fail OrmBatch9Error.TypeError("'obj' must be a model instance.")
+    }
+    if check.is_values_qs {
+        fail OrmBatch9Error.TypeError("Cannot call QuerySet.contains() after .values() or .values_list().")
+    }
+    if !check.is_saved {
+        fail OrmBatch9Error.ValueError("QuerySet.contains() cannot be used on unsaved objects.")
+    }
+    check.same_model
+}
+
+pub fn validate_iterator_chunk_size(chunk_size: Option<i64>) -> i64 fails { OrmBatch9Error } {
+    match chunk_size {
+        .None => 2000,
+        .Some(sz) => {
+            if sz <= 0 {
+                fail OrmBatch9Error.ValueError("Chunk size must be strictly positive.")
+            }
+            sz
+        }
+    }
+}
+
+pub fn validate_bulk_update_fields_v9(fields: [str], pk_fields: [str], concrete_fields: [str]) fails { OrmBatch9Error } {
+    if fields.is_empty() {
+        fail OrmBatch9Error.ValueError("Field names must be given to bulk_update().")
+    }
+    for f in fields {
+        for pk in pk_fields {
+            if f == pk {
+                fail OrmBatch9Error.ValueError("bulk_update() cannot be used with primary key fields.")
+            }
+        }
+        for cf in concrete_fields {
+            if f == cf {
+                break
+            }
+        } else {
+            fail OrmBatch9Error.ValueError("bulk_update() can only be used with concrete fields.")
+        }
+    }
+}
+
+@derive(Copy)
+pub struct ValuesListOpts {
+    pub flat: bool = false,
+    pub named: bool = false,
+}
+
+pub fn validate_named_values_list(opts: ValuesListOpts, fields: [str]) fails { OrmBatch9Error } {
+    if opts.flat && opts.named {
+        fail OrmBatch9Error.TypeError("'flat' and 'named' can't be used together.")
+    }
+    if opts.named {
+        for f in fields {
+            if f.is_empty() || f.starts_with("_") || f.contains("-") || f.contains(" ") {
+                fail OrmBatch9Error.ValueError("Field name '$f' is not a valid namedtuple field name.")
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. Explain validation & SQLite EXPLAIN QUERY PLAN
+// ============================================================================
+
+priv fn is_ascii_ident_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+pub fn validate_explain_option_name(name: str) fails { OrmBatch9Error } {
+    let bytes = std.bytes.of_str(name)
+    if bytes.is_empty() {
+        fail OrmBatch9Error.ValueError("Invalid option name: '$name'")
+    }
+    for b in bytes {
+        if !is_ascii_ident_byte(b) {
+            fail OrmBatch9Error.ValueError("Invalid option name: '$name'")
+        }
+    }
+}
+
+pub fn validate_explain_options(options: [str], allowed: [str]) fails { OrmBatch9Error } {
+    let unknown: Vec<str> = Vec.new()
+    for opt in options {
+        validate_explain_option_name(opt)?
+        let up = std.text.ascii_upper_str(opt)
+        for a in allowed {
+            if a == up {
+                break
+            }
+        } else {
+            unknown.push(up)
+        }
+    }
+    if !unknown.is_empty() {
+        let joined = ""
+        for i in 0..unknown.len() {
+            if i > 0 { joined.push(", ") }
+            joined.push(unknown[i])
+        }
+        fail OrmBatch9Error.ValueError("Unknown options: $joined")
+    }
+}
+
+pub fn validate_explain_format(fmt: str, supported: [str], display_name: str = "SQLite") fails { OrmBatch9Error } {
+    if fmt.is_empty() {
+        return
+    }
+    let up = std.text.ascii_upper_str(fmt)
+    for s in supported {
+        if s == up {
+            return
+        }
+    }
+    if supported.is_empty() {
+        fail OrmBatch9Error.ValueError("$up is not a recognized format. $display_name does not support any formats.")
+    }
+    let allowed = ""
+    for i in 0..supported.len() {
+        if i > 0 { allowed.push(", ") }
+        allowed.push(supported[i])
+    }
+    fail OrmBatch9Error.ValueError("$up is not a recognized format. Allowed formats: $allowed")
+}
+
+pub fn run_explain_query(mut db: bsqlite.Database, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db_strings(db.query(sql)?)?
+    "EXPLAIN QUERY PLAN $sql"
+}
+
+// ============================================================================
+// 3. QNode tree: connector validation, deconstruct, eq, hash, flatten, check
+// ============================================================================
+
+pub struct QNode {
+    pub connector: str = "AND",
+    pub negated: bool = false,
+    pub children: Vec<(str, str)>,
+}
+
+pub fn make_q_node(children: [(str, str)], connector: str = "AND", negated: bool = false) -> QNode fails { OrmBatch9Error } {
+    if connector != "AND" && connector != "OR" && connector != "XOR" {
+        fail OrmBatch9Error.ValueError("_connector must be one of 'AND', 'OR', 'XOR', or None.")
+    }
+    let list: Vec<(str, str)> = Vec.new()
+    for c in children {
+        list.push((c.0.clone(), c.1.clone()))
+    }
+    QNode { connector: connector.clone(), negated, children: list }
+}
+
+pub fn validate_q_combine_rhs(is_q: bool, rhs_repr: str) fails { OrmBatch9Error } {
+    if !is_q {
+        fail OrmBatch9Error.TypeError(rhs_repr.clone())
+    }
+}
+
+pub fn QNode.deconstruct(this: QNode) -> (str, Vec<(str, str)>, Vec<(str, str)>) {
+    let args: Vec<(str, str)> = Vec.new()
+    for c in this.children {
+        args.push((c.0.clone(), c.1.clone()))
+    }
+    let kw: Vec<(str, str)> = Vec.new()
+    if this.connector != "AND" {
+        kw.push(("_connector", this.connector.clone()))
+    }
+    if this.negated {
+        kw.push(("_negated", "True"))
+    }
+    ("django.db.models.Q", args, kw)
+}
+
+pub fn QNode.eq_node(this: QNode, other: QNode) -> bool {
+    if this.connector != other.connector || this.negated != other.negated || this.children.len() != other.children.len() {
+        return false
+    }
+    for i in 0..this.children.len() {
+        if this.children[i].0 != other.children[i].0 || this.children[i].1 != other.children[i].1 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn QNode.hash_code(this: QNode) -> u64 {
+    let parts: Vec<str> = Vec.new()
+    parts.push(this.connector.clone())
+    parts.push(if this.negated { "1" } else { "0" })
+    for c in this.children {
+        parts.push(c.0.clone())
+        parts.push(c.1.clone())
+    }
+    composite_pk_hash("Q", parts)
+}
+
+pub fn QNode.referenced_base_fields(this: QNode) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for c in this.children {
+        let key = c.0
+        if key.is_empty() { continue }
+        let parts = key.split("__")
+        let base = parts[0].clone()
+        for existing in out {
+            if existing == base { break }
+        } else {
+            out.push(base)
+        }
+    }
+    out
+}
+
+pub fn QNode.check_against(this: QNode, values: [(str, str)]) -> bool fails { OrmBatch9Error } {
+    for c in this.children {
+        let key = c.0
+        let expected = c.1
+        if key == "__rawsql__" {
+            // RawSQL errors during Q.check() warn and return True per Django #35712
+            return true
+        }
+        let parts = key.split("__")
+        let field = parts[0]
+        let lookup = if parts.len() > 1 { parts[1] } else { "exact" }
+        let actual = ""
+        for v in values {
+            if v.0 == field {
+                actual = v.1.clone()
+                break
+            }
+        } else {
+            fail OrmBatch9Error.FieldError("Cannot resolve keyword '$field' into field.")
+        }
+        let matched = if lookup == "gt" {
+            let a_opt: Option<i64> = try std.num.parse_i64(actual)
+            let b_opt: Option<i64> = try std.num.parse_i64(expected)
+            match (a_opt, b_opt) { (.Some(a), .Some(b)) => a > b, _ => actual > expected }
+        } else if lookup == "startswith" {
+            actual.starts_with(expected)
+        } else {
+            actual == expected
+        }
+        if this.connector == "AND" && !matched {
+            return this.negated
+        }
+        if this.connector == "OR" && matched {
+            return !this.negated
+        }
+    }
+    if this.connector == "OR" { this.negated } else { !this.negated }
+}
+
+// ============================================================================
+// 4. JoinPromoter, SQLCompiler, QuerySet combinators, Slicing, WhereNode
+// ============================================================================
+
+pub struct JoinPromoterSpec {
+    pub connector: str = "AND",
+    pub num_children: u64 = 0,
+    pub negated: bool = false,
+}
+
+pub fn JoinPromoterSpec.repr(this: JoinPromoterSpec) -> str {
+    let neg = if this.negated { "True" } else { "False" }
+    "JoinPromoter(connector='${this.connector}', num_children=${this.num_children}, negated=$neg)"
+}
+
+pub struct SQLCompilerSpec {
+    pub model_name: str,
+    pub vendor: str = "sqlite",
+    pub alias: str = "default",
+    pub using: str = "default",
+}
+
+pub fn SQLCompilerSpec.repr(this: SQLCompilerSpec) -> str {
+    "<SQLCompiler model=${this.model_name} connection=<DatabaseWrapper vendor='${this.vendor}' alias='${this.alias}'> using='${this.using}'>"
+}
+
+@derive(Copy)
+pub struct WhereCheckOpts {
+    pub has_join: bool = false,
+    pub is_conditional: bool = true,
+}
+
+pub fn validate_query_where(opts: WhereCheckOpts) fails { OrmBatch9Error } {
+    if opts.has_join {
+        fail OrmBatch9Error.FieldError("Joined field references are not permitted in this query")
+    }
+    if !opts.is_conditional {
+        fail OrmBatch9Error.TypeError("Cannot filter against a non-conditional expression.")
+    }
+}
+
+pub fn validate_combined_qs_op(op: str, combinator: str) fails { OrmBatch9Error } {
+    let unsupported = [
+        "annotate", "defer", "delete", "distinct", "exclude", "extra",
+        "filter", "only", "prefetch_related", "select_related", "update",
+    ]
+    for u in unsupported {
+        if u == op {
+            fail OrmBatch9Error.NotSupportedError("Calling QuerySet.$op() after $combinator() is not supported.")
+        }
+    }
+    if op == "get_with_filters" {
+        fail OrmBatch9Error.NotSupportedError("Calling QuerySet.get(...) with filters after $combinator() is not supported.")
+    }
+    if op == "bitwise" {
+        fail OrmBatch9Error.TypeError("Cannot combine queries once a combinator ($combinator) has been applied.")
+    }
+}
+
+pub fn validate_combined_order_col(order_col: str, selected_cols: [str]) fails { OrmBatch9Error } {
+    for c in selected_cols {
+        if c == order_col { return }
+    }
+    fail OrmBatch9Error.DatabaseError("ORDER BY term does not match any column in the result set.")
+}
+
+pub fn validate_qs_slice(already_sliced: bool, op: str) fails { OrmBatch9Error } {
+    if already_sliced {
+        fail OrmBatch9Error.TypeError("Cannot $op a query once a slice has been taken.")
+    }
+}
+
+pub fn validate_qs_index(index: i64) fails { OrmBatch9Error } {
+    if index < 0 {
+        fail OrmBatch9Error.ValueError("Negative indexing is not supported.")
+    }
+}
+
+pub fn validate_qs_combine_models(lhs_model: str, rhs_model: str) fails { OrmBatch9Error } {
+    if lhs_model != rhs_model {
+        fail OrmBatch9Error.TypeError("Cannot combine queries on two different base models.")
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum WhereNodeKind {
+    Empty,
+    Full,
+    Condition,
+}
+
+pub fn combine_where_nodes(a: WhereNodeKind, b: WhereNodeKind, is_or: bool) -> WhereNodeKind {
+    if is_or {
+        if a == .Full || b == .Full { return .Full }
+        if a == .Empty { return b }
+        if b == .Empty { return a }
+        .Condition
+    } else {
+        if a == .Empty || b == .Empty { return .Empty }
+        if a == .Full { return b }
+        if b == .Full { return a }
+        .Condition
+    }
+}
