@@ -1,0 +1,189 @@
+namespace briar
+
+pub enum PgArrayInput { Missing, Delimited(str), Values(Vec<PgArrayItem>) }
+
+pub struct PgSimpleArrayField {
+    pub base: PgArrayBase,
+    pub required: bool = true,
+    pub delimiter: str = ",",
+    pub min_length: Option<u64> = .None,
+    pub max_length: Option<u64> = .None,
+}
+
+pub fn PgArrayDefinition.formfield(d: PgArrayDefinition) -> PgSimpleArrayField {
+    PgSimpleArrayField { base: d.base.clone(),required: !d.blank,max_length: d.size }
+}
+
+pub fn PgSimpleArrayField.prepare_value(f: PgSimpleArrayField, values: [PgArrayItem]) -> str {
+    let parts: Vec<str> = []
+    for value in values { parts.push(value.text()) }
+    std.text.join(parts,f.delimiter)
+}
+
+priv fn pg_simple_convert(f: PgSimpleArrayField, input: PgArrayInput) -> PgArrayClean {
+    let result = PgArrayClean {}
+    let raw: Vec<PgArrayItem> = []
+    match input {
+        .Missing => {}
+        .Values(items) => raw.append_cloned(items),
+        .Delimited(text) => {
+            if f.delimiter.is_empty() {
+                result.errors.push(PgArrayIssue { code: "delimiter",message: "Expected a nonempty delimiter." })
+                return result
+            }
+            if !text.is_empty() {
+                for part in text.split(f.delimiter) { raw.push(.Text(part.clone())) }
+            }
+        }
+    }
+    for i in 0..raw.len() {
+        match try pg_element_parse(f.base,raw[i],i+1) {
+            .Ok(item) => result.items.push(item.clone()),
+            .Err(issue) => result.errors.push(issue.clone()),
+        }
+    }
+    result
+}
+
+pub fn PgSimpleArrayField.clean(f: PgSimpleArrayField, input: PgArrayInput) -> PgArrayClean {
+    let result = pg_simple_convert(f,input)
+    if !result.is_valid() { return result }
+    let count = result.items.len()
+    if count == 0 {
+        if f.required { result.errors.push(pg_array_required()) }
+        return result
+    }
+    if f.max_length is .Some(limit) && count > limit { result.errors.push(pg_array_count_error(count,limit,true)) }
+    if f.min_length is .Some(limit) && count < limit { result.errors.push(pg_array_count_error(count,limit,false)) }
+    if !result.is_valid() { return result }
+    for i in 0..count {
+        pg_element_validate(f.base,result.items[i],i+1,false,mut result.errors)
+    }
+    result
+}
+
+pub fn PgSimpleArrayField.has_changed(f: PgSimpleArrayField, initial: PgArrayInput, data: PgArrayInput) -> bool {
+    let before = pg_simple_convert(f,initial)
+    let after = pg_simple_convert(f,data)
+    !before.is_valid() || !after.is_valid() || before.items != after.items
+}
+
+pub fn PgSimpleArrayField.clean_nested(inner: PgSimpleArrayField, value: str, delimiter: str)
+    -> Vec<Vec<PgArrayItem>> fails { PgArrayIssue } {
+    if delimiter.is_empty() { fail PgArrayIssue { code: "delimiter", message: "Expected a nonempty delimiter." } }
+    let rows: Vec<Vec<PgArrayItem>> = []
+    for raw in value.split(delimiter) {
+        let row = inner.clean(.Delimited(raw.clone()))
+        if !row.is_valid() { fail pg_array_item_error(rows.len()+1,row.errors[0].message) }
+        rows.push(row.items.clone())
+    }
+    rows
+}
+
+/// A fixed-size set of individually named controls. Conversion precedes
+/// trailing-null removal, so a valid integer zero is never dropped.
+pub struct PgSplitArrayField {
+    pub base: PgArrayBase,
+    pub size: u64,
+    pub required: bool = true,
+    pub remove_trailing_nulls: bool = false,
+}
+
+priv fn pg_split_values(f: PgSplitArrayField, values: [PgArrayItem], validate: bool) -> PgArrayClean {
+    let result = PgArrayClean {}
+    let groups: Vec<Vec<PgArrayIssue>> = []
+    let count = if f.size > values.len { f.size } else { values.len }
+    let supplied = false
+    for i in 0..count {
+        let raw = if i < values.len { values[i].clone() } else { PgArrayItem.Null }
+        if !pg_item_empty(raw) { supplied = true }
+        let errors: Vec<PgArrayIssue> = []
+        match try pg_element_parse(f.base,raw,i+1) {
+            .Err(error) => { result.items.push(raw.clone()); errors.push(error.clone()) }
+            .Ok(value) => {
+                if validate { pg_element_validate(f.base,value,i+1,false,mut errors) }
+                result.items.push(value.clone())
+            }
+        }
+        groups.push(move errors)
+    }
+    if validate && f.required && !supplied {
+        result.errors.push(pg_array_required())
+        return result
+    }
+    if f.remove_trailing_nulls {
+        while !result.items.is_empty() && pg_item_empty(result.items[result.items.len()-1]) {
+            let _ = (try result.items.pop()).ok()
+            let _ = (try groups.pop()).ok()
+        }
+    }
+    for errors in groups { result.errors.append_cloned(errors) }
+    result
+}
+
+pub fn PgSplitArrayField.clean(f: PgSplitArrayField, values: [PgArrayItem]) -> PgArrayClean {
+    pg_split_values(f,values,true)
+}
+
+pub struct PgArraySubmission {
+    pub name: str,
+    pub omitted: bool,
+    pub changed: bool,
+    pub result: PgArrayClean,
+}
+
+pub fn PgArraySubmission.cleaned_data(form: PgArraySubmission) -> Vec<(str,Vec<PgArrayItem>)> {
+    if !form.result.is_valid() { return [] }
+    [(form.name.clone(),form.result.items.clone())]
+}
+
+pub fn PgArraySubmission.errors(form: PgArraySubmission) -> Vec<(str,Vec<str>)> {
+    if form.result.is_valid() { return [] }
+    [(form.name.clone(),form.result.messages())]
+}
+
+pub fn PgArraySubmission.draft(form: PgArraySubmission, d: PgArrayDefinition) -> PgArraySequence fails { PgArrayIssue } {
+    if !form.result.is_valid() { fail form.result.errors[0].clone() }
+    if form.name != d.name { fail PgArrayIssue { code: "field",message: "Unexpected field name." } }
+    if form.omitted && d.default_items() is .Some(defaults) { return PgArraySequence { items: defaults.clone() } }
+    let checked = d.clean(form.result.items)
+    if !checked.is_valid() { fail checked.errors[0].clone() }
+    PgArraySequence { items: checked.items.clone() }
+}
+
+pub fn PgSplitArrayField.bind(f: PgSplitArrayField, name: str, pairs: [(str,str)], initial: Option<Vec<PgArrayItem>> = .None)
+    -> PgArraySubmission {
+    let raw: Vec<PgArrayItem> = []
+    let omitted = true
+    for i in 0..f.size {
+        let key = "${name}_$i"
+        let value = PgArrayItem.Null
+        for (k,v) in pairs {
+            if k == key { value = .Text(v.clone()); omitted = false }
+        }
+        raw.push(value.clone())
+    }
+    let parsed = pg_split_values(f,raw,false)
+    let before = initial ?? []
+    PgArraySubmission {
+        name: name.clone(), omitted, changed: !parsed.is_valid() || before != parsed.items,
+        result: f.clean(raw),
+    }
+}
+
+/// Optional PostgreSQL regular expression check. The pattern and values
+/// are both bound, and each individual failure retains its item position.
+pub fn PgSimpleArrayField.clean_pattern(f: PgSimpleArrayField, input: PgArrayInput, pattern: str)
+    -> PgArrayClean needs { sql.Db } fails { sql.Error } {
+    let result = f.clean(input)
+    if !result.is_valid() { return result }
+    for i in 0..result.items.len() {
+        let value = result.items[i].text()
+        if value.is_empty() { continue }
+        let rows = pg_read(.Query,"SELECT ?::text ~ ?::text",[.Text(value),.Text(pattern.clone())])?
+        if rows.items[0].vals[0] is .Bool(false) {
+            result.errors.push(pg_array_item_error(i+1,"Enter a valid value."))
+        }
+    }
+    result
+}
