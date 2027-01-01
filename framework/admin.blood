@@ -102,6 +102,13 @@ priv fn admin_dashboard(req: WebRequest, mut db: bsqlite.Database, user: User, s
 priv fn admin_commit(req: WebRequest, mut db: bsqlite.Database, actor: User,
     entry: AdminRegistration, operation: AdminWrite, fields: [(str,str)], site: Option<AdminSite> = .None) -> Option<i64>
     needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let observer = AdminLogObserver {}
+    admin_commit_observed(req,mut db,actor,entry,operation,fields,site,mut observer)?
+}
+
+priv fn admin_commit_observed(req: WebRequest, mut db: bsqlite.Database, actor: User,
+    entry: AdminRegistration, operation: AdminWrite, fields: [(str,str)], site: Option<AdminSite>,mut observer: AdminLogObserver) -> Option<i64>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let required: AdminPermission = match operation {
         .Add => .Add,
         .Change(_) => .Change,
@@ -120,21 +127,25 @@ priv fn admin_commit(req: WebRequest, mut db: bsqlite.Database, actor: User,
             if !plan.allowed() || (req.post.contains("_deletion_stamp") &&
                 req.post.getlist("_deletion_stamp") != [plan.stamp.clone()]) { return .Some(-1) }
         }
-        let owner = admin_mutate(mut tx,current,entry,operation,fields)?
+        let owner = admin_mutate_observed(mut tx,current,entry,operation,fields,mut observer)?
         if owner > 0 && required != .Delete && site is .Some(registry) {
-            let _ = admin_inline_sections(registry,req,mut tx,current,entry.model,.Some(owner),
+            let detail = admin_inline_sections(registry,req,mut tx,current,entry.model,.Some(owner),
                 operation is .Add,req.post.contains("_saveasnew"),true)?
+            if entry.options.include_inline_history && observer.latest is .Some(log) {
+                inline_history_append(mut tx,log,detail.history)?
+            }
         }
         .Some(owner)
     })?
 }
 
-priv fn admin_editor(req: WebRequest, mut db: bsqlite.Database, user: User, site: AdminSite, entry: AdminRegistration, action: str)
+priv fn admin_editor(req: WebRequest, mut db: bsqlite.Database, user: User, site: AdminSite, entry: AdminRegistration, action: str,mut observer: AdminLogObserver)
     -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let model = entry.model.clone()
     let config = entry.options.clone()
     let table = model.table.clone()
-    let base = "/admin/$table/"
+    let route_name = if entry.via_proxy.is_empty() { table.clone() } else { entry.via_proxy.clone() }
+    let base = "/admin/$route_name/"
     let destination = if req.method == .Post && !admin_allowed(mut db,user,model,.View)? { "/admin/" } else { base.clone() }
     let copy_allowed = action == "change" && config.save_as && admin_allowed(mut db,user,model,.Add)?
     let copy_requested = req.method == .Post && req.post.contains("_saveasnew")
@@ -153,7 +164,7 @@ priv fn admin_editor(req: WebRequest, mut db: bsqlite.Database, user: User, site
             }
             if req.method == .Post && plan.blocked { return admin_deletion_page(req,plan) }
             if req.method == .Post {
-                let deleted = admin_commit(req,mut db,user,entry,.Delete(id),[],.Some(site.clone())) catch {
+                let deleted = admin_commit_observed(req,mut db,user,entry,.Delete(id),[],.Some(site.clone()),mut observer) catch {
                     bsqlite.Error.NotFound => return http.Response.status(404),
                     bsqlite.Error.Constraint => return http.Response.status(409),
                     other => fail other,
@@ -191,12 +202,12 @@ priv fn admin_editor(req: WebRequest, mut db: bsqlite.Database, user: User, site
     let owner: Option<i64> = if adding { .None } else { .Some(id) }
     let inlines = admin_inline_sections(site,req,mut db,user,model,owner,adding,copy_requested)?
     if req.method == .Post {
-        form.bind(req.post.pairs)
+        bind_admin_fields(config,mut form,req.post)
         admin_check_raw_ids(site,mut db,user,entry,mut form)?
         if form.is_valid() && inlines.valid {
             let fields = form.values()
             let operation: AdminWrite = if action == "add" || copy_requested { .Add } else { .Change(id) }
-            let saved = admin_commit(req,mut db,user,entry,operation,fields,.Some(site.clone())) catch {
+            let saved = admin_commit_observed(req,mut db,user,entry,operation,fields,.Some(site.clone()),mut observer) catch {
                 bsqlite.Error.Constraint | bsqlite.Error.Mismatch => .Some(-1),
                 other => fail other,
             }
@@ -244,11 +255,17 @@ pub fn admin_view(req: WebRequest, mut db: bsqlite.Database, models: [Model]) ->
 
 pub fn AdminSite.view(site: AdminSite, req: WebRequest, mut db: bsqlite.Database) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine } fails { bsqlite.Error } {
-    let response = admin_dispatch(site, req, mut db)?
+    let observer = AdminLogObserver {}
+    site.view_observed(req,mut db,mut observer)?
+}
+
+pub fn AdminSite.view_observed(site: AdminSite,req: WebRequest,mut db: bsqlite.Database,mut observer: AdminLogObserver)
+    -> http.Response needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    let response = admin_dispatch(site, req, mut db,mut observer)?
     response.with_header("Cache-Control", "max-age=0, no-cache, no-store, must-revalidate, private")
 }
 
-priv fn admin_dispatch(site: AdminSite, req: WebRequest, mut db: bsqlite.Database) -> http.Response
+priv fn admin_dispatch(site: AdminSite, req: WebRequest, mut db: bsqlite.Database,mut observer: AdminLogObserver) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine } fails { bsqlite.Error } {
     if !site.check().is_empty() { fail bsqlite.Error.Usage }
     let name = req.match_info.name.clone()
@@ -277,5 +294,5 @@ priv fn admin_dispatch(site: AdminSite, req: WebRequest, mut db: bsqlite.Databas
     if !admin_allowed(mut db, user, entry.model, required)? { return http.Response.status(403) }
     if action == "history" { return admin_history_page(req, mut db, entry)? }
     if action == "view" { return admin_changelist(req, mut db, user, site, entry)? }
-    admin_editor(req, mut db, user, site, entry, action)?
+    admin_editor(req, mut db, user, site, entry, action,mut observer)?
 }
