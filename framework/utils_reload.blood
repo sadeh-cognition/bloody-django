@@ -1,0 +1,298 @@
+namespace briar
+
+/// Development-only POSIX file tracking. Directory walks are bounded and
+/// ignore symbolic links and special files. No server starts implicitly.
+@derive(std.Eq, std.Show)
+pub enum ReloadError { Path, Pattern, Limit, MissingScript(str), InvalidCommand, Child, Interrupted, Exit(u8) }
+
+pub fn ReloadError.message(problem: ReloadError) -> str {
+    match problem {
+        .MissingScript(path) => "Script $path does not exist.",
+        .InvalidCommand => "Invalid reloader child command.",
+        .Limit => "File reload limit exceeded.",
+        .Pattern => "Unsupported watch pattern.",
+        .Path => "Could not resolve reload path.",
+        .Child => "Child process failed.",
+        .Interrupted => "Reload interrupted.",
+        .Exit(code) => "Child exited with code $code.",
+    }
+}
+
+priv fn reload_absolute(cwd: str,raw: str) -> Option<str> {
+    if raw.contains("\0") || cwd.contains("\0") || raw.len() > 4096 || cwd.len() > 4096 { return .None }
+    let input = if raw.starts_with("/") { raw.clone() } else { std.path.join(cwd,raw) }
+    if !input.starts_with("/") { return .None }
+    let parts: Vec<str> = []
+    for part in input.split("/") {
+        if part == "." || part.is_empty() { continue }
+        if part == ".." {
+            let _ = parts.pop() ?? continue
+            continue
+        }
+        parts.push(part.clone())
+    }
+    let path = std.text.join(parts,"/")
+    if path.len() > 4095 { return .None }
+    .Some("/$path")
+}
+
+priv fn reload_parent(path: str) -> str {
+    let end = path.len()
+    while end > 1 {
+        end -= 1
+        if path.byte(end) == 47 { break }
+    }
+    if end == 0 { return "/" }
+    path[0..end].clone()
+}
+
+priv fn reload_under(root: str,path: str) -> bool {
+    if root == "/" { return path.starts_with("/") && path != "/" }
+    path.starts_with("$root/")
+}
+
+/// Eliminate duplicate and nested roots at complete directory boundaries.
+pub fn reload_common_roots(paths: [str]) -> Vec<str> fails { ReloadError } {
+    let sorted: Vec<str> = []
+    for raw in paths {
+        let path = reload_absolute("",raw) ?? fail ReloadError.Path
+        sorted.push(move path)
+    }
+    sorted.sort()
+    let roots: Vec<str> = []
+    for path in sorted {
+        let nested = for parent in roots {
+            if path == parent || reload_under(parent,path) { break true }
+        } else { false }
+        if !nested { roots.push(path.clone()) }
+    }
+    roots
+}
+
+pub fn reload_search_directories(cwd: str,paths: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    for input in paths {
+        let path = reload_absolute(cwd,input) ?? continue
+        let info = std.sys.Fs.lstat(path) ?? continue
+        if info.kind != .File && info.kind != .Dir { continue }
+        let root = if info.kind == .Dir { path.clone() } else { reload_parent(path) }
+        if !dirs.contains(root) { dirs.push(move root) }
+    }
+    dirs
+}
+
+pub fn reload_package_module(package: str,module: str) -> bool {
+    !package.is_empty() && module.starts_with("$package.")
+}
+
+pub fn reload_package_path(package_file: str,path: str) -> bool {
+    let base = reload_absolute("",package_file) ?? return false
+    let child = reload_absolute("",path) ?? return false
+    reload_under(reload_parent(base),child)
+}
+
+/// Match a single file name. '*' backtracks to the most recent wildcard.
+/// '?' consumes a Unicode scalar, including for non-ASCII filenames.
+priv fn reload_matches(pattern: str,leaf: str) -> bool {
+    let masks: Vec<str> = []
+    let chars: Vec<str> = []
+    for c in pattern.chars() { let scalar = ""; std.text.push_char(mut scalar,c); masks.push(move scalar) }
+    for c in leaf.chars() { let scalar = ""; std.text.push_char(mut scalar,c); chars.push(move scalar) }
+    let i: u64 = 0
+    let j: u64 = 0
+    let after_star: Option<u64> = .None
+    let mark: u64 = 0
+    while j < chars.len() {
+        if i < masks.len() && masks[i] == "*" {
+            i += 1
+            after_star = .Some(i)
+            mark = j
+        } else if i < masks.len() && (masks[i] == "?" || masks[i] == chars[j]) {
+            i += 1
+            j += 1
+        } else if after_star is .Some(restart) {
+            mark += 1
+            i = restart
+            j = mark
+        } else { return false }
+    }
+    while i < masks.len() && masks[i] == "*" { i += 1 }
+    i == masks.len()
+}
+
+@derive(std.Eq)
+priv struct ReloadGlob { root: str,mask: str,recursive: bool }
+
+pub struct StatReloader {
+    pub cwd: str,
+    pub max_entries: u64 = 65536,
+    priv patterns: Vec<ReloadGlob> = [],
+    priv files: Vec<str> = [],
+    priv times: Map<str,i64> = Map.new(),
+    priv stopped: bool = false,
+}
+
+pub fn StatReloader.watch_file(mut state: StatReloader,path: str) fails { ReloadError } {
+    let key = reload_absolute(state.cwd,path) ?? fail ReloadError.Path
+    if state.files.contains(key) { return }
+    if state.files.len() >= state.max_entries { fail ReloadError.Limit }
+    state.files.push(move key)
+}
+
+pub fn StatReloader.watch_dir(mut state: StatReloader,path: str,pattern: str)
+    needs { std.sys.Fs } fails { ReloadError } {
+    if !path.starts_with("/") {
+        let cwd_info = std.sys.Fs.lstat(state.cwd) ?? return
+        if cwd_info.kind != .Dir { return }
+    }
+    let root = reload_absolute(state.cwd,path) ?? return
+    let recursive = pattern.starts_with("**/")
+    let mask = if recursive { pattern[3..pattern.len()].clone() } else { pattern.clone() }
+    if mask.is_empty() || mask.len() > 255 || mask.contains("/") || mask.contains("**") ||
+        mask.contains("\0") || mask.contains("[") || mask.contains("]") { fail ReloadError.Pattern }
+    let glob = ReloadGlob { root: move root,mask: move mask,recursive }
+    if state.patterns.contains(glob) { return }
+    if state.patterns.len() >= 512 { fail ReloadError.Limit }
+    state.patterns.push(move glob)
+}
+
+pub fn StatReloader.directory_count(state: StatReloader) -> u64 {
+    let seen: Map<str,bool> = Map.new()
+    for item in state.patterns { let _ = seen.insert(item.root.clone(),true) }
+    seen.len()
+}
+
+priv struct ReloadWalk {
+    budget: u64,
+    seen: Map<str,bool> = Map.new(),
+    paths: Vec<str> = [],
+}
+
+priv fn ReloadWalk.add(mut scan: ReloadWalk,path: str) {
+    if scan.seen.contains(path) { return }
+    let _ = scan.seen.insert(path.clone(),true)
+    scan.paths.push(path.clone())
+}
+
+priv fn ReloadWalk.visit(mut scan: ReloadWalk,dir: str,glob: ReloadGlob,depth: u64)
+    needs { std.sys.Fs } fails { ReloadError } {
+    if depth > 64 { fail ReloadError.Limit }
+    let stat = std.sys.Fs.lstat(dir) ?? return
+    if stat.kind != .Dir { return }
+    let entries = std.sys.Fs.list(dir) ?? return
+    if entries.len() > scan.budget { fail ReloadError.Limit }
+    scan.budget -= entries.len()
+    for entry in entries {
+        let child = std.path.join(dir,entry.name)
+        if entry.kind == .Dir && glob.recursive {
+            scan.visit(child,glob,depth+1)?
+        } else if entry.kind == .File && reload_matches(glob.mask,entry.name) {
+            scan.add(child)
+        }
+    }
+}
+
+pub fn StatReloader.watched_files(state: StatReloader,include_globs: bool = true)
+    -> Vec<str> needs { std.sys.Fs } fails { ReloadError } {
+    let scan = ReloadWalk { budget: state.max_entries }
+    for file in state.files { scan.add(file) }
+    if include_globs {
+        for glob in state.patterns { scan.visit(glob.root,glob,0)? }
+    }
+    scan.paths.sort()
+    move scan.paths
+}
+
+/// Use integer nanoseconds to avoid rounding distinct mtimes together.
+pub fn reload_snapshot_files(paths: [str]) -> Vec<(str,i64)> needs { std.sys.Fs } {
+    let seen: Map<str,bool> = Map.new()
+    let result: Vec<(str,i64)> = []
+    for path in paths {
+        if seen.contains(path) { continue }
+        let stat = std.sys.Fs.lstat(path) ?? continue
+        if stat.kind != .File { continue }
+        let _ = seen.insert(path.clone(),true)
+        result.push((path.clone(),stat.modified.ns))
+    }
+    result
+}
+
+pub fn StatReloader.snapshot_files(state: StatReloader) -> Vec<(str,i64)> needs { std.sys.Fs } fails { ReloadError } {
+    reload_snapshot_files(state.watched_files()?)
+}
+
+/// Each path appears once. A new path establishes a baseline. No event is
+/// emitted for a missing file or a backwards timestamp.
+pub fn StatReloader.tick(mut state: StatReloader) -> Vec<str> needs { std.sys.Fs } fails { ReloadError } {
+    let changes: Vec<str> = []
+    let snapshot = state.snapshot_files()?
+    let additions: u64 = 0
+    for (name,stamp) in snapshot {
+        let old: Option<i64> = try state.times.get(name)
+        if old is .Some(before) {
+            if stamp > before { changes.push(name.clone()) }
+        } else { additions += 1 }
+    }
+    // Preserve the last known stamp across a transient deletion or an
+    // atomic replacement. Limit history as well as each directory scan.
+    if state.times.len() + additions > state.max_entries { fail ReloadError.Limit }
+    for (name,stamp) in snapshot { let _ = state.times.insert(name.clone(),stamp) }
+    changes
+}
+
+pub fn StatReloader.stop(mut state: StatReloader) { state.stopped = true }
+
+/// Produce one iterator, then advance until the source is exhausted or
+/// stopped. The driver owns the polling delay or other event scheduling.
+@inline
+pub fn StatReloader.run_loop<T: std.Storable>(mut state: StatReloader,
+    start: || -> T from { start },
+    next: |mut T,mut StatReloader| -> Option<()> from { next } fails E,
+) fails { E } {
+    let iter = start()
+    while !state.stopped {
+        let step = next(mut iter,mut state)?
+        if step.is_none() { break }
+    }
+}
+
+@inline
+pub fn wait_for_apps_ready(alive: || -> bool from { alive },
+    wait_ready: (u64) -> bool from { wait_ready }) -> bool {
+    while alive() {
+        if wait_ready(100) { return true }
+    }
+    false
+}
+
+/// Drop stamp history without losing subscriptions.
+pub fn StatReloader.reset_baseline(mut state: StatReloader) { state.times = Map.new() }
+
+pub struct ReloadNotification {
+    pub changed: Vec<str>,
+    pub template_reset: Option<TemplateReset> = .None,
+}
+
+/// Subscribe to exactly the roots exported by the template service.
+pub fn StatReloader.watch_templates(mut state: StatReloader,templates: TemplateReloader)
+    needs { std.sys.Fs } fails { ReloadError } {
+    let previous = state.patterns.clone()
+    errdefer { state.patterns = previous }
+    for (root,pattern) in templates.watch_for_template_changes() { state.watch_dir(root,pattern)? }
+}
+
+/// Publish at most one complete template registry per cycle. A failed
+/// rebuild retains the previous stamp baseline so a later tick can retry.
+pub fn StatReloader.tick_templates(mut state: StatReloader,mut templates: TemplateReloader)
+    -> ReloadNotification needs { std.sys.Fs }
+    fails { ReloadError,TemplateLoadError,TemplateError,std.sys.IoError,std.Malformed } {
+    let before = state.times.clone()
+    let changed = state.tick()?
+    errdefer { state.times = before.clone() }
+    let reset: Option<TemplateReset> = .None
+    for path in changed {
+        reset = templates.template_changed(path)?
+        if reset.is_some() { break }
+    }
+    ReloadNotification { changed: move changed,template_reset: reset }
+}
