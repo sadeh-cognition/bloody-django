@@ -44,11 +44,19 @@ def test_db(work: Path, image: str, upstream: bool, archive: Path | None, digest
         address = output("docker", "port", cid, "5432/tcp")
         if not address.startswith("127.0.0.1:"):
             raise RuntimeError("Unexpected bind address")
+        version = output("docker", "exec", cid, "psql", "-U", "postgres", "-Atc",
+                         "SHOW server_version_num")
+        major = str(int(version) // 10000)
+        if major != image.split(":")[-1]:
+            raise RuntimeError("Unexpected PostgreSQL server version")
         modes = []
         if upstream:
             modes.append(["--postgres-queries"])
         if inventory:
-            modes.append(["--postgres-inventory", str(inventory.resolve())])
+            inventory = inventory.resolve()
+            if inventory == (HERE.parent / "compatibility/reports/django-runtime.csv").resolve():
+                raise ValueError("Choose a separate output file for PostgreSQL")
+            modes.append(["--postgres-inventory", str(work / "runtime.csv")])
         for mode in modes:
             cmd = ["uv", "run", "--locked", "--extra", "postgres", "python",
                    "upstream.py", *mode]
@@ -62,11 +70,6 @@ def test_db(work: Path, image: str, upstream: bool, archive: Path | None, digest
                 "BRIAR_REFERENCE_PASSWORD": password,
             })
         url = f"postgres://postgres:{password}@{address}/postgres?sslmode=disable"
-        version = output("docker", "exec", cid, "psql", "-U", "postgres", "-Atc",
-                         "SHOW server_version_num")
-        major = str(int(version) // 10000)
-        if major != image.split(":")[-1]:
-            raise RuntimeError("Unexpected PostgreSQL server version")
         env = {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1", "BRIAR_PG_TEST_URL": url}
         if upstream:
             for mode, flags in (("release", ["--release", "--trials", "100"]), ("asan", ["--asan"])):
@@ -86,6 +89,12 @@ def test_db(work: Path, image: str, upstream: bool, archive: Path | None, digest
             postgres_ports.record(work, major, digest)
         else:
             subprocess.run(["blood", "test", "--frozen", "--engine", "native"], cwd=work, env=env, check=True)
+        if inventory:
+            # Publish only after all requested checks, on the destination filesystem.
+            with tempfile.TemporaryDirectory(dir=inventory.parent) as staged:
+                new = Path(staged) / "runtime.csv"
+                shutil.copyfile(work / "runtime.csv", new)
+                new.replace(inventory)
     finally:
         subprocess.run(["docker", "stop", "--timeout", "3", cid], check=True)
 

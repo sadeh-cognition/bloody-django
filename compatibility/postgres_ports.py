@@ -28,7 +28,7 @@ def adapter_files():
 def source_hash():
     digest = hashlib.sha256()
     for path in [*adapter_files(), PG / "test_pg.py", Path(__file__),
-                 ports.HOME / "pg_reference.py", ports.HOME / "runtime_postgres.py",
+                 ports.HOME / "port_status.py", ports.HOME / "pg_reference.py", ports.HOME / "runtime_postgres.py",
                  ports.HOME / "runtime_sqlite.py", ports.HOME / "upstream.py", ports.HOME / "uv.lock"]:
         digest.update(path.relative_to(ROOT).as_posix().encode() + b"\0")
         digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
@@ -84,11 +84,33 @@ def check_originals(path, selected):
         raise ValueError(f"Django PostgreSQL method or outcome mismatch: {list((actual-expected) or (expected-actual))[:3]}")
 
 
+def native_manifest():
+    """Account for standalone adapter regressions as well as named ports."""
+    names = set()
+    for path in PG.glob("*.blood"):
+        for line, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if not re.match(r"^\s*test\b", text):
+                continue
+            match = re.match(r'^test "([^"\\]+)"\s*\{', text)
+            if not match or not path.name.endswith("_tests.blood"):
+                raise ValueError(f"{path}:{line} expected a literal test title")
+            name = "briar." + match[1]
+            if name in names:
+                raise ValueError(f"{path}:{line} duplicate test title {name}")
+            names.add(name)
+    if not names:
+        raise ValueError("Empty PostgreSQL suite")
+    return names
+
+
 def check_blood(directory, labels):
     names = {f"briar.postgres {method}" for method in labels}
+    manifest = native_manifest()
     baseline = None
     for mode in ports.PRIMARY:
         executed = ports.validate_report(directory / f"{mode}.json", {}, mode)
+        if executed != manifest:
+            raise ValueError(f"Native PostgreSQL suite differs: {sorted(executed ^ manifest)[:3]}")
         observed = {n for n in executed if n.startswith("briar.postgres ")}
         if observed != names:
             raise ValueError(f"Native PostgreSQL labels differ: {sorted(observed ^ names)[:3]}")
@@ -105,6 +127,7 @@ def summary(version, digest, labels, selected, executed):
         "django": "5.2.20", "postgres": version, "source_sha256": digest,
         "python_passed": len(selected), "release_passed": len(executed), "asan_passed": len(executed),
         "native_tests": executed, "methods": sorted(labels),
+        "python_methods": dict(sorted(selected.items())),
     }
 
 
@@ -130,11 +153,12 @@ def record(directory, version, digest):
 def audit():
     labels, selected = selection()
     digest = source_hash()
+    manifest = sorted(native_manifest())
     previous = None
     for version in VERSIONS:
         data = json.loads(report_path(version).read_bytes())
         executed = data["native_tests"]
-        if not executed or executed != sorted(set(executed)) or data != summary(
+        if executed != manifest or data != summary(
                 version, digest, labels, selected, executed):
             raise ValueError(f"Incomplete or stale PostgreSQL {version} verification")
         if {n for n in executed if n.startswith("briar.postgres ")} != {f"briar.postgres {n}" for n in labels}:

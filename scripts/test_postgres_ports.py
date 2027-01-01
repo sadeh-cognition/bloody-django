@@ -1,4 +1,5 @@
 """Backend claims need successful live and native runs on both supported versions."""
+import importlib.util
 import json
 from pathlib import Path
 import tempfile
@@ -19,6 +20,19 @@ class PostgresEvidence(unittest.TestCase):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.directory = Path(work.name)
+        mock_pg = mock.patch.object(pg, "PG", self.directory)
+        mock_pg.start()
+        self.addCleanup(mock_pg.stop)
+        self.source = self.directory / "pg_sample_tests.blood"
+        self.source.write_text('test "smoke" { assert run()? }\n'
+                               f'test "postgres {METHOD}" {{ assert check()? }}\n')
+
+    def test_manifest_includes_all_literal_cases(self):
+        self.assertEqual(pg.native_manifest(), set(NAMES))
+        for bad in ('test "smoke" { assert true }', '   test "indented" {}', 'test generated'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.source.write_text('test "smoke" {}\n' + bad)
+                pg.native_manifest()
 
     def test_only_unique_executable_backend_ports(self):
         body = f'test "postgres {METHOD}" {{ assert pg_result()? == expected }}'
@@ -35,6 +49,21 @@ class PostgresEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             pg.read_labels({path: body}, index, set())
 
+    def test_wrong_version_never_runs_or_publishes_inventory(self):
+        spec = importlib.util.spec_from_file_location("pg_runner", pg.ROOT / "postgres/test_pg.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        dest = self.directory / "result.csv"
+        dest.write_text("unchanged")
+        with mock.patch.object(runner, "output", side_effect=["cid", "127.0.0.1:8888", "170001"]), \
+                mock.patch.object(runner.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            with self.assertRaisesRegex(RuntimeError, "server version"):
+                runner.test_db(self.directory, "postgres:16", True, None, "digest", dest)
+            self.assertEqual([call.args[0][:2] for call in run.call_args_list],
+                             [["docker", "exec"], ["docker", "stop"]])
+            self.assertEqual(dest.read_text(), "unchanged")
+
     def test_match_exact_python_methods_and_outcomes(self):
         csv_path = self.directory / "originals.csv"
         header = "runtime_name,defining_method,python\n"
@@ -48,7 +77,7 @@ class PostgresEvidence(unittest.TestCase):
                 pg.check_originals(csv_path, SELECTION)
 
     def test_release_and_asan_exact_test_sets(self):
-        for release, sanitized in ((NAMES[1:], NAMES[1:]), (NAMES, NAMES[:1]), (NAMES, NAMES[1:])):
+        for release, sanitized in ((NAMES[:1], NAMES[:1]), (NAMES[1:], NAMES[1:]), (NAMES, NAMES[:1]), (NAMES, NAMES[1:])):
             with mock.patch.object(pg.ports, "validate_report", side_effect=[set(release), set(sanitized)]), \
                     self.assertRaises(ValueError):
                 pg.check_blood(self.directory, LABELS)
@@ -67,10 +96,15 @@ class PostgresEvidence(unittest.TestCase):
             self.assertEqual(pg.audit(), LABELS)
             good = json.loads(dest("16").read_text())
             for key, value in (("source_sha256", "stale"), ("asan_passed", 0), ("postgres", "17"),
-                               ("methods", []), ("native_tests", NAMES[1:])):
+                               ("python_methods", {"other": METHOD}), ("methods", []), ("native_tests", NAMES[1:])):
                 dest("16").write_text(json.dumps({**good, key: value}))
                 with self.assertRaises(ValueError):
                     pg.audit()
+
+            for version in pg.VERSIONS:
+                dest(version).write_text(json.dumps(pg.summary(version, "source", LABELS, SELECTION, NAMES[:1])))
+            with self.assertRaises(ValueError):
+                pg.audit()
 
     def test_combined_totals_do_not_claim_sqlite_or_missing_cases(self):
         header = "method,django_sqlite,django_postgres\n"
