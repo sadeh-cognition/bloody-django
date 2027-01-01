@@ -19,7 +19,7 @@ PATTERNS = (
     "README.md", "PROPOSAL.md", ".gitignore", ".gitattributes", ".github/workflows/verify.yml",
     "framework/*.blood", "framework/package.lock", "framework/blood-lint.json",
     "framework/native/libsodium.so", "framework/starter/*.in", "framework/polls",
-    "gis/*.blood", "gis/*.c", "gis/package.lock", "compatibility/reports/gis-ports.json",
+    "gis/*.blood", "gis/fixtures/*", "gis/*.c", "gis/package.lock", "compatibility/reports/gis-ports.json",
     "postgres/*.blood", "postgres/package.lock", "postgres/test_pg.py",
     "scripts/*.py", "scripts/*.sh", "scripts/consumer_tests.blood", "scripts/popup_probe.blood", "docs/*.md", "docs/benchmark.json",
     "notices/blood/LICENSE", "notices/blood/THIRD-PARTY-NOTICES.md", "notices/blood/UNICODE-LICENSE.txt",

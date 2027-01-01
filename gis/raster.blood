@@ -1,0 +1,200 @@
+namespace briar
+
+// Adapted from django/contrib/gis/gdal/raster, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+pub shareable extern service RasterApi {
+    priv fn read(input: [u8],mut properties: [f64],mut data: [u8]) -> i32 = "briar_read_geotiff"
+}
+
+pub struct ByteBand {
+    priv cols: u64,
+    priv rows: u64,
+    priv pixels: Vec<u8>,
+    priv missing: Option<u8>,
+    priv writable: bool,
+    priv code: i32 = 1,
+    priv color: i32 = 0,
+}
+
+pub fn ByteBand.width(b: ByteBand) -> u64 { b.cols }
+pub fn ByteBand.height(b: ByteBand) -> u64 { b.rows }
+pub fn ByteBand.data(b: ByteBand) -> Vec<u8> { b.pixels.clone() }
+pub fn ByteBand.nodata(b: ByteBand) -> Option<u8> { b.missing }
+pub fn ByteBand.description(b: ByteBand) -> str { "" }
+pub fn ByteBand.datatype(b: ByteBand) -> (i32,str) { (b.code,"GDT_Byte") }
+pub fn ByteBand.color_interp(b: ByteBand) -> (i32,str) {
+    (b.color,if b.color == 1 { "GCI_GrayIndex" } else { "GCI_Undefined" })
+}
+
+pub fn ByteBand.set_nodata(mut b: ByteBand,value: Option<u8>) fails { GisError } {
+    if !b.writable { fail GisError.GDALException("Raster is read-only.") }
+    b.missing = value
+}
+
+@derive(Copy)
+pub struct RasterWindow { pub x: u64, pub y: u64, pub width: u64, pub height: u64 }
+
+priv fn valid_window(b: ByteBand,w: RasterWindow) fails { GisError } {
+    if w.width == 0 || w.height == 0 || w.x >= b.cols || w.y >= b.rows || w.width > b.cols-w.x || w.height > b.rows-w.y {
+        fail GisError.ValueError("Raster window is out of bounds.")
+    }
+}
+
+pub fn ByteBand.window(b: ByteBand,w: RasterWindow) -> Vec<u8> fails { GisError } {
+    valid_window(b,w)?
+    let result: Vec<u8> = []
+    for y in 0..w.height {
+        let start = (w.y+y)*b.cols+w.x
+        for x in 0..w.width { result.push(b.pixels[start+x]) }
+    }
+    move result
+}
+
+/// Resample the input on pixel centers, as for nearest-neighbor GDALRasterIO.
+pub fn ByteBand.write(mut b: ByteBand,source: [u8],dest: Option<RasterWindow> = .None,
+    size: Option<(u64,u64)> = .None) fails { GisError } {
+    if !b.writable { fail GisError.GDALException("Raster is read-only.") }
+    let w = dest ?? RasterWindow { x: 0,y: 0,width: b.cols,height: b.rows }
+    valid_window(b,w)?
+    let dims = size ?? (w.width,w.height)
+    if dims.0 == 0 || dims.1 == 0 || dims.0 > 16777216 || dims.1 > 16777216 || dims.0*dims.1 != source.len {
+        fail GisError.ValueError("Pixel buffer does not match the specified dimensions.")
+    }
+    for y in 0..w.height {
+        let row = ((2*y+1)*dims.1/(2*w.height))*dims.0
+        for x in 0..w.width {
+            b.pixels[(w.y+y)*b.cols+w.x+x] = source[row+(2*x+1)*dims.0/(2*w.width)]
+        }
+    }
+}
+
+pub fn ByteBand.statistics(b: ByteBand) -> Option<(f64,f64,f64,f64)> {
+    let count = 0u64
+    let low = 255.0
+    let high = 0.0
+    let mean = 0.0
+    let m2 = 0.0
+    for byte in b.pixels {
+        if b.missing == .Some(byte) { continue }
+        count += 1
+        let v = byte.to_f64()
+        if low > v { low = v }
+        if high < v { high = v }
+        let delta = v-mean
+        mean += delta/count.to_f64()
+        m2 += delta*(v-mean)
+    }
+    if count == 0 { return .None }
+    .Some((low,high,mean,std.f64.sqrt(m2/count.to_f64())))
+}
+
+pub struct ByteRaster {
+    pub name: str,
+    pub driver: str,
+    pub bands: Vec<ByteBand>,
+    priv raster_srs: SpatialReference,
+    priv affine: Vec<f64>,
+    priv writable: bool,
+}
+
+pub fn ByteRaster.memory(width: u64,height: u64,srid: i64,nodata: Option<u8> = .None)
+    -> ByteRaster needs { SrsApi } fails { GisError } {
+    if width == 0 || height == 0 || width > 16777216/height { fail GisError.ValueError("Invalid raster dimensions.") }
+    let band = ByteBand { cols: width,rows: height,pixels: Vec.filled(width*height,nodata ?? 0),
+        missing: nodata,writable: true }
+    ByteRaster { name: "",driver: "MEM",bands: [move band],raster_srs: SpatialReference.epsg(srid)?,
+        affine: [0.0,1.0,0.0,0.0,0.0,-1.0],writable: true }
+}
+
+pub fn ByteRaster.open(path: str) -> ByteRaster needs { std.sys.Fs,RasterApi,SrsApi } fails { GisError } {
+    let msg = "Unable to read raster source input \"$path\"."
+    let input = std.sys.Fs.read_regular_bounded_nofollow(path,16777216) ?? fail GisError.GDALException(msg)
+    let fields: Vec<f64> = Vec.filled(12,0.0)
+    let cap = 32768u64
+    for _ in 0..2 {
+        let pixels: Vec<u8> = Vec.filled(cap,0)
+        let n = RasterApi.read(input.view_of(),mut fields.items.slice_mut(0,12),mut pixels.items.slice_mut(0,cap))
+        if n <= 0 || n > 16777216 { fail GisError.GDALException(msg) }
+        let length = n.to_u64()
+        if length > cap {
+            cap = length
+            continue
+        }
+        for f in fields { if !f.is_finite() { fail GisError.GDALException(msg) } }
+        if fields[6]*fields[7] != n.to_f64() { fail GisError.GDALException(msg) }
+        let band = ByteBand { cols: fields[6].to_u64(),rows: fields[7].to_u64(),pixels: pixels[0..length].to_vec(),
+            missing: if fields[9] < 0.0 { .None } else { .Some(fields[9].to_u8()) },
+            writable: false,code: fields[10].to_i32(),color: fields[11].to_i32() }
+        return ByteRaster { name: path.clone(),driver: "GTiff",bands: [move band],
+            raster_srs: SpatialReference.epsg(fields[8].to_i64())?,affine: fields[0..6].to_vec(),writable: false }
+    }
+    fail GisError.GDALException(msg)
+}
+
+pub fn ByteRaster.width(r: ByteRaster) -> u64 { r.bands[0].width() }
+pub fn ByteRaster.height(r: ByteRaster) -> u64 { r.bands[0].height() }
+pub fn ByteRaster.srs(r: ByteRaster) -> SpatialReference { r.raster_srs.clone() }
+pub fn ByteRaster.srid(r: ByteRaster) -> Option<i64> needs { SrsApi } fails { GisError } { r.raster_srs.srid()? }
+pub fn ByteRaster.set_srid(mut r: ByteRaster,srid: i64) needs { SrsApi } fails { GisError } {
+    if !r.writable { fail GisError.GDALException("Raster is read-only.") }
+    r.raster_srs = SpatialReference.epsg(srid)?
+}
+
+pub fn ByteRaster.geotransform(r: ByteRaster) -> Vec<f64> { r.affine.clone() }
+pub fn ByteRaster.origin(r: ByteRaster) -> (f64,f64) { (r.affine[0],r.affine[3]) }
+pub fn ByteRaster.scale(r: ByteRaster) -> (f64,f64) { (r.affine[1],r.affine[5]) }
+pub fn ByteRaster.skew(r: ByteRaster) -> (f64,f64) { (r.affine[2],r.affine[4]) }
+
+pub fn ByteRaster.set_geotransform(mut r: ByteRaster,values: [f64]) fails { GisError } {
+    if !r.writable { fail GisError.GDALException("Raster is read-only.") }
+    let msg = "Geotransform must consist of 6 numeric values."
+    if values.len != 6 { fail GisError.ValueError(msg) }
+    for value in values { if !value.is_finite() { fail GisError.ValueError(msg) } }
+    r.affine = values.to_vec()
+}
+
+pub fn ByteRaster.set_transform_json(mut r: ByteRaster,json: str) fails { GisError } {
+    let values = std.json.decode<Vec<f64>>(json) ?? fail GisError.ValueError("Geotransform must consist of 6 numeric values.")
+    r.set_geotransform(values)?
+}
+
+pub fn ByteRaster.extent(r: ByteRaster) -> (f64,f64,f64,f64) {
+    let x = r.origin().0
+    let y = r.origin().1
+    let dx = r.scale().0*r.width().to_f64()
+    let dy = r.scale().1*r.height().to_f64()
+    (if dx < 0.0 { x+dx } else { x },if dy < 0.0 { y+dy } else { y },
+        if dx < 0.0 { x } else { x+dx },if dy < 0.0 { y } else { y+dy })
+}
+
+@derive(std.Json)
+priv struct RasterSeedBand {
+    data: Vec<u8>,
+}
+
+@derive(std.Json)
+priv struct RasterSeed {
+    width: u64,
+    height: u64,
+    srid: i64,
+    nr_of_bands: u64,
+    origin: Vec<f64>,
+    scale: Vec<f64>,
+    skew: Vec<f64>,
+    bands: Vec<RasterSeedBand>,
+}
+
+/// Read a single byte band with explicit affine parameters.
+pub fn ByteRaster.from_json(text: str) -> ByteRaster needs { SrsApi } fails { GisError } {
+    let msg = "Invalid single-band byte raster."
+    if text.len() > 16777216 { fail GisError.ValueError(msg) }
+    let spec = std.json.decode<RasterSeed>(text) ?? fail GisError.ValueError(msg)
+    if spec.nr_of_bands != 1 || spec.bands.len() != 1 || spec.origin.len() != 2 || spec.scale.len() != 2 || spec.skew.len() != 2 {
+        fail GisError.ValueError(msg)
+    }
+    let r = ByteRaster.memory(spec.width,spec.height,spec.srid)?
+    r.bands[0].write(spec.bands[0].data)?
+    r.set_geotransform([spec.origin[0],spec.scale[0],spec.skew[0],spec.origin[1],spec.skew[1],spec.scale[1]])?
+    move r
+}

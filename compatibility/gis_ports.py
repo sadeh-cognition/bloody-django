@@ -22,6 +22,8 @@ CORE = ports.FRAMEWORK / "gis_engine_ext.blood"
 EVIDENCE = ports.FILES / "gis-ports.json"
 LIST = "gis_tests.geos_tests.test_mutable_list.ListMixinTest."
 SCOPES = (
+    "gis_tests.gdal_tests.test_raster.GDALRasterTests.",
+    "gis_tests.gdal_tests.test_raster.GDALBandTests.",
     "gis_tests.geos_tests.test_geos_mutation.GEOSMutationTest.",
     "gis_tests.gdal_tests.test_driver.DriverTest.",
     "gis_tests.geos_tests.test_io.GEOSIOTest.",
@@ -43,6 +45,8 @@ def source_hash():
                  GIS / "package.lock", Path(__file__),
                  ports.HOME / "port_status.py", ports.HOME / "uv.lock"]:
         digest.update(path.name.encode() + b"\0" + path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    for path in sorted((GIS / "fixtures").iterdir()):
+        digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
     return digest.hexdigest()
 
 
@@ -85,7 +89,8 @@ def run_originals(root, originals):
     sys.path.insert(0, str(root / "tests"))
     libraries = {key: os.environ[key] for key in ("GDAL_LIBRARY_PATH", "GEOS_LIBRARY_PATH")
                  if key in os.environ}
-    settings.configure(SECRET_KEY="gis-test-only", **libraries)
+    settings.configure(SECRET_KEY="gis-test-only", INSTALLED_APPS=["django.contrib.gis"],
+                       STATIC_URL="/static/", **libraries)
     django.setup()
     suite = unittest.defaultTestLoader.loadTestsFromNames(sorted(originals))
 
@@ -120,7 +125,14 @@ def reference(archive, originals):
             raise ValueError("Django archive differs from uv.lock")
         with tarfile.open(archive, "r:gz") as source:
             source.extractall(directory, filter="data")
-        run_originals(Path(directory) / ("django-" + package["version"]), originals)
+        root = Path(directory) / ("django-" + package["version"])
+        rasters = root / "tests/gis_tests/data/rasters"
+        if (rasters / "raster.tif").read_bytes() != (GIS / "fixtures/raster.tif").read_bytes():
+            raise ValueError("GeoTIFF differs from Django's test fixture")
+        values = [float(s) for s in (rasters / "raster.numpy.txt").read_text().split()]
+        if values != list((GIS / "fixtures/raster.u8").read_bytes()):
+            raise ValueError("Raster samples differ from Django's expected output")
+        run_originals(root, originals)
 
 
 def verify_native(directory, entries, manifest):
@@ -149,6 +161,7 @@ def prepare(path):
         if (path / source.name).exists():
             raise ValueError(f"Duplicate GIS source: {source.name}")
         shutil.copyfile(source, path / source.name)
+    shutil.copytree(GIS / "fixtures", path / "fixtures")
     build_bridge(path)
 
 
