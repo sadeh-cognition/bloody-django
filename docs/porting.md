@@ -75,7 +75,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 
 ### Areas with native adaptations
 
-**2,623 unresolved** across 208 areas. The inventory includes 14,179 named ports, 28 partial, 2,595 unreviewed and 0 known gaps. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
+**2,614 unresolved** across 208 areas. The inventory includes 14,188 named ports, 28 partial, 2,586 unreviewed and 0 known gaps. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
 
 | Django area | Named ports | Partial | Remaining | Source definitions |
 | --- | ---: | ---: | ---: | ---: |
@@ -90,7 +90,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `admin_inlines` | 68 | 0 | 20 | 88 |
 | `admin_ordering` | 10 | 0 | 0 | 10 |
 | `admin_registration` | 19 | 0 | 0 | 19 |
-| `admin_scripts` | 198 | 0 | 20 | 218 |
+| `admin_scripts` | 202 | 0 | 16 | 218 |
 | `admin_utils` | 45 | 0 | 7 | 52 |
 | `admin_views` | 322 | 0 | 149 | 471 |
 | `admin_widgets` | 64 | 0 | 30 | 94 |
@@ -274,7 +274,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `update_only_fields` | 18 | 0 | 2 | 20 |
 | `urlpatterns` | 37 | 0 | 3 | 40 |
 | `urlpatterns_reverse` | 107 | 0 | 9 | 116 |
-| `user_commands` | 40 | 0 | 12 | 52 |
+| `user_commands` | 45 | 0 | 7 | 52 |
 | `utils_tests` | 527 | 0 | 70 | 597 |
 | `validation` | 63 | 0 | 0 | 63 |
 | `validators` | 14 | 1 | 1 | 15 |
