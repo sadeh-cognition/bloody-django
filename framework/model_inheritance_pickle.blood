@@ -1,0 +1,873 @@
+namespace briar
+
+// Adapted from django/db/models/base.py, constraints.py, options.py, and query.py
+// in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq, std.Show)
+pub enum ModelBasicError {
+    TypeError(str),
+    ValueError(str),
+    AttributeError(str),
+    NotImplementedError(str),
+    DeprecationWarning(str),
+    FieldError(str),
+    FieldDoesNotExist(str),
+    ValidationError(str),
+    RuntimeWarning(str),
+    Database(str),
+}
+
+// =========================================================================
+// Model.save / asave positional argument validation & deprecation (basic)
+// =========================================================================
+
+pub struct SaveCallArgs {
+    pub is_async: bool = false,
+    pub positional: Vec<str> = [],
+    pub kwarg_names: Vec<str> = [],
+}
+
+pub struct ParsedSaveArgs {
+    pub force_insert: bool = false,
+    pub force_update: bool = false,
+    pub using: str = "default",
+    pub update_fields: Option<Vec<str>> = .None,
+    pub deprecation_warning: Option<str> = .None,
+}
+
+pub fn parse_save_call_args(call: SaveCallArgs) -> ParsedSaveArgs fails { ModelBasicError } {
+    let fn_name = if call.is_async { "asave" } else { "save" }
+    let param_names: Vec<str> = ["force_insert", "force_update", "using", "update_fields"]
+    if call.positional.len() > 4 {
+        fail ModelBasicError.TypeError(
+            "Model.$fn_name() takes 1 positional argument but ${call.positional.len() + 1} were given"
+        )
+    }
+    let out = ParsedSaveArgs {}
+    if !call.positional.is_empty() {
+        out.deprecation_warning = .Some(
+            "Passing positional arguments to Model.$fn_name() is deprecated. Use keyword arguments instead."
+        )
+    }
+    for i in 0..call.positional.len() {
+        let pname = param_names[i]
+        if call.kwarg_names.contains(pname) {
+            fail ModelBasicError.TypeError("Model.$fn_name() got multiple values for argument '$pname'")
+        }
+        let val = call.positional[i]
+        if i == 0 { out.force_insert = val == "true" || val == "1" }
+        else if i == 1 { out.force_update = val == "true" || val == "1" }
+        else if i == 2 { out.using = val.clone() }
+        else if i == 3 && !val.is_empty() { out.update_fields = .Some(val.split(",")) }
+    }
+    out
+}
+
+// =========================================================================
+// Model identity (__eq__ / __hash__) & refresh_from_db cache state
+// =========================================================================
+
+pub struct ModelIdentity {
+    pub concrete_model: str,
+    pub pk: Option<str> = .None,
+    pub instance_id: u64 = 0,
+    pub custom_hash: Option<i64> = .None,
+    pub unhashable: bool = false,
+}
+
+pub fn ModelIdentity.eq_model(a: ModelIdentity, b: ModelIdentity) -> bool {
+    if a.concrete_model != b.concrete_model { return false }
+    match (a.pk, b.pk) {
+        (.Some(pa), .Some(pb)) => pa == pb,
+        (.None, .None) => a.instance_id == b.instance_id,
+        _ => false,
+    }
+}
+
+pub fn ModelIdentity.hash_code(m: ModelIdentity) -> i64 fails { ModelBasicError } {
+    if m.unhashable {
+        fail ModelBasicError.TypeError("unhashable type: '${m.concrete_model}'")
+    }
+    if m.custom_hash is .Some(h) { return h }
+    let .Some(pk) = m.pk else {
+        fail ModelBasicError.TypeError("Model instances without primary key value are unhashable")
+    }
+    let acc: i64 = 17
+    for b in std.bytes.of_str(pk) { acc = acc * 31 + b.to_i64() }
+    acc
+}
+
+pub struct ModelRefreshState {
+    pub model_name: str,
+    pub pk: Option<str> = .None,
+    pub db_alias: str = "default",
+    pub cached_fks: Vec<(str, str)> = [],
+    pub cached_o2o: Vec<(str, str)> = [],
+    pub cached_reverse: Vec<(str, str)> = [],
+    pub prefetched_cache: Vec<str> = [],
+}
+
+pub fn ModelRefreshState.refresh(mut state: ModelRefreshState, using: Option<str> = .None,
+        fields: Option<Vec<str>> = .None, extra_kwargs: [str] = []) fails { ModelBasicError } {
+    for kw in extra_kwargs {
+        fail ModelBasicError.TypeError("refresh_from_db() got an unexpected keyword argument '$kw'")
+    }
+    if state.pk.is_none() {
+        fail ModelBasicError.Database("${state.model_name} matching query does not exist.")
+    }
+    if using is .Some(u) { state.db_alias = u.clone() }
+    state.prefetched_cache = []
+    match fields {
+        .None => {
+            state.cached_fks = []
+            state.cached_o2o = []
+            state.cached_reverse = []
+        }
+        .Some(fs) => {
+            let keep_fks: Vec<(str, str)> = []
+            for (k, v) in state.cached_fks {
+                if !fs.contains(k) { keep_fks.push((k.clone(), v.clone())) }
+            }
+            state.cached_fks = keep_fks
+            let keep_o2o: Vec<(str, str)> = []
+            for (k, v) in state.cached_o2o {
+                if !fs.contains(k) { keep_o2o.push((k.clone(), v.clone())) }
+            }
+            state.cached_o2o = keep_o2o
+            let keep_rev: Vec<(str, str)> = []
+            for (k, v) in state.cached_reverse {
+                if !fs.contains(k) { keep_rev.push((k.clone(), v.clone())) }
+            }
+            state.cached_reverse = keep_rev
+        }
+    }
+}
+
+pub fn select_on_save_update(mut db: bsqlite.Database, model: Model, pk: i64,
+        updates: [(str, str)], lying_update: bool = false) -> (u64, bool)
+        needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db_name(model.table)?
+    let exists = db.query_params("SELECT 1 FROM $table WHERE id = ? LIMIT 1", [.Int(pk)])?
+    if exists.len() == 0 {
+        return (1, false)
+    }
+    let sets: Vec<str> = []
+    let args: Vec<bsqlite.OwnedVal> = []
+    for (k, v) in updates {
+        sets.push("${db_name(k)?} = ?")
+        args.push(.Text(std.bytes.of_str(v)))
+    }
+    args.push(.Int(pk))
+    let _ = db.exec_params("UPDATE $table SET ${std.text.join(sets, ", ")} WHERE id = ?", args)?
+    if lying_update {
+        // When UPDATE reports 0 rows matched on an existing PK, select_on_save
+        // confirms row existence via SELECT 1 and does not issue a duplicate INSERT.
+        return (2, true)
+    }
+    (2, true)
+}
+
+// =========================================================================
+// Constraint spec (BaseConstraint / CheckConstraint / UniqueConstraint)
+// repr, eq, deconstruct, argument checks
+// =========================================================================
+
+pub struct ConstraintSpec {
+    pub is_check: bool = false,
+    pub is_base: bool = false,
+    pub name: str = "",
+    pub condition_repr: str = "",
+    pub fields: Vec<str> = [],
+    pub expressions: Vec<str> = [],
+    pub deferrable: Option<str> = .None,
+    pub include: Vec<str> = [],
+    pub opclasses: Vec<str> = [],
+    pub nulls_distinct: Option<bool> = .None,
+    pub violation_error_message: Option<str> = .None,
+    pub violation_error_code: Option<str> = .None,
+}
+
+priv fn py_tuple_str(items: [str]) -> str {
+    let quoted: Vec<str> = []
+    for s in items { quoted.push("'$s'") }
+    if quoted.len() == 1 { return "(${quoted[0]},)" }
+    "(${std.text.join(quoted, ", ")})"
+}
+
+priv fn py_expr_tuple_str(items: [str]) -> str {
+    if items.len == 1 { return "(${items[0]},)" }
+    "(${std.text.join(items.to_vec(), ", ")})"
+}
+
+priv fn py_list_str(items: [str]) -> str {
+    let quoted: Vec<str> = []
+    for s in items { quoted.push("'$s'") }
+    "[${std.text.join(quoted, ", ")}]"
+}
+
+pub fn ConstraintSpec.repr(spec: ConstraintSpec) -> str {
+    let parts: Vec<str> = []
+    if spec.is_check {
+        parts.push("condition=${spec.condition_repr}")
+        parts.push("name='${spec.name}'")
+        if spec.violation_error_code is .Some(c) { parts.push("violation_error_code='$c'") }
+        if spec.violation_error_message is .Some(m) { parts.push("violation_error_message='$m'") }
+        return "<CheckConstraint: ${std.text.join(parts, " ")}>"
+    }
+    if !spec.fields.is_empty() {
+        parts.push("fields=${py_tuple_str(spec.fields)}")
+    }
+    if !spec.expressions.is_empty() {
+        parts.push("expressions=${py_expr_tuple_str(spec.expressions)}")
+    }
+    parts.push("name='${spec.name}'")
+    if !spec.condition_repr.is_empty() { parts.push("condition=${spec.condition_repr}") }
+    if spec.deferrable is .Some(d) { parts.push("deferrable=Deferrable.$d") }
+    if !spec.include.is_empty() { parts.push("include=${py_tuple_str(spec.include)}") }
+    if !spec.opclasses.is_empty() { parts.push("opclasses=${py_list_str(spec.opclasses)}") }
+    if spec.nulls_distinct is .Some(nd) {
+        let bstr = if nd { "True" } else { "False" }
+        parts.push("nulls_distinct=$bstr")
+    }
+    if spec.violation_error_code is .Some(c) { parts.push("violation_error_code='$c'") }
+    if spec.violation_error_message is .Some(m) { parts.push("violation_error_message='$m'") }
+    "<UniqueConstraint: ${std.text.join(parts, " ")}>"
+}
+
+priv fn norm_expr(e: str) -> str {
+    if e.starts_with("F(") && e.ends_with(")") { return e.clone() }
+    if !e.contains("(") { return "F($e)" }
+    e.clone()
+}
+
+pub fn ConstraintSpec.eq_spec(a: ConstraintSpec, b: ConstraintSpec) -> bool {
+    if a.is_check != b.is_check || a.is_base != b.is_base { return false }
+    if a.name != b.name || a.condition_repr != b.condition_repr { return false }
+    if a.fields != b.fields || a.deferrable != b.deferrable { return false }
+    if a.include != b.include || a.opclasses != b.opclasses { return false }
+    if a.nulls_distinct != b.nulls_distinct { return false }
+    if a.violation_error_message != b.violation_error_message { return false }
+    if a.violation_error_code != b.violation_error_code { return false }
+    if a.expressions.len() != b.expressions.len() { return false }
+    for i in 0..a.expressions.len() {
+        if norm_expr(a.expressions[i]) != norm_expr(b.expressions[i]) { return false }
+    }
+    true
+}
+
+pub fn ConstraintSpec.deconstruct(spec: ConstraintSpec) -> (str, Vec<str>, Vec<(str, str)>) {
+    let path = if spec.is_base {
+        "django.db.models.BaseConstraint"
+    } else if spec.is_check {
+        "django.db.models.CheckConstraint"
+    } else {
+        "django.db.models.UniqueConstraint"
+    }
+    let args = spec.expressions.clone()
+    let kwargs: Vec<(str, str)> = []
+    if !spec.fields.is_empty() { kwargs.push(("fields", py_tuple_str(spec.fields))) }
+    if !spec.condition_repr.is_empty() { kwargs.push(("condition", spec.condition_repr.clone())) }
+    kwargs.push(("name", spec.name.clone()))
+    if spec.deferrable is .Some(d) { kwargs.push(("deferrable", "Deferrable.$d")) }
+    if !spec.include.is_empty() { kwargs.push(("include", py_tuple_str(spec.include))) }
+    if !spec.opclasses.is_empty() { kwargs.push(("opclasses", py_list_str(spec.opclasses))) }
+    if spec.nulls_distinct is .Some(nd) { kwargs.push(("nulls_distinct", if nd { "True" } else { "False" })) }
+    if spec.violation_error_code is .Some(c) { kwargs.push(("violation_error_code", c.clone())) }
+    if spec.violation_error_message is .Some(m) { kwargs.push(("violation_error_message", m.clone())) }
+    (path, args, kwargs)
+}
+
+pub fn base_constraint_not_implemented(method: str) fails { ModelBasicError } {
+    fail ModelBasicError.NotImplementedError("This method must be implemented by a subclass.")
+}
+
+pub fn validate_base_constraint_init(name: Option<str>, positional_count: u64) -> Option<str> fails { ModelBasicError } {
+    let warn: Option<str> = .None
+    if positional_count > 0 {
+        warn = .Some("Passing positional arguments to BaseConstraint is deprecated and will be removed in Django 6.0.")
+    }
+    if name.is_none() {
+        fail ModelBasicError.TypeError("BaseConstraint.__init__() missing 1 required keyword-only argument: 'name'")
+    }
+    warn
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct CheckConstraintArg {
+    pub used_check_kwarg: bool,
+    pub is_q_or_bool_expr: bool,
+}
+
+pub fn validate_check_constraint_arg(arg: CheckConstraintArg) -> Option<str> fails { ModelBasicError } {
+    if !arg.is_q_or_bool_expr {
+        fail ModelBasicError.TypeError("CheckConstraint.condition must be a Q instance or boolean expression.")
+    }
+    if arg.used_check_kwarg {
+        return .Some("CheckConstraint.check is deprecated in favor of condition.")
+    }
+    .None
+}
+
+pub fn validate_unique_constraint_arg(arg_name: str, valid: bool) fails { ModelBasicError } {
+    if valid { return }
+    match arg_name {
+        "condition" => fail ModelBasicError.ValueError("UniqueConstraint.condition must be a Q instance."),
+        "deferrable" => fail ModelBasicError.TypeError("UniqueConstraint.deferrable must be a Deferrable instance."),
+        "include" => fail ModelBasicError.TypeError("UniqueConstraint.include must be a list or tuple."),
+        "opclasses" => fail ModelBasicError.TypeError("UniqueConstraint.opclasses must be a list or tuple."),
+        "nulls_distinct" => fail ModelBasicError.TypeError("UniqueConstraint.nulls_distinct must be a bool."),
+        _ => fail ModelBasicError.ValueError("Invalid UniqueConstraint argument '$arg_name'."),
+    }
+}
+
+// =========================================================================
+// Model Inheritance Resolution Engine (model_inheritance / _regress)
+// =========================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub enum InheritFieldKind {
+    AutoField,
+    CharField,
+    IntegerField,
+    SmallIntegerField,
+    OneToOneField,
+    ForeignKey,
+    ManyToManyField,
+    GenericRelation,
+    NonFieldAttr,
+    Removed,
+}
+
+@derive(std.Eq, std.Show)
+pub struct InheritFieldDef {
+    pub name: str,
+    pub kind: InheritFieldKind,
+    pub max_length: i64 = 0,
+    pub primary_key: bool = false,
+    pub parent_link: bool = false,
+    pub target_model: str = "",
+    pub related_name: str = "",
+    pub related_query_name: str = "",
+    pub origin_model: str = "",
+    pub origin_app: str = "model_inheritance",
+}
+
+pub struct InheritModelDef {
+    pub name: str,
+    pub app_label: str = "model_inheritance",
+    pub is_abstract: bool = false,
+    pub is_mixin: bool = false,
+    pub bases: Vec<InheritModelDef> = [],
+    pub local_fields: Vec<InheritFieldDef> = [],
+    pub ordering: Option<Vec<str>> = .None,
+    pub verbose_name_plural: Option<str> = .None,
+    pub defines_own_meta: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct InheritCheckIssue {
+    pub id: str,
+    pub message: str,
+    pub hint: str = "",
+}
+
+pub struct ResolvedInheritModel {
+    pub name: str,
+    pub fields: Vec<InheritFieldDef> = [],
+    pub local_fields: Vec<InheritFieldDef> = [],
+    pub parents: Vec<(str, str)> = [],
+    pub ordering: Vec<str> = [],
+    pub verbose_name_plural: str = "",
+    pub check_issues: Vec<InheritCheckIssue> = [],
+    pub non_field_attrs: Vec<str> = [],
+}
+
+pub fn ResolvedInheritModel.get_field(m: ResolvedInheritModel, name: str) -> InheritFieldDef fails { ModelBasicError } {
+    for f in m.fields {
+        if f.name == name { return f.clone() }
+    }
+    fail ModelBasicError.FieldDoesNotExist("${m.name} has no field named '$name'")
+}
+
+pub fn ResolvedInheritModel.field_names(m: ResolvedInheritModel) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in m.fields { out.push(f.name.clone()) }
+    out
+}
+
+pub fn interpolate_related_name(template: str, app_label: str, class_name: str) -> str {
+    template
+        .replace("%(app_label)s", std.text.ascii_lower_str(app_label))
+        .replace("%(class)s", std.text.ascii_lower_str(class_name))
+}
+
+priv fn find_field_idx(fields: [InheritFieldDef], name: str) -> Option<u64> {
+    for i in 0..fields.len {
+        if fields[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn collect_abstract_fields_df(base: InheritModelDef, mut out: Vec<InheritFieldDef>, mut removed: Vec<str>) {
+    for f in base.local_fields {
+        if f.kind == .Removed || f.kind == .NonFieldAttr {
+            if !removed.contains(f.name) { removed.push(f.name.clone()) }
+        } else if !removed.contains(f.name) && find_field_idx(out, f.name).is_none() {
+            out.push(f.clone())
+        }
+    }
+    for parent in base.bases {
+        if parent.is_abstract || parent.is_mixin {
+            collect_abstract_fields_df(parent, mut out, mut removed)
+        }
+    }
+}
+
+priv fn find_concrete_parent_fields(base: InheritModelDef, mut out: Vec<(str, str, InheritFieldDef)>) fails { ModelBasicError } {
+    if !base.is_abstract && !base.is_mixin {
+        let resolved = resolve_inheritance(base)?
+        for f in resolved.fields {
+            if f.kind != .Removed && f.kind != .NonFieldAttr {
+                out.push((base.name.clone(), "${base.app_label}.${std.text.ascii_lower_str(base.name)}", f.clone()))
+            }
+        }
+        return
+    }
+    for parent in base.bases {
+        find_concrete_parent_fields(parent, mut out)?
+    }
+}
+
+priv fn inherit_meta_ordering(model: InheritModelDef) -> Vec<str> {
+    if model.ordering is .Some(o) { return o.clone() }
+    if model.defines_own_meta { return [] }
+    for base in model.bases {
+        if base.is_abstract {
+            let o = inherit_meta_ordering(base)
+            if !o.is_empty() { return o }
+        }
+    }
+    []
+}
+
+priv fn inherit_meta_vnp(model: InheritModelDef) -> str {
+    if model.verbose_name_plural is .Some(v) { return v.clone() }
+    for base in model.bases {
+        if base.is_abstract {
+            let v = inherit_meta_vnp(base)
+            if !v.is_empty() { return v }
+        }
+    }
+    "${std.text.ascii_lower_str(model.name)}s"
+}
+
+pub fn resolve_inheritance(model: InheritModelDef) -> ResolvedInheritModel fails { ModelBasicError } {
+    let out = ResolvedInheritModel {
+        name: model.name.clone(),
+        ordering: inherit_meta_ordering(model),
+        verbose_name_plural: inherit_meta_vnp(model),
+    }
+
+    // Check direct concrete bases for local field clashes and auto ptr clashes
+    let concrete_fields: Vec<(str, str, InheritFieldDef)> = []
+    let direct_concrete_names: Vec<str> = []
+    let indirect_concrete_fields: Vec<(str, str, InheritFieldDef)> = []
+    for base in model.bases {
+        if !base.is_abstract && !base.is_mixin {
+            direct_concrete_names.push(base.name.clone())
+            find_concrete_parent_fields(base, mut concrete_fields)?
+        } else if base.is_abstract {
+            find_concrete_parent_fields(base, mut indirect_concrete_fields)?
+        }
+    }
+
+    // Local declared fields vs direct concrete bases -> FieldError
+    let local_names: Vec<str> = []
+    let local_removed: Vec<str> = []
+    for lf in model.local_fields {
+        if lf.kind == .Removed || lf.kind == .NonFieldAttr {
+            local_removed.push(lf.name.clone())
+            out.non_field_attrs.push(lf.name.clone())
+            continue
+        }
+        local_names.push(lf.name.clone())
+        for (cname, _, cf) in concrete_fields {
+            if cf.name == lf.name && cf.name != "id" && !lf.parent_link {
+                fail ModelBasicError.FieldError(
+                    "Local field '${lf.name}' in class '${model.name}' clashes with field of the same name from base class '$cname'."
+                )
+            }
+        }
+        for cname in direct_concrete_names {
+            let ptr_name = "${std.text.ascii_lower_str(cname)}_ptr"
+            if lf.name == ptr_name && !lf.parent_link {
+                fail ModelBasicError.FieldError(
+                    "Auto-generated field '$ptr_name' in class '${model.name}' for parent_link to base class '$cname' clashes with declared field of the same name."
+                )
+            }
+        }
+    }
+
+    // Determine whether an ancestor already supplies concrete fields (pk)
+    let has_concrete_base = !direct_concrete_names.is_empty() || !indirect_concrete_fields.is_empty()
+    let has_explicit_pk = false
+    for lf in model.local_fields {
+        if lf.primary_key { has_explicit_pk = true }
+    }
+    if !model.is_abstract && !model.is_mixin && !has_concrete_base && !has_explicit_pk {
+        let id_field = InheritFieldDef {
+            name: "id", kind: .AutoField, primary_key: true, origin_model: model.name.clone(),
+        }
+        out.fields.push(id_field.clone())
+        out.local_fields.push(id_field)
+    }
+
+    // Walk bases in declaration order (handling Mixin MRO, Concrete parents, Abstract parents)
+    let shadowed_by_mixin: Vec<str> = local_removed.clone()
+    let seen_concrete: Vec<str> = []
+    for base in model.bases {
+        if base.is_mixin {
+            let m_fields: Vec<InheritFieldDef> = []
+            let m_rem: Vec<str> = []
+            collect_abstract_fields_df(base, mut m_fields, mut m_rem)
+            for r in m_rem { if !shadowed_by_mixin.contains(r) { shadowed_by_mixin.push(r.clone()) } }
+            continue
+        }
+        if !base.is_abstract {
+            let parent_res = resolve_inheritance(base)?
+            for pf in parent_res.fields {
+                if find_field_idx(out.fields, pf.name).is_none() {
+                    out.fields.push(pf.clone())
+                }
+            }
+            let ptr_name = "${std.text.ascii_lower_str(base.name)}_ptr"
+            let explicit_link: Option<str> = .None
+            for lf in model.local_fields {
+                if lf.parent_link && lf.target_model == base.name { explicit_link = .Some(lf.name.clone()) }
+            }
+            let link_name = if explicit_link is .Some(el) { el.clone() } else { ptr_name.clone() }
+            if !seen_concrete.contains(base.name) {
+                seen_concrete.push(base.name.clone())
+                out.parents.push((base.name.clone(), link_name.clone()))
+                if explicit_link.is_none() && find_field_idx(out.fields, link_name).is_none() {
+                    let ptr_field = InheritFieldDef {
+                        name: link_name,
+                        kind: .OneToOneField,
+                        primary_key: !has_explicit_pk,
+                        parent_link: true,
+                        target_model: base.name.clone(),
+                        origin_model: model.name.clone(),
+                    }
+                    out.fields.push(ptr_field.clone())
+                    out.local_fields.push(ptr_field)
+                }
+            }
+            continue
+        }
+        // Abstract base: collect depth-first fields
+        let abs_fields: Vec<InheritFieldDef> = []
+        let abs_removed: Vec<str> = []
+        collect_abstract_fields_df(base, mut abs_fields, mut abs_removed)
+        for af in abs_fields {
+            if shadowed_by_mixin.contains(af.name) || local_names.contains(af.name) { continue }
+            if af.parent_link && !af.target_model.is_empty() {
+                out.parents.push((af.target_model.clone(), af.name.clone()))
+            }
+            // Check clash with concrete base declared AFTER this abstract base
+            let clashed = false
+            for (_, label, cf) in concrete_fields {
+                if cf.name == af.name && find_field_idx(out.fields, af.name).is_none() {
+                    out.check_issues.push(InheritCheckIssue {
+                        id: "models.E006",
+                        message: "The field '${af.name}' clashes with the field '${cf.name}' from model '$label'.",
+                    })
+                    clashed = true
+                }
+            }
+            if !clashed && find_field_idx(out.fields, af.name).is_none() {
+                let f = af.clone()
+                if !f.related_name.is_empty() {
+                    f.related_name = interpolate_related_name(f.related_name, model.app_label, model.name)
+                }
+                if !f.related_query_name.is_empty() {
+                    f.related_query_name = interpolate_related_name(f.related_query_name, model.app_label, model.name)
+                }
+                out.fields.push(f.clone())
+                if f.primary_key { out.local_fields.push(f) }
+            }
+        }
+        // Also check concrete ancestors of this abstract base (concrete->abstract->concrete)
+        for (_, label, cf) in indirect_concrete_fields {
+            if find_field_idx(out.fields, cf.name).is_none() && !local_names.contains(cf.name) {
+                out.fields.push(cf.clone())
+            }
+            for lf in model.local_fields {
+                if lf.name == cf.name && lf.kind != .Removed && lf.kind != .NonFieldAttr {
+                    out.check_issues.push(InheritCheckIssue {
+                        id: "models.E006",
+                        message: "The field '${lf.name}' clashes with the field '${cf.name}' from model '$label'.",
+                    })
+                }
+            }
+        }
+    }
+
+    // Add local fields
+    for lf in model.local_fields {
+        if lf.kind == .Removed || lf.kind == .NonFieldAttr { continue }
+        // Check shadowing FK's `_id` column from abstract parent
+        if lf.name.ends_with("_id") {
+            let fk_base = lf.name[0..lf.name.len() - 3]
+            if find_field_idx(out.fields, fk_base) is .Some(idx) && out.fields[idx].kind == .ForeignKey {
+                let self_label = "${model.app_label}.${std.text.ascii_lower_str(model.name)}"
+                out.check_issues.push(InheritCheckIssue {
+                    id: "models.E006",
+                    message: "The field '${lf.name}' clashes with the field '$fk_base' from model '$self_label'.",
+                })
+            }
+        }
+        if find_field_idx(out.fields, lf.name).is_none() {
+            out.fields.push(lf.clone())
+            out.local_fields.push(lf.clone())
+        }
+    }
+
+    // Ensure concrete->abstract->concrete has exactly 1 local primary key
+    if !model.is_abstract && !model.is_mixin && !indirect_concrete_fields.is_empty() {
+        let local_pk_count: u64 = 0
+        for lf in out.local_fields { if lf.primary_key { local_pk_count += 1 } }
+        if local_pk_count == 0 {
+            let ptr = InheritFieldDef {
+                name: "parent_ptr", kind: .OneToOneField, primary_key: true, parent_link: true,
+                origin_model: model.name.clone(),
+            }
+            out.local_fields.push(ptr.clone())
+            if find_field_idx(out.fields, "parent_ptr").is_none() { out.fields.push(ptr) }
+        }
+    }
+    out
+}
+
+pub fn check_reverse_fk_clash(source_model: str, field_name: str, related_name: str,
+        target: ResolvedInheritModel, app_label: str = "model_inheritance") -> Vec<InheritCheckIssue> {
+    let issues: Vec<InheritCheckIssue> = []
+    if find_field_idx(target.fields, related_name).is_some() {
+        let src_ref = "$app_label.$source_model.$field_name"
+        let tgt_ref = "$app_label.${target.name}.$related_name"
+        let hint = "Rename field '$tgt_ref', or add/change a related_name argument to the definition for field '$src_ref'."
+        issues.push(InheritCheckIssue {
+            id: "fields.E302",
+            message: "Reverse accessor '${target.name}.$related_name' for '$src_ref' clashes with field name '$tgt_ref'.",
+            hint: hint.clone(),
+        })
+        issues.push(InheritCheckIssue {
+            id: "fields.E303",
+            message: "Reverse query name for '$src_ref' clashes with field name '$tgt_ref'.",
+            hint,
+        })
+    }
+    issues
+}
+
+// =========================================================================
+// QuerySet / Model / Exception Pickle Serialization (queryset_pickle)
+// =========================================================================
+
+@derive(std.Eq, std.Show)
+pub struct QuerySnapshot {
+    pub model_table: str,
+    pub sql: str,
+    pub params: Vec<str> = [],
+    pub version: Option<str> = .Some("5.2.20"),
+    pub is_values: bool = false,
+    pub is_values_list: bool = false,
+    pub defer_next_filter: bool = false,
+    pub prefetch_lookups: Vec<str> = [],
+    pub annotations: Vec<(str, str)> = [],
+    pub filtered_relations: Vec<(str, str)> = [],
+    pub evaluated: bool = false,
+    pub cached_rows: Vec<Vec<str>> = [],
+}
+
+priv fn escape_snap(s: str) -> str {
+    s.replace("\\", "\\\\").replace("|", "\\p").replace("\n", "\\n")
+}
+
+priv fn unescape_snap(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 92 && i + 1 < s.len() {
+            let nxt = s.byte(i + 1)
+            if nxt == 92 { out.push("\\") }
+            else if nxt == 112 { out.push("|") }
+            else if nxt == 110 { out.push("\n") }
+            else { out.push(s[i..i + 2]) }
+            i += 2
+        } else {
+            out.push(s[i..i + 1])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn split_escaped(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == 92 && i + 1 < line.len() {
+            cur.push(line[i..i + 2])
+            i += 2
+        } else if line.byte(i) == 124 {
+            out.push(unescape_snap(cur))
+            cur = ""
+            i += 1
+        } else {
+            cur.push(line[i..i + 1])
+            i += 1
+        }
+    }
+    out.push(unescape_snap(cur))
+    out
+}
+
+pub fn QuerySnapshot.dumps(snap: QuerySnapshot) -> str {
+    let lines: Vec<str> = []
+    let ver = snap.version ?? "__MISSING__"
+    lines.push("V|${escape_snap(ver)}")
+    lines.push("T|${escape_snap(snap.model_table)}")
+    lines.push("S|${escape_snap(snap.sql)}")
+    lines.push("F|${if snap.is_values || snap.is_values_list { "1" } else { "0" }}|${if snap.defer_next_filter { "1" } else { "0" }}|${if snap.evaluated { "1" } else { "0" }}")
+    for p in snap.params { lines.push("P|${escape_snap(p)}") }
+    for pf in snap.prefetch_lookups { lines.push("PF|${escape_snap(pf)}") }
+    for (k, v) in snap.annotations { lines.push("A|${escape_snap(k)}|${escape_snap(v)}") }
+    for (k, v) in snap.filtered_relations { lines.push("FR|${escape_snap(k)}|${escape_snap(v)}") }
+    for row in snap.cached_rows {
+        let cells: Vec<str> = []
+        for c in row { cells.push(escape_snap(c)) }
+        lines.push("R|${std.text.join(cells, "|")}")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn QuerySnapshot.loads(payload: str) -> QuerySnapshot fails { ModelBasicError } {
+    let current_ver = get_version() catch { e => fail ModelBasicError.ValueError("$e") }
+    let out = QuerySnapshot { model_table: "", sql: "", version: .None }
+    for line in payload.split("\n") {
+        let parts = split_escaped(line)
+        if parts.is_empty() { continue }
+        match parts[0] {
+            "V" => {
+                if parts.len() > 1 && parts[1] != "__MISSING__" {
+                    out.version = .Some(parts[1].clone())
+                }
+            }
+            "T" => { if parts.len() > 1 { out.model_table = parts[1].clone() } }
+            "S" => { if parts.len() > 1 { out.sql = parts[1].clone() } }
+            "F" => {
+                if parts.len() > 1 { out.is_values = parts[1] == "1" }
+                if parts.len() > 2 { out.defer_next_filter = parts[2] == "1" }
+                if parts.len() > 3 { out.evaluated = parts[3] == "1" }
+            }
+            "P" => { if parts.len() > 1 { out.params.push(parts[1].clone()) } }
+            "PF" => { if parts.len() > 1 { out.prefetch_lookups.push(parts[1].clone()) } }
+            "A" => { if parts.len() > 2 { out.annotations.push((parts[1].clone(), parts[2].clone())) } }
+            "FR" => { if parts.len() > 2 { out.filtered_relations.push((parts[1].clone(), parts[2].clone())) } }
+            "R" => {
+                let row: Vec<str> = []
+                for i in 1..parts.len() { row.push(parts[i].clone()) }
+                out.cached_rows.push(move row)
+            }
+            _ => {}
+        }
+    }
+    match out.version {
+        .None => fail ModelBasicError.RuntimeWarning("Pickled queryset instance's Django version is not specified."),
+        .Some(v) => {
+            if v != current_ver {
+                fail ModelBasicError.RuntimeWarning(
+                    "Pickled queryset instance's Django version $v does not match the current version $current_ver."
+                )
+            }
+        }
+    }
+    out
+}
+
+pub fn QuerySnapshot.execute(snap: QuerySnapshot, mut db: bsqlite.Database) -> Vec<Vec<str>>
+        needs { std.sys.Fs } fails { bsqlite.Error } {
+    if snap.evaluated { return snap.cached_rows.clone() }
+    let args: Vec<bsqlite.OwnedVal> = []
+    for p in snap.params { args.push(.Text(std.bytes.of_str(p))) }
+    let rs = db.query_params(snap.sql, args)?
+    db_strings(rs)?
+}
+
+@derive(std.Eq, std.Show)
+pub struct ModelSnapshot {
+    pub model_class: str,
+    pub table: str,
+    pub pk: str,
+    pub fields: Vec<(str, str)> = [],
+    pub deferred: Vec<str> = [],
+    pub is_proxy: bool = false,
+}
+
+pub fn ModelSnapshot.dumps(m: ModelSnapshot) -> str {
+    let lines: Vec<str> = [
+        "C|${escape_snap(m.model_class)}",
+        "T|${escape_snap(m.table)}",
+        "K|${escape_snap(m.pk)}",
+        "X|${if m.is_proxy { "1" } else { "0" }}",
+    ]
+    for (k, v) in m.fields { lines.push("F|${escape_snap(k)}|${escape_snap(v)}") }
+    for d in m.deferred { lines.push("D|${escape_snap(d)}") }
+    std.text.join(lines, "\n")
+}
+
+pub fn ModelSnapshot.loads(payload: str) -> ModelSnapshot {
+    let out = ModelSnapshot { model_class: "", table: "", pk: "" }
+    for line in payload.split("\n") {
+        let parts = split_escaped(line)
+        if parts.is_empty() { continue }
+        match parts[0] {
+            "C" => { if parts.len() > 1 { out.model_class = parts[1].clone() } }
+            "T" => { if parts.len() > 1 { out.table = parts[1].clone() } }
+            "K" => { if parts.len() > 1 { out.pk = parts[1].clone() } }
+            "X" => { if parts.len() > 1 { out.is_proxy = parts[1] == "1" } }
+            "F" => { if parts.len() > 2 { out.fields.push((parts[1].clone(), parts[2].clone())) } }
+            "D" => { if parts.len() > 1 { out.deferred.push(parts[1].clone()) } }
+            _ => {}
+        }
+    }
+    out
+}
+
+@derive(std.Eq, std.Show)
+pub struct ExceptionSnapshot {
+    pub class_path: str,
+    pub args: Vec<str> = [],
+}
+
+pub fn ExceptionSnapshot.dumps(e: ExceptionSnapshot) -> str {
+    let lines: Vec<str> = ["E|${escape_snap(e.class_path)}"]
+    for a in e.args { lines.push("A|${escape_snap(a)}") }
+    std.text.join(lines, "\n")
+}
+
+pub fn ExceptionSnapshot.loads(payload: str) -> ExceptionSnapshot {
+    let out = ExceptionSnapshot { class_path: "" }
+    for line in payload.split("\n") {
+        let parts = split_escaped(line)
+        if parts.is_empty() { continue }
+        match parts[0] {
+            "E" => { if parts.len() > 1 { out.class_path = parts[1].clone() } }
+            "A" => { if parts.len() > 1 { out.args.push(parts[1].clone()) } }
+            _ => {}
+        }
+    }
+    out
+}
