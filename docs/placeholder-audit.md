@@ -6,37 +6,45 @@ and verification outcomes. The audit lists describe different reviews.
 Use the [combined open list](../compatibility/reports/combined-outstanding.csv)
 for the number of unresolved methods across the whole project.
 
-The verified checkpoint with 14,201 core, 852 PostgreSQL and 567 GIS
-methods has **15,620 named adaptations out of 16,802**. Of the 1,182
-outstanding definitions, 478 passed in at least one original database run.
-For the remaining 704, the two database inventories show 518 skipped on both,
+The verified checkpoint with 14,246 core, 852 PostgreSQL, 567 GIS and 88 GNU gettext
+methods has **15,753 named adaptations out of 16,802**. Of the 1,049
+outstanding definitions, 433 passed in at least one original database run.
+For the remaining 616, the two database inventories show 430 skipped on both,
 179 unobserved, four expected failures on both and three with a skip and an
 expected failure. These categories alone cannot determine applicability.
 The [supplemental Django replay](reference-replay.md) established passes for
-another 372 of those 518 skipped definitions. Across the original runs and
-the replay, **850 open methods passed in Django**. The other 332 still
+another 284 of those 430 skipped definitions. Across the original runs and
+the replay, **717 open methods passed in Django**. The other 332 still
 lack a passing reference run. The strict gate fails while any definition
 is unresolved.
 
 | Review | Adapted | Open |
 | --- | ---: | ---: |
-| 1,929 original placeholders | 1,621 | 308 |
+| 1,929 original placeholders | 1,666 | 263 |
 | 1,843 repeated checks | 1,626 | 217 |
 | 176 literal-only checks | 168 | 8 |
 | 129 fixture checks | 125 | 4 |
 | 387 rechecked methods | 309 | 78 |
 
-The 615 distinct open audit findings already contribute to the combined
+The 570 distinct open audit findings already contribute to the combined
 list. A replacement means the framework has a named test and paired results.
 Review the source and linked Django assertions before inferring behavioral
 equivalence.
 
+For a breakdown by Django test area, run
+`python3 scripts/review_dashboard.py /tmp/briar-review` in a clean checkout
+using a new output directory. In `area-summary.csv`, the columns `original`,
+`supplement` and `unconfirmed` partition the open list by Django results.
+The columns `core`, `postgres`, `gis` and `gettext` partition the named
+adaptations. Open audit findings include open placeholders. The
+`repeated_bodies` column counts credited methods under review.
+
 ## New coverage and withdrawn credit
 
 Compared with [e977d0a](https://github.com/sadeh-cognition/bloody-django/commit/e977d0a),
-2,304 of the 3,386 open methods acquired named adaptations. Another 100 lost
-credit after review, leaving 1,182 open. The largest groups of newly linked
-cases were GIS (567), admin views (229), authentication (198), admin
+2,437 of the 3,386 open methods acquired named adaptations. Another 100 lost
+credit after review, leaving 1,049 open. The largest groups of newly linked
+cases were GIS (567), admin views (255), authentication (198), admin
 commands (133) and utilities (118).
 
 The [third audit](../compatibility/audits/literals-3faacd3.csv)
@@ -63,6 +71,12 @@ assertion under the original label. Rewriting the code can change its
 digest without exercising the correct behavior. Compare these methods
 to the source when reviewing changes.
 
+The [translation controls](gettext.md#check-that-the-tests-detect-missing-behavior)
+demonstrate a separate check for weak assertions. Each removes one
+behavior from a temporary copy of the implementation, then requires a
+specific named test to fail. All five controls passed. They cover only
+the selected behaviors.
+
 ## Earlier review
 
 At [d1a88c3](https://github.com/sadeh-cognition/bloody-django/commit/d1a88c3),
@@ -81,7 +95,7 @@ native verdict fails the audit.
 ## Review of current executable tests
 
 The [repeated-body report](../compatibility/reports/repeated-bodies.csv)
-compares all named core, PostgreSQL and GIS tests. Each row gives the Blood
+compares all named core, PostgreSQL, GIS and gettext tests. Each row gives the Blood
 file and line, Django source link, number of uses and digest of the body
 after trimming indentation and trailing whitespace on each line. Sort by
 digest to compare the cases side by side.
@@ -107,7 +121,7 @@ in the review queue for independent inspection.
 | [Duplicate manual keys](https://github.com/django/django/blob/5.2.20/tests/get_or_create/tests.py#L348) | Two classes create the same original row, require an integrity error during update-or-create and reload the unchanged value. |
 | [Language list](https://github.com/django/django/tree/5.2.20/tests/template_tests/syntax_tests/i18n) | Two template modules exercise the same `i18n38_2` template with the same language data. |
 
-The previous checkpoint also flagged repeated flatpage, model setting,
+An earlier checkpoint also flagged repeated flatpage, model setting,
 query-count and lazy default tests. The new cases check tokenless POSTs,
 distinguish null overrides from omitted settings, invoke a callback with an
 argument, and check a newly created person's primary key.
