@@ -73,3 +73,17 @@ blood test --frozen --engine native --asan static_tests.blood static_{finders,co
 ```
 
 After building `framework/polls`, run `python3 -B scripts/check_staticfiles.py` from the repository root on Linux. It generates an independent application, collects a real directory, loads the manifest, exercises template rendering, and verifies that symlinks and hard links cannot redirect collection.
+
+## Object storage and publication modes
+
+`StaticPublisher` supports a bounded in-memory `StaticObjectStore` as a
+pathless destination. Use a dedicated store for public assets. With
+`collectstatic --clear` this destination is rebuilt from the selected inputs.
+The publisher retains the existing storage prefix and quota limits. Failed
+writes and dry runs preserve the previous generation. A dry run skips writes
+and cannot predict a quota error during a subsequent real collection.
+
+For filesystem publication, use a fresh destination. Clearing local trees
+and creating symbolic links are unsupported. The permission-aware collector
+applies a local creation mask and explicit file modes without changing
+the process-wide umask.
