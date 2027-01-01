@@ -9,7 +9,7 @@ Use the project's Blood 0.0.26 toolchain on Linux x86-64. On Ubuntu 24.04, insta
 ~~~sh
 python3 compatibility/gis_ports.py --prepare /tmp/briar-gis-workspace
 (cd /tmp/briar-gis-workspace && blood pkg fetch && blood test --frozen --engine native)
-(cd compatibility && uv run --locked python gis_ports.py)
+(cd compatibility && uv run --locked --extra postgres python gis_ports.py)
 python3 scripts/test_gis_ports.py
 ~~~
 
@@ -31,7 +31,7 @@ Choose a fresh workspace for `--prepare`. The last two commands replay the origi
 * [ByteRaster](../gis/raster.blood) reads a single gray byte band from a local GeoTIFF with internal georeferencing, an EPSG identifier and an empty band description. Reads are limited to 16 MiB and 16,777,216 pixels. The [bridge](../gis/raster.c) accepts bytes and uses GDAL's in-memory filesystem and GTiff driver. Only use trusted datasets. File snapshots are read-only. In-memory rasters support window writes, nearest-neighbor resampling, no-data values, affine parameters and population statistics. They cannot be saved as files with this API.
 
 * [GEOS collections](../gis/geos_extra_parts.blood) expose detached, SRID-aware parts and support XY and XYZ coordinate replacement. [Prepared geometry](../gis/geos_extra_prepared.blood) reuses the GEOS index during one batch. The file-data adapter takes caller-supplied bytes. The value hash includes the SRID and WKT and is local to this implementation.
-* [OGR geometry](../gis/ogr_extra.blood) provides GDAL geometry metadata, Z and M coordinates, collection access, curve conversions, predicates and overlays. WKB transport preserves ring precision. Reprojection uses EPSG identifiers. Inputs are limited to 8 MiB. GML import and pickle deserialization are outside this API.
+* [OGR geometry](../gis/ogr_extra.blood) provides GDAL geometry metadata, Z and M coordinates, collection access, curve conversions, predicates and overlays. WKB transport preserves ring precision. Reprojection uses EPSG identifiers. Inputs are limited to 8 MiB. GML input accepts a single Point fragment. Python pickle is unsupported.
 * [Specialized fields](../gis/specialized_forms.blood) validate geometry types. [Map widgets](../gis/specialized_widgets.blood) generate escaped geometry, media references and per-field map controls. The host must provide OpenLayers and the referenced GIS static assets. The tests exercise serialization, projection, validation and rendered output. They do not execute the map client in a browser.
 
 ### Reference raster
@@ -46,10 +46,16 @@ The [GEOS bridge](../gis/geos_final.c) checks geometry identity including measur
 
 ### Raster conversion
 
-The [raster adapter](../gis/raster_extra.blood) supports a single grayscale byte band with at most 1,048,576 cells and 16,384 cells per side. In-memory GeoTIFFs have a 16 MiB limit. Metadata edits change the snapshot. The [warp API](../gis/raster_extra_warp.blood) supports nearest-neighbor sampling, byte or Float32 output, and EPSG reprojection. [File writes](../gis/raster_extra_storage.blood) require a trusted directory and create new owner-only files. ZIP files, PAM sidecars and compressed output are outside this adapter.
+The [raster adapter](../gis/raster_extra.blood) supports a single grayscale byte band with at most 1,048,576 cells and 16,384 cells per side. In-memory GeoTIFFs have a 16 MiB limit. Metadata edits change the snapshot. The [warp API](../gis/raster_extra_warp.blood) supports nearest-neighbor sampling, byte or Float32 output, and EPSG reprojection. [File writes](../gis/raster_extra_storage.blood) require a trusted directory and create new owner-only files. The [file adapter](../gis/raster_files.blood) supports PackBits compression, scoped GDAL virtual files and single-member ZIP archives created and verified by the application. The [statistics API](../gis/raster_files_stats.blood) can write a new PAM sidecar on explicit close. Raster representations use opaque identifiers. There is no general archive reader. Only use these interfaces in application-controlled directories.
+
+### Field and compiler checks
+
+The [field adapters](../gis/geo_field_models.blood) retain construction options, [prepare geometry values](../gis/geo_field_prepare.blood), forward collection limits to forms and [convert measurements](../gis/geo_field_measure.blood). The caller supplies backend capability and collection policies. The [validation helpers](../gis/geo_validation.blood) check nested input before JSON decoding and detect expression mutation across a compiler callback. A map widget and a text input both exercise the JSON nesting limit.
+
+The [version adapters](../gis/geo_versions.blood) read the installed GDAL release and query a supplied scalar connection for a PostGIS version. The runner needs the locked postgres extra to import the PostgreSQL driver. Django's version tests simulate that connection. The expression compiler checks select a vendor through in-memory SQLite. Neither set requires a running spatial database. The native size check targets a 64-bit Linux ABI. [Geometry copies](../gis/geo_ownership.blood) use owned WKB buffers and the tests compare their storage identities without exporting addresses.
 
 ## Limits
 
-The verified GDAL 3.8.4 and GEOS 3.12.1 checkpoint includes 323 named methods. Two of Django's spatial-reference tests require GDAL 3.9 or later and remain unclaimed. The adapter tests run without a spatial database. They do not establish PostGIS or SpatiaLite support, spatial migrations, model-field storage, arbitrary reprojection pipelines, multi-band raster processing, arbitrary raster warps or map administration. The [combined list](../compatibility/reports/combined-outstanding.csv) is authoritative for unresolved definitions. Core markers remain in place for adapter-only methods to preserve the SQLite inventory.
+The verified GDAL 3.8.4 and GEOS 3.12.1 checkpoint includes 356 named methods. Two of Django's spatial-reference tests require GDAL 3.9 or later and remain unclaimed. The adapter tests run without a spatial database. They do not establish PostGIS or SpatiaLite support, spatial migrations, model-field storage, arbitrary reprojection pipelines, multi-band raster processing, arbitrary raster warps or map administration. The [combined list](../compatibility/reports/combined-outstanding.csv) is authoritative for unresolved definitions. Core markers remain in place for adapter-only methods to preserve the SQLite inventory.
 
 The full verification command with `--postgres` also runs the isolated GIS suite before updating the combined report. The GIS suite itself does not need PostgreSQL or Docker.

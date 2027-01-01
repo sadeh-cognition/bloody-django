@@ -9,6 +9,7 @@ python3 scripts/test_postgres_ports.py
 python3 scripts/test_gis_ports.py
 python3 scripts/test_repeated_bodies.py
 python3 scripts/test_review_dashboard.py
+python3 scripts/test_review_matches.py
 python3 compatibility/port_status.py --check-index
 python3 scripts/outstanding.py
 cd "$ROOT/framework"
@@ -56,7 +57,7 @@ if [[ " $* " == *"--postgres"* ]]; then
   python3 ../postgres/test_pg.py --upstream --version 16
   python3 ../postgres/test_pg.py --upstream --version 17
   export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
-  uv run --locked python gis_ports.py
+  uv run --locked --extra postgres python gis_ports.py
   python3 ../scripts/postgres_report.py --write
 fi
 if [[ " $* " == *"--load"* ]]; then

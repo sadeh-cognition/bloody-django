@@ -1,0 +1,158 @@
+namespace briar
+
+// Adapted from django/contrib/gis/gdal/raster/{source,band}.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+pub shareable extern service RasterFiles {
+    priv fn has_int8() -> i32 = "briar_geotiff_has_int8"
+    priv fn identity() -> u64 = "briar_geotiff_identity"
+    priv fn slot(id: u64,op: i32,input: [u8],mut out: [u8]) -> i32 = "briar_geotiff_slot"
+    priv fn archive(op: i32,input: [u8],mut out: [u8]) -> i32 = "briar_geotiff_archive"
+    priv fn stats(input: [u8],approximate: i32,mut values: [f64],mut xml: [u8]) -> i32 = "briar_geotiff_stats"
+    priv fn pack(grid: [f64],pixels: [u8],signed_byte: i32,x: i32,y: i32,mut out: [u8]) -> i32 = "briar_geotiff_pack"
+}
+
+@derive(Copy,std.Eq)
+priv enum RasterStorage { Disk, Memory, Archive }
+
+/// A short-lived view of an owned snapshot. The ID is opaque and reveals
+/// neither GDAL pointers nor the address of the underlying pixel buffer.
+pub struct RasterHandle {
+    priv document: RasterDocument,
+    priv storage: RasterStorage,
+    priv token: u64,
+}
+
+pub fn RasterHandle.name(handle: RasterHandle) -> str { handle.document.name() }
+pub fn RasterHandle.image(handle: RasterHandle) -> ByteRaster { handle.document.image() }
+pub fn RasterHandle.is_vsi_based(handle: RasterHandle) -> bool { handle.storage != .Disk }
+pub fn RasterHandle.is_vsimem_based(handle: RasterHandle) -> bool { handle.storage == .Memory }
+pub fn RasterHandle.vsi_buffer(handle: RasterHandle) -> Option<Vec<u8>> {
+    if handle.is_vsimem_based() { handle.document.vsi_buffer() } else { .None }
+}
+
+pub fn RasterHandle.repr(handle: RasterHandle) -> str {
+    let code = handle.token
+    let bytes: Vec<u8> = Vec.filled(8,0)
+    for i in 0..8 {
+        bytes[7-i] = (code % 256).to_u8()
+        code = code/256
+    }
+    "<Raster object at 0x${std.enc.hex_str(bytes)}>"
+}
+
+pub fn RasterFolder.open_handle(folder: RasterFolder,path: std.path.OsPath)
+    -> RasterHandle needs { std.sys.Fs,RasterApi,SrsApi,RasterOperations,RasterFiles } fails { GisError } {
+    RasterHandle { document: folder.open(path)?,storage: .Disk,token: RasterFiles.identity() }
+}
+
+/// Each active binding owns one real /vsimem file. A generated native name
+/// isolates callers even when the displayed paths are identical.
+priv struct RasterSlot {
+    name: str,
+    id: u64,
+    length: u64,
+}
+
+pub struct RasterShelf {
+    priv slots: Vec<RasterSlot> = [],
+    priv unlink_calls: u64 = 0,
+}
+
+pub fn RasterShelf.unlinks(shelf: RasterShelf) -> u64 { shelf.unlink_calls }
+
+pub fn RasterShelf.open_virtual(shelf: RasterShelf,name: str)
+    -> RasterHandle needs { RasterApi,SrsApi,RasterOperations,RasterFiles } fails { GisError } {
+    for slot in shelf.slots {
+        if slot.name != name { continue }
+        let bytes: Vec<u8> = Vec.filled(slot.length,0)
+        let size = RasterFiles.slot(slot.id,1,[0],mut bytes.items.slice_mut(0,slot.length))
+        if size <= 0 || size.to_u64() != slot.length { break }
+        let doc = RasterDocument.from_buffer(bytes,name)?
+        return RasterHandle { document: move doc,storage: .Memory,token: RasterFiles.identity() }
+    }
+    fail GisError.GDALException("Could not open the datasource at \"$name\"")
+}
+
+priv fn RasterShelf.release(mut shelf: RasterShelf,storage: RasterStorage,id: u64)
+    -> bool needs { RasterFiles } {
+    if storage != .Memory { return true }
+    let scratch: Vec<u8> = [0]
+    shelf.unlink_calls += 1
+    let result = RasterFiles.slot(id,2,[0],mut scratch.items.slice_mut(0,1))
+    for i in 0..shelf.slots.len() {
+        if shelf.slots[i].id == id {
+            let _ = shelf.slots.remove(i) ?? return false
+            break
+        }
+    }
+    result == 0
+}
+
+/// A lexical lifetime replaces dependence on garbage collection. Both
+/// successful and failed callback exits release the owned native file.
+pub fn RasterShelf.with_virtual(mut shelf: RasterShelf,name: str,image: ByteRaster,
+    body: |RasterShelf| from { body } fails E)
+    needs { RasterFiles,RasterOperations,SrsApi } fails { GisError,E } {
+    if !name.starts_with("/vsimem/") || name.len() > 512 || name.len() <= 8 ||
+        name.contains("..") || name.contains("\0") || name.contains("\r") || name.contains("\n") {
+        fail GisError.ValueError("Invalid /vsimem path.")
+    }
+    for slot in shelf.slots {
+        if slot.name == name { fail GisError.ValueError("Virtual raster already open.") }
+    }
+    let data = image.geotiff()?
+    let id = RasterFiles.identity()
+    let scratch: Vec<u8> = [0]
+    let n = RasterFiles.slot(id,0,data,mut scratch.items.slice_mut(0,1))
+    if n <= 0 { fail GisError.GDALException("Cannot create virtual raster.") }
+    shelf.slots.push(RasterSlot { name: name.clone(),id,length: data.len() })
+    {
+        errdefer { let _ = shelf.release(.Memory,id) }
+        body(shelf)?
+    }
+    if !shelf.release(.Memory,id) { fail GisError.GDALException("Cannot release virtual raster.") }
+}
+
+/// The receipt binds this application-created ZIP to its exact bytes. No
+/// directory traversal, member selection, external archive or URL is accepted.
+pub struct RasterArchive {
+    priv bytes: Vec<u8>,
+    priv file: str,
+    priv member_size: u64,
+}
+
+pub fn RasterArchive.path(archive: RasterArchive) -> str { "/vsizip/${archive.file}/raster.tif" }
+
+pub fn RasterFolder.zip_tiff(folder: RasterFolder,path: str,document: RasterDocument)
+    -> RasterArchive needs { RasterFiles,std.sys.Fs } fails { GisError } {
+    if !path.ends_with(".zip") || document.encoded.is_empty() || document.encoded.len() > 16777216 {
+        fail GisError.ValueError("Expected a GeoTIFF and a ZIP destination.")
+    }
+    // Apply the same single-component checks used on all TIFF outputs.
+    let _ = folder.leaf("$path.tif")?
+    let cap = std.num.min<u64>(document.encoded.len()+65536,16777216)
+    let out: Vec<u8> = Vec.filled(cap,0)
+    let n = RasterFiles.archive(0,document.encoded,mut out.items.slice_mut(0,cap))
+    if n <= 0 || n.to_u64() > cap { fail GisError.GDALException("Cannot archive GeoTIFF.") }
+    let bytes = out[0..n.to_u64()].to_vec()
+    write_new_tiff(path,bytes) ?? fail GisError.GDALException("Cannot create a new archive.")
+    RasterArchive { bytes: move bytes,file: path.clone(),member_size: document.encoded.len() }
+}
+
+/// Archive members are borrowed. Closing them must never unlink the source.
+pub fn RasterShelf.with_archive(mut shelf: RasterShelf,archive: RasterArchive,
+    body: |RasterHandle| from { body } fails E)
+    needs { std.sys.Fs,RasterApi,SrsApi,RasterOperations,RasterFiles } fails { GisError,E } {
+    let bad = "Cannot open the original GeoTIFF archive."
+    let stored = std.sys.Fs.read_regular_bounded_nofollow(archive.file,16777216) ?? fail GisError.GDALException(bad)
+    if stored != archive.bytes { fail GisError.GDALException(bad) }
+    let length = archive.member_size
+    let bytes: Vec<u8> = Vec.filled(length,0)
+    let n = RasterFiles.archive(1,stored,mut bytes.items.slice_mut(0,length))
+    if n <= 0 || n.to_u64() != length { fail GisError.GDALException(bad) }
+    let doc = raster_document(bytes,archive.path(),false,false)?
+    let view = RasterHandle { document: move doc,storage: .Archive,token: RasterFiles.identity() }
+    defer { let _ = shelf.release(view.storage,view.token) }
+    body(view)?
+}

@@ -1,0 +1,137 @@
+namespace briar
+
+// Adapted from django/contrib/gis/gdal/{libgdal,prototypes/geom}.py,
+// django/contrib/gis/db/backends/postgis/operations.py and django/utils/version.py.
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+pub shareable extern service GeoVersionApi {
+    priv fn release(full: i32,mut output: [u8]) -> i32 = "briar_gdal_version"
+    priv fn get_wkbsize(data: [u8]) -> u64 = "briar_ogr_wkb_size"
+}
+
+priv fn gdal_release(full: i32) -> str needs { GeoVersionApi } fails { GisError } {
+    let bytes: Vec<u8> = Vec.filled(4096,0)
+    let n = GeoVersionApi.release(full,mut bytes.items.slice_mut(0,4096))
+    if n <= 0 || n >= 4096 { fail GisError.GDALException("Invalid GDAL release information.") }
+    std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) catch {
+        _ => fail GisError.GDALException("Invalid GDAL release encoding."),
+    }
+}
+
+/// GDAL's RELEASE_NAME, copied from the dynamically linked library.
+pub fn gdal_version() -> str needs { GeoVersionApi } fails { GisError } {
+    gdal_release(0)?
+}
+
+/// The complete GDAL banner, including release date where available.
+pub fn gdal_full_version() -> str needs { GeoVersionApi } fails { GisError } {
+    gdal_release(1)?
+}
+
+priv fn geo_component(text: str,mut offset: u64) -> Option<u64> {
+    let start = offset
+    while offset < text.len() && std.text.is_ascii_digit(text.byte(offset)) { offset += 1 }
+    if offset == start { return .None }
+    try std.num.parse_u64(text[start..offset])
+}
+
+pub fn parse_gdal_version(text: str) -> (u64,u64,Option<u64>) fails { GisError } {
+    let bad = GisError.GDALException("Could not parse GDAL version string \"$text\"")
+    let at = 0u64
+    let major = geo_component(text,mut at) ?? fail bad.clone()
+    if at == text.len() || text.byte(at) != '.' { fail bad.clone() }
+    at += 1
+    let minor = geo_component(text,mut at) ?? fail bad.clone()
+    let patch: Option<u64> = .None
+    if at < text.len() && text.byte(at) == '.' {
+        at += 1
+        if at < text.len() && std.text.is_ascii_digit(text.byte(at)) {
+            patch = .Some(geo_component(text,mut at) ?? fail bad.clone())
+        }
+    }
+    (major,minor,patch)
+}
+
+pub fn gdal_version_info() -> (u64,u64,Option<u64>) needs { GeoVersionApi } fails { GisError } {
+    parse_gdal_version(gdal_version()?)?
+}
+
+/// Size in bytes reported by OGR_G_WkbSizeEx. This reads the preserved
+/// representation without first allocating an output WKB buffer.
+pub fn OgrGeometry.wkb_size(shape: OgrGeometry) -> u64 needs { GeoVersionApi } fails { OgrError } {
+    let n = GeoVersionApi.get_wkbsize(shape.data)
+    if n == 0 { fail OgrError.GDALException("Could not determine OGR WKB size.") }
+    n
+}
+
+@derive(std.Eq)
+pub enum PostgisVersionError {
+    ProgrammingError(str),
+    ConnectionError(str),
+    ImproperlyConfigured(str),
+    InvalidVersion(str),
+}
+
+/// Implement with a scalar query on the target PostgreSQL connection. A
+/// programming error on the initial server check must reach the caller
+/// distinctly from a missing PostGIS extension.
+pub service PostgisConnection {
+    fn scalar(sql: str) -> Result<str,PostgisVersionError>
+}
+
+/// Version discovery is independent of database transport. Supply a layer
+/// for PostgisConnection, or set configured to POSTGIS_VERSION in the caller.
+pub struct PostgisOperations {
+    pub database: str,
+    pub configured: Option<(u64,u64,u64)> = .None,
+    priv cached: Option<Vec<u64>> = .None,
+}
+
+pub fn PostgisOperations.new(database: str,configured: Option<(u64,u64,u64)> = .None) -> PostgisOperations {
+    PostgisOperations { database: database.clone(),configured }
+}
+
+pub fn PostgisOperations.postgis_lib_version(_ops: PostgisOperations) -> str
+    needs { PostgisConnection } fails { PostgisVersionError } {
+    match PostgisConnection.scalar("SELECT postgis_lib_version()") {
+        .Ok(version) => version.clone(),
+        .Err(reason) => fail reason.clone(),
+    }
+}
+
+/// Django's numeric components before the first non-numeric suffix. Keep
+/// all components, e.g. 3.2 and 3.2.1.4 retain their original arity.
+pub fn postgis_version_numbers(version: str) -> Vec<u64> fails { PostgisVersionError } {
+    let at = 0u64
+    let numbers: Vec<u64> = []
+    while at < version.len() {
+        if version.byte(at) == '.' { at += 1; continue }
+        if !std.text.is_ascii_digit(version.byte(at)) { break }
+        let value = geo_component(version,mut at) ?? fail PostgisVersionError.InvalidVersion(version.clone())
+        numbers.push(value)
+    }
+    numbers
+}
+
+/// Return the untouched library release alongside its numeric tuple.
+pub fn PostgisOperations.postgis_version_tuple(ops: PostgisOperations) -> (str,Vec<u64>)
+    needs { PostgisConnection } fails { PostgisVersionError } {
+    let version = ops.postgis_lib_version()?
+    let numbers = postgis_version_numbers(version)?
+    (version,numbers)
+}
+
+pub fn PostgisOperations.spatial_version(mut ops: PostgisOperations) -> Vec<u64>
+    needs { PostgisConnection } fails { PostgisVersionError } {
+    if ops.cached is .Some(value) { return value.clone() }
+    if ops.configured is .Some(version) { return [version.0,version.1,version.2] }
+    if PostgisConnection.scalar("SELECT version()") is .Err(reason) { fail reason.clone() }
+    let result = ops.postgis_version_tuple() catch {
+        PostgisVersionError.ProgrammingError(_) => fail PostgisVersionError.ImproperlyConfigured(
+            "Cannot determine PostGIS version for database \"${ops.database}\" using command \"SELECT postgis_lib_version()\". GeoDjango requires at least PostGIS version 3.1. Was the database created from a spatial database template?"),
+        _ => ?,
+    }
+    ops.cached = .Some(result.1.clone())
+    result.1
+}

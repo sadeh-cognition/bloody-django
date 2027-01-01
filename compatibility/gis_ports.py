@@ -22,6 +22,12 @@ CORE = ports.FRAMEWORK / "gis_engine_ext.blood"
 EVIDENCE = ports.FILES / "gis-ports.json"
 LIST = "gis_tests.geos_tests.test_mutable_list.ListMixinTest."
 SCOPES = (
+    "gis_tests.test_gis_tests_utils.FuncTestMixinTests.",
+    "gis_tests.test_checks.GISChecksTests.",
+    "gis_tests.test_fields.",
+    "gis_tests.gdal_tests.tests.GDALTest.",
+    "gis_tests.gdal_tests.tests.BindingsTests.",
+    "gis_tests.tests.TestPostGISVersionCheck.",
     "gis_tests.geos_tests.test_coordseq.GEOSCoordSeqTest.",
     "gis_tests.gdal_tests.test_ds.DataSourceTest.",
     "gis_tests.test_geoforms.SpecializedFieldTest.",
@@ -118,6 +124,9 @@ def run_originals(root, originals):
     libraries = {key: os.environ[key] for key in ("GDAL_LIBRARY_PATH", "GEOS_LIBRARY_PATH")
                  if key in os.environ}
     settings.configure(SECRET_KEY="gis-test-only", INSTALLED_APPS=["django.contrib.gis"],
+                       # FuncTestMixin selects the SQL compiler by vendor.
+                       DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3",
+                                              "NAME": ":memory:"}},
                        STATIC_URL="/static/", **libraries)
     django.setup()
     suite = unittest.defaultTestLoader.loadTestsFromNames(sorted(originals))

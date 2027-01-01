@@ -105,12 +105,12 @@ int32_t briar_geotiff_encode(const double *grid, uint64_t ng,
     return result;
 }
 
-/* op=0 gives the GDALInfo report. The remaining operations copy only
- * single-line metadata entries for DEFAULT and IMAGE_STRUCTURE. */
+/* op=0 gives the GDALInfo report. op=1..4 copy single-line metadata
+ * entries for DEFAULT and IMAGE_STRUCTURE. op=5 returns the GDAL band type. */
 int32_t briar_geotiff_describe(const uint8_t *input, uint64_t n, int32_t op,
         uint8_t *out, uint64_t cap) {
     if (!input || n < 8 || n > TIFF_LIMIT || !out || !cap || cap > TEXT_LIMIT ||
-        op < 0 || op > 4) return -1;
+        op < 0 || op > 5) return -1;
     briar_driver_register();
     CPLPushErrorHandler(CPLQuietErrorHandler);
     char path[96];
@@ -125,11 +125,19 @@ int32_t briar_geotiff_describe(const uint8_t *input, uint64_t n, int32_t op,
     const char *siblings[] = { NULL };
     ds = GDALOpenEx(path, GDAL_OF_READONLY | GDAL_OF_RASTER, allowed, options, siblings);
     if (!ds || GDALGetRasterCount(ds) != 1 || GDALGetRasterXSize(ds) <= 0 ||
-        GDALGetRasterYSize(ds) <= 0 ||
+        GDALGetRasterYSize(ds) <= 0 || GDALGetRasterXSize(ds) > 16384 ||
+        GDALGetRasterYSize(ds) > 16384 ||
         (int64_t)GDALGetRasterXSize(ds) * GDALGetRasterYSize(ds) > CELLS)
         goto done;
     GDALRasterBandH band = GDALGetRasterBand(ds, 1);
-    if (!band || GDALGetRasterDataType(band) != GDT_Byte) goto done;
+    if (!band) goto done;
+    int type = GDALGetRasterDataType(band);
+    if (type != GDT_Byte
+#if GDAL_VERSION_NUM >= 3070000
+        && type != GDT_Int8
+#endif
+    ) goto done;
+    if (op == 5) { result = type; goto done; }
     if (!op) {
         char *info = GDALInfo(ds, NULL);
         if (info) {
@@ -197,6 +205,63 @@ int32_t briar_georaster_warp(const double *grid, uint64_t ng,
 done:
     if (dst) GDALClose(dst);
     if (src) GDALClose(src);
+    CPLPopErrorHandler();
+    return result;
+}
+
+/* TIFF strips only. Allow two numeric block settings and a signedness bit.
+ * No general-purpose GDAL creation options or filenames enter the bridge. */
+int32_t briar_geotiff_pack(const double *grid, uint64_t ng,
+        const uint8_t *pixels, uint64_t np, int32_t signed_byte,
+        int32_t bx, int32_t by, uint8_t *out, uint64_t cap) {
+    if (!grid || ng != 10 || !pixels || !np || (uint64_t)cells(grid) != np ||
+        !out || !cap || cap > TIFF_LIMIT || (signed_byte != 0 && signed_byte != 1) ||
+        bx < 0 || by < 0 || bx > grid[6] || by > grid[7]) return -1;
+    briar_driver_register();
+    CPLPushErrorHandler(CPLQuietErrorHandler);
+    char path[96], blockx[48], blocky[48];
+    reserved_name(path);
+    snprintf(blockx, sizeof blockx, "BLOCKXSIZE=%d", bx);
+    snprintf(blocky, sizeof blocky, "BLOCKYSIZE=%d", by);
+    char *options[5] = { "COMPRESS=PACKBITS", NULL };
+    int idx = 1;
+    if (bx) options[idx++] = blockx;
+    if (by) options[idx++] = blocky;
+    GDALDataType type = GDT_Byte;
+#if GDAL_VERSION_NUM >= 3070000
+    if (signed_byte) type = GDT_Int8;
+#else
+    if (signed_byte) options[idx++] = "PIXELTYPE=SIGNEDBYTE";
+#endif
+    int32_t result = -1;
+    int w = (int)grid[6], h = (int)grid[7];
+    GDALDriverH tif = GDALGetDriverByName("GTiff");
+    GDALDatasetH ds = tif ? GDALCreate(tif, path, w, h, 1, type, options) : NULL;
+    if (!ds) goto done;
+    GDALRasterBandH band = GDALGetRasterBand(ds, 1);
+    OGRSpatialReferenceH srs = make_srs((int)grid[8]);
+    double gt[6];
+    memcpy(gt, grid, sizeof gt);
+    int ok = band && srs && GDALSetSpatialRef(ds, srs) == CE_None &&
+        GDALSetGeoTransform(ds, gt) == CE_None;
+    if (srs) OSRDestroySpatialReference(srs);
+    if (ok && grid[9] >= 0) ok = GDALSetRasterNoDataValue(band, grid[9]) == CE_None;
+    if (ok) ok = GDALRasterIO(band, GF_Write, 0, 0, w, h, (void *)pixels, w, h, type, 0, 0) == CE_None;
+#if GDAL_VERSION_NUM >= 3070000
+    if (GDALClose(ds) != CE_None) ok = 0;
+#else
+    GDALClose(ds);
+#endif
+    if (ok) {
+        vsi_l_offset n = 0;
+        GByte *bytes = VSIGetMemFileBuffer(path, &n, FALSE);
+        if (bytes && n && n <= TIFF_LIMIT) {
+            if (cap >= n) memcpy(out, bytes, n);
+            result = (int32_t)n;
+        }
+    }
+done:
+    VSIUnlink(path);
     CPLPopErrorHandler();
     return result;
 }
