@@ -56,3 +56,11 @@ let reply = client.send(.Post, "/upload/", options)?
 An empty content type enables extension-based guessing, falling back to `application/octet-stream`. `UploadedFile.fixture(field, fd, name)?` reads a bounded regular file from an open descriptor. The caller retains the descriptor and closes it. Omit the name to use the field name. Supplied paths are reduced to a basename before serialization.
 
 The default request budget is 1 MiB and 1,000 parts. Choose a different boundary if file data contains a matching delimiter. Invalid header values, invalid names and payload collisions fail before dispatch. The ordinary gateway limits remain in force. `auto_csrf` supplies valid test credentials for unsafe methods. Omit it when testing rejection of missing tokens.
+
+## Task and request testing
+
+Use `client.asend(method,path,options)?` inside a task provider such as `std.tasks.Tasks = std.tasks.PoolTasks`. The client builds the request, runs each gateway visit in a worker, joins it, then applies response cookies and follows redirects. The caller retains the cookie jar, redirect list and form callbacks. One client represents one sequential browser session. For isolated tests, `RequestFactory.asgi` constructs an ASGI scope, normalized metadata, query parameters and a bounded body reader.
+
+`client.auto_csrf = true` supplies valid tokens for all unsafe requests through `send` and `asend`. The default is false. Explicit token headers take precedence. Configure `ClientSetup` and call `TestClient.configured()?` to customize client creation per test.
+
+A response carries both a snapshot of the submitted environment in `request.meta` and a typed request in `request.web`. Call `request.web.test_environ()?` to reconstruct the environment. The router propagates a route's optional `view_class` name to its resolution. Store application-specific request metadata in `WebRequest.attributes`. Context processors receive this metadata when the request context is copied.

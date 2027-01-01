@@ -1,0 +1,98 @@
+namespace briar
+
+/// ASGI-style request for unit tests. Body consumption is independent of
+/// request construction, including reads past EOF.
+pub struct AsyncFactoryRequest {
+    pub transport: AsgiScope,
+    pub meta: QueryDict,
+    pub query: QueryDict,
+    pub body: RequestBody,
+}
+
+pub fn RequestFactory.asgi(factory: RequestFactory, method: http.Method, path: str,
+    options: ClientOptions = ClientOptions {}) -> AsyncFactoryRequest fails { ClientIssue } {
+    let opts = options.clone()
+    // Keyword-style header arguments can arrive in CGI form or ASGI form.
+    for i in 0..opts.environ.len() {
+        let name = opts.environ[i].0.clone()
+        if HttpHeaders.parse_header_name(name).is_none() {
+            opts.environ[i].0 = HttpHeaders.to_wsgi_name(name)
+        }
+    }
+    let prepared = factory.request(method,path,opts)?
+    let raw = prepared.meta.get("QUERY_STRING") ?? ""
+    let transport = AsgiScope { method: method,path: prepared.web.path.clone(),query: .Bytes(std.bytes.of_str(raw)) }
+    let meta: Vec<(str,str)> = []
+    for (name,value) in prepared.meta.items() {
+        if HttpHeaders.parse_header_name(name) is .Some(header) {
+            transport.headers.push((std.text.ascii_lower_str(header),value.clone()))
+        } else if name != "wsgi.url_scheme" { meta.push((name.clone(),value.clone())) }
+    }
+    for (name,value) in normalize_asgi_headers(transport.headers) {
+        meta.push((name.clone(),value.clone()))
+    }
+    let input = AsgiInput {}
+    input.receive("http.request",prepared.web.body) ?? fail ClientIssue.Invalid("Invalid ASGI request frame.")
+    let body = transport.request(input) ?? fail ClientIssue.Invalid("Invalid ASGI body.")
+    AsyncFactoryRequest { transport: move transport,meta: QueryDict.from_pairs(meta),query: QueryDict.parse(raw),body: move body }
+}
+
+// Keep the jar and any application-provided form generators on the caller.
+// Only the prepared HTTP request crosses the task boundary.
+priv service ClientDispatch {
+    fn exchange(settings: Settings,req: http.TestReq) -> http.TestRes
+}
+
+priv fn client_gateway(settings: Settings,req: http.TestReq) -> http.TestRes
+    needs { Site,PasswordEngine,std.sys.Clock,std.sys.Random } {
+    provide { Gateway(settings.clone()) } {
+        http.call_req(req,http.Config { max_body: settings.max_body })
+    }
+}
+
+priv layer ImmediateClientDispatch: ClientDispatch needs { Site,PasswordEngine,std.sys.Clock,std.sys.Random } {
+    fn exchange(settings: Settings,req: http.TestReq) -> http.TestRes {
+        client_gateway(settings,req)
+    }
+}
+
+priv layer WorkerClientDispatch: ClientDispatch needs { Site,PasswordEngine,std.sys.Clock,std.sys.Random,std.tasks.Tasks } {
+    fn exchange(settings: Settings,req: http.TestReq) -> http.TestRes {
+        scope {
+            let task = fork { client_gateway(settings,req) }
+            task.join_ok()
+        }
+    }
+}
+
+/// Each visit, including redirects, has its own joined gateway task.
+pub fn TestClient.asend(mut client: TestClient,method: http.Method,path: str,options: ClientOptions = ClientOptions {})
+    -> ClientResponse needs { Site,PasswordEngine,std.sys.Clock,std.sys.Random,std.tasks.Tasks } fails { ClientIssue } {
+    provide { WorkerClientDispatch } { client_exchange_request(mut client,method,path,options)? }
+}
+
+/// Reconstruct the request environment from the attached HTTP request. This
+/// reflects subsequent changes to its path and headers, unlike the snapshot.
+pub fn WebRequest.test_environ(req: WebRequest) -> QueryDict fails { ClientIssue } {
+    let url = std.url.parse(req.origin) ?? fail ClientIssue.Transport(.InvalidTarget)
+    let port = if url.port is .Some(n) { "$n" } else if req.secure { "443" } else { "80" }
+    let entries: Vec<(str,str)> = [
+        ("REQUEST_METHOD",client_method_name(req.method)), ("SERVER_NAME",url.host.clone()),
+        ("REMOTE_ADDR","127.0.0.1"), ("SERVER_PORT",move port), ("SERVER_PROTOCOL","HTTP/1.1"),
+        ("SCRIPT_NAME",""), ("PATH_INFO",req.path.clone()), ("wsgi.url_scheme",url.scheme.clone()),
+        ("HTTP_COOKIE",req.cookies.clone()), ("QUERY_STRING",req.raw_query.clone() ?? ""),
+    ]
+    for (name,value) in req.headers().items() {
+        if !std.text.eq_ignore_ascii_case(name,"Cookie") { entries.push((HttpHeaders.to_wsgi_name(name),value.clone())) }
+    }
+    QueryDict.from_pairs(entries)
+}
+
+/// Customize how the test driver builds a client for each test.
+pub shareable service ClientSetup {
+    fn create() -> Result<TestClient,TestClientError>
+}
+
+pub fn TestClient.configured() -> TestClient needs { ClientSetup } fails { TestClientError } {
+    ClientSetup.create()?
+}
