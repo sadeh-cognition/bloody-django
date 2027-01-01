@@ -1,0 +1,114 @@
+namespace briar
+
+// Adapted from tests/admin_scripts/tests.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+priv fn pending_server_migrations(multiple: bool = false) -> MigrationLoader {
+    let source = MigrationSource { key: migration_key("app_waiting_migration","0001_initial") }
+    let loader = MigrationLoader { sources: [source] }
+    if multiple {
+        loader.sources.push(MigrationSource { key: migration_key("another_app_waiting_migration","0001_initial") })
+    }
+    loader
+}
+
+test "django admin_scripts.tests.ManageRunserver.test_no_database" {
+    let output = RunserverCommand.check_migrations(.None)?
+    assert output.stdout.is_empty() && output.stderr.is_empty() && output.code == 0
+}
+
+priv fn create_readonly_fixture(file: str) needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_database(file)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE library(id INTEGER PRIMARY KEY)")?
+}
+
+test "django admin_scripts.tests.ManageRunserver.test_readonly_database" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("runserver")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("readonly.db")?
+        create_readonly_fixture(path)?
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        assert !MigrationRecorder.has_table(mut db)?
+        let output = RunserverCommand.check_database(mut db,pending_server_migrations())?
+        assert output.stdout.contains("unapplied migration(s)")
+        assert !MigrationRecorder.has_table(mut db)?
+    }
+}
+
+test "django admin_scripts.tests.ManageRunserverMigrationWarning.test_migration_warning_one_app" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let output = RunserverCommand.check_database(mut db,pending_server_migrations())?
+        assert output.stdout.contains("You have 1 unapplied migration(s)")
+        assert output.stdout.contains("apply the migrations for app(s): app_waiting_migration.")
+    }
+}
+
+test "django admin_scripts.tests.ManageRunserverMigrationWarning.test_migration_warning_multiple_apps" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let output = RunserverCommand.check_database(mut db,pending_server_migrations(true))?
+        assert output.stdout.contains("You have 2 unapplied migration(s)")
+        assert output.stdout.contains("apply the migrations for app(s): another_app_waiting_migration, app_waiting_migration.")
+    }
+}
+
+test "django admin_scripts.tests.ManageRunserver.test_skip_checks" {
+    let cmd = RunserverCommand {}
+    let checks = RunserverChecks {}
+    let skipped = cmd.prepare([],[("use_reloader",.Boolean(false)),("skip_checks",.Boolean(true))])?
+    let first = skipped.preflight(mut checks)?
+    assert !first.stdout.contains("Performing system checks...")
+    assert checks.calls.is_empty()
+    let normal = cmd.prepare([],[("use_reloader",.Boolean(false)),("skip_checks",.Boolean(false))])?
+    let second = normal.preflight(mut checks)?
+    assert second.stdout.contains("Performing system checks...")
+    assert checks.calls.len() == 2
+    assert checks.calls[0] == RunserverCheckCall { tags: .Some([]) }
+    assert checks.calls[1] == RunserverCheckCall { display_num_errors: true }
+}
+
+@derive(Copy,std.Eq)
+priv enum MigrationStop { CustomException }
+
+priv fn stop_at_migrations() -> Result<CommandResult,MigrationStop> { .Err(.CustomException) }
+
+priv fn server_signal_issue(_scope: CheckScope) -> Vec<CheckMessage> {
+    [CheckMessage { msg: "my error" }]
+}
+
+test "django admin_scripts.tests.ManageRunserver.test_custom_system_checks" {
+    let checks = RunserverChecks {}
+    checks.registry.register(SystemCheck { name: "my_check",tags: ["signals"],run: .Some(server_signal_issue) })?
+    let options = [("use_reloader",CommandValue.Boolean(false)),("skip_checks",CommandValue.Boolean(false))]
+    let signals = RunserverCommand { check_tags: ["signals"] }
+    let first = signals.prepare([],options)?
+    let .Err(.SystemCheckError(message)) = try first.preflight_with(mut checks,stop_at_migrations) else { assert false; return }
+    assert message.contains("my error")
+    let security = RunserverCommand { check_tags: ["security"] }
+    let second = security.prepare([],options)?
+    let .Err(.CustomException) = second.preflight_with(mut checks,stop_at_migrations)? else { assert false; return }
+}
+
+test "runserver uses outstanding migrations and lists each app only once" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let loader = pending_server_migrations()
+        let first = migration_key("app_waiting_migration","0001_initial")
+        let second = migration_key("app_waiting_migration","0002_second")
+        loader.sources.push(MigrationSource { key: second.clone(),dependencies: [first.clone()] })
+        let before = RunserverCommand.check_database(mut db,loader)?
+        assert before.stdout.contains("You have 2 unapplied migration(s)")
+        assert before.stdout.contains("for app(s): app_waiting_migration.")
+        MigrationRecorder.record_applied(mut db,first)?
+        let one = RunserverCommand.check_database(mut db,loader)?
+        assert one.stdout.contains("You have 1 unapplied migration(s)")
+        MigrationRecorder.record_applied(mut db,second)?
+        assert RunserverCommand.check_database(mut db,loader)?.stdout.is_empty()
+    }
+}

@@ -1,0 +1,118 @@
+namespace briar
+
+@derive(std.Eq,std.Show)
+pub enum RunserverError { SystemCheckError(str) }
+
+/// Empty tags means no checks. None selects all non-deployment checks.
+@derive(std.Eq,std.Show)
+pub struct RunserverCheckCall {
+    pub tags: Option<Vec<str>> = .None,
+    pub display_num_errors: bool = false,
+}
+
+pub struct RunserverChecks {
+    pub registry: CheckRegistry = CheckRegistry {},
+    pub calls: Vec<RunserverCheckCall> = [],
+}
+
+priv fn RunserverChecks.perform(mut checks: RunserverChecks, request: RunserverCheckCall)
+    -> CommandResult fails { RunserverError } {
+    checks.calls.push(request.clone())
+    let options = CheckRequest {}
+    if request.tags is .Some(tags) {
+        if tags.is_empty() { return CommandResult {} }
+        options.tags = tags.clone()
+    }
+    let report = check_report(checks.registry.run_checks(options),options)
+    if report.code != 0 { fail RunserverError.SystemCheckError(report.stderr.clone()) }
+    report
+}
+
+// Runserver defers validation until the server actually starts, so every
+// restart runs the checks against the current application configuration.
+pub fn DevelopmentServer.system_checks(server: DevelopmentServer, mut checks: RunserverChecks)
+    -> CommandResult fails { RunserverError } {
+    if server.skip_checks { return CommandResult {} }
+    let _ = checks.perform(RunserverCheckCall { tags: .Some([]) })?
+    let tags: Option<Vec<str>> = if server.check_tags.is_empty() { .None } else { .Some(server.check_tags.clone()) }
+    let report = checks.perform(RunserverCheckCall { tags,display_num_errors: true })?
+    report.stdout = "Performing system checks...\n\n${report.stdout}"
+    report
+}
+
+/// Missing database configuration produces no warning. With a configured
+/// connection, load migration metadata through check_database() below.
+pub fn RunserverCommand.check_migrations(loaded: Option<LoadedMigrations> = .None)
+    -> CommandResult fails { GraphError } {
+    let graph = loaded ?? return CommandResult {}
+    let plan = graph.generate_plan(graph.graph.leaf_nodes(),MigrationPlanOptions { outstanding: true })?
+    let result = CommandResult {}
+    if !plan.is_empty() {
+        let apps: Vec<str> = []
+        for key in plan { if !apps.contains(key.app) { apps.push(key.app.clone()) } }
+        apps.sort()
+        let names = std.text.join(apps,", ")
+        let count = plan.len()
+        result.write("\nYou have $count unapplied migration(s). Your project may not work properly until you apply the migrations for app(s): $names.")
+    }
+    result
+}
+
+pub fn RunserverCommand.check_database(mut db: bsqlite.Database, loader: MigrationLoader)
+    -> CommandResult needs { std.sys.Fs } fails { GraphError,bsqlite.Error } {
+    RunserverCommand.check_migrations(.Some(loader.load(mut db)?))?
+}
+
+priv fn runserver_report(checks: CommandResult, migrations: CommandResult) -> CommandResult {
+    let report = checks.clone()
+    report.stdout.push(migrations.stdout)
+    report.stderr.push(migrations.stderr)
+    report.code = migrations.code
+    report
+}
+
+pub fn DevelopmentServer.preflight(server: DevelopmentServer, mut checks: RunserverChecks,
+    loaded: Option<LoadedMigrations> = .None) -> CommandResult fails { RunserverError,GraphError } {
+    let report = server.system_checks(mut checks)?
+    runserver_report(report,RunserverCommand.check_migrations(loaded)?)
+}
+
+/// A custom migration check can abort startup with its own typed exception.
+/// Its callback only runs after the selected system checks have passed.
+pub fn DevelopmentServer.preflight_with<E: std.Storable + std.Clone>(server: DevelopmentServer,
+    mut checks: RunserverChecks, migrations: fn() -> Result<CommandResult,E>)
+    -> Result<CommandResult,E> fails { RunserverError } {
+    let report = server.system_checks(mut checks)?
+    match migrations() {
+        .Ok(result) => .Ok(runserver_report(report,result)),
+        .Err(reason) => .Err(reason.clone()),
+    }
+}
+
+/// Bind only the resolved address. The caller owns the returned descriptor.
+pub fn DevelopmentServer.bind(server: DevelopmentServer, resolve: Option<fn(str,bool) -> Option<str>> = .None)
+    -> std.os.Fd needs { std.sys.Net } fails { CommandError,std.sys.IoError } {
+    std.sys.Net.listen(server.socket_address(resolve)?,std.sys.ListenOptions {})?
+}
+
+/// Run the framework's single-event-loop development server. A caller that
+/// supplies its own worker/reload loop can instead use preflight and bind.
+pub fn DevelopmentServer.serve(server: DevelopmentServer, mut checks: RunserverChecks,
+    loaded: Option<LoadedMigrations> = .None,resolve: Option<fn(str,bool) -> Option<str>> = .None)
+    needs { Site,PasswordEngine,std.sys.Random,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Env,std.sys.Stdio }
+    fails { RunserverError,GraphError,CommandError,std.sys.IoError,http.RouteConflict } {
+    let report = server.preflight(mut checks,loaded)?
+    if !report.stdout.is_empty() { std.sys.Stdio.write_out(report.stdout)? }
+    if !report.stderr.is_empty() { std.sys.Stdio.eprintln(report.stderr.trim()) }
+    provide { Gateway(server.settings.clone()) } {
+        let listener = server.bind(resolve)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([.Int,.Term])?
+        defer signals.close() ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        let banner = server.on_bind("$port")
+        std.sys.Stdio.write_out(banner.stdout)?
+        let options = http.ServeOptions { config: http.Config { max_body: server.settings.max_body } }
+        http.serve_on_signals(listener,signals,options,{ _ => .Continue })?
+    }
+}
