@@ -1,0 +1,212 @@
+namespace briar
+
+// Adapted from tests/middleware_exceptions in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+priv layer WorkerTestApp: MiddlewareWorkers {
+    fn setup(name: str) -> MiddlewareSetup {
+        if name == "middleware_exceptions.tests.MyMiddleware" { return .Skip("") }
+        .Use
+    }
+    fn engines() -> TemplateEngines { TemplateEngines.new() }
+    fn run(name: str, phase: TaskPhase, scheduled: bool, input: TaskExchange) -> TaskExchange {
+        let state = input.clone()
+        let mode = if scheduled { "task" } else { "inline" }
+        match phase {
+            .Request => state.notes.push("enter:$mode:$name"),
+            .View => {
+                if name.ends_with(".AsyncProcessViewMiddleware") {
+                    let text = "Processed view ${state.request.match_info.name}"
+                    state.outcome = .Ready(HttpResponse { data: std.bytes.of_str(text) })
+                }
+            },
+            .Handler => {
+                state.notes.push("view:$mode")
+                state.outcome = match name {
+                    "normal_view" => .Ready(HttpResponse { data: std.bytes.of_str("OK") }),
+                    "template_response" => .Deferred(TaskPage {
+                        template: .Source("template_response OK{% for m in mw %}\n{{ m.name }}{% endfor %}"),
+                        scheduled,
+                    }),
+                    "exception_in_render" | "async_exception_in_render" => .Deferred(TaskPage {
+                        template: .Named("absent.html"), scheduled: name == "async_exception_in_render",
+                    }),
+                    _ => .Error(.Internal),
+                }
+            },
+            .Template => {
+                if name.ends_with(".AsyncNoTemplateResponseMiddleware") { state.outcome = .Missing }
+                if name.ends_with(".AsyncTemplateResponseMiddleware") && input.outcome is .Deferred(template) {
+                    let updated = template.clone()
+                    updated.rows.push(("mw",[("name","AsyncTemplateResponseMiddleware")]))
+                    state.outcome = .Deferred(move updated)
+                }
+            },
+            .Exception => {
+                if name.ends_with(".AsyncProcessExceptionMiddleware") {
+                    if input.outcome is .Error(.Render) { state.notes.push("render:$mode") }
+                    if input.outcome is .Error(.Internal) { state.notes.push("fault:$mode") }
+                    state.outcome = .Ready(HttpResponse { data: std.bytes.of_str("Exception caught") })
+                }
+            },
+            .Response => {
+                state.notes.push("leave:$mode:$name")
+                if name.ends_with("PaymentMiddleware") || name.ends_with("async_payment_middleware") {
+                    if input.outcome is .Ready(reply) {
+                        let paid = reply.clone()
+                        if (try paid.set_status(402)).is_ok() { state.outcome = .Ready(move paid) }
+                        else { state.outcome = .Error(.Internal) }
+                    }
+                }
+            },
+        }
+        state
+    }
+}
+
+priv fn worker_config(key: str, sync: bool = false, asynchronous: bool = true) -> MiddlewareMode {
+    MiddlewareMode { name: "middleware_exceptions.middleware.$key", sync_capable: sync, async_capable: asynchronous }
+}
+
+priv fn worker_probe(config: MiddlewareMode, view: str, client: bool = true, debug: bool = true)
+    -> TaskMiddlewareResult needs { MiddlewareWorkers,std.tasks.Tasks } fails { MiddlewareError,ClientIssue } {
+    let path = if view == "normal_view" { "/middleware_exceptions/view/" } else { "/middleware_exceptions/$view/" }
+    TaskMiddleware.load([config.clone()],client,debug)?.dispatch(chain_request(view,path)?)?
+}
+
+test "django middleware_exceptions.tests.AsyncMiddlewareTests.test_exception_in_render_passed_to_process_exception" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, WorkerTestApp } {
+        let result = worker_probe(worker_config("AsyncProcessExceptionMiddleware"),"exception_in_render")?
+        assert result.response.text()? == "Exception caught"
+        assert result.notes.contains("render:task")
+    }
+}
+
+test "django middleware_exceptions.tests.AsyncMiddlewareTests.test_exception_in_async_render_passed_to_process_exception" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, WorkerTestApp } {
+        let result = worker_probe(worker_config("AsyncProcessExceptionMiddleware"),"async_exception_in_render")?
+        assert result.response.text()? == "Exception caught"
+        assert result.notes.contains("render:task")
+    }
+}
+
+test "django middleware_exceptions.tests.AsyncMiddlewareTests.test_view_exception_handled_by_process_exception" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, WorkerTestApp } {
+        let result = worker_probe(worker_config("AsyncProcessExceptionMiddleware"),"error")?
+        assert result.response.text()? == "Exception caught"
+        assert result.notes.contains("fault:task")
+    }
+}
+
+test "django middleware_exceptions.tests.AsyncMiddlewareTests.test_process_template_response" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, WorkerTestApp } {
+        let result = worker_probe(worker_config("AsyncTemplateResponseMiddleware"),"template_response")?
+        assert result.response.text()? == "template_response OK\nAsyncTemplateResponseMiddleware"
+        assert result.notes.contains("view:task")
+    }
+}
+
+test "django middleware_exceptions.tests.AsyncMiddlewareTests.test_process_view_return_response" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, WorkerTestApp } {
+        let result = worker_probe(worker_config("AsyncProcessViewMiddleware"),"normal_view")?
+        assert result.response.text()? == "Processed view normal_view"
+        assert !result.notes.contains("view:task")
+    }
+}
+
+test "django middleware_exceptions.tests.AsyncMiddlewareTests.test_process_template_response_returns_none" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, WorkerTestApp } {
+        let cfg = worker_config("AsyncNoTemplateResponseMiddleware")
+        let plan = TaskMiddleware.load([cfg],true,false)?
+        let req = chain_request("template_response","/middleware_exceptions/template_response/")?
+        let .Err(.MissingResponse(msg)) = try plan.dispatch(req) else { fail MiddlewareError.Configuration("expected missing response") }
+        assert msg == "AsyncNoTemplateResponseMiddleware.process_template_response didn't return an HttpResponse object. It returned None instead."
+    }
+}
+
+test "django middleware_exceptions.tests.MiddlewareSyncAsyncTests.test_async_process_template_response_returns_none_with_sync_client" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, WorkerTestApp } {
+        let cfg = worker_config("AsyncNoTemplateResponseMiddleware")
+        let plan = TaskMiddleware.load([cfg],false,false)?
+        let req = chain_request("template_response","/middleware_exceptions/template_response/")?
+        let .Err(.MissingResponse(msg)) = try plan.dispatch(req) else { fail MiddlewareError.Configuration("expected missing response") }
+        assert msg == "AsyncNoTemplateResponseMiddleware.process_template_response didn't return an HttpResponse object. It returned None instead."
+    }
+}
+
+test "django middleware_exceptions.tests.MiddlewareNotUsedTests.test_async_and_sync_middleware_chain_async_call" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, WorkerTestApp } {
+        let skipped = MiddlewareMode { name: "middleware_exceptions.tests.MyMiddleware" }
+        let plan = TaskMiddleware.load([worker_config("SyncAndAsyncMiddleware",true),skipped],true,true)?
+        let output = plan.dispatch(chain_request()?)?
+        assert output.response.text()? == "OK" && output.response.status_code() == 200
+        assert output.diagnostics.len() == 2
+        assert output.diagnostics[0].message == "Asynchronous handler adapted for middleware middleware_exceptions.tests.MyMiddleware."
+        assert output.diagnostics[1].message == "MiddlewareNotUsed: 'middleware_exceptions.tests.MyMiddleware'"
+        assert output.notes.len() == 3 && output.notes[0].starts_with("enter:task:")
+    }
+}
+
+test "django middleware_exceptions.tests.MiddlewareSyncAsyncTests.test_async_and_sync_middleware_async_call" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, WorkerTestApp } {
+        let result = worker_probe(worker_config("SyncAndAsyncMiddleware",true),"normal_view",true)?
+        assert result.response.text()? == "OK" && result.response.status_code() == 200
+        assert result.notes[0] == "enter:task:middleware_exceptions.middleware.SyncAndAsyncMiddleware"
+        assert result.diagnostics.is_empty()
+    }
+}
+
+test "django middleware_exceptions.tests.MiddlewareSyncAsyncTests.test_async_and_sync_middleware_sync_call" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, WorkerTestApp } {
+        let result = worker_probe(worker_config("SyncAndAsyncMiddleware",true),"normal_view",false)?
+        assert result.response.text()? == "OK" && result.response.status_code() == 200
+        assert result.notes[0] == "enter:inline:middleware_exceptions.middleware.SyncAndAsyncMiddleware"
+        assert result.diagnostics.is_empty()
+    }
+}
+
+test "django middleware_exceptions.tests.MiddlewareSyncAsyncTests.test_async_middleware" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, WorkerTestApp } {
+        let result = worker_probe(worker_config("async_payment_middleware"),"normal_view",false)?
+        assert result.response.status_code() == 402
+        assert result.diagnostics[0].message == "Synchronous handler adapted for middleware middleware_exceptions.middleware.async_payment_middleware."
+        assert result.notes.contains("view:inline")
+    }
+}
+
+test "django middleware_exceptions.tests.MiddlewareSyncAsyncTests.test_sync_middleware_async" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, WorkerTestApp } {
+        let result = worker_probe(worker_config("PaymentMiddleware",true,false),"normal_view")?
+        assert result.response.status_code() == 402
+        assert result.diagnostics[0].message == "Asynchronous handler adapted for middleware middleware_exceptions.middleware.PaymentMiddleware."
+        assert result.notes.contains("view:task")
+    }
+}
+
+test "django middleware_exceptions.tests.MiddlewareSyncAsyncTests.test_async_middleware_async" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, WorkerTestApp } {
+        let result = worker_probe(worker_config("async_payment_middleware"),"normal_view")?
+        assert result.response.status_code() == 402
+        assert result.diagnostics[0].level == "WARNING"
+        assert result.diagnostics[0].message == "Payment Required: /middleware_exceptions/view/"
+    }
+}
+
+test "django middleware_exceptions.tests.MiddlewareSyncAsyncTests.test_sync_decorated_middleware" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, WorkerTestApp } {
+        let result = worker_probe(worker_config("DecoratedPaymentMiddleware",true,false),"normal_view",false)?
+        assert result.response.status_code() == 402
+        assert result.notes[0].starts_with("enter:inline:") && result.notes.contains("view:inline")
+        assert result.diagnostics.len() == 1
+    }
+}
+
+test "django middleware_exceptions.tests.RootUrlconfTests.test_missing_root_urlconf" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, WorkerTestApp } {
+        let plan = TaskMiddleware.load([])?
+        let req = chain_request()?
+        assert (try plan.route(req,.None)) is .Err(.Configuration("ROOT_URLCONF not set"))
+        assert plan.route(req,.Some([]))?.response.status_code() == 404
+        let root = Route { name: "normal_view",pattern: "/middleware_exceptions/view/",methods: [.Get] }
+        assert plan.route(req,.Some([root]))?.response.text()? == "OK"
+    }
+}

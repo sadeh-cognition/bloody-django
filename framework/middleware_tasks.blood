@@ -1,0 +1,212 @@
+namespace briar
+
+/// A task receives owned data. Template engines and user callbacks are
+/// constructed on the worker, never transferred by reference.
+pub struct TaskPage {
+    pub template: ResponseTemplate,
+    pub fields: Vec<(str,str)> = [],
+    pub rows: Vec<(str,Vec<(str,str)>)> = [],
+    pub scheduled: bool = false,
+    pub status: u16 = 200,
+}
+
+pub enum WorkerOutcome {
+    Continue, Ready(HttpResponse), Deferred(TaskPage), Error(MiddlewareFault), Missing,
+}
+
+pub struct TaskExchange {
+    pub request: WebRequest,
+    pub outcome: WorkerOutcome = .Continue,
+    pub notes: Vec<str> = [],
+    pub values: Vec<(str,str)> = [],
+}
+
+@derive(Copy,std.Eq)
+pub enum TaskPhase { Request, View, Handler, Template, Exception, Response }
+
+pub shareable service MiddlewareWorkers {
+    fn setup(name: str) -> MiddlewareSetup
+    fn run(name: str, phase: TaskPhase, scheduled: bool, input: TaskExchange) -> TaskExchange
+    fn engines() -> TemplateEngines
+}
+
+pub struct MiddlewareMode {
+    pub name: str,
+    pub sync_capable: bool = true,
+    pub async_capable: bool = false,
+}
+
+priv struct WorkerHook { name: str, scheduled: bool }
+
+pub struct TaskMiddleware {
+    priv hooks: Vec<WorkerHook> = [],
+    priv async_client: bool,
+    pub diagnostics: Vec<MiddlewareDiagnostic> = [],
+}
+
+pub struct TaskMiddlewareResult {
+    pub response: HttpResponse,
+    pub notes: Vec<str>,
+    pub diagnostics: Vec<MiddlewareDiagnostic>,
+}
+
+pub fn TaskMiddleware.load(entries: [MiddlewareMode], async_client: bool = false, debug: bool = false)
+    -> TaskMiddleware needs { MiddlewareWorkers } fails { MiddlewareError } {
+    let pipeline = TaskMiddleware { async_client }
+    let pending: Vec<WorkerHook> = []
+    let scheduled = async_client
+    let index = entries.len()
+    while index > 0 {
+        index -= 1
+        let config = entries[index]
+        let name = config.name.clone()
+        if name.is_empty() { fail MiddlewareError.Configuration("Middleware requires a name.") }
+        if !config.async_capable && !config.sync_capable {
+            fail MiddlewareError.Configuration("Middleware $name must have at least one of sync_capable/async_capable set to True.")
+        }
+        let mode = if !scheduled && config.sync_capable { false } else { config.async_capable }
+        if debug && mode != scheduled {
+            let from_mode = if scheduled { "Asynchronous" } else { "Synchronous" }
+            pipeline.diagnostics.push(MiddlewareDiagnostic { message: "$from_mode handler adapted for middleware $name." })
+        }
+        match MiddlewareWorkers.setup(name) {
+            .Skip(reason) => {
+                if debug {
+                    let text = if reason.is_empty() { "MiddlewareNotUsed: '$name'" }
+                        else { "MiddlewareNotUsed('$name'): $reason" }
+                    pipeline.diagnostics.push(MiddlewareDiagnostic { message: move text })
+                }
+                continue
+            },
+            .Missing => fail MiddlewareError.Configuration("Middleware factory $name returned None."),
+            .Use => {},
+        }
+        scheduled = mode
+        pending.push(WorkerHook { name: move name,scheduled })
+    }
+    index = pending.len()
+    while index > 0 {
+        index -= 1
+        pipeline.hooks.push(pending[index].clone())
+    }
+    pipeline
+}
+
+priv fn worker_event(hook: WorkerHook, phase: TaskPhase, move input: TaskExchange) -> TaskExchange
+    needs { MiddlewareWorkers,std.tasks.Tasks } {
+    if !hook.scheduled { return MiddlewareWorkers.run(hook.name,phase,false,input) }
+    let name = hook.name.clone()
+    scope {
+        let task = fork { MiddlewareWorkers.run(name,phase,true,input) }
+        task.join_ok()
+    }
+}
+
+priv fn worker_render(req: WebRequest, page: TaskPage) -> WorkerOutcome needs { MiddlewareWorkers } {
+    let context = Context.new()
+    for (key,value) in page.fields { context.set(key,value) }
+    for (list,fields) in page.rows {
+        let row = Record.new()
+        for (key,value) in fields { row.set(key,value) }
+        context.append(list,move row)
+    }
+    let output = TemplateResponse.new(req,page.template,context,"",page.status) ?? return .Error(.Render)
+    let reply = output.render(MiddlewareWorkers.engines()) ?? return .Error(.Render)
+    .Ready(move reply)
+}
+
+priv fn worker_page(req: WebRequest, page: TaskPage) -> WorkerOutcome needs { MiddlewareWorkers,std.tasks.Tasks } {
+    if !page.scheduled { return worker_render(req,page) }
+    let request = req.clone()
+    let job = page.clone()
+    scope {
+        let task = fork { worker_render(request,job) }
+        task.join_ok()
+    }
+}
+
+priv fn worker_exception(chain: TaskMiddleware, active: u64, move input: TaskExchange) -> TaskExchange
+    needs { MiddlewareWorkers,std.tasks.Tasks } {
+    let index = active
+    while index > 0 && input.outcome is .Error(_) {
+        index -= 1
+        input = worker_event(chain.hooks[index],.Exception,move input)
+    }
+    input
+}
+
+pub fn TaskMiddleware.dispatch(chain: TaskMiddleware, request: WebRequest)
+    -> TaskMiddlewareResult needs { MiddlewareWorkers,std.tasks.Tasks } fails { MiddlewareError } {
+    let state = TaskExchange { request: request.clone() }
+    let active: u64 = 0
+    for hook in chain.hooks {
+        state = worker_event(hook,.Request,move state)
+        if !(state.outcome is .Continue) { break }
+        active += 1
+    }
+    if state.outcome is .Continue {
+        for hook in chain.hooks {
+            state = worker_event(hook,.View,move state)
+            if !(state.outcome is .Continue) { break }
+        }
+    }
+    if state.outcome is .Continue {
+        let view = WorkerHook { name: state.request.match_info.name.clone(), scheduled: chain.async_client }
+        state = worker_event(view,.Handler,move state)
+        if state.outcome is .Error(_) { state = worker_exception(chain,active,move state) }
+    }
+    let index = active
+    while index > 0 && state.outcome is .Deferred(_) {
+        index -= 1
+        let hook = chain.hooks[index]
+        state = worker_event(hook,.Template,move state)
+        if state.outcome is .Missing || state.outcome is .Continue {
+            let parts = hook.name.split(".")
+            let name = parts[parts.len()-1]
+            fail MiddlewareError.MissingResponse("$name.process_template_response didn't return an HttpResponse object. It returned None instead.")
+        }
+    }
+    if state.outcome is .Deferred(page) {
+        let rendered = worker_page(state.request,page)
+        state.outcome = move rendered
+        if state.outcome is .Error(_) {
+            state = worker_exception(chain,active,move state)
+            if state.outcome is .Deferred(retry) {
+                let value = worker_page(state.request,retry)
+                state.outcome = move value
+            }
+        }
+    }
+    index = active
+    while true {
+        if state.outcome is .Error(fault) { state.outcome = .Ready(HttpResponse { status: fault.status() }) }
+        if !(state.outcome is .Ready(_)) {
+            let name = request.match_info.name.clone()
+            fail MiddlewareError.MissingResponse("The view $name didn't return an HttpResponse object. It returned None instead.")
+        }
+        if index == 0 { break }
+        index -= 1
+        state = worker_event(chain.hooks[index],.Response,move state)
+    }
+    let .Ready(reply) = state.outcome else { fail MiddlewareError.MissingResponse("Missing final response.") }
+    let diagnostics = chain.diagnostics.clone()
+    let code = reply.status_code()
+    if code >= 400 {
+        let level = if code >= 500 { "ERROR" } else { "WARNING" }
+        let reason = reply.reason_phrase()
+        diagnostics.push(MiddlewareDiagnostic { level, message: "$reason: ${request.path}" })
+    }
+    TaskMiddlewareResult { response: reply.clone(),notes: move state.notes,diagnostics: move diagnostics }
+}
+
+/// Resolve against an application-supplied route table before invoking the chain.
+pub fn TaskMiddleware.route(chain: TaskMiddleware, request: WebRequest, routes: Option<Vec<Route>>)
+    -> TaskMiddlewareResult needs { MiddlewareWorkers,std.tasks.Tasks } fails { MiddlewareError } {
+    let .Some(patterns) = routes else { fail MiddlewareError.Configuration("ROOT_URLCONF not set") }
+    let req = request.clone()
+    let .Some(info) = resolve(patterns,request.path) else {
+        return TaskMiddlewareResult { response: HttpResponse { status: 404 },notes: [],diagnostics: chain.diagnostics.clone() }
+    }
+    req.match_info = info.clone()
+    chain.dispatch(req)?
+}

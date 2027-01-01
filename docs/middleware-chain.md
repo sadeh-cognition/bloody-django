@@ -30,7 +30,7 @@ For direct use, construct `CommonMiddleware` with `routes` or call `policy.with_
 
 ## Request hooks and deferred rendering
 
-`MiddlewareChain.load(hooks,debug)?` initializes synchronous hooks from the inside out. A factory returns `.Use` to enable a hook or `.Skip(reason)` to omit it. In debug mode the latter records structured entries in `chain.diagnostics` for a logging adapter. Missing factories returning `.Missing` and unsupported capabilities fail configuration. Async dispatch is unavailable.
+`MiddlewareChain.load(hooks,debug)?` initializes synchronous hooks from the inside out. A factory returns `.Use` to enable a hook or `.Skip(reason)` to omit it. In debug mode the latter records structured entries in `chain.diagnostics` for a logging adapter. Missing factories returning `.Missing` and unsupported capabilities fail configuration. Use the task dispatcher below when the application mixes inline and scheduled middleware.
 
 ```blood
 priv fn record_status(mut state: MiddlewareState, mut response: HttpResponse) -> Option<MiddlewareFault> {
@@ -56,6 +56,14 @@ Each dispatch has its own `MiddlewareState` with `request`, `values` and `notes`
 Use `let call = chain.begin(req)` around an effectful view. Invoke the view with `call.state.request` only when `call.needs_view()`. Finish with `MiddlewareCall.finish(move call,move outcome,engines)?`. The outcome may be `.Missing` when intercepted. An executed view must return `.Ready`, `.Deferred` or `.Error`. Keep callback-bearing chains local to a worker because a shareable `Site` cannot capture them.
 
 A view fault or a rendering failure runs exception hooks inside out. An unhandled fault becomes 400 for bad or suspicious requests, 403 for denied access, 404 for missing content, or 500 for an internal or rendering error. An optional `chain.error_handler` can build a custom or deferred response. A failed error template falls back to an empty 500. Translate service failures to these public faults in the view and keep private diagnostics out of responses.
+
+## Task middleware
+
+Implement `MiddlewareWorkers` as a shareable Blood service and provide `std.tasks.Tasks`. Call `TaskMiddleware.load(entries,async_client,debug)?` during setup. Each `MiddlewareMode` declares its name and sync and async capabilities. Factories run from the innermost layer out. The registry calls `setup` once per entry. Returning `.Skip` preserves the inner mode. In debug mode the chain records handler adaptations and skipped entries.
+
+Use `dispatch(request)?` on an already resolved request or `route(request,.Some(patterns))?` to resolve a route. The service receives the selected name, phase, dispatch mode and request-local exchange. Return the updated exchange. Middleware can intercept in the request or view phase, transform a deferred page before rendering, handle a view or render error, or replace a response. The handler phase receives the resolved view name. The result includes the response, request notes and structured diagnostics. Keep diagnostics private.
+
+The task boundary transfers owned data. Scheduled phases run on scoped Blood tasks that are joined in middleware order. A `TaskPage` carries scalar context fields, rows and an inline or named template. Set `scheduled` to render on a worker. The service creates the template engines where rendering takes place. This API has no external event loop and does not transfer arbitrary closure values between workers. See the [complete service and tests](../framework/middleware_tasks_tests.blood).
 
 ## Broken link notifications
 
