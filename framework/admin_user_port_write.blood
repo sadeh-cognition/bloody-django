@@ -74,22 +74,51 @@ priv fn user_port_dates(form: QueryDict) -> Option<(str,str)> {
     .Some((dates[0].clone(),dates[1].clone()))
 }
 
-// Explicitly registered nullable user references implement SET_NULL on
-// deletion. Refuse to remove an owner of a required reference.
-priv fn user_port_detach(portal: AdminPortal,mut db: bsqlite.Database,id: i64)
+// Inspect the actual cascade graph in the writer transaction. Only the
+// framework's own relationships may consume rows. Follow those as well,
+// so an application table pointing to a session or profile is protected.
+priv fn user_port_cascades(mut db: bsqlite.Database,edges: [DeletionEdge],owned: [Model],
+    parent: str,parents: str,id: i64,depth: u64) needs { std.sys.Fs } fails { bsqlite.Error,AuthFormError } {
+    if depth > 3 { fail AuthFormError.Invalid }
+    for edge in edges {
+        if !edge.cascade || !std.text.eq_ignore_ascii_case(edge.parent,parent) { continue }
+        if !edge.primary { fail AuthFormError.Invalid }
+        let table = db_name(edge.child)?
+        let key = db_name(edge.column)?
+        let condition = "FROM $table WHERE $key IN ($parents)"
+        if db_rows(mut db,"SELECT 1 $condition LIMIT 1",["$id"])?.is_empty() { continue }
+        let internal = false
+        for model in owned {
+            if model.table != edge.child { continue }
+            if model.field(edge.column) is .Some(field) && field.kind == .Foreign(parent.clone()) { internal = true }
+        }
+        if !internal { fail AuthFormError.Invalid }
+        user_port_cascades(mut db,edges,owned,edge.child,"SELECT id $condition",id,depth+1)?
+    }
+}
+
+priv fn user_port_detach(site: UserAdminPortal,mut db: bsqlite.Database,id: i64)
     needs { std.sys.Fs } fails { bsqlite.Error,AuthFormError } {
-    for entry in portal.models {
-        for field in entry.model.fields {
+    if db_rows(mut db,"PRAGMA foreign_keys",[])? != [["1"]] { fail AuthFormError.Invalid }
+    let models = site.detach_models.clone()
+    for entry in site.portal.models { models.push(entry.model.clone()) }
+    for model in models {
+        for field in model.fields {
             if field.kind != .Foreign("auth_user") { continue }
-            let table = db_name(entry.model.table)?
-            let key = entry.model.column(field.name)?
+            let table = db_name(model.table)?
+            let key = model.column(field.name)?
             if field.nullable {
                 let _ = db_exec(mut db,"UPDATE $table SET $key=NULL WHERE $key=?",["$id"])?
-            } else if !db_rows(mut db,"SELECT id FROM $table WHERE $key=? LIMIT 1",["$id"])?.is_empty() {
+            } else if !db_rows(mut db,"SELECT 1 FROM $table WHERE $key=? LIMIT 1",["$id"])?.is_empty() {
                 fail AuthFormError.Invalid
             }
         }
     }
+    let owned = auth_models()
+    owned.append_cloned([auth_user_profile_model(),remote_profile_model(),recovery_model(),admin_user_dates(),
+        account_attribute_model(),account_membership_model(),backend_session_model(),admin_log_model()])
+    let edges = deletion_edges(mut db)?
+    user_port_cascades(mut db,edges,owned,"auth_user","SELECT id FROM auth_user WHERE id=?",id,0)?
 }
 
 priv fn user_port_edit(site: UserAdminPortal,req: WebRequest,mut db: bsqlite.Database,
@@ -117,11 +146,12 @@ priv fn user_port_edit(site: UserAdminPortal,req: WebRequest,mut db: bsqlite.Dat
         let flag = if deleting { ADMIN_DELETION } else { ADMIN_CHANGE }
         let _ = admin_log_actions(mut tx,db_integer(actor.id)?,user_model(),[(id,target.clone())],flag)?
         if deleting {
-            user_port_detach(site.portal,mut tx,id)?
+            user_port_detach(site,mut tx,id)?
             if user_model().delete(mut tx,id)? != 1 { fail AuthFormError.Stale }
         } else {
             if old != target {
-                if auth_form_duplicate(mut tx,target)? { fail AuthFormError.Stale }
+                let conflict = "SELECT 1 FROM auth_user WHERE username=? COLLATE NOCASE AND id<>? LIMIT 1"
+                if !db_rows(mut tx,conflict,[target.clone(),"$id"])?.is_empty() { fail AuthFormError.Stale }
                 if user_model().update(mut tx,id,[("username",target.clone())])? != 1 { fail AuthFormError.Stale }
                 let _ = revoke_sessions(mut tx,id)?
                 recovery_account_event(mut tx,id)?

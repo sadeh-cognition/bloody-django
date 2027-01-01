@@ -356,3 +356,120 @@ test "group admin rename keeps the same group identity and writes a history entr
         assert admin_log_model().objects().count(mut db)? == 1
     }
 }
+
+test "user admin vetoes unregistered cascade before deleting then accepts an explicit unrouted model" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db)?
+        let member = find_user(mut db,"changeuser")? ?? fail bsqlite.Error.NotFound
+        let key = start_session(mut db,member,"")?
+        let id = member.id
+        let extra = Model { table: "unregistered_album",fields: [
+            Field { name: "owner",kind: .Foreign("auth_user"),nullable: true },
+            Field { name: "title",kind: .Text,max_length: 30 },
+        ] }
+        extra.create(mut db)?
+        let record = extra.insert(mut db,[("owner",id.clone()),("title","Jazz")])?
+        let album = user_port_album()
+        let known = album.insert(mut db,[("owner",id.clone()),("title","Pop")])?
+        let url = "/test_admin/admin/auth/user/$id/delete/"
+        assert fixture.request(mut db,url,[("post","yes")])?.response.status == 409
+        assert session_user(mut db,key)?.is_some()
+        assert admin_log_model().objects().count(mut db)? == 0
+        assert (extra.get(mut db,record)? ?? fail bsqlite.Error.NotFound)[1] == id
+        assert (album.get(mut db,known)? ?? fail bsqlite.Error.NotFound)[1] == id
+        fixture.site = UserAdminPortal.new("/test_admin/admin/","admin",[extra.clone()])?
+        fixture.site.portal.register(AdminPortalModel { model: album.clone(),app_label: "admin_views",object_name: "Album" })?
+        assert fixture.site.portal.models.len() == 3
+        assert fixture.request(mut db,url,[("post","yes")])?.response.status == 302
+        assert session_user(mut db,key)?.is_none()
+        let row = extra.get(mut db,record)? ?? fail bsqlite.Error.NotFound
+        assert row[1].is_empty() && row[2] == "Jazz"
+        assert (album.get(mut db,known)? ?? fail bsqlite.Error.NotFound)[1].is_empty()
+        assert admin_log_model().objects().count(mut db)? == 1
+    }
+}
+
+test "user admin follows ownership cascades and permits database SET NULL" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db)?
+        let member = find_user(mut db,"changeuser")? ?? fail bsqlite.Error.NotFound
+        let key = start_session(mut db,member,"")?
+        let id = member.id
+        let _ = db_exec(mut db,"CREATE TABLE profiles_link (owner INTEGER REFERENCES auth_user_profile(id) ON DELETE CASCADE)",[])?
+        let _ = db_exec(mut db,"INSERT INTO profiles_link SELECT id FROM auth_user_profile WHERE user_id=?",[id.clone()])?
+        let _ = db_exec(mut db,"CREATE TABLE photo (owner INTEGER REFERENCES auth_user(id) ON DELETE SET NULL)",[])?
+        let _ = db_exec(mut db,"INSERT INTO photo VALUES (?)",[id.clone()])?
+        let url = "/test_admin/admin/auth/user/$id/delete/"
+        assert fixture.request(mut db,url,[("post","yes")])?.response.status == 409
+        assert session_user(mut db,key)?.is_some()
+        assert admin_log_model().objects().count(mut db)? == 0
+        assert db_exec(mut db,"DELETE FROM profiles_link",[])? == 1
+        assert fixture.request(mut db,url,[("post","yes")])?.response.status == 302
+        assert session_user(mut db,key)?.is_none()
+        assert db_rows(mut db,"SELECT owner IS NULL FROM photo",[])? == [["1"]]
+    }
+}
+
+test "user admin permits case-only rename and rejects a different case-insensitive owner" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db)?
+        let member = find_user(mut db,"changeuser")? ?? fail bsqlite.Error.NotFound
+        let key = start_session(mut db,member,"")?
+        let id = member.id
+        let url = "/test_admin/admin/auth/user/$id/change/"
+        let problem = fixture.request(mut db,url,[("username","ADDUSER")]) catch {
+            AuthFormError.Stale => user_port_status(0),e => fail e
+        }
+        assert problem.response.status == 0
+        assert session_user(mut db,key)?.is_some()
+        assert admin_log_model().objects().count(mut db)? == 0
+        let changed = fixture.request(mut db,url,[("username","Changeuser"),("_save","1"),
+            ("last_login_0","2007-05-30"),("last_login_1","13:20:10"),
+            ("date_joined_0","2007-05-30"),("date_joined_1","13:20:10")])?
+        assert changed.response.status == 302
+        assert session_user(mut db,key)?.is_none()
+        let renamed = authenticate(mut db,"Changeuser","secret")? ?? fail bsqlite.Error.NotFound
+        assert renamed.id == id
+        assert admin_log_model().objects().count(mut db)? == 1
+    }
+}
+test "user admin assigned groups and grants render as selected without extra queries" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db)?
+        let member = find_user(mut db,"changeuser")? ?? fail bsqlite.Error.NotFound
+        let id = db_integer(member.id)?
+        let group = create_group(mut db,"Editors & writers")?
+        assert grant_group(mut db,group,"auth.add_group")?
+        assert grant_user(mut db,id,"auth.view_user")?
+        assert add_to_group(mut db,id,group)?
+        fixture.site.catalog.clear_cache()
+        let result = fixture.request(mut db,"/test_admin/admin/auth/user/$id/change/")?
+        assert result.response.status == 200
+        assert result.html().contains("<option value=\"auth.view_user\" selected>")
+        assert result.html().contains("<option value=\"$group\" selected>Editors &amp; writers</option>")
+        assert fixture.connection.queries_log.len() == 8
+        let tables = ["web_session","auth_user","briar_admin_user_dates","briar_content_type","auth_permission","briar_permission","auth_membership","auth_group"]
+        for i in 0..8 {
+            assert fixture.connection.queries_log[i].sql.contains(tables[i])
+            assert !fixture.connection.queries_log[i].debug_line().contains(fixture.session)
+        }
+        fixture.site.catalog.clear_cache()
+        let edit = fixture.request(mut db,"/test_admin/admin/auth/group/$group/change/")?
+        assert edit.response.status == 200
+        assert edit.html().contains("<option value=\"auth.add_group\" selected>")
+        assert fixture.connection.queries_log.len() == 6
+        let expected = ["web_session","auth_user","auth_group","briar_content_type","auth_group_permission","briar_permission"]
+        for i in 0..6 {
+            assert fixture.connection.queries_log[i].sql.contains(expected[i])
+            assert !fixture.connection.queries_log[i].debug_line().contains(fixture.session)
+        }
+    }
+}
