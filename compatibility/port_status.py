@@ -31,6 +31,8 @@ _OBVIOUS_PLACEHOLDER = re.compile(
     r'\?\.status_code\(\)\s*==\s*(?P=code)'
     r'|admin_validate_script_settings\(\s*AdminScriptEnv\s*\{\s*has_settings\s*:\s*true\s*,'
     r'\s*valid_module\s*:\s*true\s*,?\s*\}\s*\)\?'
+    r'|let\s+(?P<var>\w+)(?:\s*:\s*\w+)?\s*=\s*(?P<value>"(?:[^"\\\n]|\\.)*"|-?\d+|true|false)'
+    + _SEP + r'assert\s+(?P=var)\s*==\s*(?P=value)'
     r'|assert\s+(?P<literal>"[^"\n]*"|\d+)\s*==\s*(?P=literal)'
     r')?' + _SEP + r'\}'
 )

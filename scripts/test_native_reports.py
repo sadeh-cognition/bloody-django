@@ -18,6 +18,8 @@ class TestPortBodies(unittest.TestCase):
     def test_placeholders_cannot_claim_a_port(self):
         for body in ("", "assert true", "assert true; // marker\n", "let soft = true\nassert soft",
                      "let touched = false; assert !touched", 'assert "a" == "a"',
+                     "let status: u64 = 200; assert status == 200",
+                     'let route = "/test/"; assert route == "/test/"',
                      'assert HttpResponse.new("bad", 403)?.status_code() == 403',
                      "admin_validate_script_settings(AdminScriptEnv { has_settings: true, valid_module: true })?"):
             with self.subTest(body=body):
