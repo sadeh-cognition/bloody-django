@@ -1,0 +1,138 @@
+namespace briar
+
+/// Retain the active request once, in the request context. No independent
+/// response-side copy goes stale when middleware attaches request metadata.
+pub struct ErrorExchange {
+    pub context: ContextStack,
+    pub response: HttpResponse,
+}
+
+pub fn ErrorExchange.request(exchange: ErrorExchange) -> WebRequest fails { TemplateError } {
+    exchange.context.request.clone() ?? fail TemplateError.Syntax
+}
+
+pub fn ErrorExchange.annotate(mut exchange: ErrorExchange,name: str,value: str) fails { TemplateError } {
+    let req = exchange.request()?
+    req.attributes.pairs.push((name.clone(),value.clone()))
+    exchange.context.request = .Some(move req)
+}
+
+pub fn ErrorViews.capture_bad_request(views: ErrorViews,req: WebRequest,name: str = "400.html")
+    -> ErrorExchange fails { TemplateError,ResponseError } {
+    let stack = ContextStack.for_request(req,[],[ContextProcessor.request()])
+    let ctx = stack.bind() ?? fail TemplateError.Syntax
+    if !req.csrf_token.is_empty() { ctx.set("csrf_token",req.csrf_token) }
+    let response = error_view_page(views,name,ctx,400,"Bad Request (400)","")?
+    ErrorExchange {context: move stack,response: move response}
+}
+
+pub fn ErrorViews.capture_csrf(views: ErrorViews,req: WebRequest,rejection: CsrfRejection,
+    options: CsrfFailurePage = CsrfFailurePage {}) -> ErrorExchange fails { TemplateError,ResponseError } {
+    let stack = ContextStack.for_request(req,[],[ContextProcessor.request()])
+    if !views.templates.sources.contains(options.template_name) {
+        return ErrorExchange {context: move stack,response: views.csrf_failure(req,rejection,options)?}
+    }
+    let ctx = stack.bind() ?? fail TemplateError.Syntax
+    if !req.csrf_token.is_empty() { ctx.set("csrf_token",req.csrf_token) }
+    ctx.localize(options.catalog,options.language)
+    let body = views.templates.render(options.template_name,ctx)?
+    ErrorExchange {context: move stack,response: HttpResponse.new(body,403)?}
+}
+
+/// Resolve before dispatching. A fallible converter runs only after matching the
+/// route and before accessing handler data. A failed conversion is a view error.
+pub fn DebugView.dispatch_converted(view: DebugView,req: WebRequest,mut log: Logger,key: str,
+    convert: fn(str) -> Result<str,DebugFailure>,handler: fn(WebRequest) -> Result<HttpResponse,DebugFailure>)
+    -> HttpResponse needs { std.sys.Random,std.sys.Clock } fails { ResponseError,TemplateError,LoggingError } {
+    let .Some(info) = resolve(view.routes,req.path) else { return view.dispatch(req,mut log,handler)? }
+    let current = req.clone()
+    current.match_info = info.clone()
+    let .Some(raw) = info.args.get(key) else { return view.dispatch(req,mut log,handler)? }
+    match convert(raw) {
+        .Err(reason) => return view.handle(current,reason,mut log)?,
+        .Ok(value) => { current.match_info.args.pairs.push((key.clone(),value.clone())) }
+    }
+    if !info.methods.contains(req.method) && !(req.method == .Head && info.methods.contains(.Get)) {
+        return view.dispatch(req,mut log,handler)?
+    }
+    match handler(current) {
+        .Ok(response) => response.clone(),
+        .Err(reason) => view.handle(current,reason,mut log)?,
+    }
+}
+
+/// Preserve a missing-template error for the calling client while still
+/// exercising the diagnostic renderer and recording the server-side event.
+pub fn DebugView.render_checked(view: DebugView,req: WebRequest,mut log: Logger,templates: Templates,
+    candidates: [str],ctx: Context) -> Result<HttpResponse,TemplateError> needs { std.sys.Random,std.sys.Clock }
+    fails { ResponseError,TemplateError,LoggingError } {
+    for key in candidates {
+        if !templates.sources.contains(key) { continue }
+        match try templates.render(key,ctx) {
+            .Ok(body) => return .Ok(HttpResponse.new(body,200)?),
+            .Err(issue) => {
+                let category = if issue == .Missing { "TemplateDoesNotExist" } else { "TemplateSyntaxError" }
+                let _ = view.handle(req,DebugFailure.new(category,key),mut log)?
+                return .Err(issue)
+            }
+        }
+    }
+    let missing = if candidates.is_empty() { "No template names provided" } else { candidates[0].clone() }
+    let _ = view.handle(req,DebugFailure.new("TemplateDoesNotExist",missing),mut log)?
+    .Err(.Missing)
+}
+
+pub enum SensitivityArgument {
+    Field(str),
+    Function(fn(DiagnosticCall) -> Result<HttpResponse,DebugFailure>),
+    View(fn(WebRequest) -> Result<HttpResponse,DebugFailure>),
+}
+
+pub enum DecoratedReceiver { Request(WebRequest), Instance(str) }
+pub enum SensitiveError { Type(str) }
+
+priv fn sensitivity_arguments(name: str,args: [SensitivityArgument]) -> SensitiveFields fails { SensitiveError } {
+    if args.is_empty() { return .All }
+    let names: Vec<str> = []
+    for arg in args {
+        let .Field(value) = arg else {
+            fail SensitiveError.Type("$name() must be called to use it as a decorator, e.g., use @$name(), not @$name.")
+        }
+        names.push(value.clone())
+    }
+    .Names(move names)
+}
+
+pub struct SensitivePost { priv fields: SensitiveFields }
+pub struct SensitiveVariables { priv fields: SensitiveFields }
+
+pub fn sensitive_post_parameters(args: [SensitivityArgument] = []) -> SensitivePost fails { SensitiveError } {
+    SensitivePost {fields: sensitivity_arguments("sensitive_post_parameters",args)?}
+}
+
+pub fn sensitive_variables(args: [SensitivityArgument] = []) -> SensitiveVariables fails { SensitiveError } {
+    SensitiveVariables {fields: sensitivity_arguments("sensitive_variables",args)?}
+}
+
+pub fn SensitiveVariables.invoke(rule: SensitiveVariables,call: DiagnosticCall,
+    handler: fn(DiagnosticCall) -> Result<HttpResponse,DebugFailure>) -> Result<HttpResponse,DebugFailure> {
+    call.invoke(handler,rule.fields)
+}
+
+/// A method adapter passes its request as the receiver, never the owning class.
+pub fn SensitivePost.invoke(rule: SensitivePost,first: DecoratedReceiver,
+    handler: fn(WebRequest) -> Result<HttpResponse,DebugFailure>) -> Result<HttpResponse,DebugFailure> fails { SensitiveError } {
+    let .Request(req) = first else {
+        fail SensitiveError.Type("sensitive_post_parameters didn't receive an HttpRequest object. If you are decorating a classmethod, make sure to use @method_decorator.")
+    }
+    let result = handler(req)
+    let .Err(error) = result else { return result.clone() }
+    let failure = error.clone()
+    if rule.fields is .All { failure.sensitive_post = .All }
+    if rule.fields is .Names(names) && !(failure.sensitive_post is .All) {
+        let combined = names.clone()
+        if failure.sensitive_post is .Names(prior) { combined.append_cloned(prior) }
+        failure.sensitive_post = .Names(move combined)
+    }
+    .Err(move failure)
+}

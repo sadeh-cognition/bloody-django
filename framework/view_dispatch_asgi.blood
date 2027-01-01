@@ -1,0 +1,92 @@
+namespace briar
+
+/// Own the inbound event buffer until a response completes or the transport
+/// disconnects. Free both the producer's and the parsed request's body storage.
+pub struct AsgiExchange {
+    priv input: AsgiInput,
+    priv reply: AsgiResponse,
+    priv released: bool = false,
+}
+
+pub fn RequestHandler.begin_asgi(handler: RequestHandler,spec: AsgiScope,move input: AsgiInput)
+    -> Option<AsgiExchange> needs { GatewayApplication,std.tasks.Tasks } fails { Batch15Error,MiddlewareError } {
+    let reply = handler.asgi(spec,input)? ?? return .None
+    .Some(AsgiExchange {input: move input,reply: move reply})
+}
+
+pub fn AsgiExchange.close(mut exchange: AsgiExchange) {
+    if exchange.released { return }
+    exchange.reply.close()
+    exchange.reply.result.request.body = []
+    exchange.input.bytes = []
+    exchange.released = true
+}
+
+pub fn AsgiExchange.closed(exchange: AsgiExchange) -> bool { exchange.released }
+
+pub fn AsgiExchange.disconnect(mut exchange: AsgiExchange) {
+    exchange.input.disconnect()
+    exchange.close()
+}
+
+pub fn AsgiExchange.next(mut exchange: AsgiExchange) -> Option<AsgiEvent> needs { GatewayApplication,std.tasks.Tasks } {
+    if exchange.released { return .None }
+    let event = exchange.reply.next(exchange.input)
+    if exchange.reply.result.response.closed() { exchange.close() }
+    move event
+}
+
+/// Bounded local-file sender. A caller supplies a trusted FileResponse, never
+/// a request-derived operating-system path. Static requests use configured
+/// public directories and the same path validation as findstatic.
+pub struct AsgiFileSender {
+    priv response: FileResponse,
+    priv head_only: bool,
+    priv started: bool = false,
+}
+
+pub fn FileResponse.asgi(move response: FileResponse,spec: AsgiScope,input: AsgiInput)
+    -> AsgiFileSender fails { Batch15Error,FileError } {
+    validate_asgi_scope_type(spec.kind)?
+    if spec.method != .Get && spec.method != .Head { fail Batch15Error.ValueError("GET or HEAD required.") }
+    if !input.complete() { fail Batch15Error.ValueError("The ASGI request body is incomplete.") }
+    if response.file.size()-response.file.tell() != response.size { fail FileError.Position }
+    if response.advertise_size { response.head.set_content_length(response.size) }
+    AsgiFileSender {response: move response,head_only: spec.method == .Head}
+}
+
+pub fn StaticSettings.asgi_file(settings: StaticSettings,spec: AsgiScope,input: AsgiInput)
+    -> Option<AsgiFileSender> needs { std.sys.Fs }
+    fails { Batch15Error,StaticProblem,FileError,ResponseError,HttpDateError } {
+    let prefix = if settings.static_url.starts_with("/") { settings.static_url.clone() } else { "/${settings.static_url}" }
+    if !prefix.ends_with("/") || settings.static_url.is_empty() || !spec.path.starts_with(prefix) { return .None }
+    let key = spec.path[prefix.len()..spec.path.len()].clone()
+    let found = find_static(settings.finders()?,key)?
+    if found.paths.is_empty() { return .None }
+    let path = found.paths[0]
+    let info = std.sys.Fs.stat(path) ?? fail StaticProblem.Io
+    let response = FileResponse.open(path,FileReplyOptions {},0,settings.max_file_bytes)?
+    response.head.set_header("Last-Modified",http_date((info.modified.ns/1000000000).to_f64())?)?
+    .Some(FileResponse.asgi(move response,spec,input)?)
+}
+
+pub fn AsgiFileSender.closed(sender: AsgiFileSender) -> bool { sender.response.head.closed() }
+
+pub fn AsgiFileSender.close(mut sender: AsgiFileSender) {
+    if !sender.closed() { sender.response.close() }
+}
+
+pub fn AsgiFileSender.next(mut sender: AsgiFileSender,input: AsgiInput) -> Option<AsgiEvent> fails { FileError } {
+    if input.disconnected() { sender.close() }
+    if sender.closed() { return .None }
+    if !sender.started {
+        sender.started = true
+        return .Some(AsgiEvent {kind: "http.response.start",status: sender.response.head.status_code(),
+            headers: sender.response.head.items()})
+    }
+    let data: Vec<u8> = []
+    if !sender.head_only { data = sender.response.next()? ?? [] }
+    let more = !sender.head_only && sender.response.file.tell() < sender.response.file.size()
+    if !more { sender.close() }
+    .Some(AsgiEvent {kind: "http.response.body",body: move data,more_body: more})
+}

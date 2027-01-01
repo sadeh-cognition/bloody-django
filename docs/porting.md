@@ -75,7 +75,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 
 ### Areas with native adaptations
 
-**2,610 unresolved** across 208 areas. The inventory includes 14,192 named ports, 28 partial, 2,582 unreviewed and 0 known gaps. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
+**2,586 unresolved** across 208 areas. The inventory includes 14,216 named ports, 28 partial, 2,558 unreviewed and 0 known gaps. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
 
 | Django area | Named ports | Partial | Remaining | Source definitions |
 | --- | ---: | ---: | ---: | ---: |
@@ -99,7 +99,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `annotations` | 88 | 0 | 3 | 91 |
 | `app_loading` | 7 | 0 | 0 | 7 |
 | `apps` | 50 | 0 | 3 | 53 |
-| `asgi` | 24 | 0 | 11 | 35 |
+| `asgi` | 27 | 0 | 8 | 35 |
 | `async` | 68 | 0 | 1 | 69 |
 | `auth_tests` | 594 | 0 | 93 | 687 |
 | `backends` | 174 | 0 | 141 | 315 |
@@ -158,7 +158,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `generic_inline_admin` | 22 | 0 | 0 | 22 |
 | `generic_relations` | 79 | 0 | 3 | 82 |
 | `generic_relations_regress` | 26 | 0 | 1 | 27 |
-| `generic_views` | 205 | 0 | 12 | 217 |
+| `generic_views` | 216 | 0 | 1 | 217 |
 | `get_earliest_or_latest` | 9 | 0 | 0 | 9 |
 | `get_object_or_404` | 4 | 0 | 0 | 4 |
 | `get_or_create` | 47 | 0 | 2 | 49 |
@@ -279,7 +279,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `validation` | 63 | 0 | 0 | 63 |
 | `validators` | 14 | 1 | 1 | 15 |
 | `version` | 5 | 0 | 0 | 5 |
-| `view_tests` | 164 | 0 | 19 | 183 |
+| `view_tests` | 174 | 0 | 9 | 183 |
 | `wsgi` | 6 | 0 | 0 | 6 |
 | `xor_lookups` | 7 | 0 | 0 | 7 |
 

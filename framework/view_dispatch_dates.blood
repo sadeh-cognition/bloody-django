@@ -1,0 +1,153 @@
+namespace briar
+
+/// Per-request SQL journal. Store prepared statements only, never their bound data.
+/// Both the object list and calendar projection are evaluated once, then reused by
+/// the template and context hook. This keeps empty-list checks off the SQL path.
+pub struct ArchiveDispatch {
+    pub statements: Vec<str> = [],
+    pub extra: Option<ArchiveExtra> = .None,
+    pub get_context_data: Option<fn(ArchiveExtra) -> Result<Context,str>> = .None,
+}
+
+@derive(Copy)
+pub struct ArchiveExtra {
+    pub year: std.time.Date,
+    pub previous_year: Option<std.time.Date>,
+    pub next_year: Option<std.time.Date>,
+}
+
+priv fn ArchiveDispatch.execute(mut dispatch: ArchiveDispatch,mut db: bsqlite.Database,sql: str,args: [bsqlite.OwnedVal])
+    -> Vec<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db_strings(db.query_params(sql,args)?)?
+    dispatch.statements.push(sql.clone())
+    move rows
+}
+
+priv fn ArchiveDispatch.select(mut dispatch: ArchiveDispatch,mut db: bsqlite.Database,q: QuerySet,columns: [str])
+    -> Vec<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (sql,args) = db_select_sql(q,columns,.SQLite)?
+    dispatch.execute(mut db,sql,args)?
+}
+
+priv fn ArchiveDispatch.adjacent(mut dispatch: ArchiveDispatch,view: ArchiveView, mut db: bsqlite.Database, scope: QuerySet, period: ArchivePeriod,
+    date: std.time.Date, today: std.time.Date, forward: bool)
+    -> Option<std.time.Date> needs { std.sys.Fs } fails { bsqlite.Error, CalendarError } {
+    let sunday = view.week_format == "%U"
+    let first = archive_begin(date,period,sunday)
+    let target = archive_step(first,period,if forward { 1 } else { -1 })
+    if target.year < 1 || target.year > 9999 { return .None }
+    if view.allow_empty {
+        if !view.allow_future && std.time.days_from_civil(target) > std.time.days_from_civil(today) { return .None }
+        return .Some(target)
+    }
+    let q = scope.ordered([view.date_field.clone()])?
+    if forward { q.filter(view.date_field,.Gte,archive_bound(view,target)?) }
+    else {
+        q = q.reverse()?
+        q.filter(view.date_field,.Lt,archive_bound(view,first)?)
+    }
+    q.limit(1)
+    let rows = dispatch.select(mut db,q,[view.date_field.clone()])?
+    if rows.is_empty() { return .None }
+    let text = rows[0][0].clone()
+    let day = if view.datetime {
+        let instant = std.time.parse_rfc3339(text) ?? fail bsqlite.Error.Mismatch
+        std.time.at_offset(instant,view.offset_minutes*60).date
+    } else { std.time.parse_date(text) ?? fail bsqlite.Error.Mismatch }
+    .Some(archive_begin(day,period,sunday))
+}
+
+/// Eager index/year projection for an explicitly selected calendar template.
+/// An invalid context callback returns the same diagnostic as render_to_response.
+pub fn ArchiveDispatch.list(mut dispatch: ArchiveDispatch,view: ArchiveView,req: WebRequest,mut db: bsqlite.Database,
+    query: QuerySet,templates: Templates,now: std.time.DateTime)
+    -> http.Response needs { std.sys.Fs } fails { bsqlite.Error,CalendarError,ViewError } {
+    if list_method(req) is .Some(reply) { return reply.response.clone() }
+    if view.period != .Index && view.period != .Year { fail ViewError.Configuration("Expected index or year archive.") }
+    let first = view.start(req,now.date)?
+    let scope = archive_scope(view,query,now)?
+    let selected = archive_slice(view,scope,first)?
+    let list = view.list.clone()
+    let order = view.ordering.clone()
+    if order.is_empty() { order.push("-${view.date_field}") }
+    let q = selected.ordered(order)?
+    let rows = dispatch.select(mut db,q,list.columns)?
+    if rows.is_empty() && !view.allow_empty { return http.Response.status(404) }
+    let records: Vec<Record> = []
+    if view.period == .Index || view.make_object_list {
+        for row in rows {
+            let item = Record.new()
+            for i in 0..list.columns.len() { item.set(list.columns[i],row[i]) }
+            records.push(move item)
+        }
+    }
+    let unit = if !view.date_list_period.is_empty() { view.date_list_period.clone() }
+        else if view.period == .Index { "year" } else { "month" }
+    let direction = if view.period == .Index { "DESC" } else { "ASC" }
+    let series = selected.dates(view.date_field,unit,direction,view.offset_minutes)?
+    let items: Vec<TemplateItem> = []
+    for row in dispatch.execute(mut db,"${series.sql} ORDER BY bucket $direction",series.args)? {
+        items.push(TemplateItem {text: row[0].clone(),kind: "date"})
+    }
+    let ctx = Context.new()
+    if view.period == .Year {
+        let extra = ArchiveExtra {year: first,
+            previous_year: dispatch.adjacent(view,mut db,scope,.Year,first,now.date,false)?,
+            next_year: dispatch.adjacent(view,mut db,scope,.Year,first,now.date,true)?}
+        dispatch.extra = .Some(extra)
+        if dispatch.get_context_data is .Some(hook) {
+            match hook(extra) {
+                .Ok(output) => { ctx = output.clone() }
+                .Err(kind) => fail ViewError.Configuration("context must be a dict rather than $kind.")
+            }
+        }
+        ctx.set_date("year",first)
+        if extra.previous_year is .Some(day) { ctx.set_date("previous_year",day) } else { ctx.set_null("previous_year") }
+        if extra.next_year is .Some(day) { ctx.set_date("next_year",day) } else { ctx.set_null("next_year") }
+    } else if list.context_name.is_empty() { list.context_name = "latest" }
+    ctx.set_sequence("date_list",items)
+    list.allow_empty = view.allow_empty || (view.period == .Year && !view.make_object_list)
+    list.dispatch_items(req,records,templates,move ctx)?.response
+}
+
+/// Intersect the configured visibility scope and date with a primary key/slug
+/// lookup. A caller-supplied queryset is only evaluated after all predicates.
+pub fn ArchiveDispatch.detail(mut dispatch: ArchiveDispatch,archive: ArchiveView,view: SingleObjectView,
+    req: WebRequest,mut db: bsqlite.Database,source: ViewQuery,templates: Templates,now: std.time.DateTime)
+    -> http.Response needs { std.sys.Fs } fails { bsqlite.Error,CalendarError,ViewError,MatchError } {
+    if list_method(req) is .Some(reply) { return reply.response.clone() }
+    if archive.period != .Day && archive.period != .Today { fail ViewError.Configuration("Date detail requires a day.") }
+    let first = archive.start(req,now.date)?
+    let scope = archive_scope(archive,source.resolve(req)?,now)?
+    let q = archive_slice(archive,scope,first)?
+    let spec = view.detail.clone()
+    if q.distinct_rows || q.max_rows.is_some() || q.skip_rows != 0 || spec.columns.is_empty() { fail bsqlite.Error.Usage }
+    let pk = req.match_info.args.get(spec.argument)
+    let slug = req.match_info.args.get(spec.slug_argument)
+    if pk.is_none() && slug.is_none() {
+        fail ViewError.Configuration("Generic detail view ${source.name} must be called with either an object pk or a slug in the URLconf.")
+    }
+    let missing = http.Response.status(404)
+    if pk is .Some(value) {
+        let field = q.model.field(spec.lookup) ?? fail bsqlite.Error.Usage
+        if (try db_bound(field.kind,value)).is_err() { return missing }
+        q.filter(spec.lookup,.Eq,value)
+    } else if spec.query_pk_and_slug { return missing }
+    if pk.is_none() || spec.query_pk_and_slug {
+        let value = slug ?? return missing
+        let field = q.model.field(spec.slug_field) ?? fail bsqlite.Error.Usage
+        if (try db_bound(field.kind,value)).is_err() { return missing }
+        q.filter(spec.slug_field,.Eq,value)
+    }
+    let columns = spec.columns.clone()
+    if !view.template_name_field.is_empty() && !columns.contains(view.template_name_field) {
+        columns.push(view.template_name_field.clone())
+    }
+    q.limit(2)
+    let rows = dispatch.select(mut db,q,columns)?
+    if rows.is_empty() { return missing }
+    if rows.len() != 1 { fail MatchError.Multiple }
+    let record = Record.new()
+    for i in 0..columns.len() { record.set(columns[i],rows[0][i]) }
+    view.dispatch_item(req,record,templates,Context.new(),q.model.table)?.response
+}
