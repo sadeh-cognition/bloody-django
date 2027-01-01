@@ -1,0 +1,244 @@
+namespace briar
+
+@derive(Copy)
+pub struct PgStepOptions {
+    pub reverse: bool = false,
+    pub allow_migrate: bool = true,
+}
+
+pub enum PgStepError {
+    Unsupported(str), Invalid(str), Database(sql.Error), Violation(str),
+}
+
+pub struct PgStepResult {
+    pub statements: Vec<str> = [],
+    pub hstore_oids: Vec<Vec<str>> = [],
+    pub citext_oids: Vec<Vec<str>> = [],
+}
+
+priv fn pg_step_name(name: str) -> str fails { PgStepError } {
+    if name.len() > 63 { fail PgStepError.Invalid(name.clone()) }
+    db_name(name) ?? fail PgStepError.Invalid(name.clone())
+}
+
+priv fn PgStepResult.ddl(mut result: PgStepResult,text: str) needs { sql.Db } fails { PgStepError } {
+    let _ = sql.exec(text,[]) catch { error => fail PgStepError.Database(error) }
+    result.statements.push(text.clone())
+}
+
+priv fn PgStepResult.lookup(mut result: PgStepResult,text: str,value: str)
+    -> Vec<Vec<str>> needs { sql.Db } fails { PgStepError } {
+    let found = pg_read(.Query,text,[.Text(value.clone())]) catch { error => fail PgStepError.Database(error) }
+    let rows = pg_strings(found) catch { error => fail PgStepError.Database(error) }
+    result.statements.push(text.clone())
+    rows
+}
+
+/// Install only trusted, server-provided extensions under operator control.
+/// Reversal drops an extension even if it existed before this step.
+pub struct PgExtensionStep { pub name: str }
+
+pub fn PgExtensionStep.describe(step: PgExtensionStep,formatted: bool = false) -> str {
+    let marker = if formatted { "+ " } else { "" }
+    "${marker}Creates extension ${step.name}"
+}
+
+pub fn PgExtensionStep.fragment(step: PgExtensionStep) -> str {
+    "create_extension_${std.text.ascii_lower_str(step.name)}"
+}
+
+pub fn PgExtensionStep.apply(step: PgExtensionStep,options: PgStepOptions = PgStepOptions {})
+    -> PgStepResult needs { sql.Db } fails { PgStepError } {
+    let result = PgStepResult {}
+    if !options.allow_migrate { return result }
+    let name = pg_step_name(step.name)?
+    let seen = result.lookup("SELECT extname::text FROM pg_catalog.pg_extension WHERE extname = ?",step.name)?
+    if options.reverse {
+        if !seen.is_empty() { result.ddl("DROP EXTENSION IF EXISTS $name")? }
+        return result
+    }
+    if seen.is_empty() { result.ddl("CREATE EXTENSION IF NOT EXISTS $name")? }
+    let types = "SELECT oid::text,typarray::text FROM pg_catalog.pg_type WHERE typname=? ORDER BY oid"
+    let hstore = result.lookup(types,"hstore")?
+    let citext = result.lookup(types,"citext")?
+    result.hstore_oids = move hstore
+    result.citext_oids = move citext
+    result
+}
+
+@derive(Copy,std.Eq)
+pub enum PgLocaleProvider { Libc, Icu }
+
+@derive(std.Eq)
+pub struct PgLocaleStep {
+    pub name: str,
+    pub locale: str,
+    pub provider: PgLocaleProvider = .Libc,
+    pub deterministic: bool = true,
+    pub remove: bool = false,
+}
+
+priv fn PgLocaleStep.validate(step: PgLocaleStep) fails { PgStepError } {
+    let _ = pg_step_name(step.name)?
+    if !step.deterministic && step.provider != .Icu { fail PgStepError.Invalid("Nondeterministic collations require ICU.") }
+    if step.locale.is_empty() || step.locale.len() > 255 { fail PgStepError.Invalid(step.locale.clone()) }
+    for i in 0..step.locale.len() {
+        let c = step.locale.byte(i)
+        if !(std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_' || c == '-' ||
+            c == '.' || c == '@' || c == '=' || c == ';') { fail PgStepError.Invalid(step.locale.clone()) }
+    }
+}
+
+pub fn PgLocaleStep.describe(step: PgLocaleStep,formatted: bool = false) -> str {
+    let operation = if step.remove { "Remove" } else { "Create" }
+    let marker = if !formatted { "" } else if step.remove { "- " } else { "+ " }
+    "${marker}$operation collation ${step.name}"
+}
+
+pub fn PgLocaleStep.fragment(step: PgLocaleStep) -> str {
+    let operation = if step.remove { "remove" } else { "create" }
+    "${operation}_collation_${std.text.ascii_lower_str(step.name)}"
+}
+
+pub fn PgLocaleStep.deconstruct(step: PgLocaleStep) -> (str,Vec<(str,str)>) fails { PgStepError } {
+    step.validate()?
+    let kind = if step.remove { "RemoveCollation" } else { "CreateCollation" }
+    let fields: Vec<(str,str)> = [("name",step.name.clone()),("locale",step.locale.clone())]
+    if step.provider == .Icu { fields.push(("provider","icu")) }
+    if !step.deterministic { fields.push(("deterministic","False")) }
+    (kind,move fields)
+}
+
+/// Export this operation as a Django migration fragment for comparative review.
+pub fn PgLocaleStep.django_fragment(step: PgLocaleStep) -> (str,str) fails { PgStepError } {
+    let (kind,fields) = step.deconstruct()?
+    let module = "django.contrib.postgres.operations"
+    let output = "$module.$kind(\n"
+    for (field,value) in fields {
+        let literal = if field == "deterministic" { value.clone() } else { "'$value'" }
+        output.push("    $field=$literal,\n")
+    }
+    output.push("),")
+    ("import $module",move output)
+}
+
+pub fn PgLocaleStep.reduce(step: PgLocaleStep,next: PgLocaleStep) -> Option<Vec<PgLocaleStep>> {
+    if !step.remove && next.remove && step.name == next.name { return .Some([]) }
+    .None
+}
+
+pub fn PgLocaleStep.apply(step: PgLocaleStep,options: PgStepOptions = PgStepOptions {})
+    -> PgStepResult needs { sql.Db } fails { PgStepError } {
+    let result = PgStepResult {}
+    if !options.allow_migrate { return result }
+    step.validate()?
+    let name = pg_step_name(step.name)?
+    if step.remove != options.reverse {
+        result.ddl("DROP COLLATION $name")?
+    } else {
+        let provider = if step.provider == .Icu { "icu" } else { "libc" }
+        let stable = if step.deterministic { "true" } else { "false" }
+        result.ddl("CREATE COLLATION $name (locale = '${step.locale}', provider = $provider, deterministic = $stable)")?
+    }
+    result
+}
+
+/// PostgreSQL stores a NOT VALID check immediately but scans older rows
+/// only on validation. Dropping the check is the inverse of adding it.
+/// Validation alone has no automatic reverse SQL.
+pub struct PgCheckStep {
+    pub model_name: str,
+    pub name: str,
+    priv rule: Option<DbConstraint> = .None,
+}
+
+pub fn PgCheckStep.add(model_name: str,rule: DbConstraint) -> PgCheckStep fails { PgStepError } {
+    if rule.kind != .Check {
+        fail PgStepError.Unsupported("AddConstraintNotValid.constraint must be a check constraint.")
+    }
+    let _ = pg_step_name(rule.name)?
+    rule.verify() ?? fail PgStepError.Invalid(rule.name.clone())
+    PgCheckStep { model_name: model_name.clone(),name: rule.name.clone(),rule: .Some(rule.clone()) }
+}
+
+pub fn PgCheckStep.validate(model_name: str,name: str) -> PgCheckStep fails { PgStepError } {
+    let _ = pg_step_name(name)?
+    PgCheckStep { model_name: model_name.clone(),name: name.clone() }
+}
+
+pub fn PgCheckStep.describe(step: PgCheckStep,formatted: bool = false) -> str {
+    let action = if step.rule.is_some() { "Create not valid" } else { "Validate" }
+    let marker = if !formatted { "" } else if step.rule.is_some() { "+ " } else { "~ " }
+    "${marker}$action constraint ${step.name} on model ${step.model_name}"
+}
+
+pub fn PgCheckStep.fragment(step: PgCheckStep) -> str {
+    let model = std.text.ascii_lower_str(step.model_name)
+    if step.rule.is_some() { return "${model}_${step.name}_not_valid" }
+    "${model}_validate_${step.name}"
+}
+
+pub enum PgCheckDescription {
+    AddConstraintNotValid(str,DbConstraint), ValidateConstraint(str,str),
+}
+
+pub fn PgCheckStep.deconstruct(step: PgCheckStep) -> PgCheckDescription {
+    if step.rule is .Some(rule) { return .AddConstraintNotValid(step.model_name.clone(),rule.clone()) }
+    .ValidateConstraint(step.model_name.clone(),step.name.clone())
+}
+
+priv fn pg_step_expression(rule: DbConstraint,model: Model) -> str fails { PgStepError } {
+    let .Some(condition) = rule.condition else { fail PgStepError.Invalid(rule.name.clone()) }
+    let params: Vec<bsqlite.OwnedVal> = []
+    let expression = db_compile_q(model,condition,.PostgreSQL,mut params) ?? fail PgStepError.Invalid(rule.name.clone())
+    if expression.is_empty() { fail PgStepError.Invalid(rule.name.clone()) }
+    for field in model.fields { let _ = pg_step_name(field.name)? }
+    // Literal substitution is restricted to integers. Other value kinds
+    // require a PostgreSQL-specific DDL literal encoder.
+    for value in params {
+        if !(value is .Int(_)) { fail PgStepError.Unsupported("Only integer parameters are supported in staged checks.") }
+    }
+    constraint_inline(expression,params) ?? fail PgStepError.Invalid(rule.name.clone())
+}
+
+pub fn PgCheckStep.state_forwards(step: PgCheckStep,before: ConstraintSchema) -> ConstraintSchema fails { PgStepError } {
+    let after = before.clone()
+    if step.rule is .Some(rule) {
+        let _ = pg_step_expression(rule,before.model)?
+        for other in before.rules { if other.name == step.name { fail PgStepError.Invalid(step.name.clone()) } }
+        after.rules.push(rule.clone())
+    }
+    after
+}
+
+pub fn PgCheckStep.apply(step: PgCheckStep,model: Model,options: PgStepOptions = PgStepOptions {})
+    -> PgStepResult needs { sql.Db } fails { PgStepError } {
+    let result = PgStepResult {}
+    if !options.allow_migrate || (options.reverse && step.rule.is_none()) { return result }
+    let table = pg_step_name(model.table)?
+    let name = pg_step_name(step.name)?
+    let action = if step.rule is .Some(rule) {
+        if options.reverse { "DROP CONSTRAINT $name" }
+        else { "ADD CONSTRAINT $name CHECK (${pg_step_expression(rule,model)?}) NOT VALID" }
+    } else { "VALIDATE CONSTRAINT $name" }
+    result.ddl("ALTER TABLE $table $action") catch {
+        error => {
+            if error is .Database(.Constraint) { fail PgStepError.Violation("check constraint $name") }
+            fail error
+        },
+    }
+    result
+}
+
+/// Diagnose a failed DDL operation after rolling back the failed statement.
+/// Check the catalog before reporting an existence conflict. The sql.Db
+/// provider does not expose PostgreSQL's original diagnostic text.
+pub fn PgLocaleStep.conflict(step: PgLocaleStep,error: PgStepError) -> Option<str>
+    needs { sql.Db } fails { PgStepError } {
+    if !(error is .Database(_)) { return .None }
+    let trace = PgStepResult {}
+    let rows = trace.lookup("SELECT c.collname::text FROM pg_catalog.pg_collation c WHERE c.collname = ? AND pg_catalog.pg_collation_is_visible(c.oid)",step.name)?
+    if step.remove && rows.is_empty() { return .Some("collation ${step.name} does not exist") }
+    if !step.remove && !rows.is_empty() { return .Some("collation ${step.name} already exists") }
+    .None
+}
