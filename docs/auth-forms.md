@@ -55,7 +55,7 @@ Keep these settings under server control. Choosing a lower minimum weakens the d
 
 ## Compatibility and bounds
 
-Briar uses SQLite's ASCII case-insensitive comparison for signup duplicate checks, exact username lookup for login and a 150-byte username storage limit. It does not provide Django's full Unicode normalization, arbitrary user models or custom backend dispatch through these forms. Password setup alone confers no proof of reset authority. Never expose `set_password` directly to an unauthenticated route.
+Briar uses SQLite's ASCII case-insensitive comparison for signup duplicate checks, exact username lookup for login and a 150-byte username storage limit. For opt-in Unicode 15.0.0 NFKC normalization, see [existing usernames](auth-user-manager.md#existing-usernames). These forms do not provide arbitrary user models or custom backend dispatch. Password setup alone confers no proof of reset authority. Never expose `set_password` directly to an unauthenticated route.
 
 The native tests mirror selected Django 5.2.20 `auth_tests.test_forms` methods. The success cases use the short upstream inputs with explicit test policies. The signup test checks the user representation as well as the persisted identity. Additional native cases cover privilege revocation, signup races, stale password updates, session revocation and callback timing.
 

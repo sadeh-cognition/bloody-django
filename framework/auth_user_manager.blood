@@ -1,0 +1,140 @@
+namespace briar
+
+/// Profile email is an address book field, never an authorization to recover a
+/// password. Install this model separately from the verified recovery table.
+pub fn auth_user_profile_model() -> Model {
+    Model { table: "auth_user_profile", fields: [
+        Field { name: "user_id", kind: .Foreign("auth_user"), unique: true },
+        Field { name: "email", kind: .Text, max_length: 254, default_value: .Some("") },
+    ]}
+}
+
+@derive(std.Eq)
+pub enum UserManagerError { Invalid(str), Stale, NestedTransaction }
+
+pub struct ManagedUser {
+    pub user: User,
+    pub email: str = "",
+}
+
+/// For trusted server-side code only. Neither roles nor the manager's policy
+/// should ever be constructed from request data.
+pub struct UserManager {
+    pub minimum_password_bytes: u64 = 12,
+    pub rules: Vec<PasswordRule> = [PasswordRule.minimum(12), PasswordRule.numeric()],
+}
+
+pub fn ManagedUser.get_username(account: ManagedUser) -> str { account.user.username.clone() }
+
+pub fn ManagedUser.clean(mut account: ManagedUser) fails { UserManagerError } {
+    let name = account.user.username.clone()
+    if name.is_empty() { fail UserManagerError.Invalid("The given username must be set") }
+    if name.len() > 600 { fail UserManagerError.Invalid("Invalid username.") }
+    let normalized = normalize_nfkc(name)
+    if normalized.len() > 150 || !valid_username(normalized) { fail UserManagerError.Invalid("Invalid username.") }
+    if !account.email.is_empty() && (account.email.len() > 254 || !mail_header(account.email) ||
+            !form_email(account.email) || (try mail_scalar(account.email)).is_err()) {
+        fail UserManagerError.Invalid("Invalid email address.")
+    }
+    account.user.username = normalized
+    account.email = normalize_email(account.email)
+}
+
+priv fn managed_attributes(account: ManagedUser) -> Vec<(str,str)> {
+    [("username",account.get_username()),("email",account.email.clone())]
+}
+
+priv fn managed_credential(manager: UserManager, account: ManagedUser, secret: Option<str>) -> str
+    needs { PasswordEngine } fails { bsqlite.Error, UserManagerError } {
+    let minimum = manager.minimum_password_bytes
+    if !auth_valid_minimum(minimum) { fail UserManagerError.Invalid("Invalid password policy.") }
+    let .Some(value) = secret else { return "!" }
+    if value.len() < minimum || value.len() > 4096 { fail UserManagerError.Invalid("Invalid password length.") }
+    let problems = validate_password(value,manager.rules,managed_attributes(account))
+    if !problems.is_empty() { fail UserManagerError.Invalid(problems[0].message.clone()) }
+    hash_password(value) ?? fail bsqlite.Error.Io
+}
+
+priv fn managed_notify(manager: UserManager, account: ManagedUser, secret: Option<str>) {
+    if secret is .Some(value) {
+        let state = Record.new()
+        password_changed(value,manager.rules,managed_attributes(account),mut state)
+    }
+}
+
+priv fn managed_create(manager: UserManager, mut db: bsqlite.Database, username: str, email: Option<str>,
+    password: Option<str>, role: UserRole) -> ManagedUser
+    needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error, UserManagerError } {
+    if db.is_in_transaction() { fail UserManagerError.NestedTransaction }
+    let account = ManagedUser { user: User { id: "", username: username.clone(),
+        staff: role != .Member, superuser: role == .Superuser }, email: email.clone() ?? "" }
+    account.clean()?
+    let hash = managed_credential(manager,account,password)?
+    let id = db_atomic(mut db,|mut tx: bsqlite.Database| -> i64 {
+        let stored = user_model().insert(mut tx,[("username",account.get_username()),("password",hash.clone()),
+            ("is_staff",if account.user.staff { "1" } else { "0" }),
+            ("is_superuser",if account.user.superuser { "1" } else { "0" })])?
+        let _ = auth_user_profile_model().insert(mut tx,[("user_id","$stored"),("email",account.email.clone())])?
+        stored
+    })?
+    account.user.id = "$id"
+    managed_notify(manager,account,password)
+    account
+}
+
+pub fn UserManager.create_user(manager: UserManager, mut db: bsqlite.Database, username: str,
+    email: Option<str> = .None, password: Option<str> = .None, staff: bool = false) -> ManagedUser
+    needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error, UserManagerError } {
+    managed_create(manager,mut db,username,email,password,if staff { .Staff } else { .Member })?
+}
+
+pub fn UserManager.create_superuser(manager: UserManager, mut db: bsqlite.Database, username: str,
+    email: Option<str> = .None, password: Option<str> = .None, flags: SuperuserFlags = SuperuserFlags {}) -> ManagedUser
+    needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error, UserManagerError } {
+    if !flags.is_staff { fail UserManagerError.Invalid("Superuser must have is_staff=True.") }
+    if !flags.is_superuser { fail UserManagerError.Invalid("Superuser must have is_superuser=True.") }
+    managed_create(manager,mut db,username,email,password,.Superuser)?
+}
+
+pub fn managed_user(mut db: bsqlite.Database, username: str) -> Option<ManagedUser>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if username.len() > 600 { return .None }
+    let rows = db_rows(mut db,"SELECT u.id,u.username,'',u.is_staff,u.is_superuser,u.is_active,p.email FROM auth_user u JOIN auth_user_profile p ON p.user_id=u.id WHERE u.username=?",[normalize_nfkc(username)])?
+    if rows.is_empty() { return .None }
+    .Some(ManagedUser { user: user_from_row(rows[0]), email: rows[0][6].clone() })
+}
+
+priv fn managed_read(mut db: bsqlite.Database, account: ManagedUser) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error, UserManagerError } {
+    let rows = db_rows(mut db,"SELECT u.password FROM auth_user u JOIN auth_user_profile p ON p.user_id=u.id WHERE u.id=? AND u.username=? AND p.email=?",
+        [account.user.id.clone(),account.get_username(),account.email.clone()])?
+    if rows.len() != 1 { fail UserManagerError.Stale }
+    rows[0][0].clone()
+}
+
+pub fn ManagedUser.has_usable_password(account: ManagedUser, mut db: bsqlite.Database) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error, UserManagerError } {
+    managed_read(mut db,account)?.starts_with(r"$argon2id$")
+}
+
+/// Credential comparison only. Active status must be checked before login.
+pub fn ManagedUser.check_password(account: ManagedUser, mut db: bsqlite.Database, candidate: str) -> bool
+    needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error, UserManagerError } {
+    check_password(candidate,managed_read(mut db,account)?)
+}
+
+/// A trusted administrator can disable credentials with .None. Never expose
+/// this directly as a self-service password change endpoint.
+pub fn UserManager.set_password(manager: UserManager, mut db: bsqlite.Database, account: ManagedUser,
+    password: Option<str>) needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error, UserManagerError } {
+    if db.is_in_transaction() { fail UserManagerError.NestedTransaction }
+    let id = std.num.parse_i64(account.user.id) ?? fail UserManagerError.Stale
+    let previous = managed_read(mut db,account)?
+    let hash = managed_credential(manager,account,password)?
+    db_atomic(mut db,|mut tx: bsqlite.Database| {
+        if managed_read(mut tx,account)? != previous { fail UserManagerError.Stale }
+        if user_model().update(mut tx,id,[("password",hash.clone())])? != 1 { fail UserManagerError.Stale }
+        let _ = revoke_sessions(mut tx,id)?
+    })?
+    managed_notify(manager,account,password)
+}
