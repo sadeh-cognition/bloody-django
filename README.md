@@ -58,11 +58,12 @@ Visit [Notebook](http://127.0.0.1:8000/). The generator requires a new directory
 | Application signals and subscriptions | [Signal guide](docs/signals.md) |
 | Flat pages and local redirects | [Optional content apps](docs/flatpages.md) |
 | Authentication, sessions, groups and generated administration | [Admin widgets](docs/admin-widgets.md) · [Permissions and content types](docs/auth-catalog.md) · [Account forms](docs/auth-forms.md) · [Login and logout](docs/auth-views.md) · [Password recovery](docs/auth-recovery.md) · [View access](docs/auth-access.md) · [Login middleware](docs/auth-middleware.md) · [Permissions](docs/permissions.md) · [Backends](docs/backends.md) · [Generated admin](docs/admin.md) · [Inline editing](docs/admin.md#edit-child-records) · [Bulk actions](docs/admin-actions.md) |
+| Admin and authentication extensions | [Mounted read routes](docs/admin-mount.md) · [Configuration checks](docs/admin-model-review.md) · [Bulk actions and popups](docs/admin-action-review.md) · [Trusted remote user](docs/remote-user.md) |
 | Caching, email and persistent tasks | [Services](docs/services.md) · [MIME mail](docs/mail.md) · [Local memory cache](docs/cache.md) · [Page and database caches](docs/page-cache.md) |
 | Sitemaps, RSS and Atom | [Publishing](docs/publishing.md) · [Sites and feeds](docs/publication.md) · [Site directory](docs/sites.md) |
 | In-process requests and redirects | [Native test client](docs/testing.md) · [Client sessions and uploads](docs/client-services.md) |
 | PostgreSQL adapter and verification | [Feature guides, known limits and replay instructions](docs/postgres-ports.md) |
-| Native Django test ports | [Test mapping and remaining work](docs/porting.md) · [Source-by-source results](compatibility/reports/port-status.csv) · [SQLite executions by area](compatibility/reports/runtime-areas.csv) |
+| Native Django test ports | [Test mapping and remaining work](docs/porting.md) · [Source-by-source results](compatibility/reports/port-status.csv) · [SQLite executions by area](compatibility/reports/runtime-areas.csv) · [Replacement audit](docs/placeholder-audit.md) |
 | Python reference app and HTTP comparisons | [Test harness](compatibility/README.md) · [Recorded results](docs/reference.md) |
 
 ## Run the checks
