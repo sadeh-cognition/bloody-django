@@ -25,9 +25,27 @@ priv fn ReviewAdministrator.run(mut state: ReviewAdministrator,mut db: bsqlite.D
     needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
     fails { bsqlite.Error,AuthFormError,LoggingError,ClientIssue } {
     let factory = RequestFactory.new()
+    factory.secure = true
     factory.load_cookies("sessionid=${state.key}")?
     let req = if data.len == 0 { factory.get(path)? } else { factory.request(.Post,path,ClientOptions.form(data))? }
     state.site.dispatch(req.web,mut db)?
+}
+
+// Consume the actual response cookie and follow Location through the same
+// dispatch/session lookup used by the initial request.
+priv fn ReviewAdministrator.follow_rotation(mut state: ReviewAdministrator,mut db: bsqlite.Database,
+    result: AccountAdminPage)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AuthFormError,LoggingError,ClientIssue } {
+    let next = result.response.header("Location") ?? fail bsqlite.Error.Corrupt
+    let cookie = result.response.header("Set-Cookie") ?? fail bsqlite.Error.Corrupt
+    assert cookie.contains("; HttpOnly") && cookie.contains("; SameSite=Lax") && cookie.contains("; Secure")
+    let replacement = http.Cookie.get(cookie,"sessionid") ?? fail bsqlite.Error.Corrupt
+    assert replacement != state.key
+    assert session_user(mut db,state.key)?.is_none()
+    assert state.run(mut db,next)?.response.status == 403
+    state.key = replacement.clone()
+    assert state.run(mut db,next)?.response.status == 200
 }
 
 priv fn review_admin_log(mut db: bsqlite.Database) -> AdminLogEntry needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -74,8 +92,13 @@ test "django auth_tests.test_views.ChangelistTests.test_user_change_different_us
         defer bsqlite.Database.close(move db)
         let state = review_admin_users(mut db)?
         let id = state.staff.user.id.clone()
+        let sibling = start_session(mut db,state.admin.user,"")?
+        let target_session = start_session(mut db,state.staff.user,"")?
         let result = state.run(mut db,"/admin/auth/user/$id/password/",[("password1","password1"),("password2","password1")])?
         check_admin_destination(result,"/admin/auth/user/$id/change/")
+        state.follow_rotation(mut db,result)?
+        assert session_user(mut db,sibling)?.is_some()
+        assert session_user(mut db,target_session)?.is_none()
         let row = review_admin_log(mut db)?
         assert row.user_id == db_integer(state.admin.user.id)? && row.object_id == id
         assert row.get_change_message() == "Changed password."
@@ -130,7 +153,9 @@ test "django auth_tests.test_views.ChangelistTests.test_user_change_password_pas
         let allowed = "/admin/auth/user/${state.admin.user.id}/password/"
         let data: Vec<(str,str)> = [("password1","password1"),("password2","password1")]
         assert state.run(mut db,denied,data)?.response.status == 403
-        assert state.run(mut db,allowed,data)?.response.status == 302
+        let edited = state.run(mut db,allowed,data)?
+        assert edited.response.status == 302
+        state.follow_rotation(mut db,edited)?
         assert review_admin_log(mut db)?.object_id == state.admin.user.id
     }
 }
@@ -153,6 +178,7 @@ priv fn review_admin_controls(mut db: bsqlite.Database,mut state: ReviewAdminist
     assert html.contains("<input type=\"submit\" name=\"unset-password\"") == usable
     let result = state.run(mut db,password,[("password1","password1"),("password2","password1")])?
     check_admin_flash(result,change,"Password changed successfully.")
+    state.follow_rotation(mut db,result)?
     assert review_admin_log(mut db)?.get_change_message() == "Changed password."
 }
 
@@ -175,20 +201,58 @@ test "django auth_tests.test_views.ChangelistTests.test_user_with_usable_passwor
         let state = review_admin_users(mut db)?
         let target = state.admin.user.clone()
         let password = "/admin/auth/user/${target.id}/password/"
+        let sibling = start_session(mut db,target,"")?
+        assert set_session_data(mut db,state.key,"cart")?
         review_admin_controls(mut db,mut state,target,true)?
+        assert session_data(mut db,state.key)? == .Some("cart")
+        assert session_user(mut db,sibling)?.is_none()
         end_session(mut db,state.key)?
         let current = authenticate(mut db,target.username,"password1")? ?? fail bsqlite.Error.Usage
         state.key = start_session(mut db,current,"")?
         let data: Vec<(str,str)> = [("password1","password1"),("password2","password1"),("usable_password","false")]
+        let another = start_session(mut db,current,"")?
         let rejected = state.run(mut db,password,data)?
         check_admin_flash(rejected,password,"Conflicting form data submitted. Please try again.",40)
+        assert rejected.response.header("Set-Cookie").is_none()
+        assert state.run(mut db,password)?.response.status == 200
+        assert session_user(mut db,another)?.is_some()
         assert authenticate(mut db,target.username,"password1")?.is_some()
         data.push(("unset-password","1"))
         let disabled = state.run(mut db,password,data)?
         check_admin_flash(disabled,"/admin/auth/user/${target.id}/change/","Password-based authentication was disabled.")
+        state.follow_rotation(mut db,disabled)?
+        assert session_user(mut db,another)?.is_none()
         assert review_admin_log(mut db)?.get_change_message() == "Changed password."
         end_session(mut db,state.key)?
         assert authenticate(mut db,target.username,"password1")?.is_none()
         assert !user_has_password(mut db,target)?
+    }
+}
+
+test "AccountAdmin rotation preserves the authenticated backend and rolls back on audit failure" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = manager_db()?
+        defer bsqlite.Database.close(move db)
+        backend_session_model().create(mut db)?
+        let state = review_admin_users(mut db)?
+        let chain = AuthBackends.new([AuthBackend.database("staff")])?
+        let actor = state.admin.user.clone()
+        let other = state.key.clone()
+        state.key = chain.start(mut db,actor)?
+        let path = "/admin/auth/user/${actor.id}/password/"
+        let data = [("password1","password1"),("password2","password1")]
+        let _ = db.exec("CREATE TRIGGER reject_audit BEFORE INSERT ON briar_admin_log BEGIN SELECT RAISE(ABORT,'no'); END")?
+        let failed: Option<AccountAdminPage> = try state.run(mut db,path,data)
+        assert failed.is_none()
+        assert state.admin.check_password(mut db,"password")?
+        assert chain.resume(mut db,state.key)?.is_some()
+        assert session_user(mut db,other)?.is_some()
+        let _ = db.exec("DROP TRIGGER reject_audit")?
+        let result = state.run(mut db,path,data)?
+        assert result.response.status == 302
+        state.follow_rotation(mut db,result)?
+        let identity = chain.resume(mut db,state.key)? ?? fail bsqlite.Error.Corrupt
+        assert identity.user.id == actor.id && identity.backend == "staff"
+        assert session_user(mut db,other)?.is_none()
     }
 }
