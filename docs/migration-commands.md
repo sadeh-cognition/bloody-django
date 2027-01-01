@@ -44,6 +44,23 @@ let result = audit.run_from_argv(mut audit_db,["manage","migrate","--plan"])?
 
 The catalog filters each historical snapshot, including index definitions, fills, retirements and initial detection. It retains dependencies and records a step even when that step owns no tables on the selected database. A rename or foreign key cannot cross a routing boundary. Keep the routing policy stable across deployments. Changing how an existing step is routed changes its stored definition. Supply each connection explicitly. Transactions are independent and the framework does not coordinate commits across databases.
 
+## Swapping a model
+
+Bind a replacement before creating or inspecting a database. `catalog.swapped(swap)?` returns a new catalog and leaves the source available for other deployments.
+
+```blood
+let swap = briar.MigrationSwap {
+    source_app: "auth",
+    source: "auth_user",
+    replacement: "accounts_member",
+    provider: briar.migration_key("accounts","0001_initial"),
+    intermediaries: ["auth_user_groups","auth_user_user_permissions"]
+}
+let configured = catalog.swapped(swap)?
+```
+
+Use physical table names. The provider must create the replacement in its first snapshot. List only the default model's owned join tables. The returned history omits those tables and the default model, updates foreign keys and adds dependencies for external consumers. It also updates current snapshots and initial detection. The loader rejects cycles and ignores a self-reference to the provider's own first migration. This operation configures a fresh deployment. It cannot transfer rows from an installed user table. Use a dedicated catalog for migrations with data hooks.
+
 ## Maintenance requests
 
 Only use `prune: true` with a complete catalog for the named app, after retiring superseded definitions and checking every database. **Pruning deletes ledger records** whose source keys are absent. It does not undo their SQL or translate a ledger to a squashed history. The caller must retain all still-required definitions. Prune rejects unmigrated apps, empty histories and conflicting heads. If a surviving migration still lists a candidate in `NamedMigration.replaces`, the command prints a notice and preserves every record. Review the output even on exit code 0. `syncdb: true` creates missing tables and indexes for one app marked `migrated: false`, verifies its schema, and rolls back on mismatch. The sync operation reserves internal migration names and verifies that external foreign keys point to an existing table with an `id` primary key. Maintenance modes reject plan, check and prefix arguments.
