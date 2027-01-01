@@ -1,0 +1,150 @@
+namespace briar
+
+/// Identity-preserving reads distinguish tags with equal display values.
+@derive(std.Eq,std.Show)
+pub struct GenericTag {
+    pub id: i64,
+    pub tag: str,
+    pub ct_id: i64,
+    pub object_id: str,
+}
+
+priv fn generic_tag_rows(mut db: bsqlite.Database,table: str,owner: Option<GenericRelationManager>)
+    -> Vec<GenericTag> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let source = db_name(table)?
+    let sql = "SELECT id,tag,content_type_id,object_id FROM $source"
+    let args: Vec<str> = []
+    if owner is .Some(item) {
+        sql.push(" WHERE content_type_id=? AND object_id=?")
+        args = ["${item.ct_id}",item.object_id.clone()]
+    }
+    sql.push(" ORDER BY tag,id")
+    let result: Vec<GenericTag> = []
+    for row in db_rows(mut db,sql,args)? {
+        result.push(GenericTag { id: db_integer(row[0])?,tag: row[1].clone(),ct_id: db_integer(row[2])?,object_id: row[3].clone() })
+    }
+    result
+}
+
+pub fn GenericTag.ordered(mut db: bsqlite.Database,table: str = "tagged_item")
+    -> Vec<GenericTag> needs { std.sys.Fs } fails { bsqlite.Error } {
+    generic_tag_rows(mut db,table,.None)?
+}
+
+pub fn GenericRelationManager.tag_rows(manager: GenericRelationManager,mut db: bsqlite.Database)
+    -> Vec<GenericTag> needs { std.sys.Fs } fails { bsqlite.Error } {
+    generic_tag_rows(mut db,manager.table,.Some(manager.clone()))?
+}
+
+/// One prefetched owner, as in a queryset ending in get(pk=...). Writes
+/// through this handle discard the snapshot. Other owners are independent.
+pub struct GenericTagCollection {
+    pub parent: DbInstance,
+    priv manager: GenericRelationManager,
+    priv snapshot: Option<Vec<GenericTag>>,
+}
+
+pub fn ContentTarget.prefetch_tags(target: ContentTarget,mut db: bsqlite.Database,key: i64,table: str = "tagged_item")
+    -> GenericTagCollection needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,DbFunctionError } {
+    let query = target.model.objects()
+    query.where_q(target.scope)
+    query.filter("id",.Eq,"$key")
+    let parent = query.load_plan()?.get(mut db)?
+    let manager = GenericRelationManager { ct_id: target.kind.id,object_id: "$key",table: table.clone() }
+    let snapshot = manager.tag_rows(mut db)?
+    GenericTagCollection { parent,manager,snapshot: .Some(snapshot) }
+}
+
+pub fn GenericTagCollection.all(collection: GenericTagCollection,mut db: bsqlite.Database)
+    -> Vec<GenericTag> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if collection.snapshot is .Some(items) { return items.clone() }
+    collection.manager.tag_rows(mut db)?
+}
+
+pub fn GenericTagCollection.add(mut collection: GenericTagCollection,mut db: bsqlite.Database,id: i64)
+    needs { std.sys.Fs } fails { bsqlite.Error,OrmBatch8Error } {
+    collection.snapshot = .None
+    collection.manager.add_tag(mut db,id)?
+}
+
+pub fn GenericTagCollection.remove(mut collection: GenericTagCollection,mut db: bsqlite.Database,id: i64)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    collection.snapshot = .None
+    collection.manager.remove_tag(mut db,id)?
+}
+
+priv fn generic_tag_task(manager: GenericRelationManager,store: AsyncDatabase,remove: Option<i64>)
+    -> i64 needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let db = open_database(store.path)?
+    defer bsqlite.Database.close(move db)
+    if remove is .Some(id) { manager.remove_tag(mut db,id)?; return 0 }
+    let table = db_name(manager.table)?
+    let rows = db_rows(mut db,"SELECT COUNT(*) FROM $table WHERE content_type_id=? AND object_id=?",
+        ["${manager.ct_id}",manager.object_id.clone()])?
+    db_integer(rows[0][0])?
+}
+
+pub fn GenericRelationManager.aremove(manager: GenericRelationManager,store: AsyncDatabase,id: i64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.tasks.Tasks } fails { bsqlite.Error } {
+    let result = scope {
+        let job = fork { try generic_tag_task(manager,store,.Some(id)) }
+        job.join_ok()
+    }
+    let _ = result?
+}
+
+pub fn GenericRelationManager.acount(manager: GenericRelationManager,store: AsyncDatabase)
+    -> i64 needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.tasks.Tasks } fails { bsqlite.Error } {
+    let result = scope {
+        let job = fork { try generic_tag_task(manager,store,.None) }
+        job.join_ok()
+    }
+    result?
+}
+
+/// Generic reverse lookups exist only when related_query_name was supplied.
+/// The subquery checks both owner type and row existence, including orphans.
+pub struct GenericLookup {
+    pub binding: GenericBinding,
+    pub extra_fields: Vec<str> = [],
+    priv names: Vec<(str,ContentTarget)> = [],
+}
+
+pub fn GenericLookup.relate(mut lookup: GenericLookup,target: ContentTarget,related_query_name: str = "")
+    fails { OrmBatch8Error } {
+    if related_query_name.is_empty() { return }
+    for (name,_) in lookup.names {
+        if name == related_query_name { fail OrmBatch8Error.FieldError("Duplicate generic relation name.") }
+    }
+    lookup.names.push((related_query_name.clone(),target.clone()))
+}
+
+pub fn GenericLookup.filter_isnull(lookup: GenericLookup,name: str,missing: bool)
+    -> QuerySet fails { OrmBatch8Error,InstanceError,bsqlite.Error } {
+    let owner = lookup.binding.owner
+    let fields = lookup.extra_fields.clone()
+    fields.push("id")
+    fields.push(lookup.binding.reference.name.clone())
+    for column in owner.fields {
+        fields.push(column.name.clone())
+        if column.kind is .Foreign(_) && column.name.ends_with("_id") {
+            fields.push(column.name[0..column.name.len()-3].clone())
+        }
+    }
+    for (key,target) in lookup.names {
+        fields.push(key.clone())
+        if key != name { continue }
+        let (ct,fk) = content_columns(lookup.binding)?
+        let related = target.model.objects()
+        related.where_q(target.scope)
+        let matching = owner.objects()
+        matching.filter(ct,.Eq,"${target.kind.id}")
+        matching.filter_query(fk,.In,related,"id")?
+        let query = owner.objects()
+        query.filter_selection("id",matching.project(["id"])?,missing)?
+        return query
+    }
+    fields.sort_by { a,b => std.Ord.cmp(a,b) }
+    let choices = std.text.join(fields,", ")
+    fail OrmBatch8Error.FieldError("Cannot resolve keyword '$name' into field. Choices are: $choices")
+}

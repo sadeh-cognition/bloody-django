@@ -1,0 +1,196 @@
+namespace briar
+
+// Adapted from django/contrib/contenttypes/forms.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Keep application-defined widget types across formset construction.
+pub trait GenericInlineWidget {
+    fn as_widget(value: Self) -> Widget from {}
+}
+
+impl GenericInlineWidget for WidgetKind {
+    fn as_widget(value: Self) -> Widget { Widget { kind: value } }
+}
+
+/// Widget overrides declared on an application form, not on individual rows.
+pub struct GenericInlineDefinition<T: std.Storable + std.Clone> {
+    pub relation: GenericBinding,
+    pub label: str,
+    pub widgets: Vec<(str,T)> = [],
+}
+
+pub fn GenericInlineDefinition.formset<T: std.Storable + std.Clone + GenericInlineWidget>(
+    definition: GenericInlineDefinition<T>,options: GenericInlineFormSetSpec = GenericInlineFormSetSpec {})
+    -> GenericCreateInlines<T> fails { OrmBatch8Error,FormSetError,InstanceError } {
+    options.build(definition.relation,definition.label,definition.widgets)?
+}
+
+/// Creation-only generic inlines. Relation keys never appear in editable
+/// fields, and are always derived from the trusted parent during save().
+pub struct GenericCreateInlines<T: std.Storable + std.Clone> {
+    pub forms: FormSet,
+    priv relation: GenericBinding,
+    priv overrides: Vec<(str,T)>,
+    priv concrete: bool,
+}
+
+pub fn GenericInlineFormSetSpec.build<T: std.Storable + std.Clone + GenericInlineWidget>(
+    spec: GenericInlineFormSetSpec,binding: GenericBinding,label: str,widgets: [(str,T)])
+    -> GenericCreateInlines<T> fails { OrmBatch8Error,FormSetError,InstanceError } {
+    let owner = binding.owner
+    let field_name = binding.reference.content_type
+    let field = instance_key(owner,field_name)?
+    if owner.field(field) is .Some(item) && item.kind != .Foreign("briar_content_type") {
+        fail OrmBatch8Error.ValueError("fk_name '$label.$field_name' is not a ForeignKey to ContentType")
+    }
+    let (ct,fk) = content_columns(binding)?
+    let editable: Vec<str> = []
+    for column in owner.fields {
+        if column.name != ct && column.name != fk { editable.push(column.name.clone()) }
+    }
+    let options = FormSetOptions.django(spec.effective_max_num(),.Some(spec.absolute_max))
+    let defaults = GenericInlineFormSetSpec {}
+    if spec.prefix == defaults.prefix {
+        let parts = label.split(".")
+        if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { fail FormSetError.Configuration }
+        options.prefix = std.text.join([parts[0].clone(),std.text.lower(parts[1]),field_name.clone(),
+            binding.reference.object_id.clone()],"-")
+    } else { options.prefix = spec.prefix.clone() }
+    options.extra = spec.extra
+    options.min_num = spec.min_num
+    options.can_delete = spec.can_delete
+    options.can_delete_extra = spec.can_delete_extra
+    let prototype = Form.for_fields(owner,editable)
+    for (name,widget) in widgets {
+        for index in 0..prototype.fields.len() {
+            if prototype.fields[index].name != name { continue }
+            // Mirror each supported form widget onto the prototype so ordinary
+            // rendering, the empty form, and bound rows share the override.
+            prototype.fields[index].display = match widget.as_widget().kind {
+                .Text => .Text,
+                .Textarea => .Textarea,
+                .Hidden => .Hidden,
+                .Radio => .Radio,
+                _ => fail FormSetError.Configuration,
+            }
+        }
+    }
+    let forms = FormSet.new(prototype,options)?
+    GenericCreateInlines { forms,relation: binding.clone(),overrides: widgets.to_vec(),concrete: spec.for_concrete_model }
+}
+
+pub fn GenericCreateInlines.widget<T: std.Storable + std.Clone>(set: GenericCreateInlines<T>,index: u64,name: str)
+    -> Option<T> {
+    if index >= set.forms.form_count() { return .None }
+    for field in set.forms.rows[index].form.fields {
+        if field.name != name { continue }
+        for (key,value) in set.overrides { if key == name { return .Some(value.clone()) } }
+    }
+    .None
+}
+
+pub fn GenericCreateInlines.render_widget<T: std.Storable + std.Clone + GenericInlineWidget>(
+    set: GenericCreateInlines<T>,index: u64,name: str,value: FormValue = .Null) -> Option<str> {
+    let widget = set.widget(index,name) ?? return .None
+    .Some(widget.as_widget().render("${set.forms.management_prefix()}-$index-$name",value))
+}
+
+/// Django 5.2 uses for_concrete_model when selecting existing inlines.
+pub fn GenericCreateInlines.existing<T: std.Storable + std.Clone>(set: GenericCreateInlines<T>,
+    parent: ContentIdentity) -> QuerySet fails { InstanceError,ContentLinkError } {
+    let identity = set.relation.identify(parent.row,parent.kind.key())?
+    let kind = if set.concrete { identity.concrete } else { identity.kind }
+    let key = parent.row.pk() ?? fail InstanceError.NotFound
+    if !parent.row.persisted() { fail InstanceError.NotFound }
+    let (ct,fk) = content_columns(set.relation)?
+    let query = set.relation.owner.objects()
+    query.filter(ct,.Eq,"${kind.id}")
+    query.filter(fk,.Eq,"$key")
+    query
+}
+
+pub fn GenericCreateInlines.save<T: std.Storable + std.Clone>(set: GenericCreateInlines<T>,
+    mut db: bsqlite.Database,parent: ContentIdentity)
+    -> Vec<GenericObject> needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,ContentLinkError,OrmBatch8Error } {
+    if !set.forms.is_valid() || set.forms.initial_count() != 0 {
+        fail OrmBatch8Error.ValidationError("Only validated new generic inlines can be inserted.")
+    }
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> Vec<GenericObject> {
+        let saved: Vec<GenericObject> = []
+        for row in set.forms.cleaned_rows() {
+            // BaseGenericInlineFormSet.save_new always calls get_for_model()
+            // with its concrete default, even for proxy-specific lookups.
+            saved.push(set.relation.create_link(mut tx,parent,row.values)?)
+        }
+        saved
+    })?
+}
+
+/// Editable reverse fields own their persistence policy. Invoke the model
+/// hook even for an explicitly empty field, after the parent has its key.
+pub trait GenericDataHook {
+    fn save_form_data(mut handler: Self,row: DbInstance,value: Option<str>)
+        from {} fails { bsqlite.Error }
+}
+
+/// A concrete model carrying one reverse relation. The declaration can be
+/// shared by different concrete models which register with the same binding.
+pub struct GenericRelationModel<T: std.Storable + std.Clone> {
+    pub model: Model,
+    pub relation: GenericBinding,
+    pub name: str,
+    pub editable: bool = false,
+    pub handler: T,
+}
+
+pub fn GenericRelationModel.all_fields<T: std.Storable + std.Clone + GenericDataHook>(
+    definition: GenericRelationModel<T>) -> GenericRelationForm<T>
+    fails { FormSetError,ContentLinkError,InstanceError } {
+    let _ = content_columns(definition.relation)?
+    let _ = definition.relation.get_content_type(.Some(definition.model.clone()))?
+    if !definition.editable {
+        return GenericRelationForm { form: Form.for_model(definition.model),handler: definition.handler.clone(),
+            model: definition.model.clone(),field: "" }
+    }
+    let field = FormField { name: definition.name.clone(),required: false }
+    GenericRelationForm.new(definition.model,field,definition.handler)?
+}
+
+pub struct GenericRelationForm<T: std.Storable + std.Clone> {
+    pub form: Form,
+    pub handler: T,
+    priv model: Model,
+    priv field: str,
+}
+
+pub fn GenericRelationForm.new<T: std.Storable + std.Clone + GenericDataHook>(model: Model,field: FormField,handler: T)
+    -> GenericRelationForm<T> fails { FormSetError } {
+    if model.field(field.name).is_some() || field.name.is_empty() { fail FormSetError.Configuration }
+    let form = Form.for_model(model)
+    form.add(field.clone())
+    GenericRelationForm { form,handler: handler.clone(),model: model.clone(),field: field.name.clone() }
+}
+
+pub fn GenericRelationForm.bind<T: std.Storable + std.Clone>(mut view: GenericRelationForm<T>,input: [(str,Option<str>)]) {
+    let pairs: Vec<(str,str)> = []
+    for (name,value) in input { pairs.push((name.clone(),value.clone() ?? "")) }
+    view.form.bind(pairs)
+}
+
+pub fn GenericRelationForm.save<T: std.Storable + std.Clone + GenericDataHook>(
+    mut view: GenericRelationForm<T>,mut db: bsqlite.Database)
+    -> DbInstance needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,OrmBatch8Error } {
+    if !view.form.is_valid() { fail OrmBatch8Error.ValidationError("Cannot save an invalid form.") }
+    let values: Vec<(str,str)> = []
+    for (name,value) in view.form.values() { if name != view.field { values.push((name.clone(),value.clone())) } }
+    let text = if view.field.is_empty() { "" } else { view.form.cleaned(view.field) }
+    let cell: Option<str> = if text.is_empty() { .None } else { .Some(text.clone()) }
+    let (row,after) = db_atomic(mut db,|mut tx: bsqlite.Database| -> (DbInstance,T) {
+        let record = view.model.create_instance(mut tx,values)?
+        let hook = view.handler.clone()
+        if !view.field.is_empty() { hook.save_form_data(record,cell)? }
+        (record,hook)
+    })?
+    view.handler = move after
+    row
+}

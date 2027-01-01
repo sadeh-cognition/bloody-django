@@ -1,0 +1,132 @@
+namespace briar
+
+// Adapted from django/contrib/contenttypes/fields.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// A model's physical row and the content type through which it was loaded.
+/// Two proxies can share a primary key and table without sharing a descriptor.
+pub struct ContentIdentity {
+    pub row: DbInstance,
+    pub kind: ContentType,
+    priv concrete: ContentType,
+}
+
+pub fn ContentIdentity.is_proxy(value: ContentIdentity) -> bool {
+    value.kind.id != value.concrete.id
+}
+
+pub fn ContentIdentity.same(value: ContentIdentity,other: ContentIdentity) -> bool {
+    value.kind.key() == other.kind.key() && value.row.same_record(other.row)
+}
+
+/// Register both endpoints of a proxy mapping from one trusted catalog.
+/// Names and model metadata come from the application, never a request.
+pub fn GenericBinding.register_target(mut binding: GenericBinding,mut catalog: PermissionCatalog,
+    mut db: bsqlite.Database,declaration: CatalogModel,model: Model,scope: Q = Q.empty())
+    needs { std.sys.Fs } fails { bsqlite.Error,AuthCatalogError } {
+    let start = catalog.definition(declaration.key()) ?? fail AuthCatalogError.Missing(declaration.key())
+    let chain: Vec<CatalogModel> = [start.clone()]
+    let current = start.clone()
+    // PermissionCatalog.new has already validated the chain for cycles.
+    while !current.concrete.is_empty() {
+        let key = current.concrete.clone()
+        current = catalog.definition(key) ?? fail AuthCatalogError.Missing(key.clone())
+        chain.push(current.clone())
+    }
+    let targets = binding.targets.clone()
+    for kind in catalog.get_for_models(mut db,chain,false)? {
+        let found = false
+        for other in targets {
+            if other.kind.id != kind.id && other.kind.key() != kind.key() { continue }
+            if other.kind.id != kind.id || other.kind.key() != kind.key() ||
+                other.model != model || other.scope != scope {
+                fail AuthCatalogError.Configuration("Conflicting generic model registration.")
+            }
+            found = true
+        }
+        if !found { targets.push(ContentTarget { kind: kind.clone(),model: model.clone(),scope: scope.clone() }) }
+    }
+    binding.targets = move targets
+}
+
+pub fn GenericBinding.identify(binding: GenericBinding,row: DbInstance,model_key: str)
+    -> ContentIdentity fails { ContentLinkError } {
+    let key = model_key.clone()
+    let kind: Option<ContentType> = .None
+    for _ in 0..binding.targets.len() {
+        let next: Option<ContentType> = .None
+        for target in binding.targets {
+            if target.kind.key() == key && target.model == row.state.scope.model {
+                next = .Some(target.kind.clone())
+                break
+            }
+        }
+        let current = next ?? fail ContentLinkError.ValueError("The related model is not registered.")
+        if kind.is_none() { kind = .Some(current.clone()) }
+        if current.definition is .Some(definition) && !definition.concrete.is_empty() {
+            key = definition.concrete.clone()
+            continue
+        }
+        return ContentIdentity { row: row.clone(),kind: kind ?? fail ContentLinkError.ValueError("Missing type."),concrete: current }
+    }
+    fail ContentLinkError.ValueError("Unresolved generic model.")
+}
+
+/// User model wrappers expose an identity, independently of any boolean
+/// or length semantics they implement. Saved state is checked on the row.
+pub trait GenericLinkSource {
+    fn link_identity(value: Self) -> ContentIdentity from {}
+}
+
+impl GenericLinkSource for ContentIdentity {
+    fn link_identity(value: Self) -> ContentIdentity { value.clone() }
+}
+
+pub fn GenericBinding.create_link<T: GenericLinkSource>(binding: GenericBinding,mut db: bsqlite.Database,
+    source: T,values: [(str,str)] = [],for_concrete_model: bool = true)
+    -> GenericObject needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,ContentLinkError } {
+    let item = source.link_identity()
+    let identity = binding.identify(item.row,item.kind.key())?
+    let kind = if for_concrete_model { identity.concrete } else { identity.kind }
+    let pk = item.row.pk() ?? fail InstanceError.NotFound
+    if !item.row.persisted() { fail InstanceError.NotFound }
+    let data = values.to_vec()
+    let (ct,fk) = content_columns(binding)?
+    for (name,_) in data {
+        let key = instance_key(binding.owner,name)?
+        if key == ct || key == fk || key == "id" {
+            fail InstanceError.Invalid("Generic relation keys cannot be supplied in values.")
+        }
+    }
+    for target in binding.targets {
+        if target.kind.id != kind.id { continue }
+        let single = binding.clone()
+        single.targets = [target.clone()]
+        let saved = db_atomic(mut db,|mut tx: bsqlite.Database| -> GenericObject {
+            let query = target.model.objects()
+            query.where_q(target.scope)
+            query.filter("id",.Eq,"$pk")
+            if !query.exists(mut tx)? { fail InstanceError.NotFound }
+            single.create(mut tx,item.row,data)?
+        })?
+        // The narrow binding disambiguates create(). A subsequent change of
+        // content type must still resolve against the full allowlist.
+        return binding.bind(saved.instance)?
+    }
+    fail InstanceError.NotFound
+}
+
+pub fn GenericBinding.load_link(binding: GenericBinding,mut db: bsqlite.Database,id: i64)
+    -> GenericObject needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,DbFunctionError } {
+    let query = binding.owner.objects()
+    query.filter("id",.Eq,"$id")
+    binding.bind(query.load_plan()?.get(mut db)?)?
+}
+
+pub fn GenericObject.typed_target(mut link: GenericObject,mut db: bsqlite.Database)
+    -> Option<ContentIdentity> needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,DbFunctionError,ContentLinkError } {
+    let row = link.resolve(mut db)? ?? return .None
+    let label = link.instance.load(mut db,link.ct)? ?? return .None
+    let kind = link.binding.get_content_type(.Some(row.state.scope.model.clone()),.Some(db_integer(label)?))?
+    .Some(link.binding.identify(row,kind.key())?)
+}

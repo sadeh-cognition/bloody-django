@@ -1,0 +1,280 @@
+namespace briar
+
+// Adapted from tests/generic_relations/{models,tests,test_forms}.py and
+// tests/generic_relations_regress/{models,tests}.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn generic_examples_db() -> bsqlite.Database
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let db = open_database(":memory:")?
+    errdefer bsqlite.Database.close(move db)
+    for model in auth_catalog_models() { model.create(mut db)? }
+    ensure_catalog_indexes(mut db)?
+    db
+}
+
+priv fn example_generic_binding(table: str,fields: [Field] = [],descriptor: str = "obj") -> GenericBinding {
+    let model = Model { table: table.clone(),fields: [
+        Field { name: "content_type_id",kind: .Foreign("briar_content_type") },
+        Field { name: "object_id",kind: .Integer }] }
+    for field in fields { model.fields.push(field.clone()) }
+    GenericBinding { reference: GenericReference { name: descriptor.clone() },owner: model,targets: [] }
+}
+
+priv fn generic_proxy_case(mut db: bsqlite.Database,concrete: bool = false) -> (GenericBinding,ContentIdentity)
+    needs { std.sys.Fs } fails { bsqlite.Error,AuthCatalogError,DbFunctionError,InstanceError,ContentLinkError } {
+    let base = CatalogModel { app_label: "generic_relations",name: "ConcreteRelatedModel" }
+    let proxy = CatalogModel { app_label: "generic_relations",name: "ProxyRelatedModel",concrete: base.key() }
+    let catalog = PermissionCatalog.new([base.clone(),proxy.clone()])?
+    let model = Model { table: "concrete_related_model",fields: [] }
+    let binding = if concrete { example_generic_binding("for_concrete_model") }
+        else { example_generic_binding("for_proxy_model",[Field { name: "title",kind: .Text,nullable: true,max_length: 255 }]) }
+    model.create(mut db)?
+    binding.owner.create(mut db)?
+    binding.register_target(mut catalog,mut db,proxy,model)?
+    let row = model.proxy(proxy.name)?.create(mut db)?
+    let subject = binding.identify(row,proxy.key())?
+    assert subject.is_proxy()
+    (binding,subject)
+}
+
+test "django generic_relations.tests.ProxyRelatedModelTest.test_default_behavior" {
+    provide { std.sys.Host } {
+        let db = generic_examples_db()?
+        defer bsqlite.Database.close(move db)
+        let (binding,subject) = generic_proxy_case(mut db,true)?
+        let parent = binding.create_link(mut db,subject)?
+        let key = parent.instance.pk() ?? fail InstanceError.NotFound
+        let saved = binding.load_link(mut db,key)?
+        let concrete = subject.row.state.scope.model.objects()
+        concrete.filter("id",.Eq,"${subject.row.pk() ?? 0}")
+        let related = binding.identify(concrete.load_plan()?.get(mut db)?,"generic_relations.concreterelatedmodel")?
+        let target = saved.typed_target(mut db)? ?? fail InstanceError.NotFound
+        assert target.same(related) && !target.is_proxy()
+    }
+}
+
+test "django generic_relations.tests.ProxyRelatedModelTest.test_proxy_is_returned" {
+    provide { std.sys.Host } {
+        let db = generic_examples_db()?
+        defer bsqlite.Database.close(move db)
+        let (binding,subject) = generic_proxy_case(mut db)?
+        let parent = binding.create_link(mut db,subject,[],false)?
+        let saved = binding.load_link(mut db,parent.instance.pk() ?? fail InstanceError.NotFound)?
+        let target = saved.typed_target(mut db)? ?? fail InstanceError.NotFound
+        assert target.is_proxy() && target.kind.key() == "generic_relations.proxyrelatedmodel"
+        assert target.same(subject)
+    }
+}
+
+priv fn generic_inline_post() -> Vec<(str,str)> {
+    [("form-TOTAL_FORMS","1"),("form-INITIAL_FORMS","0"),("form-MAX_NUM_FORMS",""),("form-0-title","foo")]
+}
+
+test "django generic_relations.test_forms.GenericInlineFormsetTests.test_save_new_for_concrete" {
+    provide { std.sys.Host } {
+        let db = generic_examples_db()?
+        defer bsqlite.Database.close(move db)
+        let (binding,subject) = generic_proxy_case(mut db)?
+        let spec = GenericInlineFormSetSpec { prefix: "form",for_concrete_model: true }
+        let set = spec.build<WidgetKind>(binding,"generic_relations.ForProxyModelModel",[])?
+        set.forms.bind(generic_inline_post())
+        assert set.forms.is_valid()
+        let created = set.save(mut db,subject)?
+        assert created.len() == 1
+        let value = created[0].typed_target(mut db)? ?? fail InstanceError.NotFound
+        assert !value.is_proxy() && value.row.same_record(subject.row)
+        assert set.existing(subject)?.count(mut db)? == 1
+        assert created[0].instance.load(mut db,"title")? == .Some("foo")
+    }
+}
+
+test "django generic_relations.test_forms.GenericInlineFormsetTests.test_save_new_for_proxy" {
+    provide { std.sys.Host } {
+        let db = generic_examples_db()?
+        defer bsqlite.Database.close(move db)
+        let (binding,subject) = generic_proxy_case(mut db)?
+        let spec = GenericInlineFormSetSpec { prefix: "form",for_concrete_model: false }
+        let set = spec.build<WidgetKind>(binding,"generic_relations.ForProxyModelModel",[])?
+        set.forms.bind(generic_inline_post())
+        assert set.forms.is_valid()
+        let created = set.save(mut db,subject)?
+        assert created.len() == 1
+        let value = created[0].typed_target(mut db)? ?? fail InstanceError.NotFound
+        // Django compares concrete model and primary key, not proxy class.
+        assert value.row.same_record(subject.row)
+        assert !value.is_proxy() && value.kind.key() == "generic_relations.concreterelatedmodel"
+        assert set.existing(subject)?.count(mut db)? == 0
+        assert created[0].instance.load(mut db,"title")? == .Some("foo")
+    }
+}
+
+@derive(Copy)
+priv struct TaggedCustomWidget { input: WidgetKind = .Text }
+
+impl GenericInlineWidget for TaggedCustomWidget {
+    fn as_widget(value: Self) -> Widget { Widget { kind: value.input } }
+}
+
+test "django generic_relations.test_forms.GenericInlineFormsetTests.test_meta_widgets" {
+    let binding = example_generic_binding("tagged_item",[Field { name: "tag",kind: .Text }],"content_object")
+    let definition: GenericInlineDefinition<TaggedCustomWidget> = GenericInlineDefinition {
+        relation: binding,label: "generic_relations.TaggedItem",widgets: [("tag",TaggedCustomWidget {})] }
+    let set = definition.formset()?
+    let widget: TaggedCustomWidget = set.widget(0,"tag") ?? fail FormSetError.Configuration
+    assert widget.input == .Text
+    assert set.forms.rows[0].form.fields[0].display == .Text
+    let html = set.render_widget(0,"tag") ?? fail FormSetError.Configuration
+    assert html.contains("generic_relations-taggeditem-content_type-object_id-0-tag")
+}
+
+test "django generic_relations.test_forms.GenericInlineFormsetTests.test_incorrect_content_type" {
+    let bad = Model { table: "bad_model",fields: [Field { name: "content_type",kind: .Integer }] }
+    let binding = GenericBinding { reference: GenericReference { name: "content_object" },owner: bad,targets: [] }
+    let spec = GenericInlineFormSetSpec {}
+    let message = ""
+    let _ = spec.build(binding,"generic_relations.BadModel",[("tag",TaggedCustomWidget {})]) catch {
+        OrmBatch8Error.ValueError(text) => { message = text.clone(); assert message == "fk_name 'generic_relations.BadModel.content_type' is not a ForeignKey to ContentType"; return },
+        error => fail error,
+    }
+    assert false
+}
+
+priv struct GenericGuild { value: ContentIdentity }
+priv struct GenericTeam { value: ContentIdentity }
+
+priv fn GenericGuild.as_bool(_guild: GenericGuild) -> bool { false }
+priv fn GenericTeam.len(_team: GenericTeam) -> u64 { 0 }
+
+impl GenericLinkSource for GenericGuild {
+    fn link_identity(guild: Self) -> ContentIdentity { guild.value.clone() }
+}
+
+impl GenericLinkSource for GenericTeam {
+    fn link_identity(team: Self) -> ContentIdentity { team.value.clone() }
+}
+
+priv fn generic_note_example(mut db: bsqlite.Database,kind: str,name: str)
+    -> (GenericBinding,ContentIdentity) needs { std.sys.Fs }
+    fails { bsqlite.Error,InstanceError,AuthCatalogError,ContentLinkError } {
+    let model = Model { table: std.text.lower(kind),fields: [Field { name: "name",kind: .Text,max_length: 15 }] }
+    let declaration = CatalogModel { app_label: "generic_relations_regress",name: kind.clone() }
+    let catalog = PermissionCatalog.new([declaration.clone()])?
+    let note = example_generic_binding("note",[Field { name: "note",kind: .Text }],"content_object")
+    note.owner.create(mut db)?
+    model.create(mut db)?
+    note.register_target(mut catalog,mut db,declaration,model)?
+    let row = model.create_instance(mut db,[("name",name.clone())])?
+    let item = note.identify(row,declaration.key())?
+    (note,item)
+}
+
+test "django generic_relations_regress.tests.GenericRelationTests.test_target_model_bool_false" {
+    provide { std.sys.Host } {
+        let db = generic_examples_db()?
+        defer bsqlite.Database.close(move db)
+        let (note,identity) = generic_note_example(mut db,"Guild","First guild")?
+        let guild = GenericGuild { value: identity }
+        assert !guild.as_bool()
+        let saved = note.create_link(mut db,guild,[("note","Note for guild")])?
+        let link = note.load_link(mut db,saved.instance.pk() ?? fail InstanceError.NotFound)?
+        assert (link.typed_target(mut db)? ?? fail InstanceError.NotFound).same(guild.value)
+        assert link.instance.load(mut db,"note")? == .Some("Note for guild")
+    }
+}
+
+test "django generic_relations_regress.tests.GenericRelationTests.test_target_model_len_zero" {
+    provide { std.sys.Host } {
+        let db = generic_examples_db()?
+        defer bsqlite.Database.close(move db)
+        let (note,identity) = generic_note_example(mut db,"Team","Backend devs")?
+        let team = GenericTeam { value: identity }
+        assert team.len() == 0
+        let saved = note.create_link(mut db,team,[("note","Deserve a bonus")])?
+        let link = note.load_link(mut db,saved.instance.pk() ?? fail InstanceError.NotFound)?
+        assert (link.typed_target(mut db)? ?? fail InstanceError.NotFound).same(team.value)
+        assert link.instance.load(mut db,"note")? == .Some("Deserve a bonus")
+    }
+}
+
+@derive(Copy)
+priv struct SpecialGenericLinks { calls: u64 = 0 }
+
+impl GenericDataHook for SpecialGenericLinks {
+    fn save_form_data(mut links: Self,row: DbInstance,value: Option<str>)
+        fails { bsqlite.Error } {
+        if row.pk().is_none() || value.is_some() { fail bsqlite.Error.Mismatch }
+        links.calls += 1
+    }
+}
+
+test "django generic_relations_regress.tests.GenericRelationTests.test_editable_generic_rel" {
+    provide { std.sys.Host } {
+        let db = generic_examples_db()?
+        defer bsqlite.Database.close(move db)
+        let model = Model { table: "has_link_thing",fields: [] }
+        model.create(mut db)?
+        let declaration = CatalogModel { app_label: "generic_relations_regress",name: "HasLinkThing" }
+        let catalog = PermissionCatalog.new([declaration.clone()])?
+        let relation = example_generic_binding("link",[],"content_object")
+        relation.owner.create(mut db)?
+        relation.register_target(mut catalog,mut db,declaration,model)?
+        let definition = GenericRelationModel { model,relation,name: "links",handler: SpecialGenericLinks {} }
+        assert definition.all_fields()?.form.fields.is_empty()
+        definition.editable = true
+        let view = definition.all_fields()?
+        assert view.form.fields.len() == 1 && view.form.fields[0].name == "links"
+        view.bind([("links",.None)])
+        assert view.form.is_valid()
+        let row = view.save(mut db)?
+        assert row.persisted()
+        assert view.handler.calls == 1
+    }
+}
+
+test "Generic inlines use the declaring model and its widget in every row" {
+    let binding = example_generic_binding("note",[Field { name: "message",kind: .Text }])
+    let definition: GenericInlineDefinition<TaggedCustomWidget> = GenericInlineDefinition {
+        relation: binding,label: "notes.Note",widgets: [("message",TaggedCustomWidget { input: .Textarea })] }
+    let set = definition.formset()?
+    assert set.forms.management_prefix() == "notes-note-content_type-object_id"
+    assert set.forms.render_row(0).contains("<textarea ")
+    assert set.forms.empty_form().contains("<textarea ")
+    set.forms.bind([("notes-note-content_type-object_id-TOTAL_FORMS","1"),
+        ("notes-note-content_type-object_id-INITIAL_FORMS","0"),("notes-note-content_type-object_id-0-message","<hello>")])
+    assert set.forms.is_valid()
+    assert set.forms.render_row(0).contains("<textarea ") && set.forms.render_row(0).contains("&lt;hello&gt;")
+}
+
+test "Generic inlines roll back all inserts on a late uniqueness error" {
+    provide { std.sys.Host } {
+        let db = generic_examples_db()?
+        defer bsqlite.Database.close(move db)
+        let (binding,subject) = generic_proxy_case(mut db)?
+        let _ = db.exec("CREATE UNIQUE INDEX unique_title ON for_proxy_model(title)")?
+        let spec = GenericInlineFormSetSpec { prefix: "form" }
+        let set = spec.build<WidgetKind>(binding,"generic_relations.ForProxyModelModel",[])?
+        set.forms.bind([("form-TOTAL_FORMS","2"),("form-INITIAL_FORMS","0"),("form-0-title","same"),("form-1-title","same")])
+        assert set.forms.is_valid()
+        let conflict = false
+        let _ = set.save(mut db,subject) catch {
+            bsqlite.Error.Constraint => { conflict = true; let none: Vec<GenericObject> = []; none },
+            error => fail error,
+        }
+        assert conflict && binding.owner.objects().count(mut db)? == 0
+    }
+}
+
+test "Generic identities reject stale targets and disallowed key writes" {
+    provide { std.sys.Host } {
+        let db = generic_examples_db()?
+        defer bsqlite.Database.close(move db)
+        let (binding,subject) = generic_proxy_case(mut db)?
+        let bad: Option<GenericObject> = try binding.create_link(mut db,subject,[("object_id","101")])
+        assert bad.is_none()
+        let _ = subject.row.state.scope.model.delete(mut db,subject.row.pk() ?? fail InstanceError.NotFound)?
+        let stale: Option<GenericObject> = try binding.create_link(mut db,subject)
+        assert stale.is_none()
+        assert binding.owner.objects().count(mut db)? == 0
+    }
+}
