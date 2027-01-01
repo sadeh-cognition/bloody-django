@@ -1,0 +1,166 @@
+namespace briar
+
+@derive(Copy,std.Eq)
+pub enum BackendDecimalFailure { Rounded, Invalid }
+
+/// Django's decimal formatting helper. Without an explicit scale the input
+/// must fit in the precision exactly. With a scale use nearest-even rounding.
+pub fn backend_decimal(value: DbDecimal,digits: Option<u64>,places: Option<u64>)
+    -> str fails { BackendDecimalFailure } {
+    let output = value.clone()
+    if places is .Some(scale) { output = value.quantize(scale) ?? fail BackendDecimalFailure.Invalid }
+    if digits is .Some(maximum) {
+        if maximum == 0 { fail BackendDecimalFailure.Invalid }
+        if output.coefficient.len() > maximum { fail BackendDecimalFailure.Rounded }
+    }
+    output.text()
+}
+
+/// SQLite has no stored procedures. Reject named arguments separately so
+/// callers cannot accidentally assume support for keyword binding.
+pub fn BackendCursor.callproc(c: BackendCursor,name: str,_positional: [bsqlite.OwnedVal],
+    keywords: [(str,bsqlite.OwnedVal)] = []) fails { DatabaseBackendError } {
+    if c.closed || name.is_empty() { fail DatabaseBackendError.Invalid("Invalid cursor or routine.") }
+    if keywords.len != 0 {
+        fail DatabaseBackendError.NotSupported("Keyword parameters for callproc are not supported on this database backend.")
+    }
+    fail DatabaseBackendError.NotSupported("SQLite does not support stored procedures.")
+}
+
+pub struct BackendDbClient {
+    pub command: Option<fn(str) -> Vec<str>> = .None,
+    pub environment: Option<Vec<(str,str)>> = .None,
+}
+
+pub fn BackendDbClient.settings_to_cmd_args_env(client: BackendDbClient,db_name: str)
+    -> (Vec<str>,Option<Vec<(str,str)>>) fails { DatabaseBackendError } {
+    let cmd = client.command ?? fail DatabaseBackendError.NotImplemented(
+        "subclasses of BaseDatabaseClient must provide a settings_to_cmd_args_env() method or override a runshell().")
+    (cmd(db_name).clone(),client.environment.clone())
+}
+
+/// The application owns the process runner. Empty overrides request
+/// inheritance of the existing process environment.
+@inline
+pub fn BackendDbClient.runshell(client: BackendDbClient,db_name: str,
+    run: |Vec<str>,Option<Vec<(str,str)>>,bool| from { run } fails E)
+    fails { DatabaseBackendError,E } {
+    let (argv,env) = client.settings_to_cmd_args_env(db_name)?
+    if env is .Some(items) && items.is_empty() { env = .None }
+    run(argv,env,true)?
+}
+
+pub struct SqliteConnectionOptions {
+    pub path: str = ":memory:",
+    /// Trusted operator configuration only. Executed immediately after open.
+    pub init_command: str = "",
+    pub use_tz: bool = true,
+    pub time_zone: Option<str> = .None,
+    /// Accepted for connection-setting compatibility. SQLite ignores this.
+    pub password: str = "",
+}
+
+pub fn SqliteConnectionOptions.initialize(settings: SqliteConnectionOptions,mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !settings.use_tz && settings.time_zone.is_some() { fail bsqlite.Error.Usage }
+    if !settings.init_command.is_empty() { let _ = db.exec(settings.init_command)? }
+}
+
+pub fn SqliteConnectionOptions.connect(settings: SqliteConnectionOptions) -> bsqlite.Database
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let missing = settings.path != ":memory:" && !(std.sys.Fs.exists(settings.path) ?? fail bsqlite.Error.Io)
+    let db = open_database(settings.path)?
+    errdefer bsqlite.Database.close(move db)
+    if missing {
+        // The driver opens new paths lazily. Materialize an empty, durable database before returning.
+        db_atomic(mut db,|mut tx: bsqlite.Database| {
+            let _ = tx.exec("CREATE TABLE briar_connection_bootstrap(id INTEGER); DROP TABLE briar_connection_bootstrap")?
+        })?
+    }
+    settings.initialize(mut db)?
+    db
+}
+
+pub struct SqliteSupport {
+    priv cache: Map<str,bool> = Map.new(),
+    pub probes: u64 = 0,
+}
+
+/// Supports feature detection without assuming an SQLite compile-time
+/// configuration. Each cache belongs to one open database connection.
+pub fn SqliteSupport.lookup(mut features: SqliteSupport,mut db: bsqlite.Database,name: str)
+    -> Option<bool> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if features.cache.get_cloned(name) is .Some(known) { return .Some(known) }
+    let enabled = false
+    match name {
+        "supports_transactions" => {
+            let _ = db.exec("SAVEPOINT briar_feature_check")?
+            let _ = db.exec("ROLLBACK TO briar_feature_check; RELEASE briar_feature_check")?
+            enabled = true
+        },
+        "can_introspect_foreign_keys" => enabled = (try db.query("PRAGMA foreign_key_list(sqlite_schema)")).is_ok(),
+        "supports_json_field" => enabled = (try db.query("SELECT JSON('{}')")).is_ok(),
+        _ => return .None,
+    }
+    features.probes += 1
+    features.cache.insert(name.clone(),enabled)
+    .Some(enabled)
+}
+
+/// Acquiring a cursor is distinct from probing for JSON. Infrastructure
+/// failures must be surfaced, not silently reported as unsupported JSON.
+@inline
+pub fn SqliteSupport.json_available(mut features: SqliteSupport,mut db: bsqlite.Database,
+    acquire: fn() -> Result<(),DatabaseBackendError>) -> bool needs { std.sys.Fs } fails { DatabaseBackendError } {
+    if features.cache.get_cloned("supports_json_field") is .Some(known) { return known }
+    acquire()?
+    let result = features.lookup(mut db,"supports_json_field") ?? fail DatabaseBackendError.Invalid("Could not probe JSON support.")
+    result ?? false
+}
+
+pub fn sqlite_require_version(current: [u64],minimum: [u64]) fails { DatabaseBackendError } {
+    let found: Vec<str> = []
+    let required: Vec<str> = []
+    for value in current { found.push("$value") }
+    for value in minimum { required.push("$value") }
+    for i in 0..minimum.len {
+        let version = if i < current.len { current[i] } else { 0u64 }
+        if version > minimum[i] { return }
+        if version < minimum[i] {
+            fail DatabaseBackendError.NotSupported("SQLite ${std.text.join(required,".")} or later is required (found ${std.text.join(found,".")}).")
+        }
+    }
+}
+
+@derive(Copy,std.Eq)
+pub enum SqliteAggregateKind { Sum, Average, Variance, StdDev, Count, Custom }
+
+pub struct SqliteAggregateCall {
+    pub kind: SqliteAggregateKind,
+    pub arguments: Vec<TemporalColumn>,
+    pub distinct: bool = false,
+}
+
+/// Apply SQLite restrictions to every aggregate, including terms inside
+/// larger arithmetic expressions, before producing a query plan.
+pub fn DatabaseOperations.check_aggregates(ops: DatabaseOperations,calls: [SqliteAggregateCall])
+    fails { DatabaseBackendError } {
+    if !ops.sqlite_storage { return }
+    for call in calls {
+        if call.distinct && call.arguments.len() > 1 {
+            fail DatabaseBackendError.NotSupported("SQLite doesn't support DISTINCT on aggregate functions accepting multiple arguments.")
+        }
+        if call.kind == .Count || call.kind == .Custom { continue }
+        for arg in call.arguments {
+            if arg.kind == .Time || arg.kind == .Date || arg.kind == .DateTime {
+                fail DatabaseBackendError.NotSupported("You cannot use Sum, Avg, StdDev, and Variance aggregations on date/time fields in sqlite3 since date/time is saved as text.")
+            }
+        }
+    }
+}
+
+@inline
+pub fn sqlite_check_version(minimum: [u64],version: || -> Vec<u64> from { version }) fails { DatabaseBackendError } {
+    let current = version()
+    sqlite_require_version(current,minimum)?
+}

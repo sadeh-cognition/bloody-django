@@ -1,0 +1,208 @@
+namespace briar
+
+/// Parameterized statements use either %s or %(key)s placeholders. .Raw
+/// passes literal SQL through unchanged, including strftime directives.
+/// Values never enter the executable SQL text.
+pub enum CursorParams {
+    Raw,
+    Positional(Vec<bsqlite.OwnedVal>),
+    Named(Vec<(str,bsqlite.OwnedVal)>),
+}
+
+priv struct CursorSql {
+    executable: str,
+    diagnostic: str,
+    bindings: Vec<bsqlite.OwnedVal>,
+}
+
+priv fn cursor_compile(source: str,params: CursorParams) -> CursorSql fails { bsqlite.Error } {
+    let literal = CursorSql { executable: source.clone(),diagnostic: source.clone(),bindings: [] }
+    if params is .Raw { return literal }
+    let pattern = source.clone()
+    let args: Vec<bsqlite.OwnedVal> = []
+    if params is .Positional(values) {
+        args = values.clone()
+        if args.is_empty() && source.contains("%s") { fail bsqlite.Error.Usage }
+    } else if params is .Named(entries) {
+        let values: Map<str,bsqlite.OwnedVal> = Map.new()
+        for (key,value) in entries {
+            if key.is_empty() || values.get_view(key).is_some() { fail bsqlite.Error.Usage }
+            values.insert(key.clone(),value.clone())
+        }
+        let offset = 0u64
+        pattern = ""
+        while offset < source.len() {
+            let at = source[offset..source.len()].find("%") ?? break
+            let i = offset+at
+            pattern.push(source[offset..i])
+            if i+1 >= source.len() { fail bsqlite.Error.Usage }
+            if source.byte(i+1) == '%' {
+                pattern.push("%%")
+                offset = i+2
+                continue
+            }
+            if source.byte(i+1) != '(' { fail bsqlite.Error.Usage }
+            let length = source[i+2..source.len()].find(")s") ?? fail bsqlite.Error.Usage
+            let end = i+2+length
+            let key = source[i+2..end].clone()
+            args.push(values.get_cloned(key) ?? fail bsqlite.Error.Usage)
+            pattern.push("%s")
+            offset = end+2
+        }
+        pattern.push(source[offset..source.len()])
+    }
+    let marks: Vec<str> = []
+    for _ in args { marks.push("?") }
+    let sql = sqlite_substitute(pattern,marks)?
+    CursorSql { executable: move sql,diagnostic: move pattern,bindings: move args }
+}
+
+/// Interpolation is available for diagnostics only. This includes actual
+/// parameter values, so it must not be used for normal production logging.
+pub fn cursor_last_executed_query(mut db: bsqlite.Database,source: str,params: CursorParams)
+    -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let plan = cursor_compile(source,params)?
+    sqlite_last_executed_query(mut db,plan.diagnostic,plan.bindings)?
+}
+
+pub struct CursorLogEvent {
+    pub sql: str,
+    pub alias: str,
+    pub duration_ns: u64,
+    pub bound: bool,
+}
+
+pub fn CursorLogEvent.summary(event: CursorLogEvent) -> Vec<(str,str)> {
+    let ms = event.duration_ns/1000000
+    let tail = ms%1000
+    let zero = if tail < 10 { "00" } else if tail < 100 { "0" } else { "" }
+    [("sql",event.sql.clone()),("time","${ms/1000}.$zero$tail")]
+}
+
+pub fn CursorLogEvent.debug_fields(event: CursorLogEvent) -> Vec<(str,Option<str>)> {
+    let params: Option<str> = if event.bound { Option<str>.Some("<redacted>") } else { .None }
+    [("duration",.Some(event.summary()[1].1.clone())),("sql",.Some(event.sql.clone())),("params",params),("alias",.Some(event.alias.clone()))]
+}
+
+pub fn CursorLogEvent.format(event: CursorLogEvent) -> str {
+    if event.alias.is_empty() { return "(%s) %s; args=%s" }
+    "(%s) %s; args=%s; alias=%s"
+}
+
+/// A buffered text cursor. Values use db_strings conversions. Use
+/// bsqlite.RowSet directly when SQL NULL and empty text must be distinct.
+pub struct BackendCursor {
+    pub debug: bool = false,
+    pub alias: str = "default",
+    pub limit: u64 = 9000,
+    pub logger: Option<fn(CursorLogEvent)> = .None,
+    priv events: Vec<CursorLogEvent> = [],
+    priv rows: Vec<Vec<str>> = [],
+    priv offset: u64 = 0,
+    priv closed: bool = false,
+}
+
+priv fn cursor_start(mut c: BackendCursor) fails { bsqlite.Error } {
+    if c.closed { fail bsqlite.Error.Usage }
+    c.rows = []
+    c.offset = 0
+}
+
+priv fn cursor_record(mut c: BackendCursor,sql: str,started: u64,bound: bool) needs { std.sys.Clock } {
+    if !c.debug { return }
+    let entry = CursorLogEvent { sql: sql.clone(),alias: c.alias.clone(),bound,duration_ns: std.sys.Clock.now()-started }
+    if c.logger is .Some(log) { log(entry) }
+    if c.limit == 0 { return }
+    if c.events.len() >= c.limit {
+        let n = c.events.len()
+        c.events = c.events[n-c.limit+1..n].to_vec()
+    }
+    c.events.push(move entry)
+}
+
+pub fn BackendCursor.queries(c: BackendCursor) -> Vec<Vec<(str,str)>> {
+    let out: Vec<Vec<(str,str)>> = []
+    for event in c.events { out.push(event.summary()) }
+    out
+}
+
+pub fn BackendCursor.reset_queries(mut c: BackendCursor) { c.events = [] }
+
+pub fn BackendCursor.close(mut c: BackendCursor) {
+    c.closed = true
+    c.rows = []
+    c.offset = 0
+}
+
+@inline
+pub fn BackendCursor.use(mut c: BackendCursor,body: |mut BackendCursor| from { body } fails E)
+    fails { bsqlite.Error,E } {
+    if c.closed { fail bsqlite.Error.Usage }
+    defer { c.close() }
+    body(mut c)?
+}
+
+pub fn BackendCursor.query(mut c: BackendCursor,mut db: bsqlite.Database,source: str,params: CursorParams = .Raw)
+    needs { std.sys.Clock,std.sys.Fs } fails { bsqlite.Error } {
+    cursor_start(mut c)?
+    let compiled = cursor_compile(source,params)?
+    let start = std.sys.Clock.now()
+    c.rows = db_strings(db.query_params(compiled.executable,compiled.bindings)?)?
+    cursor_record(mut c,source,start,!compiled.bindings.is_empty())
+}
+
+pub fn BackendCursor.execute(mut c: BackendCursor,mut db: bsqlite.Database,source: str,params: CursorParams = .Raw)
+    -> i64 needs { std.sys.Clock,std.sys.Fs } fails { bsqlite.Error } {
+    cursor_start(mut c)?
+    let compiled = cursor_compile(source,params)?
+    let start = std.sys.Clock.now()
+    let changed = db.exec_params(compiled.executable,compiled.bindings)?
+    cursor_record(mut c,source,start,!compiled.bindings.is_empty())
+    changed
+}
+
+/// Pull exactly one batch per call, stopping at None. As with DB-API,
+/// callers own transactions. An error may leave earlier writes committed.
+pub fn BackendCursor.execute_iter(mut c: BackendCursor,mut db: bsqlite.Database,source: str,
+    next: |u64| -> Option<CursorParams> from { next } fails E)
+    -> i64 needs { std.sys.Clock,std.sys.Fs } fails { bsqlite.Error,E } {
+    cursor_start(mut c)?
+    let start = std.sys.Clock.now()
+    let changed = 0i64
+    let n = 0u64
+    while true {
+        let batch = next(n)? ?? break
+        let plan = cursor_compile(source,batch)?
+        let count = db.exec_params(plan.executable,plan.bindings)?
+        changed = changed.checked_add(count) ?? fail bsqlite.Error.ResourceLimit
+        n += 1
+    }
+    cursor_record(mut c,"$n times: $source",start,n != 0)
+    changed
+}
+
+pub fn BackendCursor.executemany(mut c: BackendCursor,mut db: bsqlite.Database,source: str,batches: [CursorParams])
+    -> i64 needs { std.sys.Clock,std.sys.Fs } fails { bsqlite.Error } {
+    c.execute_iter(mut db,source,|i: u64| -> Option<CursorParams> {
+        if i >= batches.len { return .None }
+        .Some(batches[i].clone())
+    })?
+}
+
+pub fn BackendCursor.fetchmany(mut c: BackendCursor,count: u64) -> Vec<Vec<str>> fails { bsqlite.Error } {
+    if c.closed { fail bsqlite.Error.Usage }
+    let end = c.offset+std.num.min<u64>(count,c.rows.len()-c.offset)
+    let out = c.rows[c.offset..end].to_vec()
+    c.offset = end
+    out
+}
+
+pub fn BackendCursor.fetchall(mut c: BackendCursor) -> Vec<Vec<str>> fails { bsqlite.Error } {
+    c.fetchmany(std.u64.MAX)?
+}
+
+pub fn BackendCursor.fetchone(mut c: BackendCursor) -> Option<Vec<str>> fails { bsqlite.Error } {
+    let rows = c.fetchmany(1)?
+    if rows.is_empty() { return .None }
+    .Some(rows[0].clone())
+}
