@@ -83,7 +83,14 @@ The publisher retains the existing storage prefix and quota limits. Failed
 writes and dry runs preserve the previous generation. A dry run skips writes
 and cannot predict a quota error during a subsequent real collection.
 
-For filesystem publication, use a fresh destination. Clearing local trees
-and creating symbolic links are unsupported. The permission-aware collector
-applies a local creation mask and explicit file modes without changing
-the process-wide umask.
+The ordinary filesystem publisher rejects links and whole-tree clears. The permission-aware collector applies a local creation mask and explicit file modes without changing the process-wide umask.
+
+## Managed development output
+
+Use `ManagedStaticRoot.new(settings)?` for repeated collection into a new or empty local directory under exclusive control of one publisher. Retain the returned object and call `run(settings, ["collectstatic", "--link", "--clear"])?` with the desired flags. The managed collector requires the filesystem, randomness and libc services.
+
+* `--link` publishes links to trusted local source files. Keep those sources available and under the same owner's control. Omitting this flag replaces links with copies.
+* `--clear` removes stale leaf entries, including broken links. All files in the managed output are disposable. The collector leaves empty directories in place. It rejects intermediate links and hard-linked outputs and checks the destination's device and inode.
+* `--dry-run` plans the changes without modifying the tree. A confirmation callback can cancel an actual clear or overwrite. Each replacement uses a rename. A failure during a later write can leave a mixture of generations.
+
+The regular manifest and pruning options belong to the separate, ordinary collector. The development server's `bind_live` and `live_get` helper methods exercise finder-based serving on loopback with bounded UTF-8 test requests.

@@ -1,0 +1,172 @@
+namespace briar
+
+/// Explicitly take responsibility for an empty, application-owned output
+/// directory. Only use in a single publisher with exclusive write access.
+/// The ordinary collector continues to reject links and whole-root clears.
+pub struct ManagedStaticRoot {
+    priv path: str,
+    priv identity: Option<(u64,u64)>,
+}
+
+pub fn ManagedStaticRoot.new(settings: StaticSettings) -> ManagedStaticRoot needs { std.sys.Fs } fails { StaticProblem } {
+    let path = static_output_root(settings)?
+    let identity: Option<(u64,u64)> = .None
+    if static_root_dir(path)? {
+        let entries = std.sys.Fs.list(path) ?? fail StaticProblem.Io
+        if !entries.is_empty() { fail StaticProblem.UnsafePath }
+        let info = std.sys.Fs.lstat(path) ?? fail StaticProblem.Io
+        identity = .Some((info.dev,info.inode))
+    }
+    ManagedStaticRoot { path: move path,identity }
+}
+
+priv fn ManagedStaticRoot.check(dest: ManagedStaticRoot) -> bool needs { std.sys.Fs } fails { StaticProblem } {
+    if !static_root_dir(dest.path)? { return false }
+    let info = std.sys.Fs.lstat(dest.path) ?? fail StaticProblem.Io
+    if info.kind != .Dir || dest.identity != .Some((info.dev,info.inode)) { fail StaticProblem.UnsafePath }
+    true
+}
+
+priv fn managed_static_entries(dest: ManagedStaticRoot, limit: u64) -> Vec<str>
+        needs { std.sys.Fs } fails { StaticProblem } {
+    let leaves: Vec<str> = []
+    let dirs: Vec<str> = [""]
+    let remaining = limit
+    while !dirs.is_empty() {
+        let relative = dirs.pop() ?? fail StaticProblem.Io
+        let dir = if relative.is_empty() { dest.path.clone() } else { std.path.join(dest.path,relative) }
+        if !static_root_dir(dir)? { fail StaticProblem.UnsafePath }
+        let entries = std.sys.Fs.list(dir) ?? fail StaticProblem.Io
+        for entry in entries {
+            if remaining == 0 { fail StaticProblem.Limit }
+            remaining -= 1
+            let key = static_key(static_join(relative,entry.name))?
+            let meta = std.sys.Fs.lstat(std.path.join(dest.path,key)) ?? fail StaticProblem.Io
+            if meta.kind == .Dir { dirs.push(move key) }
+            else if meta.kind == .Symlink || (meta.kind == .File && meta.nlink == 1) { leaves.push(move key) }
+            else { fail StaticProblem.UnsafePath }
+        }
+    }
+    leaves
+}
+
+/// Refuse intermediate links. A final symlink is a directory entry to
+/// replace or unlink, never a path for opening or changing permissions.
+priv fn managed_static_target(dest: ManagedStaticRoot, name: str, create: bool) -> (str,str)
+        needs { std.sys.Fs } fails { StaticProblem } {
+    let key = static_key(name)?
+    let path = std.path.join(dest.path,key)
+    let (parent,_) = storage_tail(key)
+    let dir = if parent.is_empty() { dest.path.clone() } else { std.path.join(dest.path,parent[0..parent.len()-1].clone()) }
+    let _ = static_root_dir(dir,create)?
+    if (storage_stat(path) ?? fail StaticProblem.Io) is .Some(meta) {
+        if meta.kind != .Symlink && (meta.kind != .File || meta.nlink != 1) { fail StaticProblem.UnsafePath }
+    }
+    (path,dir)
+}
+
+priv fn managed_static_write(dest: ManagedStaticRoot, file: StaticBuild, link: bool)
+        needs { std.sys.Fs,std.sys.Random,std.os.Libc } fails { StaticProblem } {
+    if !dest.check()? { fail StaticProblem.UnsafePath }
+    let (path,dir) = managed_static_target(dest,file.name,true)?
+    let token = std.enc.hex_str(std.sys.Random.bytes(20) ?? fail StaticProblem.Io)
+    let leaf = "static-stage-$token"
+    let staged = std.path.join(dir,leaf)
+    if link {
+        if !static_regular(file.source)? { fail StaticProblem.UnsafePath }
+        std.os.symlink(file.source,staged) catch { _ => fail StaticProblem.Io }
+    } else {
+        static_publish_file(dir,leaf,file.bytes,420,493)?
+    }
+    errdefer { let _ = try std.sys.Fs.remove(staged) }
+    let _ = managed_static_target(dest,file.name,false)?
+    std.sys.Fs.rename(staged,path) catch { _ => fail StaticProblem.Io }
+}
+
+pub fn ManagedStaticRoot.run(mut dest: ManagedStaticRoot, settings: StaticSettings, args: [str],
+        options: CollectOptions = CollectOptions {}) -> StaticCollection
+        needs { std.sys.Fs,std.sys.Random,std.os.Libc } fails { StaticProblem } {
+    if static_output_root(settings)? != dest.path { fail StaticProblem.UnsafePath }
+    if args.len == 0 || args[0] != "collectstatic" { fail StaticProblem.Config("Expected collectstatic.") }
+    let opts = options.clone()
+    let clear = false
+    let link = false
+    for i in 1..args.len {
+        match args[i] {
+            "--link" => link = true,
+            "--clear" => clear = true,
+            "--dry-run" => opts.dry_run = true,
+            _ => fail StaticProblem.Config("Unknown collectstatic option."),
+        }
+    }
+    let exists = dest.check()?
+    let old: Vec<str> = if exists { managed_static_entries(dest,settings.max_entries)? } else { [] }
+    let report = StaticCollection {}
+    opts.confirm = .None
+    let files = static_publish_candidates(settings,opts,.None,mut report)?
+    let selected: Map<str,bool> = Map.new()
+    for file in files {
+        let _ = managed_static_target(dest,file.name,false)?
+        selected.insert(file.name.clone(),true)
+    }
+    if !opts.dry_run && !old.is_empty() && options.confirm is .Some(ask) {
+        let warning = if clear { "This will DELETE ALL FILES in this location!" } else { "This will overwrite existing files!" }
+        let prompt = "Collect static files in '${dest.path}'. $warning\nType 'yes' to continue, or 'no' to cancel: "
+        if ask(prompt) != "yes" { fail StaticProblem.Config("Collecting static files cancelled.") }
+        report.output.push(prompt)
+        report.output.push("\n")
+    }
+    if !opts.dry_run && !exists {
+        if !static_root_dir(dest.path,true)? { fail StaticProblem.Io }
+        let info = std.sys.Fs.lstat(dest.path) ?? fail StaticProblem.Io
+        if info.kind != .Dir || !(std.sys.Fs.list(dest.path) ?? fail StaticProblem.Io).is_empty() { fail StaticProblem.UnsafePath }
+        dest.identity = .Some((info.dev,info.inode))
+    }
+    for file in files {
+        if !opts.dry_run { managed_static_write(dest,file,link)? }
+        if link {
+            report.copied.push(file.name.clone())
+            if opts.verbosity >= 2 {
+                let action = if opts.dry_run { "Would link" } else { "Linking" }
+                report.output.push("$action '${file.source}'\n")
+            }
+        } else { static_publish_record(mut report,opts,file) }
+    }
+    // Only prune once every new entry has been staged and renamed.
+    if clear {
+        for name in old {
+            if selected.contains(name) { continue }
+            if !opts.dry_run {
+                if !dest.check()? { fail StaticProblem.UnsafePath }
+                let (path,_) = managed_static_target(dest,name,false)?
+                std.sys.Fs.remove(path) catch { _ => fail StaticProblem.Io }
+            }
+            report.pruned.push(name.clone())
+        }
+    }
+    if link {
+        if opts.verbosity > 0 { report.output.push("${report.copied.len()} static links selected.\n") }
+    } else { static_publish_summary(mut report,opts,dest.path) }
+    report
+}
+
+pub fn StaticSettings.bind_live(settings: StaticSettings) -> LiveTestServer
+        needs { std.sys.Net } fails { StaticProblem } {
+    settings.check_settings()?
+    LiveTestServer.bind() ?? fail StaticProblem.Io
+}
+
+pub fn StaticSettings.live_get(settings: StaticSettings, server: LiveTestServer, path: str) -> LiveObservation
+        needs { std.sys.Net,std.sys.Fs } fails { LiveTestError,std.sys.IoError } {
+    let debug = settings.clone()
+    debug.debug = true
+    let replies = server.exchange([LiveRequest { path: path.clone() }],|request: LiveRequest| -> LiveReply {
+        let response = debug.serve_debug(request.path)
+        if response.body is .Bytes(body) {
+            let text = std.text.from_utf8_slice(body) ?? fail LiveTestError.Incomplete
+            return LiveReply { status: response.status,body: move text }
+        }
+        LiveReply { status: response.status }
+    })?
+    replies[0].clone()
+}
