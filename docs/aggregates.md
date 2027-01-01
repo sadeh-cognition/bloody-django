@@ -73,3 +73,7 @@ This API targets SQLite. The simpler `DbSelection.group_by` supports both SQLite
 The [fixture](../framework/db_aggregate_tests.blood), [library](../framework/db_aggregate_library_tests.blood), [expression](../framework/db_aggregate_expressions_tests.blood), [filter](../framework/db_aggregate_filter_tests.blood) and [subquery](../framework/db_aggregate_subquery_tests.blood) tests cover 80 named Django 5.2.20 methods. [Four additional tests](../framework/db_aggregate_edges_tests.blood) exercise centered statistics, scoped many-to-many links, invalid projections and nested parameter numbering.
 
 From `framework/` run `blood test --frozen --engine native db_aggregate*.blood`.
+
+## Count planning
+
+`SummaryQuery.count_statement()` and `AnnotatedQuery.count_statement()` return the SQL and parameters used by `count()`. For an unsliced base table, scalar annotations can be omitted from a count, together with any parameters they introduced. A plain grouped reduction over one unscoped relationship retains its grouping and joins, while omitting unreferenced aggregate columns from the count. If another operation changes the query, the planner falls back to counting the full result so that a filter on an annotation, a distinct projection, or a slice still affects the answer.

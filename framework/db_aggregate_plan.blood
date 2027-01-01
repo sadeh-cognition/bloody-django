@@ -1,0 +1,117 @@
+namespace briar
+
+// A plan is valid for exactly one generated query. A later filter, join,
+// slice or distinct projection changes the SQL and forces the safe fallback.
+// Scalar compute() may explicitly forward a count without its extra values.
+priv struct SummaryCountPlan {
+    statement: str,
+    count: str,
+    parameters: u64,
+    table: str = "",
+    edge: Option<DbRelation> = .None,
+}
+
+priv fn summary_base_count(mut out: SummaryQuery, base: QuerySet) fails { bsqlite.Error } {
+    if base.distinct_rows || base.max_rows.is_some() || base.skip_rows != 0 { return }
+    let table = db_name(base.model.table)?
+    let args: Vec<bsqlite.OwnedVal> = []
+    let clause = db_conditions(base,.SQLite,mut args)?
+    // Only collapse a plain table into a grouped join. A predicate may
+    // require binding and qualification inside the original subquery.
+    let plain = if clause.is_empty() && base.ordering.is_empty() { table.clone() } else { "" }
+    out.count_plan = .Some(SummaryCountPlan { statement: out.sql.clone(),
+        count: "SELECT COUNT(*) FROM $table$clause", parameters: args.len(), table: plain })
+}
+
+priv fn summary_join_count(mut out: SummaryQuery, q: SummaryQuery, relation: DbRelation) {
+    let .Some(plan) = q.count_plan else { return }
+    if plan.statement != q.sql || plan.table.is_empty() || plan.edge.is_some() || !relation.scope.is_empty() { return }
+    out.count_plan = .Some(SummaryCountPlan { statement: out.sql.clone(), count: "",
+        parameters: 0, table: plan.table.clone(), edge: .Some(relation.clone()) })
+}
+
+priv fn summary_scalar_count(mut out: SummaryQuery, q: SummaryQuery) {
+    let .Some(plan) = q.count_plan else { return }
+    if plan.statement != q.sql || plan.count.is_empty() { return }
+    out.count_plan = .Some(SummaryCountPlan { statement: out.sql.clone(),
+        count: plan.count.clone(), parameters: plan.parameters })
+}
+
+/// Return the same SQL and bindings used by count(), including grouping and
+/// slicing where they affect the cardinality of the result.
+pub fn SummaryQuery.count_statement(q: SummaryQuery) -> (str, Vec<bsqlite.OwnedVal>) {
+    if q.count_plan is .Some(plan) && plan.statement == q.sql && !plan.count.is_empty() {
+        let args: Vec<bsqlite.OwnedVal> = []
+        for i in 0..plan.parameters { args.push(q.args[i].clone()) }
+        return (plan.count.clone(),move args)
+    }
+    ("SELECT COUNT(*) FROM (${q.sql}) AS s",q.args.clone())
+}
+
+pub fn AnnotatedQuery.count_statement(q: AnnotatedQuery) -> (str, Vec<bsqlite.OwnedVal>) {
+    q.source.count_statement()
+}
+
+// Collapse one unscoped relation and plain reductions into the same GROUP BY.
+// Column names always come from the validated model/relationship catalog.
+priv fn summary_join_group(mut out: SummaryQuery, q: SummaryQuery, grouped: [str],
+    measures: [(str, Metric)]) fails { bsqlite.Error } {
+    let .Some(plan) = q.count_plan else { return }
+    if plan.statement != q.sql || grouped.len == 0 { return }
+    let .Some(edge) = plan.edge else { return }
+    let target = db_name(edge.target.table)?
+    let from = "${plan.table} AS s LEFT JOIN "
+    match edge.edge {
+        .Forward(fk) => {
+            let key = db_name(fk)?
+            from.push("$target AS t ON s.$key = t.id")
+        }
+        .Reverse(fk, _) => {
+            let key = db_name(fk)?
+            from.push("$target AS t ON s.id = t.$key")
+        }
+        .Through(links) => {
+            let link = db_name(links.link.table)?
+            let owner = db_name(links.local)?
+            let remote = db_name(links.remote)?
+            from.push("$link AS l ON s.id = l.$owner LEFT JOIN $target AS t ON t.id = l.$remote")
+        }
+    }
+    let fields: Vec<str> = []
+    for key in grouped {
+        if !q.roots.contains(key) { return }
+        let col = db_name(key)?
+        fields.push("s.$col")
+    }
+    let partition = std.text.join(fields,", ")
+    for i in 0..measures.len {
+        let metric = measures[i].1.clone()
+        if metric.steps.len() != 1 { return }
+        let .Reduce(term) = metric.steps[0] else { return }
+        if term.filter.is_some() || term.condition.is_some() { return }
+        if term.op != .Count && term.op != .Sum && term.op != .Average &&
+            term.op != .Minimum && term.op != .Maximum { return }
+        let name = metric_column(term.value) ?? return
+        let function = metric_function(term.op)
+        let column = "*"
+        if name != "*" {
+            let resolved = summary_column(q,name)?
+            if q.roots.contains(resolved) {
+                let col = db_name(resolved)?
+                column = "s.$col"
+            } else {
+                let prefix = "${edge.name}__"
+                if !resolved.starts_with(prefix) { return }
+                let col = db_name(resolved[prefix.len()..resolved.len()])?
+                column = "t.$col"
+            }
+        }
+        let alias = db_name(out.names[grouped.len+i])?
+        let distinct = if term.distinct { "DISTINCT " } else { "" }
+        fields.push("$function($distinct$column) AS $alias")
+    }
+    let projection = std.text.join(fields,", ")
+    out.sql = "SELECT $projection FROM $from GROUP BY $partition"
+    out.count_plan = .Some(SummaryCountPlan { statement: out.sql.clone(), parameters: 0,
+        count: "SELECT COUNT(*) FROM (SELECT 1 FROM $from GROUP BY $partition) AS groups_" })
+}
