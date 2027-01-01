@@ -30,6 +30,7 @@ PATTERNS = (
     "deploy/nginx.conf.in", "deploy/briar.service",
     "compatibility/reports/django-tests.csv", "compatibility/reports/django-ports.json",
     "compatibility/reports/django-runtime.csv", "compatibility/reports/postgres-changes.csv", "compatibility/reports/runtime-areas.csv",
+    "compatibility/reports/combined-outstanding.csv", "compatibility/reports/postgres-ports-*.json",
     "compatibility/reports/outstanding.csv", "compatibility/audits/*.csv",
     "compatibility/reports/port-areas.csv", "compatibility/reports/port-status.csv", "compatibility/reports/template-audit.csv",
     "compatibility/reports/native.json", "compatibility/reports/load.json", "compatibility/reports/recovery.json",
@@ -189,6 +190,7 @@ def main():
     subprocess.run([sys.executable, ROOT / "scripts/outstanding.py"], check=True)
     check_reports(check_binary())
     subprocess.run([sys.executable, ROOT / "scripts/runtime_report.py", "--check"], check=True)
+    subprocess.run([sys.executable, ROOT / "scripts/postgres_report.py"], check=True)
     if args.verify_only:
         print(f"Verified the executable and evidence for {len(files)} package inputs")
         return
