@@ -1,0 +1,140 @@
+namespace briar
+
+/// PostgreSQL OIDs depend on the database that owns the extension.
+@derive(Copy,std.Eq)
+pub enum PgExtensionType { Hstore, Citext }
+
+@derive(std.Eq,std.Show)
+pub struct PgTypeOids {
+    pub scalar: Vec<i64> = [],
+    pub arrays: Vec<i64> = [],
+}
+
+pub fn pg_type_oids(name: str) -> PgTypeOids needs { sql.Db } fails { sql.Error } {
+    let rows = pg_read(.Query,"SELECT oid::bigint, typarray::bigint FROM pg_catalog.pg_type WHERE typname = ? ORDER BY oid",[.Text(name.clone())])?
+    let ids = PgTypeOids {}
+    for row in rows.items {
+        if row.vals.len() != 2 { fail sql.Error.Decode }
+        let .Int(oid) = row.vals[0] else { fail sql.Error.Decode }
+        let .Int(array_oid) = row.vals[1] else { fail sql.Error.Decode }
+        ids.scalar.push(oid)
+        ids.arrays.push(array_oid)
+    }
+    ids
+}
+
+@derive(Copy,std.Eq)
+pub enum PgTypeCodec { Hstore, HstoreArray, CitextArray }
+
+pub struct PgTypeHandlers {
+    pub hstore: PgTypeOids = PgTypeOids {},
+    pub citext: PgTypeOids = PgTypeOids {},
+}
+
+/// Select the text-protocol decoder for a field's type OID.
+pub fn PgTypeHandlers.codec(types: PgTypeHandlers, oid: i64) -> Option<PgTypeCodec> {
+    if oid <= 0 { return .None }
+    for key in types.hstore.scalar { if oid == key { return .Some(.Hstore) } }
+    for key in types.hstore.arrays { if oid == key { return .Some(.HstoreArray) } }
+    for key in types.citext.arrays { if oid == key { return .Some(.CitextArray) } }
+    .None
+}
+
+priv struct PgTypeCacheEntry {
+    alias: str,
+    kind: PgExtensionType,
+    ids: PgTypeOids,
+}
+
+/// Keep one registry per set of trusted database aliases. Pass a maintenance
+/// connection as None. Clear cached OIDs after replacing an extension.
+pub struct PgTypeRegistry {
+    priv cache: Vec<PgTypeCacheEntry> = [],
+    priv active: bool = false,
+}
+
+pub fn PgTypeRegistry.clear(mut registry: PgTypeRegistry) {
+    registry.cache = []
+}
+
+pub fn PgTypeRegistry.get(mut registry: PgTypeRegistry, alias: str, kind: PgExtensionType) -> PgTypeOids
+    needs { sql.Db } fails { sql.Error } {
+    if alias.is_empty() { fail sql.Error.Usage }
+    for item in registry.cache {
+        if item.kind == kind && item.alias == alias { return item.ids.clone() }
+    }
+    let name = match kind { .Hstore => "hstore", .Citext => "citext" }
+    let ids = pg_type_oids(name)?
+    registry.cache.push(PgTypeCacheEntry { alias: alias.clone(),kind,ids: ids.clone() })
+    ids
+}
+
+pub fn PgTypeRegistry.register_type_handlers(mut registry: PgTypeRegistry, alias: Option<str>) -> PgTypeHandlers
+    needs { sql.Db } fails { sql.Error } {
+    let .Some(name) = alias else { return PgTypeHandlers {} }
+    let hstore = registry.get(name,.Hstore)?
+    let citext = registry.get(name,.Citext)?
+    PgTypeHandlers { hstore: move hstore,citext: move citext }
+}
+
+/// Install on an existing connection, then subscribe to future connections.
+/// The owner forwards connection events using connection_created().
+pub fn PgTypeRegistry.install(mut registry: PgTypeRegistry, current: Option<str> = .None) -> PgTypeHandlers
+    needs { sql.Db } fails { sql.Error } {
+    let result = registry.register_type_handlers(current)?
+    registry.active = true
+    result
+}
+
+pub fn PgTypeRegistry.connection_created(mut registry: PgTypeRegistry, alias: Option<str>) -> Option<PgTypeHandlers>
+    needs { sql.Db } fails { sql.Error } {
+    if !registry.active || alias.is_none() { return .None }
+    .Some(registry.register_type_handlers(alias)?)
+}
+
+pub fn PgTypeRegistry.uninstall(mut registry: PgTypeRegistry) {
+    registry.active = false
+    registry.clear()
+}
+
+pub struct PgRangeMigration {
+    pub expression: str,
+    pub imports: Vec<str>,
+}
+
+priv fn pg_migration_endpoint(kind: PgRangeType, value: Option<str>) -> str fails { PgRangeConfigError } {
+    let .Some(s) = value else { return "None" }
+    match kind {
+        .Integer | .BigInteger => {
+            let number = std.num.parse_i64(s) ?? fail PgRangeConfigError.Value("Invalid integer endpoint.")
+            "$number"
+        },
+        .Decimal => {
+            let number = DbDecimal.parse(s) ?? fail PgRangeConfigError.Value("Invalid decimal endpoint.")
+            "Decimal('${number.text()}')"
+        },
+        .Date | .DateTime => fail PgRangeConfigError.Type("Date and timestamp endpoints require an explicit migration.")
+    }
+}
+
+/// Render a Django/psycopg 3 field-expression draft. No Python is executed.
+pub fn PgTypeRegistry.serialize_range(registry: PgTypeRegistry, field: PgRangeField, value: PgRangeValue)
+    -> PgRangeMigration fails { PgRangeConfigError } {
+    if !registry.active { fail PgRangeConfigError.Type("Cannot serialize: Range") }
+    if !pg_valid_bounds(value.bounds) { fail PgRangeConfigError.Value("Invalid range bounds.") }
+    let args = "empty=True"
+    if !value.empty {
+        let lower = pg_migration_endpoint(field.kind,value.lower)?
+        let upper = pg_migration_endpoint(field.kind,value.upper)?
+        let left = if value.lower.is_some() && value.bounds.starts_with("[") { "[" } else { "(" }
+        let right = if value.upper.is_some() && value.bounds.ends_with("]") { "]" } else { ")" }
+        args = "$lower, $upper, '$left$right'"
+    }
+    let module = "django.contrib.postgres.fields.ranges"
+    let driver = "psycopg.types.range"
+    let cls = pg_range_type_name(field.kind)
+    PgRangeMigration {
+        expression: "$module.$cls(default=$driver.Range($args))",
+        imports: ["import $module","import $driver"],
+    }
+}
