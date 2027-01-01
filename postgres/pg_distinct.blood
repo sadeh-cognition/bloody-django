@@ -1,0 +1,247 @@
+namespace briar
+
+/// PostgreSQL DISTINCT ON over a filtered QuerySet. Joins are descriptors:
+/// only those referenced by the final projection, order or keys are emitted.
+pub struct PgDistinct {
+    priv base: QuerySet,
+    priv keys: Vec<str> = [],
+    priv enabled: bool = false,
+    priv aliases: Vec<(str,str)> = [],
+    priv lower: bool = false,
+    priv maximum: Option<str> = .None,
+    priv joins: Vec<PgDistinctJoin> = [],
+}
+
+pub struct PgDistinctJoin {
+    pub name: str,
+    pub model: Model,
+    pub local: str,
+    pub remote: str,
+    pub parent: str = "",
+}
+
+@derive(std.Eq)
+pub enum PgDistinctIssue { InvalidField(str), TypeError(str), Unsupported(str) }
+
+pub fn QuerySet.pg_distinct(q: QuerySet) -> PgDistinct {
+    PgDistinct { base: q.clone(),enabled: q.distinct_rows }
+}
+
+pub fn PgDistinct.distinct(mut q: PgDistinct,fields: [str] = []) fails { PgDistinctIssue } {
+    if q.base.max_rows.is_some() || q.base.skip_rows > 0 {
+        fail PgDistinctIssue.TypeError("Cannot create distinct fields once a slice has been taken.")
+    }
+    q.keys = fields.to_vec()
+    q.enabled = true
+}
+
+pub fn PgDistinct.order_by(mut q: PgDistinct,fields: [str]) {
+    q.base.ordering = []
+    for field in fields {
+        let desc = field.starts_with("-")
+        let name = if desc { field[1..field.len()].clone() } else { field.clone() }
+        q.base.order_by(name,desc)
+    }
+}
+
+pub fn PgDistinct.register_lower(mut q: PgDistinct) { q.lower = true }
+pub fn PgDistinct.annotate_max(mut q: PgDistinct,name: str) { q.maximum = .Some(name.clone()) }
+
+pub fn PgDistinct.alias(mut q: PgDistinct,name: str,column: str) fails { PgDistinctIssue } {
+    if name.contains("__") || q.base.model.field(name).is_some() ||
+        q.base.model.field(column).is_none() || (try db_name(name)).is_err() {
+        fail PgDistinctIssue.InvalidField(name.clone())
+    }
+    for pair in q.aliases { if pair.0 == name { fail PgDistinctIssue.InvalidField(name.clone()) } }
+    q.aliases.push((name.clone(),column.clone()))
+}
+
+pub fn PgDistinct.join(mut q: PgDistinct,edge: PgDistinctJoin) fails { PgDistinctIssue } {
+    let source = q.base.model.clone()
+    let found = edge.parent.is_empty()
+    for other in q.joins {
+        if other.name == edge.name { fail PgDistinctIssue.InvalidField(edge.name.clone()) }
+        if other.name == edge.parent { source = other.model.clone(); found = true }
+    }
+    if !found || edge.name == "root" || edge.name.contains("__") || (try db_name(edge.name)).is_err() ||
+        source.field(edge.local).is_none() || edge.model.field(edge.remote).is_none() {
+        fail PgDistinctIssue.InvalidField(edge.name.clone())
+    }
+    q.joins.push(edge.clone())
+}
+
+pub fn PgDistinct.combine(q: PgDistinct,other: PgDistinct,op: Connector) -> PgDistinct fails { PgDistinctIssue } {
+    if q.enabled != other.enabled { fail PgDistinctIssue.TypeError("Cannot combine a unique query with a non-unique query.") }
+    if q.keys != other.keys { fail PgDistinctIssue.TypeError("Cannot combine queries with different distinct fields.") }
+    if q.base.model != other.base.model || op == .Xor ||
+        q.base.max_rows.is_some() || other.base.max_rows.is_some() || q.base.skip_rows > 0 || other.base.skip_rows > 0 {
+        fail PgDistinctIssue.TypeError("Only unsliced filters over the same model can be combined.")
+    }
+    let out = q.clone()
+    if !q.base.subqueries.is_empty() || !other.base.subqueries.is_empty() {
+        let (left,params) = db_select_sql(q.base,["id"],.PostgreSQL) ?? fail PgDistinctIssue.TypeError("Invalid left query.")
+        let (right,args) = db_select_sql(other.base,["id"],.PostgreSQL) ?? fail PgDistinctIssue.TypeError("Invalid right query.")
+        params.append_cloned(args)
+        let operator = if op == .Or { "OR" } else { "AND" }
+        out.base.condition = Q.empty()
+        out.base.subqueries = [SubqueryPart { sqlite: "",postgres: "(id IN ($left) $operator id IN ($right))",args: move params }]
+    } else if op == .Or && (q.base.condition.is_empty() || other.base.condition.is_empty()) {
+        out.base.condition = Q.empty()
+    } else { out.base.condition.extend(op,other.base.condition) }
+    out
+}
+
+priv fn pg_distinct_column(q: PgDistinct,key: str,mut used: Set<str>) -> str fails { PgDistinctIssue } {
+    let name = key.clone()
+    let fold = name.ends_with("__lower") && q.lower
+    if fold { name = name[0..name.len()-7].clone() }
+    for pair in q.aliases {
+        if name == pair.0 { name = pair.1.clone(); break }
+    }
+    let model = q.base.model.clone()
+    let table = "root"
+    let pos = name.find("__") ?? name.len()
+    if pos < name.len() {
+        table = name[0..pos].clone()
+        name = name[pos+2..name.len()].clone()
+        let found = for edge in q.joins {
+            if edge.name == table { model = edge.model.clone(); break true }
+        } else { false }
+        if !found { fail PgDistinctIssue.InvalidField(key.clone()) }
+        let _ = used.insert(table.clone())
+    }
+    if name == "pk" { name = "id" }
+    let col = model.column(name) ?? fail PgDistinctIssue.InvalidField(key.clone())
+    let source = db_name(table) ?? fail PgDistinctIssue.InvalidField(key.clone())
+    if !fold { return "$source.$col" }
+    if !(model.field(name) is .Some(field) && field.kind == .Text) { fail PgDistinctIssue.InvalidField(key.clone()) }
+    "LOWER($source.$col)"
+}
+
+priv fn pg_distinct_joins(q: PgDistinct,mut used: Set<str>) -> str fails { PgDistinctIssue } {
+    let n = q.joins.len()
+    while n > 0 {
+        n -= 1
+        let edge = q.joins[n]
+        if used.contains(edge.name) && !edge.parent.is_empty() { let _ = used.insert(edge.parent.clone()) }
+    }
+    let suffix = ""
+    for edge in q.joins {
+        if !used.contains(edge.name) { continue }
+        let parent = if edge.parent.is_empty() { "root" } else { edge.parent.clone() }
+        let table = db_name(edge.model.table) ?? fail PgDistinctIssue.InvalidField(edge.model.table.clone())
+        let alias = db_name(edge.name) ?? fail PgDistinctIssue.InvalidField(edge.name.clone())
+        let source = db_name(parent) ?? fail PgDistinctIssue.InvalidField(parent.clone())
+        let local = db_name(edge.local) ?? fail PgDistinctIssue.InvalidField(edge.local.clone())
+        let remote = db_name(edge.remote) ?? fail PgDistinctIssue.InvalidField(edge.remote.clone())
+        suffix.push(" LEFT OUTER JOIN $table $alias ON $source.$local = $alias.$remote")
+    }
+    suffix
+}
+
+pub struct PgDistinctPlan {
+    pub statement: str,
+    priv params: Vec<bsqlite.OwnedVal>,
+}
+
+pub fn PgDistinct.compile(q: PgDistinct,columns: [str] = []) -> PgDistinctPlan fails { PgDistinctIssue } {
+    if q.maximum.is_some() && !q.keys.is_empty() {
+        fail PgDistinctIssue.Unsupported("annotate() + distinct(fields) is not implemented.")
+    }
+    let used: Set<str> = Set.new()
+    let keys: Vec<str> = []
+    let projection: Vec<str> = []
+    let order: Vec<str> = []
+    for key in q.keys { keys.push(pg_distinct_column(q,key,mut used)?) }
+    let selected = columns.to_vec()
+    if selected.is_empty() {
+        selected.push("id")
+        for field in q.base.model.fields { selected.push(field.name.clone()) }
+    }
+    for column in selected {
+        let term = pg_distinct_column(q,column,mut used)?
+        for alias in q.aliases {
+            if column == alias.0 {
+                let name = db_name(column) ?? fail PgDistinctIssue.InvalidField(column.clone())
+                term.push(" AS $name")
+            }
+        }
+        projection.push(move term)
+    }
+    let group = ""
+    if q.maximum is .Some(field) {
+        let indexes: Vec<str> = []
+        for i in 0..projection.len() { indexes.push("${i+1}") }
+        group = " GROUP BY ${std.text.join(indexes,", ")}"
+        let value = pg_distinct_column(q,field,mut used)?
+        projection.push("MAX($value)")
+    }
+    for (column,desc) in q.base.ordering {
+        let term = pg_distinct_column(q,column,mut used)?
+        let suffix = if desc { " DESC" } else { " ASC" }
+        order.push("$term$suffix")
+    }
+    let unique = if !keys.is_empty() { "DISTINCT ON (${std.text.join(keys,", ")}) " }
+        else if q.enabled { "DISTINCT " } else { "" }
+    let source = q.base.clone()
+    source.max_rows = .None
+    source.skip_rows = 0
+    source.ordering = []
+    source.distinct_rows = false
+    let fields: Vec<str> = ["id"]
+    for field in source.model.fields { fields.push(field.name.clone()) }
+    let (inner,params) = db_select_sql(source,fields,.PostgreSQL) ?? fail PgDistinctIssue.InvalidField(source.model.table.clone())
+    let joins = pg_distinct_joins(q,mut used)?
+    let select = std.text.join(projection,", ")
+    let statement = "SELECT $unique$select FROM ($inner) AS \"root\"$joins$group"
+    if !order.is_empty() { statement.push(" ORDER BY ${std.text.join(order,", ")}") }
+    if q.base.max_rows is .Some(limit) { statement.push(" LIMIT $limit") }
+    if q.base.skip_rows > 0 { statement.push(" OFFSET ${q.base.skip_rows}") }
+    PgDistinctPlan { statement: move statement,params: move params }
+}
+
+pub fn PgDistinct.aggregate_max(q: PgDistinct,field: str) -> PgDistinctPlan fails { PgDistinctIssue } {
+    if !q.keys.is_empty() { fail PgDistinctIssue.Unsupported("aggregate() + distinct(fields) not implemented.") }
+    let column = q.base.model.column(field) ?? fail PgDistinctIssue.InvalidField(field.clone())
+    let compiled = q.compile([field.clone()])?
+    PgDistinctPlan { statement: "SELECT MAX($column) FROM (${compiled.statement}) AS \"selected\"",
+        params: move compiled.params }
+}
+
+pub fn PgDistinctPlan.values(plan: PgDistinctPlan) -> Vec<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    pg_strings(pg_read(.Query,plan.statement,pg_args(plan.params)?)?)?
+}
+
+pub fn PgDistinct.values(q: PgDistinct,columns: [str] = []) -> Vec<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let plan = q.compile(columns) ?? fail sql.Error.Usage
+    plan.values()?
+}
+
+pub fn PgDistinct.count(q: PgDistinct) -> i64 needs { sql.Db } fails { sql.Error } {
+    let plan = q.compile() ?? fail sql.Error.Usage
+    let text = "SELECT COUNT(*) FROM (${plan.statement}) AS \"distinct_count\""
+    let output = pg_read(.Query,text,pg_args(plan.params)?)?
+    let .Int(n) = output.items[0].vals[0] else { fail sql.Error.Decode }
+    n
+}
+
+pub fn PgDistinct.get(q: PgDistinct,column: str,value: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let filtered = q.clone()
+    filtered.base.filter(column,.Eq,value)
+    let rows = filtered.values()?
+    if rows.len() != 1 { fail sql.Error.Usage }
+    rows[0].clone()
+}
+
+/// PostgreSQL-specific IN subquery. Retain the inner ordering since it
+/// determines which ID wins. The shared SQL compiler preserves parameter order.
+pub fn PgDistinct.ordered_members(q: PgDistinct,outer: QuerySet) -> Vec<Vec<str>>
+    needs { sql.Db } fails { sql.Error } {
+    if q.base.model != outer.model { fail sql.Error.Usage }
+    let sub = q.compile(["id"]) ?? fail sql.Error.Usage
+    let fields: Vec<str> = ["id"]
+    for field in outer.model.fields { fields.push(field.name.clone()) }
+    let base = outer.clone()
+    base.subqueries.push(SubqueryPart { sqlite: "",postgres: "\"id\" IN (${sub.statement})",args: sub.params.clone() })
+    base.pg_values(fields)?
+}
