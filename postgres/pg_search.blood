@@ -1,0 +1,344 @@
+namespace briar
+
+// Full text expressions adapted from django/contrib/postgres/search.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq,std.Show)
+pub enum PgSearchError { Value(str), Type(str) }
+
+/// A literal configuration name or a per-row regconfig expression.
+@derive(std.Eq,std.Show)
+pub enum PgSearchConfig { Default, Named(str), Field(str) }
+
+pub enum PgSearchConfigArg { Name(str), Config(PgSearchConfig) }
+
+pub fn PgSearchConfig.from_parameter(value: Option<PgSearchConfigArg>) -> Option<PgSearchConfig> {
+    match value {
+        .None => .None,
+        .Some(.Name(name)) => .Some(.Named(name.clone())),
+        .Some(.Config(config)) => .Some(config.clone()),
+    }
+}
+
+@derive(Copy,std.Eq)
+pub enum PgSearchMode { Plain, Phrase, Raw, Web }
+
+@derive(Copy,std.Eq)
+pub enum PgWeight { A, B, C, D }
+
+pub enum PgSearchText { Field(str), Value(str) }
+
+priv struct PgVectorPart {
+    inputs: Vec<PgSearchText> = [],
+    config: PgSearchConfig = .Default,
+    weight: Option<PgWeight> = .None,
+    stored: Option<str> = .None,
+}
+
+/// Terms within a part are separated by a space. Adding vectors preserves
+/// separate configurations and weights, unlike concatenating input fields.
+pub struct PgSearchVector {
+    priv parts: Vec<PgVectorPart>,
+}
+
+pub fn PgSearchVector.expressions(inputs: [PgSearchText], config: PgSearchConfig = .Default,
+    weight: Option<PgWeight> = .None) -> PgSearchVector {
+    PgSearchVector { parts: [PgVectorPart { inputs: inputs.to_vec(), config: config.clone(), weight }] }
+}
+
+pub fn PgSearchVector.new(columns: [str], config: PgSearchConfig = .Default,
+    weight: Option<PgWeight> = .None) -> PgSearchVector {
+    let inputs: Vec<PgSearchText> = []
+    for key in columns { inputs.push(.Field(key.clone())) }
+    PgSearchVector.expressions(inputs,config,weight)
+}
+
+pub fn PgSearchVector.stored(column: str) -> PgSearchVector {
+    PgSearchVector { parts: [PgVectorPart { stored: .Some(column.clone()) }] }
+}
+
+pub fn PgSearchVector.add(a: PgSearchVector, b: PgSearchVector) -> PgSearchVector {
+    let out = a.clone()
+    out.parts.append_cloned(b.parts)
+    out
+}
+
+/// Dynamic configuration readers can pass a missing left operand and get
+/// the same diagnostic as Django. Typed code normally uses add().
+pub fn PgSearchVector.prepend(vector: PgSearchVector, other: Option<PgSearchVector>)
+    -> PgSearchVector fails { PgSearchError } {
+    let .Some(left) = other else {
+        fail PgSearchError.Type("SearchVector can only be combined with other SearchVector instances, got NoneType.")
+    }
+    left.add(vector)
+}
+
+priv enum PgSearchNode {
+    Term(PgSearchText,PgSearchMode,PgSearchConfig),
+    And, Or, Not,
+}
+
+pub struct PgSearchQuery {
+    priv nodes: Vec<PgSearchNode>,
+    priv config: PgSearchConfig,
+    priv display: str,
+}
+
+priv fn pg_search_repr(text: str) -> str {
+    let escaped = text.replace("\\","\\\\").replace("'","\\'").replace("\n","\\n").replace("\r","\\r")
+    "'$escaped'"
+}
+
+pub fn PgSearchQuery.new(term: str, mode: PgSearchMode = .Plain, config: PgSearchConfig = .Default) -> PgSearchQuery {
+    let value = pg_search_repr(term)
+    PgSearchQuery { nodes: [.Term(.Value(term.clone()),mode,config.clone())], config: config.clone(),
+        display: "SearchQuery(Value($value))" }
+}
+
+pub fn PgSearchQuery.field(column: str, mode: PgSearchMode = .Plain, config: PgSearchConfig = .Default) -> PgSearchQuery {
+    PgSearchQuery { nodes: [.Term(.Field(column.clone()),mode,config.clone())], config: config.clone(),
+        display: "SearchQuery(F($column))" }
+}
+
+pub fn PgSearchQuery.parse(term: str, search_type: str, config: PgSearchConfig = .Default)
+    -> PgSearchQuery fails { PgSearchError } {
+    let mode: PgSearchMode = match search_type {
+        "plain" => .Plain, "phrase" => .Phrase, "raw" => .Raw, "websearch" => .Web,
+        _ => fail PgSearchError.Value("Unknown search_type argument '$search_type'."),
+    }
+    PgSearchQuery.new(term,mode,config)
+}
+
+pub fn PgSearchQuery.repr(q: PgSearchQuery) -> str { q.display.clone() }
+
+pub fn PgSearchQuery.and_q(a: PgSearchQuery, b: PgSearchQuery) -> PgSearchQuery {
+    let out = a.clone()
+    out.nodes.append_cloned(b.nodes)
+    out.nodes.push(.And)
+    out.display = "(${a.display} && ${b.display})"
+    out
+}
+
+pub fn PgSearchQuery.or_q(a: PgSearchQuery, b: PgSearchQuery) -> PgSearchQuery {
+    let out = a.clone()
+    out.nodes.append_cloned(b.nodes)
+    out.nodes.push(.Or)
+    out.display = "(${a.display} || ${b.display})"
+    out
+}
+
+pub fn PgSearchQuery.negate(query: PgSearchQuery) -> PgSearchQuery {
+    let out = query.clone()
+    out.nodes.push(.Not)
+    out.display = "~${query.display}"
+    out
+}
+
+pub fn PgSearchQuery.prepend(query: PgSearchQuery, left: Option<PgSearchQuery>, connector: Connector)
+    -> PgSearchQuery fails { PgSearchError } {
+    let .Some(other) = left else {
+        fail PgSearchError.Type("SearchQuery can only be combined with other SearchQuery instances, got NoneType.")
+    }
+    match connector {
+        .And => other.and_q(query), .Or => other.or_q(query),
+        .Xor => fail PgSearchError.Value("Full text search supports AND and OR."),
+    }
+}
+
+priv struct PgSearchJoin {
+    alias: str,
+    model: Model,
+    column: str,
+}
+
+pub struct PgSearchPlan {
+    priv base: QuerySet,
+    priv joins: Vec<PgSearchJoin> = [],
+}
+
+/// Snapshot a queryset. Its filters, distinctness and slice select the
+/// input rows before search and ranking are applied.
+pub fn QuerySet.pg_search(q: QuerySet) -> PgSearchPlan { PgSearchPlan { base: q.clone() } }
+
+/// A nullable forward FK is preserved via a left join. Access its columns
+/// with alias__column in vector, query, and configuration expressions.
+pub fn PgSearchPlan.join(mut plan: PgSearchPlan, alias: str, column: str, parent: Model)
+    fails { sql.Error } {
+    if alias.len() > 63 || alias.contains("__") || alias == "document" { fail sql.Error.Usage }
+    let _ = db_name(alias) ?? fail sql.Error.Usage
+    let _ = db_name(parent.table) ?? fail sql.Error.Usage
+    let .Some(field) = plan.base.model.field(column) else { fail sql.Error.Usage }
+    if field.kind != .Foreign(parent.table.clone()) { fail sql.Error.Usage }
+    for link in plan.joins { if link.alias == alias { fail sql.Error.Usage } }
+    plan.joins.push(PgSearchJoin { alias: alias.clone(), model: parent.clone(), column: column.clone() })
+}
+
+priv fn pg_search_column(plan: PgSearchPlan, path: str) -> str fails { sql.Error } {
+    let separator: Option<u64> = try path.find("__")
+    if separator is .Some(pos) {
+        let alias = path[0..pos].clone()
+        let field = path[pos+2..path.len()].clone()
+        for link in plan.joins {
+            if link.alias == alias {
+                let key = link.model.column(field) ?? fail sql.Error.Usage
+                let prefix = db_name(alias) ?? fail sql.Error.Usage
+                return "$prefix.$key"
+            }
+        }
+        fail sql.Error.Usage
+    }
+    let column = plan.base.model.column(path) ?? fail sql.Error.Usage
+    "document.$column"
+}
+
+priv fn pg_search_from(plan: PgSearchPlan, mut args: Vec<sql.Val>) -> str fails { sql.Error } {
+    let fields: Vec<str> = ["id"]
+    for field in plan.base.model.fields { fields.push(field.name.clone()) }
+    let (inner,params) = db_select_sql(plan.base,fields,.PostgreSQL) ?? fail sql.Error.Usage
+    args.append_move(pg_args(params)?)
+    let sql_from = "($inner) AS document"
+    for link in plan.joins {
+        let table = db_name(link.model.table) ?? fail sql.Error.Usage
+        let alias = db_name(link.alias) ?? fail sql.Error.Usage
+        let fk = plan.base.model.column(link.column) ?? fail sql.Error.Usage
+        sql_from.push(" LEFT JOIN $table AS $alias ON document.$fk = $alias.id")
+    }
+    sql_from
+}
+
+priv fn pg_search_input(plan: PgSearchPlan, input: PgSearchText, mut args: Vec<sql.Val>) -> str fails { sql.Error } {
+    match input {
+        .Field(column) => {
+            let field = pg_search_column(plan,column)?
+            "CAST($field AS TEXT)"
+        },
+        .Value(value) => { args.push(sql.text(value)); "CAST(? AS TEXT)" },
+    }
+}
+
+priv fn pg_search_config(plan: PgSearchPlan, config: PgSearchConfig, mut args: Vec<sql.Val>) -> str fails { sql.Error } {
+    match config {
+        .Default => "",
+        .Named(name) => { args.push(sql.text(name)); "CAST(CAST(? AS TEXT) AS regconfig), " },
+        .Field(field) => {
+            let column = pg_search_column(plan,field)?
+            "CAST($column AS regconfig), "
+        },
+    }
+}
+
+priv fn pg_search_vector_sql(plan: PgSearchPlan, vector: PgSearchVector, mut args: Vec<sql.Val>)
+    -> str fails { sql.Error } {
+    let parts: Vec<str> = []
+    for chunk in vector.parts {
+        if chunk.stored is .Some(column) {
+            parts.push(pg_search_column(plan,column)?)
+            continue
+        }
+        if chunk.inputs.is_empty() { fail sql.Error.Usage }
+        let config = pg_search_config(plan,chunk.config,mut args)?
+        let terms: Vec<str> = []
+        for term in chunk.inputs {
+            let input = pg_search_input(plan,term,mut args)?
+            terms.push("COALESCE($input, '')")
+        }
+        let document = std.text.join(terms," || ' ' || ")
+        let sql_vector = "to_tsvector($config$document)"
+        if chunk.weight is .Some(weight) {
+            let code = match weight { .A => "A", .B => "B", .C => "C", .D => "D" }
+            sql_vector = "setweight($sql_vector, '$code')"
+        }
+        parts.push(move sql_vector)
+    }
+    if parts.is_empty() { fail sql.Error.Usage }
+    let joined = std.text.join(parts," || ")
+    "($joined)"
+}
+
+priv fn pg_search_query_sql(plan: PgSearchPlan, query: PgSearchQuery, mut args: Vec<sql.Val>)
+    -> str fails { sql.Error } {
+    let stack: Vec<str> = []
+    for node in query.nodes {
+        match node {
+            .Term(input,mode,config) => {
+                let func = match mode {
+                    .Plain => "plainto_tsquery", .Phrase => "phraseto_tsquery",
+                    .Raw => "to_tsquery", .Web => "websearch_to_tsquery",
+                }
+                let prefix = pg_search_config(plan,config,mut args)?
+                let term = pg_search_input(plan,input,mut args)?
+                stack.push("$func($prefix$term)")
+            },
+            .Not => {
+                let term = stack.pop() ?? fail sql.Error.Usage
+                stack.push("!!($term)")
+            },
+            .And | .Or => {
+                let rhs = stack.pop() ?? fail sql.Error.Usage
+                let lhs = stack.pop() ?? fail sql.Error.Usage
+                let op = if node is .And { "&&" } else { "||" }
+                stack.push("($lhs $op $rhs)")
+            },
+        }
+    }
+    if stack.len() != 1 { fail sql.Error.Usage }
+    stack[0].clone()
+}
+
+priv fn pg_search_ids(rows: sql.Rows) -> Vec<i64> fails { sql.Error } {
+    let ids: Vec<i64> = []
+    for row in rows.items {
+        if row.vals.len() != 1 { fail sql.Error.Decode }
+        let .Int(id) = row.vals[0] else { fail sql.Error.Decode }
+        ids.push(id)
+    }
+    ids
+}
+
+pub fn PgSearchPlan.statement(plan: PgSearchPlan, vector: PgSearchVector, query: PgSearchQuery)
+    -> (str,Vec<sql.Val>) fails { sql.Error } {
+    let args: Vec<sql.Val> = []
+    let source = pg_search_from(plan,mut args)?
+    let vec = pg_search_vector_sql(plan,vector,mut args)?
+    let expr = pg_search_query_sql(plan,query,mut args)?
+    ("SELECT document.id FROM $source WHERE $vec @@ $expr ORDER BY document.id",move args)
+}
+
+pub fn PgSearchPlan.search(plan: PgSearchPlan, vector: PgSearchVector, query: PgSearchQuery)
+    -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let (statement,args) = plan.statement(vector,query)?
+    pg_search_ids(pg_read(.Query,statement,args)?)?
+}
+
+/// Plain string comparisons inherit the vector configuration.
+pub fn PgSearchPlan.find(plan: PgSearchPlan, vector: PgSearchVector, term: str)
+    -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    if vector.parts.is_empty() { fail sql.Error.Usage }
+    plan.search(vector,PgSearchQuery.new(term,.Plain,vector.parts[0].config))?
+}
+
+/// The field__search shortcut inherits the configuration from the query.
+pub fn PgSearchPlan.lookup(plan: PgSearchPlan, column: str, query: PgSearchQuery)
+    -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    plan.search(PgSearchVector.new([column.clone()],query.config),query)?
+}
+
+/// Refresh a declared native tsvector column on the selected rows. Include
+/// that column as .Text in the metadata, and keep it out of text projections.
+pub fn PgSearchPlan.refresh(plan: PgSearchPlan, column: str, vector: PgSearchVector)
+    -> i64 needs { sql.Db } fails { sql.Error } {
+    if !plan.joins.is_empty() || column == "id" { fail sql.Error.Usage }
+    let table = db_name(plan.base.model.table) ?? fail sql.Error.Usage
+    let target = plan.base.model.column(column) ?? fail sql.Error.Usage
+    let args: Vec<sql.Val> = []
+    let vec = pg_search_vector_sql(plan,vector,mut args)?
+    let (inner,values) = db_select_sql(plan.base,["id"],.PostgreSQL) ?? fail sql.Error.Usage
+    args.append_move(pg_args(values)?)
+    sql.exec("UPDATE $table AS document SET $target = $vec WHERE document.id IN ($inner)",args)?
+}
+
+/// Column-vs-column lookup, equivalent to supplying an F expression.
+pub fn PgSearchPlan.lookup_field(plan: PgSearchPlan, column: str, query_column: str)
+    -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    plan.lookup(column,PgSearchQuery.field(query_column))?
+}

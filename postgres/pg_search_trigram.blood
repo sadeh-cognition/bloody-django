@@ -1,0 +1,98 @@
+namespace briar
+
+// PostgreSQL pg_trgm lookups, similarity and distance. Based on
+// django/contrib/postgres/search.py and lookups.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(Copy,std.Eq)
+pub enum PgTrigramMode { Whole, Word, StrictWord }
+
+pub struct PgTrigramOptions {
+    /// Optional lookup operator. Independent from the scoring function.
+    pub matching: Option<PgTrigramMode> = .None,
+    pub scoring: PgTrigramMode = .Whole,
+    pub distance: bool = false,
+    /// Inclusive upper bound for distance or lower bound for similarity.
+    pub threshold: Option<f64> = .None,
+    /// Override the input with a concatenation. The result still returns
+    /// the original column, including when a literal prefix was added.
+    pub concat: Vec<PgSearchText> = [],
+    pub limit: Option<u64> = .None,
+}
+
+pub struct PgTrigramHit {
+    pub id: i64,
+    pub text: Option<str>,
+    pub score: f64,
+}
+
+priv fn pg_trigram_metric(mode: PgTrigramMode, distance: bool) -> str {
+    if distance {
+        return match mode {
+            .Whole => "(candidate <-> CAST(? AS TEXT))",
+            .Word => "(CAST(? AS TEXT) <<-> candidate)",
+            .StrictWord => "(CAST(? AS TEXT) <<<-> candidate)",
+        }
+    }
+    match mode {
+        .Whole => "similarity(candidate,CAST(? AS TEXT))",
+        .Word => "word_similarity(CAST(? AS TEXT),candidate)",
+        .StrictWord => "strict_word_similarity(CAST(? AS TEXT),candidate)",
+    }
+}
+
+/// Rank non-null strings using pg_trgm. Install the extension in the
+/// application database separately. This operation never alters the schema.
+pub fn PgSearchPlan.trigram(plan: PgSearchPlan, column: str, term: str, options: PgTrigramOptions = PgTrigramOptions {})
+    -> Vec<PgTrigramHit> needs { sql.Db } fails { sql.Error } {
+    let args: Vec<sql.Val> = []
+    let field = pg_search_column(plan,column)?
+    let expr = "CAST($field AS TEXT)"
+    if !options.concat.is_empty() {
+        let terms: Vec<str> = []
+        for part in options.concat {
+            let item = pg_search_input(plan,part,mut args)?
+            terms.push("COALESCE($item,'')")
+        }
+        let joined = std.text.join(terms," || ")
+        expr = "($joined)"
+    }
+    let source = pg_search_from(plan,mut args)?
+    let base = "SELECT document.id AS pk, CAST($field AS TEXT) AS original, $expr AS candidate FROM $source"
+    let metric = pg_trigram_metric(options.scoring,options.distance)
+    let scored = "SELECT pk, original, $metric AS score FROM ($base) AS candidates WHERE candidate IS NOT NULL"
+    // The scoring expression precedes the candidate subquery in SQL.
+    let params: Vec<sql.Val> = [sql.text(term)]
+    params.append_move(move args)
+    if options.matching is .Some(mode) {
+        let op = match mode { .Whole => "%", .Word => "%>", .StrictWord => "%>>" }
+        scored.push(" AND candidate $op CAST(? AS TEXT)")
+        params.push(sql.text(term))
+    }
+    let statement = "SELECT pk,original,CAST(score AS TEXT) FROM ($scored) AS scores"
+    if options.threshold is .Some(cutoff) {
+        if !(cutoff >= 0.0 && cutoff <= 1.0) { fail sql.Error.Usage }
+        let op = if options.distance { "<=" } else { ">=" }
+        statement.push(" WHERE scores.score $op CAST(CAST(? AS TEXT) AS FLOAT8)")
+        params.push(sql.text("$cutoff"))
+    }
+    let direction = if options.distance { "ASC" } else { "DESC" }
+    statement.push(" ORDER BY scores.score $direction, pk")
+    if options.limit is .Some(n) {
+        if n > 9223372036854775807 { fail sql.Error.Usage }
+        statement.push(" LIMIT $n")
+    }
+    let rows = pg_read(.Query,statement,params)?
+    let out: Vec<PgTrigramHit> = []
+    for row in rows.items {
+        if row.vals.len() != 3 { fail sql.Error.Decode }
+        let .Int(id) = row.vals[0] else { fail sql.Error.Decode }
+        let text: Option<str> = match row.vals[1] {
+            .Text(value) => .Some(value.clone()), .Null => .None, _ => fail sql.Error.Decode,
+        }
+        let .Text(raw) = row.vals[2] else { fail sql.Error.Decode }
+        let score = std.num.parse_f64(raw) ?? fail sql.Error.Decode
+        out.push(PgTrigramHit { id, text, score })
+    }
+    out
+}
