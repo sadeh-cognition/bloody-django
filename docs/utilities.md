@@ -94,3 +94,18 @@ For redirect destinations use `redirect_target_allowed`. The Django utility `url
 `FeedStylesheet.lazy` accepts a `LazyObject` that returns the stylesheet URL. Rendering resolves it once and derives the media type from the resolved URL. An empty feed's `latest_post_date` uses UTC, including when a frozen `ZoneContext` has `use_tz` disabled.
 
 `compress_sequence` batches small inputs in 64 KiB blocks. It returns a sequence of gzip members. Use `GzipSequence.feed` followed by `finish` for streaming. Receivers must support concatenated members. Existing HTTP compression policies are unchanged.
+
+## Deferred string formatting
+
+Use `format_lazy` with a literal `.Text` or a translatable `.Message`. Pass the current `Translator` to `render`. The result is plain text. Escape it in the target output context.
+
+```blood
+let env = LazyFormatBindings {}
+let line = format_lazy(.Text("{0[project]} / {name}"),[.Mapping("labels")],[("name",.Text("issue"))])
+env.set("labels","project",.Text("April"))
+assert line.render(tr,env)? == "April / issue"
+env.set("labels","project",.Text("May"))
+assert line.render(tr,env)? == "May / issue"
+```
+
+Fields support automatic or numbered positions, keyword names and one sequence or mapping index. Full Python format specifications and arbitrary attribute access remain unsupported.
