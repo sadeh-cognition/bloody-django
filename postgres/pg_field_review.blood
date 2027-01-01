@@ -1,0 +1,95 @@
+namespace briar
+
+/// Insert on models with a non-default numeric primary key. Let the server
+/// enforce a missing key, including any column defaults in the schema.
+pub fn Model.pg_insert_pk(model: Model,key: str,values: [(str,str)]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let returning = model.column(key) ?? fail sql.Error.Usage
+    let (stmt,params) = db_write_sql(model,.None,values) ?? fail sql.Error.Usage
+    let rows = pg_read(.Returning,"$stmt RETURNING $returning",pg_args(params)?)?
+    if rows.items.len() != 1 { fail sql.Error.Decode }
+    let .Int(value) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+    value
+}
+
+pub enum PgArrayElement { Column(str), AsString(str) }
+
+pub fn Model.pg_json_array_plan(model: Model,elements: [PgArrayElement]) -> PgDistinctPlan fails { sql.Error } {
+    let table = db_name(model.table) ?? fail sql.Error.Usage
+    let cols: Vec<str> = []
+    for item in elements {
+        match item {
+            .Column(key) => cols.push(model.column(key) ?? fail sql.Error.Usage),
+            .AsString(key) => {
+                let col = model.column(key) ?? fail sql.Error.Usage
+                cols.push("($col)::varchar")
+            },
+        }
+    }
+    let args = std.text.join(cols,", ")
+    PgDistinctPlan { statement: "SELECT jsonb_build_array($args)::text FROM $table",params: [] }
+}
+
+/// Compare assigned dates against a timestamp field shifted by an exact
+/// interval. Integer microseconds avoid rounding at equality boundaries.
+pub fn Model.pg_after_shift(model: Model,result: str,assigned: str,start: str,delay_us: i64,inclusive: bool)
+    -> Vec<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let table = db_name(model.table) ?? fail sql.Error.Usage
+    let target = model.column(result) ?? fail sql.Error.Usage
+    let left = model.column(assigned) ?? fail sql.Error.Usage
+    let right = model.column(start) ?? fail sql.Error.Usage
+    let op = if inclusive { ">=" } else { ">" }
+    let stmt = "SELECT $target FROM $table WHERE $left $op $right - CAST(? AS interval) ORDER BY $target"
+    pg_strings(pg_read(.Query,stmt,[.Text("$delay_us microseconds")])?)?
+}
+
+@derive(Copy)
+pub enum PgDurationPart { Second, Day, Hour, Minute }
+
+pub fn Model.pg_duration_part(model: Model,field: str,part: PgDurationPart) -> str fails { sql.Error } {
+    let col = model.column(field) ?? fail sql.Error.Usage
+    let unit = match part { .Day => "DAY",.Hour => "HOUR",.Minute => "MINUTE",.Second => "SECOND" }
+    // A timedelta stores a nonnegative sub-day remainder, including for
+    // negative fractional intervals. PostgreSQL differences can have a sign
+    // on their time component. Normalize before truncating to an integer.
+    let seconds = "EXTRACT(EPOCH FROM $col)"
+    let days = "floor($seconds / 86400)"
+    if part is .Day { return "($days)::integer" }
+    let rest = "($seconds - $days * 86400)"
+    let divisor = if unit == "HOUR" { 3600i64 } else if unit == "MINUTE" { 60i64 } else { 1i64 }
+    let modulus = if unit == "HOUR" { 24i64 } else { 60i64 }
+    "mod(floor($rest / $divisor),$modulus)::integer"
+}
+
+pub fn PgZonedColumn.set(column: PgZonedColumn,query: QuerySet,value: PgAwareParameter)
+    -> i64 needs { sql.Db } fails { sql.Error } {
+    if query.model != column.model { fail sql.Error.Usage }
+    query.pg_update([(column.field.clone(),.Some(value.text.clone()))])?
+}
+
+pub fn PgZonedColumn.save(column: PgZonedColumn,id: i64,value: PgAwareParameter)
+    -> i64 needs { sql.Db } fails { sql.Error } {
+    column.model.pg_update(id,[(column.field.clone(),value.text.clone())])?
+}
+
+@derive(Copy)
+pub enum PgRelatedPath { Object, PrimaryKey }
+
+/// Normalize a relation and its explicit primary-key lookup to the same
+/// column without discarding DISTINCT ON ordering in the inner projection.
+pub fn Model.pg_related_ids(parent: Model,relation: PgDistinct,foreign_key: str,path: PgRelatedPath,
+    metric: str,minimum: i64) -> Vec<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let child = relation.base.model
+    let outer = db_name(parent.table) ?? fail sql.Error.Usage
+    let inner = db_name(child.table) ?? fail sql.Error.Usage
+    let link = child.column(foreign_key) ?? fail sql.Error.Usage
+    let value = child.column(metric) ?? fail sql.Error.Usage
+    let pk = child.column("id") ?? fail sql.Error.Usage
+    let plan = relation.compile(["id"]) ?? fail sql.Error.Usage
+    let args = pg_args(plan.params)?
+    args.push(.Int(minimum))
+    let stmt = match path {
+        .PrimaryKey => "SELECT p.id FROM $outer p JOIN $inner c ON c.$link=p.id WHERE c.$pk IN (${plan.statement}) AND c.$value >= ? ORDER BY p.id",
+        .Object => "SELECT p.id FROM $outer p JOIN $inner c ON c.$link=p.id JOIN (${plan.statement}) picked ON picked.$pk=c.$pk WHERE c.$value >= ? ORDER BY p.id",
+    }
+    pg_strings(pg_read(.Query,stmt,args)?)?
+}
