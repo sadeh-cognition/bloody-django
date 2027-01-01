@@ -1,0 +1,141 @@
+namespace briar
+
+// Field-derived indexes and deferred LIKE indexes follow Django 5.2.20's
+// PostgreSQL schema editor. Copyright Django Software Foundation and
+// contributors. See compatibility/LICENSE.Django.
+
+priv fn pg_ix_derived_name(model: Model, key: str, suffix: str) -> str fails { PgIndexError } {
+    let _ = pg_ix_name(model.table)?
+    let _ = pg_ix_name(key)?
+    let table = model.table.clone()
+    let digest = db_hash_md5("$table$key")
+    let prefix = if table.len() > 22 { table[0..22].clone() } else { table.clone() }
+    let field = if key.len() > 24 { key[0..24].clone() } else { key.clone() }
+    "${prefix}_${field}_${digest[0..8]}_$suffix"
+}
+
+priv fn pg_ix_derived(model: Model, field: Field, indexed: bool)
+    -> Vec<PgIndexSpec> fails { PgIndexError } {
+    let result: Vec<PgIndexSpec> = []
+    let column = field.name.clone()
+    if indexed && !field.unique {
+        let name = pg_ix_derived_name(model,column,"idx")?
+        let index = DbIndex { name,table: model.table.clone(),fields: [column.clone()] }
+        result.push(PgIndexSpec.new(index)?)
+    }
+    if (indexed || field.unique) && field.kind == .Text {
+        let op = if field.max_length > 0 { "varchar_pattern_ops" } else { "text_pattern_ops" }
+        let name = pg_ix_derived_name(model,column,"like")?
+        let index = DbIndex { name,table: model.table.clone(),fields: [column.clone()] }
+        result.push(PgIndexSpec { index,opclasses: [op] })
+    }
+    result
+}
+
+/// Add PostgreSQL pattern operator classes for indexed or unique text
+/// columns. Implicit unique constraints already provide the ordinary B-tree.
+/// Relations declared without a physical column contribute no extra index.
+pub fn Model.pg_index_plan(model: Model, indexed: [str] = [], declared: [DbIndex] = [], relations: [DbRelation] = [])
+    -> Vec<PgIndexSpec> fails { PgIndexError } {
+    let names: Vec<str> = []
+    let virtual: Vec<str> = []
+    for relation in relations {
+        if relation.owner != model || virtual.contains(relation.name) {
+            fail PgIndexError.Invalid("Invalid relation on index plan.")
+        }
+        virtual.push(relation.name.clone())
+    }
+    for key in indexed {
+        if key == "id" || names.contains(key) { fail PgIndexError.Invalid("Invalid or duplicate indexed field.") }
+        if model.field(key).is_none() {
+            if virtual.contains(key) { continue }
+            fail PgIndexError.Invalid("Unknown indexed field.")
+        }
+        names.push(key.clone())
+    }
+    let result: Vec<PgIndexSpec> = []
+    for field in model.fields {
+        let explicit = names.contains(field.name) || field.kind is .Foreign(_)
+        result.append_move(pg_ix_derived(model,field,explicit)?)
+    }
+    for index in declared { result.push(PgIndexSpec.new(index)?) }
+    let used: Vec<str> = []
+    for spec in result {
+        if used.contains(spec.index.name) { fail PgIndexError.Invalid("Duplicate index name.") }
+        used.push(spec.index.name.clone())
+        let _ = spec.create_sql(model)?
+    }
+    result
+}
+
+/// Plan newly added text columns and their inline unique constraints.
+/// The deferred pattern indexes are derived from the final field states.
+pub struct PgTextIndexEditor {
+    priv current: Model,
+    priv additions: Vec<str> = [],
+    priv indexed: Vec<str> = [],
+    priv ddl: Vec<str> = [],
+}
+
+pub fn PgTextIndexEditor.new(model: Model) -> PgTextIndexEditor {
+    PgTextIndexEditor { current: model.clone() }
+}
+
+pub fn PgTextIndexEditor.model(editor: PgTextIndexEditor) -> Model { editor.current.clone() }
+
+pub fn PgTextIndexEditor.add_field(mut editor: PgTextIndexEditor, field: Field, indexed: bool = false)
+    fails { PgIndexError } {
+    if field.kind != .Text || field.max_length > 10485760 || field.default_value.is_some() ||
+        editor.current.field(field.name).is_some() { fail PgIndexError.Invalid("Expected a new text column without a default.") }
+    let table = pg_ix_name(editor.current.table)?
+    let column = pg_ix_name(field.name)?
+    let datatype = if field.max_length == 0 { "text" } else { "varchar(${field.max_length})" }
+    let statement = "ALTER TABLE $table ADD COLUMN $column $datatype"
+    if !field.nullable { statement.push(" NOT NULL") }
+    if field.unique {
+        let name = pg_ix_name(pg_ix_derived_name(editor.current,field.name,"uniq")?)?
+        statement.push(" CONSTRAINT $name UNIQUE")
+    }
+    editor.ddl.push(move statement)
+    editor.additions.push(field.name.clone())
+    if indexed { editor.indexed.push(field.name.clone()) }
+    editor.current.fields.push(field.clone())
+}
+
+/// Deliberately limited to fields added within this same plan, so a
+/// user-managed constraint cannot be removed by guessing its name.
+pub fn PgTextIndexEditor.alter_unique(mut editor: PgTextIndexEditor, key: str, unique: bool)
+    fails { PgIndexError } {
+    if !editor.additions.contains(key) { fail PgIndexError.Invalid("Expected a field added by this editor.") }
+    let table = pg_ix_name(editor.current.table)?
+    let column = pg_ix_name(key)?
+    let name = pg_ix_name(pg_ix_derived_name(editor.current,key,"uniq")?)?
+    for i in 0..editor.current.fields.len() {
+        if editor.current.fields[i].name != key { continue }
+        if editor.current.fields[i].unique == unique { return }
+        if unique { editor.ddl.push("ALTER TABLE $table ADD CONSTRAINT $name UNIQUE ($column)") }
+        else { editor.ddl.push("ALTER TABLE $table DROP CONSTRAINT $name") }
+        editor.current.fields[i].unique = unique
+        return
+    }
+    fail PgIndexError.Invalid("Unknown field.")
+}
+
+pub fn PgTextIndexEditor.deferred_sql(editor: PgTextIndexEditor) -> Vec<PgIndexSpec> fails { PgIndexError } {
+    let deferred: Vec<PgIndexSpec> = []
+    for key in editor.additions {
+        let field = editor.current.field(key) ?? fail PgIndexError.Invalid("Unknown field.")
+        deferred.append_move(pg_ix_derived(editor.current,field,editor.indexed.contains(key))?)
+    }
+    deferred
+}
+
+pub fn PgTextIndexEditor.apply(editor: PgTextIndexEditor) needs { sql.Db } fails { sql.Error } {
+    let pending = editor.deferred_sql() ?? fail sql.Error.Usage
+    sql.tx(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } {
+            for statement in editor.ddl { let _ = sql.exec(statement,[])? }
+            for spec in pending { let _ = spec.create(editor.current)? }
+        }
+    })?
+}

@@ -1,0 +1,189 @@
+namespace briar
+
+// Adapted from tests/indexes/tests.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+test "postgres indexes.tests.SchemaIndexesPostgreSQLTests.test_text_indexes" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_ix_test_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let model = Model { table: "indexes_indexedarticle", fields: [
+                        Field { name: "headline",kind: .Text,max_length: 100 },
+                        Field { name: "body",kind: .Text },
+                        Field { name: "slug",kind: .Text,max_length: 40,unique: true },
+                    ] }
+                    let _ = sql.exec("CREATE TEMP TABLE indexes_indexedarticle (id serial PRIMARY KEY,headline varchar(100) NOT NULL,body text NOT NULL,slug varchar(40) UNIQUE NOT NULL) ON COMMIT DROP",[])?
+                    let plan = model.pg_index_plan(["headline","body"]) ?? fail sql.Error.Usage
+                    assert plan.len() == 5
+                    let statements: Vec<str> = []
+                    for item in plan {
+                        let (definition,_) = pg_ix_roundtrip(model,item,"btree")?
+                        statements.push(definition.sql.clone())
+                    }
+                    assert statements[1].contains("(\"headline\" varchar_pattern_ops)")
+                    assert statements[3].contains("(\"body\" text_pattern_ops)")
+                    assert statements[4].contains("(\"slug\" varchar_pattern_ops)")
+                }
+            })?
+        }
+    }
+}
+
+test "postgres indexes.tests.SchemaIndexesPostgreSQLTests.test_virtual_relation_indexes" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_ix_test_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let model = pg_ix_fixture(.Article)?
+                    let translations = pg_ix_model(.Translation)
+                    let relation = DbRelation.reverse(model,"translation",translations,"article_id") ?? fail sql.Error.Usage
+                    let index = DbIndex { name: "article_headline_pub_date_idx",table: model.table.clone(),fields: ["headline","pub_date"] }
+                    let plan = model.pg_index_plan(["translation"],[index.clone()],[relation.clone()]) ?? fail sql.Error.Usage
+                    assert plan.len() == 1 && plan[0].index == index
+                    let (_,info) = pg_ix_roundtrip(model,plan[0],"btree")?
+                    assert info.columns == ["headline","pub_date"]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres indexes.tests.SchemaIndexesTests.test_alter_field_unique_false_removes_deferred_sql" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_ix_test_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let model = pg_ix_fixture(.Translation)?
+                    let editor = PgTextIndexEditor.new(model)
+                    let added = Field { name: "charfield_added",kind: .Text,max_length: 127,unique: true }
+                    let altered = Field { name: "charfield_altered",kind: .Text,max_length: 127,unique: true }
+                    editor.add_field(added) ?? fail sql.Error.Usage
+                    editor.add_field(altered) ?? fail sql.Error.Usage
+                    let before = editor.deferred_sql() ?? fail sql.Error.Usage
+                    assert before.len() == 2
+                    editor.alter_unique("charfield_altered",false) ?? fail sql.Error.Usage
+                    let after = editor.deferred_sql() ?? fail sql.Error.Usage
+                    assert after.len() == 1
+                    assert after[0].index.name.contains("charfield_added")
+                    editor.apply()?
+                    assert model.pg_index_info(after[0].index.name)?.is_some()
+                    assert model.pg_index_info(before[1].index.name)?.is_none()
+                    let _ = sql.exec("INSERT INTO indexes_articletranslation(article_id,language,charfield_added,charfield_altered) VALUES (1,'en','one','same'),(2,'fr','two','same')",[])?
+                    let count = model.objects().pg_count()?
+                    assert count == 2
+                }
+            })?
+        }
+    }
+}
+
+test "PostgreSQL index definitions reject invalid identifiers and inconsistent plans" {
+    let model = pg_ix_model(.Char)
+    let spec = pg_ix_spec(model,"safe_idx",["field"])
+    spec.opclasses = ["text_pattern_ops,other"]
+    assert (try spec.create_sql(model)) is .Err(.Invalid(_))
+    spec.opclasses = []
+    spec.include = ["field"]
+    assert (try spec.create_sql(model)) is .Err(.Invalid(_))
+    spec.include = ["missing"]
+    assert (try spec.create_sql(model)) is .Err(.Invalid(_))
+    spec.include = []
+    spec.tablespace = "db space"
+    assert (try spec.create_sql(model)) is .Err(.Invalid(_))
+    spec.tablespace = ""
+    spec.options.fastupdate = .Some(true)
+    assert (try spec.create_sql(model)) is .Err(.Invalid(_))
+    spec.options = PgIndexOptions {}
+    spec.index.fields = []
+    spec.expressions = [PgIndexKey { expression: .Lower("field"),collation: "not a collation" }]
+    assert (try spec.create_sql(model)) is .Err(.Invalid(_))
+    let state = std.json.encode(spec)
+    assert std.json.decode<PgIndexSpec>(state)? == spec
+}
+
+test "PostgreSQL scoped removal and quoted predicate" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_ix_test_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let model = pg_ix_fixture(.Text)?
+                    let other = pg_ix_fixture(.Article)?
+                    let spec = pg_ix_spec(model,"scope_idx",["field"])
+                    spec.condition = .Some(.Contains("field","O'Reilly\\more"))
+                    let _ = spec.create(model)?
+                    let info = model.pg_index_info("scope_idx")? ?? fail sql.Error.Decode
+                    assert info.predicate.contains("Reilly")
+                    let wrong = pg_ix_spec(other,"scope_idx",["headline"])
+                    assert (try wrong.remove(other)) is .Err(.Usage)
+                    assert model.pg_index_info("scope_idx")?.is_some()
+                    spec.remove(model)?
+                    assert model.pg_index_info("scope_idx")?.is_none()
+                }
+            })?
+        }
+    }
+}
+
+test "PostgreSQL partial uniqueness is enforced only on matching rows" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_ix_test_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let model = pg_ix_fixture(.Indexed)?
+                    let spec = pg_ix_spec(model,"unique_bodies",["body"])
+                    spec.index.unique = true
+                    spec.condition = .Some(.Contains("headline","China"))
+                    let _ = spec.create(model)?
+                    let first: Vec<(str,str)> = [("headline","China"),("body","duplicate")]
+                    let skipped: Vec<(str,str)> = [("headline","Elsewhere"),("body","duplicate")]
+                    let inserted = model.pg_bulk_insert([first.clone(),skipped.clone(),skipped.clone()])?
+                    assert inserted.len() == 3
+                    let duplicate = try model.pg_bulk_insert([first.clone()])
+                    assert duplicate is .Err(.UniqueViolation)
+                    assert model.objects().pg_count()? == 3
+                    spec.remove(model)?
+                    let _ = model.pg_insert(first)?
+                    assert model.objects().pg_count()? == 4
+                }
+            })?
+        }
+    }
+}
+
+test "PostgreSQL deferred index conflicts roll back the added column" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_ix_test_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let model = pg_ix_fixture(.Translation)?
+                    let editor = PgTextIndexEditor.new(model)
+                    editor.add_field(Field { name: "tag",kind: .Text,unique: true }) ?? fail sql.Error.Usage
+                    let pending = editor.deferred_sql() ?? fail sql.Error.Usage
+                    let reserved = pg_ix_spec(model,pending[0].index.name,["language"])
+                    let _ = reserved.create(model)?
+                    assert (try editor.apply()).is_err()
+                    let query = "SELECT attname::text FROM pg_catalog.pg_attribute WHERE attrelid=pg_catalog.to_regclass(?) AND attname='tag' AND NOT attisdropped"
+                    assert pg_read(.Query,query,[sql.text(model.table)])?.items.is_empty()
+                    let actual = model.pg_index_info(reserved.index.name)? ?? fail sql.Error.Decode
+                    assert actual.columns == ["language"]
+                    reserved.remove(model)?
+                    editor.apply()?
+                    assert pg_read(.Query,query,[sql.text(model.table)])?.items.len() == 1
+                }
+            })?
+        }
+    }
+}

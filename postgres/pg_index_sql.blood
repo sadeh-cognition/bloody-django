@@ -1,0 +1,168 @@
+namespace briar
+
+/// SQL plus dependencies for schema inspection. Column membership includes
+/// INCLUDE, condition and expression references.
+pub struct PgIndexSql {
+    pub sql: str,
+    pub table: str,
+    pub columns: Vec<str>,
+}
+
+pub fn PgIndexSql.references_column(definition: PgIndexSql, table: str, column: str) -> bool {
+    definition.table == table && definition.columns.contains(column)
+}
+
+priv fn pg_ix_name(name: str) -> str fails { PgIndexError } {
+    if name.len() > 63 { fail PgIndexError.Invalid("PostgreSQL identifiers must fit in 63 bytes.") }
+    db_name(name) ?? fail PgIndexError.Invalid("Invalid PostgreSQL identifier: $name")
+}
+
+priv fn pg_ix_column(model: Model, key: str, mut references: Vec<str>) -> str fails { PgIndexError } {
+    if model.field(key).is_none() { fail PgIndexError.Invalid("Unknown index column: $key") }
+    if !references.contains(key) { references.push(key.clone()) }
+    pg_ix_name(key)?
+}
+
+priv fn pg_ix_expression(model: Model, item: PgIndexKey, mut refs: Vec<str>) -> str fails { PgIndexError } {
+    match item.expression {
+        .Column(key) => pg_ix_column(model,key,mut refs)?,
+        .Lower(key) => {
+            let field = pg_ix_column(model,key,mut refs)?
+            "LOWER($field)"
+        },
+        .CastVector(key) => {
+            let field = pg_ix_column(model,key,mut refs)?
+            "($field::tsvector)"
+        },
+        .SearchVector(fields,config) => {
+            let _ = pg_ix_name(config)?
+            if fields.is_empty() { fail PgIndexError.Invalid("A vector requires columns.") }
+            let terms: Vec<str> = []
+            for key in fields {
+                let field = pg_ix_column(model,key,mut refs)?
+                let spec = model.field(key) ?? fail PgIndexError.Invalid("Unknown search vector field.")
+                if spec.kind == .Text { terms.push("COALESCE($field, '')") }
+                else { terms.push("COALESCE(CAST($field AS TEXT), '')") }
+            }
+            let joined = std.text.join(terms," || ' ' || ")
+            "to_tsvector('$config'::regconfig, $joined)"
+        },
+    }
+}
+
+priv fn pg_ix_key(model: Model, method: PgIndexAccess, item: PgIndexKey, mut refs: Vec<str>) -> str fails { PgIndexError } {
+    let output = pg_ix_expression(model,item,mut refs)?
+    if !item.collation.is_empty() {
+        let _ = pg_ix_name(item.collation.replace("-","_"))?
+        output.push(" COLLATE \"${item.collation}\"")
+    }
+    if !item.opclass.is_empty() {
+        let op = pg_ix_name(item.opclass)?
+        if item.opclass.ends_with("_ops") && std.text.ascii_lower_str(item.opclass) == item.opclass {
+            output.push(" ${item.opclass}")
+        } else { output.push(" $op") }
+    }
+    if method != .BTree && (item.descending || item.nulls_last) {
+        fail PgIndexError.Invalid("Only B-tree supports ordered index keys.")
+    }
+    if item.descending { output.push(" DESC") }
+    if item.nulls_last { output.push(" NULLS LAST") }
+    output
+}
+
+priv fn pg_ix_filter(model: Model, condition: PgIndexCondition, mut refs: Vec<str>) -> str fails { PgIndexError } {
+    match condition {
+        .LengthEq(key,n) => {
+            let field = pg_ix_column(model,key,mut refs)?
+            "char_length($field) = $n"
+        },
+        .NotNull(key) => {
+            let field = pg_ix_column(model,key,mut refs)?
+            "$field IS NOT NULL"
+        },
+        .Contains(key,term) => {
+            if term.contains("\0") { fail PgIndexError.Invalid("NUL in partial index condition.") }
+            let field = pg_ix_column(model,key,mut refs)?
+            // PostgreSQL utility statements cannot bind data parameters.
+            // Escape the E-string explicitly for either conforming-strings mode.
+            let escaped = term.replace("\\","\\\\").replace("'","''")
+            "strpos($field, E'$escaped') > 0"
+        },
+    }
+}
+
+priv fn pg_ix_bool(flag: bool) -> str { if flag { "on" } else { "off" } }
+
+priv fn pg_ix_storage(opts: PgIndexOptions) -> str {
+    let settings: Vec<str> = []
+    if opts.length is .Some(n) { settings.push("length = $n") }
+    for i in 0..opts.columns.len() { settings.push("col${i+1} = ${opts.columns[i]}") }
+    if opts.autosummarize is .Some(flag) { settings.push("autosummarize = ${pg_ix_bool(flag)}") }
+    if opts.pages_per_range is .Some(n) { settings.push("pages_per_range = $n") }
+    if opts.buffering is .Some(flag) { settings.push("buffering = ${pg_ix_bool(flag)}") }
+    if opts.fillfactor is .Some(n) { settings.push("fillfactor = $n") }
+    if opts.deduplicate_items is .Some(flag) { settings.push("deduplicate_items = ${pg_ix_bool(flag)}") }
+    if opts.gin_pending_list_limit is .Some(n) { settings.push("gin_pending_list_limit = $n") }
+    if opts.fastupdate is .Some(flag) { settings.push("fastupdate = ${pg_ix_bool(flag)}") }
+    if settings.is_empty() { return "" }
+    let body = std.text.join(settings,", ")
+    " WITH ($body)"
+}
+
+/// Compile only model-backed identifiers, typed expressions and validated
+/// storage options. The access method is independent of the name suffix.
+pub fn PgIndexSpec.create_sql(spec: PgIndexSpec, model: Model) -> PgIndexSql fails { PgIndexError } {
+    spec.validate()?
+    if spec.index.table != model.table { fail PgIndexError.Invalid("Index belongs to another table.") }
+    let table = pg_ix_name(spec.index.table)?
+    let name = pg_ix_name(spec.index.name)?
+    let terms: Vec<str> = []
+    let refs: Vec<str> = []
+    let direct: Vec<str> = []
+    if !spec.index.fields.is_empty() {
+        let _ = spec.index.create_sql([model.clone()],.PostgreSQL) ?? fail PgIndexError.Invalid("Invalid index fields.")
+        for i in 0..spec.index.fields.len() {
+            let raw = spec.index.fields[i].clone()
+            let desc = raw.starts_with("-")
+            let key = if desc { raw[1..raw.len()].clone() } else { raw.clone() }
+            let item = PgIndexKey { expression: .Column(key.clone()), opclass: spec.opclasses.get_cloned(i) ?? "", descending: desc }
+            terms.push(pg_ix_key(model,spec.access,item,mut refs)?)
+            direct.push(move key)
+        }
+    } else {
+        for item in spec.expressions {
+            if item.expression is .Column(field) { direct.push(field.clone()) }
+            terms.push(pg_ix_key(model,spec.access,item,mut refs)?)
+        }
+    }
+    let distinct = if spec.index.unique { "UNIQUE " } else { "" }
+    let keys = std.text.join(terms,", ")
+    let method = spec.access.suffix()
+    let ddl = "CREATE ${distinct}INDEX $name ON $table USING $method ($keys)"
+    if !spec.include.is_empty() {
+        let included: Vec<str> = []
+        for field in spec.include {
+            if direct.contains(field) { fail PgIndexError.Invalid("Duplicate INCLUDE column.") }
+            direct.push(field.clone())
+            included.push(pg_ix_column(model,field,mut refs)?)
+        }
+        let columns = std.text.join(included,", ")
+        ddl.push(" INCLUDE ($columns)")
+    }
+    ddl.push(pg_ix_storage(spec.options))
+    if !spec.tablespace.is_empty() {
+        let tablespace = pg_ix_name(spec.tablespace)?
+        ddl.push(" TABLESPACE $tablespace")
+    }
+    if spec.condition is .Some(condition) {
+        let predicate = pg_ix_filter(model,condition,mut refs)?
+        ddl.push(" WHERE $predicate")
+    }
+    PgIndexSql { sql: move ddl, table: model.table.clone(), columns: move refs }
+}
+
+pub fn PgIndexSpec.create(spec: PgIndexSpec, model: Model) -> PgIndexSql needs { sql.Db } fails { sql.Error } {
+    let statement = spec.create_sql(model) ?? fail sql.Error.Usage
+    let _ = sql.exec(statement.sql,[])?
+    statement
+}
