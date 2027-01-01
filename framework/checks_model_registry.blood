@@ -1,0 +1,208 @@
+namespace briar
+
+// Adapted from django/core/checks/model_checks.py and django/db/models/{base,fields}
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// An explicitly configured empty message is distinct from an omitted one.
+pub struct FieldCheckDetails {
+    pub id: Option<str> = .None,
+    pub msg: Option<str> = .None,
+    pub hint: str = "",
+}
+
+pub struct FieldLifecycle {
+    pub field: str,
+    pub class_name: str,
+    pub deprecated: Option<FieldCheckDetails> = .None,
+    pub removed: Option<FieldCheckDetails> = .None,
+}
+
+pub fn FieldLifecycle.check(policy: FieldLifecycle,owner: ModelSpec) -> Option<CheckMessage> {
+    let details = if policy.removed is .Some(value) { value.clone() }
+        else { policy.deprecated.clone() ?? return .None }
+    let removed = policy.removed.is_some()
+    let label = "${model_label(owner)}.${policy.field}"
+    if model_declared(owner,policy.field).is_none() {
+        return .Some(CheckMessage { obj: label,id: "briar.E109",msg: "A field lifecycle policy refers to a missing field." })
+    }
+    let id = details.id.clone() ?? if removed { "fields.EXXX" } else { "fields.WXXX" }
+    let message = details.msg.clone() ?? if removed {
+        "${policy.class_name} has been removed except for support in historical migrations."
+    } else { "${policy.class_name} has been deprecated." }
+    .Some(CheckMessage { obj: label,id,msg: message,hint: details.hint.clone(),level: if removed { .Error } else { .Warning } })
+}
+
+/// Keep the option that supplied a name separate from the object defining
+/// it. A named Index used in Meta.constraints occupies that namespace.
+pub enum CheckConstraintEntry { Constraint(DbConstraint),Index(IndexSpec) }
+
+pub struct CheckModel {
+    pub spec: ModelSpec,
+    pub db_table: str = "",
+    pub managed: bool = true,
+    pub proxy: bool = false,
+    pub constraints: Vec<CheckConstraintEntry> = [],
+    pub lifecycle: Vec<FieldLifecycle> = [],
+    pub parent_link: str = "",
+}
+
+pub fn CheckModel.from_model(model: Model,app: str,name: str) -> CheckModel {
+    let spec = model.specification()
+    spec.app_label = app.clone()
+    spec.name = name.clone()
+    CheckModel { spec,db_table: model.table.clone() }
+}
+
+pub fn CheckModel.table(item: CheckModel) -> str {
+    if !item.db_table.is_empty() { return item.db_table.clone() }
+    let name = std.text.lower(item.spec.name)
+    if item.spec.app_label.is_empty() { return name }
+    "${item.spec.app_label}_$name"
+}
+
+/// Abstract fields and named options are copied before interpolating each
+/// concrete child's name. Concrete inheritance links back to a real parent.
+pub fn CheckModel.subclass(parent: CheckModel,name: str,proxy: bool = false,parent_link: str = "") -> CheckModel {
+    if parent.spec.abstract_model {
+        let child = parent.clone()
+        child.spec.abstract_model = false
+        child.spec.name = name.clone()
+        child.proxy = proxy
+        return child
+    }
+    let child = CheckModel { spec: ModelSpec { name: name.clone(),app_label: parent.spec.app_label.clone() },proxy }
+    if proxy { child.db_table = parent.table(); return child }
+    let key = if parent_link.is_empty() { "${std.text.lower(parent.spec.name)}_ptr" } else { parent_link.clone() }
+    child.parent_link = key.clone()
+    child.spec.fields.push(FieldSpec { name: key,kind: .OneToOne,target: model_label(parent.spec),
+        primary_key: .Some(true),related_name: .Some("+") })
+    child
+}
+
+priv fn check_format_name(spec: ModelSpec,value: str) -> str {
+    value.replace("%(app_label)s",std.text.lower(spec.app_label)).replace("%(class)s",std.text.lower(spec.name))
+}
+
+pub fn CheckModel.concrete(item: CheckModel) -> ModelSpec {
+    let spec = item.spec.clone()
+    for i in 0..spec.indexes.len() {
+        let name = check_format_name(item.spec,spec.indexes[i].name)
+        spec.indexes[i].name = name
+    }
+    spec
+}
+
+pub struct ModelCheckApplication {
+    pub config: AppConfigEntry,
+    pub class_name: str = "AppConfig",
+    // The setting can be overridden even with the default AutoField value.
+    pub overrides_auto_field: bool = false,
+}
+
+pub struct ModelCheckRegistry {
+    pub applications: Vec<ModelCheckApplication> = [],
+    pub models: Vec<CheckModel> = [],
+    /// None means the setting has not been explicitly set.
+    pub default_auto_field: Option<str> = .None,
+    pub database_routers: Vec<str> = [],
+    pub backend: ModelBackend = ModelBackend {},
+}
+
+priv fn model_check_app(registry: ModelCheckRegistry,label: str) -> Option<ModelCheckApplication> {
+    for app in registry.applications { if app.config.label == label { return .Some(app.clone()) } }
+    .None
+}
+
+priv fn check_default_pk(registry: ModelCheckRegistry,item: CheckModel) -> Option<CheckMessage> {
+    let spec = item.spec
+    if spec.abstract_model || item.proxy || registry.default_auto_field.is_some() { return .None }
+    for field in spec.fields {
+        if field.primary_key == .Some(true) || field.kind == .CompositeKey ||
+            (field.kind == .OneToOne && field.name == item.parent_link) { return .None }
+    }
+    let app = model_check_app(registry,spec.app_label) ?? return .None
+    if app.overrides_auto_field || app.config.default_auto_field != "django.db.models.AutoField" { return .None }
+    let message = "Auto-created primary key used when not defining a primary key type, by default '${app.config.default_auto_field}'."
+    let hint = "Configure the DEFAULT_AUTO_FIELD setting or the ${app.class_name}.default_auto_field attribute to point to a subclass of AutoField, e.g. 'django.db.models.BigAutoField'."
+    .Some(CheckMessage { id: "models.W042",obj: model_label(spec),msg: message,hint,level: .Warning })
+}
+
+pub fn ModelCheckRegistry.check_model(registry: ModelCheckRegistry,item: CheckModel) -> Vec<CheckMessage> {
+    let found: Vec<CheckMessage> = []
+    if item.spec.abstract_model { return found }
+    let catalog: Vec<ModelSpec> = []
+    for model in registry.models { catalog.push(model.concrete()) }
+    let declaration = item.concrete()
+    for issue in declaration.check(catalog,registry.backend) { found.push(issue.message()) }
+    for policy in item.lifecycle {
+        if policy.check(declaration) is .Some(message) { found.push(message.clone()) }
+    }
+    if check_default_pk(registry,item) is .Some(issue) { found.push(issue.clone()) }
+    found
+}
+
+// Counts and owners serve different purposes. Two names on one model
+// conflict even though the set of owners has just one element.
+priv struct CheckNameSet {
+    names: Vec<str> = [],
+    owners: Map<str,Vec<str>> = Map.new(),
+}
+
+priv fn check_name_add(mut set: CheckNameSet,name: str,label: str) {
+    let owners = set.owners.get_cloned(name) ?? Vec.new()
+    if owners.is_empty() { set.names.push(name.clone()) }
+    owners.push(label.clone())
+    set.owners.insert(name.clone(),move owners)
+}
+
+priv fn check_named_options(set: CheckNameSet,kind: str,mut issues: Vec<CheckMessage>) {
+    for name in set.names {
+        let owners = set.owners.get_cloned(name) ?? continue
+        if owners.len() < 2 { continue }
+        let labels: Vec<str> = []
+        for label in owners { if !labels.contains(label) { labels.push(label.clone()) } }
+        labels.sort()
+        let single = labels.len() == 1
+        let phrase = if single { "for model" } else { "among models:" }
+        let id = if kind == "index" { if single { "models.E029" } else { "models.E030" } }
+            else { if single { "models.E031" } else { "models.E032" } }
+        issues.push(CheckMessage { id,msg: "$kind name '$name' is not unique $phrase ${std.text.join(labels,", ")}." })
+    }
+}
+
+pub fn ModelCheckRegistry.run_checks(registry: ModelCheckRegistry,scope: CheckScope = CheckScope {}) -> Vec<CheckMessage> {
+    let results: Vec<CheckMessage> = []
+    let tables = CheckNameSet {}
+    let indexes = CheckNameSet {}
+    let constraints = CheckNameSet {}
+    for item in registry.models {
+        let spec = item.spec
+        if spec.abstract_model || (!scope.apps.is_empty() && !scope.apps.contains(spec.app_label)) { continue }
+        let label = model_label(spec)
+        if item.managed && !item.proxy { check_name_add(mut tables,item.table(),label) }
+        results.append_cloned(registry.check_model(item))
+        for index in spec.indexes { check_name_add(mut indexes,check_format_name(spec,index.name),label) }
+        for option in item.constraints {
+            let name = match option { .Constraint(value) => value.name.clone(),.Index(value) => value.name.clone() }
+            check_name_add(mut constraints,check_format_name(spec,name),label)
+        }
+    }
+    let routed = !registry.database_routers.is_empty()
+    for table in tables.names {
+        let owners = tables.owners.get_cloned(table) ?? continue
+        if owners.len() < 2 { continue }
+        let labels = std.text.join(owners,", ")
+        let hint = if routed { "You have configured settings.DATABASE_ROUTERS. Verify that $labels are correctly routed to separate databases." } else { "" }
+        results.push(CheckMessage { obj: table.clone(),id: if routed { "models.W035" } else { "models.E028" },
+            level: if routed { .Warning } else { .Error },msg: "db_table '$table' is used by multiple models: $labels.",hint })
+    }
+    check_named_options(indexes,"index",mut results)
+    check_named_options(constraints,"constraint",mut results)
+    results
+}
+
+/// Produce the same structured messages consumed by the check command.
+pub fn ModelCheckRegistry.system_check(registry: ModelCheckRegistry,scope: CheckScope = CheckScope {}) -> SystemCheck {
+    SystemCheck { name: "check_all_models",tags: ["models"],issues: registry.run_checks(scope) }
+}

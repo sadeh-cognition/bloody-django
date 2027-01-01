@@ -1,0 +1,164 @@
+namespace briar
+
+// Adapted from django/contrib/contenttypes/fields.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq,std.Show)
+pub enum ContentLinkError { TypeError(str),ValueError(str),AttributeError(str),Http404(str),InvalidArguments(str) }
+
+/// Bind the catalog ID fetched from this database to a trusted model and
+/// an optional row restriction. Never derive a table name from object data.
+@derive(std.Eq)
+pub struct ContentTarget {
+    pub kind: ContentType,
+    pub model: Model,
+    pub scope: Q = Q.empty(),
+}
+
+pub fn PermissionCatalog.target(mut catalog: PermissionCatalog,mut db: bsqlite.Database,
+    declaration: CatalogModel,model: Model,scope: Q = Q.empty())
+    -> ContentTarget needs { std.sys.Fs } fails { bsqlite.Error,AuthCatalogError } {
+    let kind = catalog.get_for_model(mut db,declaration)?
+    ContentTarget { kind,model: model.clone(),scope: scope.clone() }
+}
+
+pub struct GenericBinding {
+    pub reference: GenericReference,
+    pub owner: Model,
+    pub targets: Vec<ContentTarget>,
+}
+
+pub fn GenericBinding.get_content_type(binding: GenericBinding,model: Option<Model> = .None,id: Option<i64> = .None)
+    -> ContentType fails { ContentLinkError } {
+    if model.is_none() && id.is_none() { fail ContentLinkError.InvalidArguments("Impossible arguments to GFK.get_content_type!") }
+    for target in binding.targets {
+        if id is .Some(pk) && target.kind.id != pk { continue }
+        if model is .Some(value) && target.model != value { continue }
+        return target.kind.clone()
+    }
+    fail ContentLinkError.ValueError("The related model is not registered.")
+}
+
+priv fn content_columns(binding: GenericBinding) -> (str,str) fails { InstanceError } {
+    let ct = instance_key(binding.owner,binding.reference.content_type)?
+    let fk = instance_key(binding.owner,binding.reference.object_id)?
+    let column = binding.owner.field(ct) ?? fail InstanceError.Invalid("Missing content type field.")
+    if column.kind != .Foreign("briar_content_type") || ct == fk {
+        fail InstanceError.Invalid("A generic reference requires a content type foreign key and an independent object ID.")
+    }
+    (ct,fk)
+}
+
+/// The cache represents three states: missing, fetched NULL, and a related
+/// instance. generation() identifies the cached snapshot within this binding.
+/// DbInstance values returned by resolve() are independent owned copies.
+pub struct GenericObject {
+    pub instance: DbInstance,
+    priv binding: GenericBinding,
+    priv ct: str,
+    priv fk: str,
+    priv cached: bool = false,
+    priv key: (Option<str>,Option<str>),
+    priv value: Option<DbInstance> = .None,
+    priv revision: u64 = 0,
+}
+
+pub fn GenericBinding.bind(binding: GenericBinding,row: DbInstance) -> GenericObject fails { InstanceError } {
+    if binding.owner != row.state.scope.model { fail InstanceError.Invalid("The reference belongs to a different model.") }
+    let (ct,fk) = content_columns(binding)?
+    GenericObject { instance: row.clone(),binding: binding.clone(),ct,fk,key: (.None,.None) }
+}
+
+pub fn GenericObject.generation(obj: GenericObject) -> u64 { obj.revision }
+pub fn GenericObject.queries(obj: GenericObject) -> u64 { obj.instance.queries() }
+
+priv fn generic_cache_row(mut obj: GenericObject,key: (Option<str>,Option<str>),value: Option<DbInstance>) {
+    obj.key = key.clone()
+    obj.value = value.clone()
+    obj.revision += 1
+    obj.cached = true
+}
+
+pub fn GenericBinding.create(binding: GenericBinding,mut db: bsqlite.Database,target: DbInstance,values: [(str,str)] = [])
+    -> GenericObject needs { std.sys.Fs } fails { InstanceError,ContentLinkError,bsqlite.Error } {
+    let (ct,fk) = content_columns(binding)?
+    let pk = target.pk() ?? fail InstanceError.NotFound
+    let kind = binding.get_content_type(.Some(target.state.scope.model.clone()))?
+    if !target.persisted() { fail InstanceError.NotFound }
+    let data = values.to_vec()
+    data.push((ct,"${kind.id}"))
+    data.push((fk,"$pk"))
+    let row = binding.owner.create_instance(mut db,data)?
+    let result = binding.bind(row)?
+    generic_cache_row(mut result,(.Some("${kind.id}"),.Some("$pk")),.Some(target.clone()))
+    result
+}
+
+priv fn generic_row_key(mut obj: GenericObject,mut db: bsqlite.Database)
+    -> (Option<str>,Option<str>) needs { std.sys.Fs } fails { InstanceError,bsqlite.Error } {
+    let kind = obj.instance.load(mut db,obj.ct)?
+    let id = obj.instance.load(mut db,obj.fk)?
+    (kind,id)
+}
+
+pub fn GenericObject.resolve(mut obj: GenericObject,mut db: bsqlite.Database) -> Option<DbInstance>
+    needs { std.sys.Fs } fails { InstanceError,bsqlite.Error,DbFunctionError } {
+    let key = generic_row_key(mut obj,mut db)?
+    if obj.cached && obj.key == key { return obj.value.clone() }
+    let value: Option<DbInstance> = .None
+    if key.0 is .Some(ct) && key.1 is .Some(pk) {
+        for target in obj.binding.targets {
+            if "${target.kind.id}" != ct { continue }
+            let query = target.model.objects()
+            query.where_q(target.scope)
+            query.filter("id",.Eq,pk)
+            value = query.load_plan()?.first(mut db)?
+            obj.instance.reads += 1
+            break
+        }
+    }
+    generic_cache_row(mut obj,key,value)
+    value
+}
+
+/// A full refresh reloads just the nondeferred columns and forgets the
+/// private descriptor. Refreshing an unrelated deferred field preserves it.
+pub fn GenericObject.refresh_from_db(mut obj: GenericObject,mut db: bsqlite.Database,
+    fields: Option<Vec<str>> = .None) needs { std.sys.Fs } fails { InstanceError,bsqlite.Error } {
+    let forget = fields.is_none()
+    if fields is .Some(selected) {
+        let keys: Vec<str> = []
+        for field in selected {
+            if field == obj.binding.reference.name {
+                forget = true
+                keys.push(obj.ct.clone())
+                keys.push(obj.fk.clone())
+            } else {
+                let key = instance_key(obj.binding.owner,field)?
+                if key == obj.ct || key == obj.fk { forget = true }
+                keys.push(key.clone())
+            }
+        }
+        obj.instance.refresh_fields(mut db,keys)?
+    } else { obj.instance.refresh(mut db)? }
+    if forget { obj.cached = false; obj.value = .None }
+}
+
+pub fn GenericBinding.reverse(binding: GenericBinding,target: DbInstance) -> QuerySet fails { InstanceError,ContentLinkError } {
+    let (ct,fk) = content_columns(binding)?
+    let kind = binding.get_content_type(.Some(target.state.scope.model.clone()))?
+    let pk = target.pk() ?? fail InstanceError.NotFound
+    let query = binding.owner.objects()
+    query.filter(ct,.Eq,"${kind.id}")
+    query.filter(fk,.Eq,"$pk")
+    query
+}
+
+pub fn GenericBinding.value_to_string(binding: GenericBinding,mut db: bsqlite.Database,target: DbInstance)
+    -> str needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,ContentLinkError } {
+    let ids: Vec<i64> = []
+    let query = binding.reverse(target)?
+    query.order_by("id",false)
+    for row in query.values(mut db,["id"])? { ids.push(db_integer(row[0])?) }
+    std.json.encode(ids)
+}

@@ -1,0 +1,123 @@
+namespace briar
+
+// Adapted from django/contrib/contenttypes/{fields,prefetch}.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+pub enum GenericQueryInput {
+    Objects(QuerySet),Values(QuerySet,Vec<str>),ValuesList(QuerySet,Vec<str>),Raw(Model,str),
+}
+
+pub struct GenericPrefetch {
+    pub lookup: str,
+    priv querysets: Vec<QuerySet>,
+}
+
+pub fn GenericPrefetch.new(lookup: str,querysets: Option<Vec<GenericQueryInput>> = .None)
+    -> GenericPrefetch fails { ContentLinkError } {
+    let supplied = querysets.clone() ?? fail ContentLinkError.TypeError("GenericPrefetch.__init__() missing 1 required positional argument: 'querysets'")
+    let queries: Vec<QuerySet> = []
+    for value in supplied {
+        if value is .Objects(query) { queries.push(query.clone()) }
+        else { fail ContentLinkError.ValueError("Prefetch querysets cannot use raw(), values(), and values_list().") }
+    }
+    GenericPrefetch { lookup: lookup.clone(),querysets: queries }
+}
+
+/// Group keys by content type. Each distinct type with a non-null key is
+/// queried once, sharing snapshots between duplicates and caching misses.
+pub fn GenericPrefetch.apply(plan: GenericPrefetch,binding: GenericBinding,mut db: bsqlite.Database,
+    mut items: Vec<GenericObject>) -> u64 needs { std.sys.Fs }
+    fails { bsqlite.Error,ContentLinkError,InstanceError,DbFunctionError } {
+    if plan.lookup != binding.reference.name { fail ContentLinkError.ValueError("Unknown generic reference.") }
+    let seen: Vec<i64> = []
+    for query in plan.querysets {
+        let kind = binding.get_content_type(.Some(query.model.clone()))?
+        if seen.contains(kind.id) { fail ContentLinkError.ValueError("Only one queryset is allowed for each content type.") }
+        if query.max_rows.is_some() || query.skip_rows != 0 { fail ContentLinkError.ValueError("Cannot filter a sliced queryset.") }
+        seen.push(kind.id)
+    }
+    let keys: Vec<(Option<str>,Option<str>)> = []
+    for i in 0..items.len() {
+        if items[i].binding.owner != binding.owner || items[i].binding.reference.name != plan.lookup || items[i].binding.targets != binding.targets {
+            fail ContentLinkError.ValueError("Unexpected prefetch model.")
+        }
+        keys.push(generic_row_key(mut items[i],mut db)?)
+    }
+    let queries = 0u64
+    for target in binding.targets {
+        let kind = "${target.kind.id}"
+        let ids: Vec<str> = []
+        for key in keys {
+            if key.0 == .Some(kind.clone()) && key.1 is .Some(pk) && !ids.contains(pk) { ids.push(pk.clone()) }
+        }
+        if ids.is_empty() { continue }
+        let query = target.model.objects()
+        for custom in plan.querysets { if custom.model == target.model { query = custom.clone() } }
+        query.where_q(target.scope)
+        query.where_q(Q.one_of("id",ids))
+        let rows = query.load_plan()?.all(mut db)?
+        queries += 1
+        for i in 0..keys.len() {
+            if keys[i].0 != .Some(kind.clone()) { continue }
+            let item: Option<DbInstance> = for row in rows {
+                if row.pk() is .Some(id) && keys[i].1 == .Some("$id") { break .Some(row.clone()) }
+            } else { .None }
+            generic_cache_row(mut items[i],keys[i],item)
+        }
+    }
+    queries
+}
+
+pub fn GenericBinding.get_prefetch_querysets(binding: GenericBinding,mut db: bsqlite.Database,instances: [DbInstance],
+    querysets: [QuerySet] = []) -> Vec<DbInstance> needs { std.sys.Fs }
+    fails { ContentLinkError,InstanceError,DbFunctionError,bsqlite.Error } {
+    if querysets.len > 1 {
+        fail ContentLinkError.ValueError("querysets argument of get_prefetch_querysets() should have a length of 1.")
+    }
+    let query = if querysets.len == 1 { querysets[0].clone() } else { binding.owner.objects() }
+    if query.model != binding.owner { fail ContentLinkError.ValueError("Unexpected reverse prefetch model.") }
+    let (ct,fk) = content_columns(binding)?
+    let values = Q.empty()
+    for instance in instances {
+        let pk = instance.pk() ?? fail InstanceError.NotFound
+        let kind = binding.get_content_type(.Some(instance.state.scope.model.clone()))?
+        let condition = Q.compare(ct,.Eq,"${kind.id}")
+        condition.extend(.And,Q.compare(fk,.Eq,"$pk"))
+        values.extend(.Or,condition)
+    }
+    if instances.len == 0 { return [] }
+    query.where_q(values)
+    query.load_plan()?.all(mut db)?
+}
+
+/// Compatibility wrappers for applications migrating from the one-queryset
+/// API. Caller locations are explicit because Blood has no Python stack.
+pub struct LegacyGenericPrefetch {
+    pub binding: GenericBinding,
+    pub source: str,
+    pub warnings: Vec<OverrideWarning> = [],
+}
+
+priv fn warn_legacy_prefetch(mut legacy: LegacyGenericPrefetch) {
+    legacy.warnings.push(OverrideWarning { category: "RemovedInDjango60Warning",filename: legacy.source.clone(),
+        message: "get_prefetch_queryset() is deprecated. Use get_prefetch_querysets() instead." })
+}
+
+pub fn LegacyGenericPrefetch.get_prefetch_queryset(mut legacy: LegacyGenericPrefetch,mut db: bsqlite.Database,
+    rows: [DbInstance],queryset: Option<QuerySet> = .None) -> Vec<DbInstance> needs { std.sys.Fs }
+    fails { ContentLinkError,InstanceError,DbFunctionError,bsqlite.Error } {
+    warn_legacy_prefetch(mut legacy)
+    let selected: Vec<QuerySet> = []
+    if queryset is .Some(query) { selected.push(query.clone()) }
+    legacy.binding.get_prefetch_querysets(mut db,rows,selected)?
+}
+
+pub fn LegacyGenericPrefetch.get_forward_prefetch_queryset(mut legacy: LegacyGenericPrefetch,mut db: bsqlite.Database,
+    mut rows: Vec<GenericObject>,queryset: Option<QuerySet> = .None) -> u64 needs { std.sys.Fs }
+    fails { ContentLinkError,InstanceError,DbFunctionError,bsqlite.Error } {
+    warn_legacy_prefetch(mut legacy)
+    let selected: Vec<GenericQueryInput> = []
+    if queryset is .Some(query) { selected.push(.Objects(query.clone())) }
+    let plan = GenericPrefetch.new(legacy.binding.reference.name,.Some(selected))?
+    plan.apply(legacy.binding,mut db,mut rows)?
+}
