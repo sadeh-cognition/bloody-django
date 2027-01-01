@@ -92,10 +92,16 @@ def main():
 
             from port_status import port_index, runnable
 
+            # Exclude tests that explicitly assert a backend lacks PostgreSQL features
+            # (supports_select_intersection / supports_slicing_ordering_in_compound).
+            non_pg_unsupported = {
+                "queries.test_qs_combinators.QuerySetSetOperationTests.test_unsupported_intersection_raises_db_error",
+                "queries.test_qs_combinators.QuerySetSetOperationTests.test_unsupported_ordering_slicing_raises_db_error",
+            }
             names = sorted(runnable(n) for n in port_index() if n.startswith(
                 ("queries.test_qs_combinators.", "aggregation.tests.AggregateTestCase.",
                  "model_fields.test_decimalfield.DecimalFieldTests.")
-            ))
+            ) and n not in non_pg_unsupported)
             if not names or not os.environ.get("BRIAR_REFERENCE_PORT"):
                 parser.error("Use postgres/test_pg.py --upstream with a disposable test instance")
             run = subprocess.run(
