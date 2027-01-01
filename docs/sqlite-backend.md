@@ -32,3 +32,17 @@ Use `connection.atomic(mut db, ...)` to group writes. The outer transaction reco
 `DatabaseOperations.sqlite().sql_flush(...)` only generates statements. The corresponding `execute_sql_flush` deletes data and can reset sequences. Use a dedicated test database, an explicit list of managed tables and a fresh connection. With `allow_cascade` set, reverse foreign keys can bring additional tables into the plan. Inspect it before using the execution method. The method rebuilds the plan inside its transaction.
 
 The temporal scalar helpers in `db_sqlite_truncation.blood` operate on local date and time values. Convert between time zones before truncation. Database operations and catalog readers with no backend configured report unsupported hooks explicitly.
+
+## Test database snapshots
+
+Define a `DatabaseSnapshot` with a `FixtureCodec` and the names of migrated apps. Optional exclusions and the migration router control which models are exported. `serialize_db_to_string` reads the rows in primary key order in a consistent snapshot. For integer-ID models, a `SnapshotManager` uses the base manager scope and can prefetch many-to-many relations in batches of 2,000 owners. Use the plain codec for custom primary keys.
+
+`deserialize_db_from_string` expects trusted fixtures and existing tables. It restores explicit keys, updates existing rows and restores joins. Other rows remain in place. The import checks affected foreign keys before committing. For circular references in a surrounding transaction, enable deferred checks before restoring the rows.
+
+## Cursor results and worker ownership
+
+`BackendCursor.query_typed` preserves SQL nulls and scalar types. In a simple `SELECT text REGEXP pattern` projection, the cursor reads bound operands through SQLite and evaluates the pattern in Blood. This supports literals, parameters and columns, including null operands. The pattern limit is 8 KiB. Compound queries and general `REGEXP` predicates remain unsupported.
+
+`ThreadConnection` checks the native thread on access and close. A `ThreadDatabases` registry holds separate handles for each worker and alias. Protect the registry with `std.sync.Mutex`. The owner grants permission to share a handle. Close shared sessions and release grants before calling `retire` on an exiting worker. This prevents a future worker from inheriting a live session when the OS recycles its ID. Dispose of the registry after joining all workers. The usual SQLite writer limits apply.
+
+`DatabaseWrapper.sqlite_components` accepts typed factories for database operations, client, names, live feature checks, catalog and field validation. `SchemaEditor.effective_default` preserves a callable returned by a field accessor. `add_with_default` accepts stored scalar fields and rejects unresolved callables.

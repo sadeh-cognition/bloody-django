@@ -43,3 +43,13 @@ Session messages reserve `_admin_added_user`. Opaque session data cannot carry a
 The [generated project check](../scripts/check_apps.py) exercises staff documentation, trusted login redirects and user deletion through the public package. The default tests validate the CSRF submission before invoking the editor. A separate [gateway test](../scripts/consumer_admin_site_tests.blood) mounts an application-owned site layer that needs `PasswordEngine`. The pinned compiler requires the application to opt in to native code for that layer. The test changes the manifest only in a disposable copy. The generated default permissions stay unchanged.
 
 The gateway test verifies that a nonstaff account and a submission without CSRF proof receive HTTP 403. An unknown dependent row causes HTTP 409 with no deletion or log entry. Declaring the owner relationship allows the same request to succeed. The test then checks the session identities, audit log and persisted SQL null value.
+
+## Shared keys, permissions and inline forms
+
+Use `AdminSharedKey.create` to create a derived SQLite table whose ID references the parent. Register both models and configure `AdminSite.shared_key`. An explicit field chooses an existing parent. Automatic parent creation is limited to a parent with no user-defined fields. The parent, children and history entries share one write transaction.
+
+The optional `enabled` callback for `AdminSite.add_inline` receives the request, actor and previous parent state. Protected related rows block inline deletion. The admin checks view permission before showing a related object label. The normal middleware and CSRF gateway still apply.
+
+`AdminForeignSelector` on an `AdminDisplayField` or `AdminListing` requires view permission on the target. Provide an application scope for the actor. The selector limits results to 1,000 choices and rechecks the submitted value in the write transaction. `ModelAdmin.relation_form` chooses ordinary or autocomplete widgets for registered relations. `ModelAdmin.log_deletions` records a materialized selection through `AdminLogManager`.
+
+`InlineAddLayout` renders GET forms. Its optional diagnostics report unresolved output expressions in the current renderer. They do not trace every condition, filter or nested template.
