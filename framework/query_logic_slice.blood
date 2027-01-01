@@ -1,0 +1,139 @@
+namespace briar
+
+/// Half-open bounds apply to the currently selected range. A negative step
+/// reverses the bounded result as in list(qs[start:stop])[::step].
+@derive(Copy)
+pub struct QuerySlice {
+    pub start: Option<i64> = .None,
+    pub stop: Option<i64> = .None,
+    pub step: Option<i64> = .None,
+}
+
+pub enum QueryIndex {
+    Position(i64),
+    Range(QuerySlice),
+    Text(str),
+    Real(f64),
+}
+
+pub struct QuerySubscription {
+    priv query: QuerySet,
+    priv single: bool,
+    priv step: Option<i64>,
+    priv cache: Option<Vec<Vec<str>>> = .None,
+}
+
+priv fn logic_bound_error() -> OrmBatch9Error {
+    .ValueError("QuerySet bounds exceed the database integer range.")
+}
+
+/// A lazy slice retains predicates, bindings and ordering. Clamp the start
+/// and stop independently to the previous upper bound. Never widen a slice.
+pub fn QuerySet.slice(q: QuerySet,start: i64 = 0,stop: Option<i64> = .None) -> QuerySet fails { OrmBatch9Error } {
+    validate_qs_index(start)?
+    if stop is .Some(end) { validate_qs_index(end)? }
+    let result = q.clone()
+    let maximum = 9223372036854775807u64
+    let shift = start.to_u64()
+    if q.max_rows is .Some(remaining) {
+        if shift > remaining { shift = remaining }
+        result.max_rows = .Some(remaining-shift)
+    }
+    if q.skip_rows > maximum-shift { fail logic_bound_error() }
+    result.skip_rows += shift
+    if stop is .Some(end) {
+        let n = if end > start { (end-start).to_u64() } else { 0u64 }
+        result.max_rows = .Some(std.num.min(n,result.max_rows ?? maximum))
+    }
+    move result
+}
+
+priv fn logic_invalid_index(kind: str) -> OrmBatch9Error {
+    .TypeError("QuerySet indices must be integers or slices, not $kind.")
+}
+
+/// Validate dynamic keys independently of any I/O. Use subscript() for
+/// Python's eager integer/stepped evaluation at the call site.
+pub fn QuerySet.subscription(q: QuerySet,key: QueryIndex) -> QuerySubscription fails { OrmBatch9Error } {
+    match key {
+        .Position(index) => {
+            let item = q.slice(index)?
+            if item.max_rows != .Some(0) { item.limit(1) }
+            QuerySubscription { query: move item,single: true,step: .None }
+        },
+        .Range(range) => {
+            // Django 5.2's unevaluated QuerySet checks the truth value
+            // of step before materializing rows. Zero behaves like omission.
+            let step: Option<i64> = if range.step == .Some(0) { .None } else { range.step }
+            let query = q.slice(range.start ?? 0,range.stop)?
+            QuerySubscription { query: move query,single: false,step }
+        },
+        .Text(_) => fail logic_invalid_index("str"),
+        .Real(_) => fail logic_invalid_index("float"),
+    }
+}
+
+pub fn QuerySubscription.is_evaluated(result: QuerySubscription) -> bool { result.cache.is_some() }
+
+priv fn logic_step(rows: [Vec<str>],step: i64) -> Vec<Vec<str>> {
+    let output: Vec<Vec<str>> = []
+    let stride = if step < 0 { (-(step+1)).to_u64()+1 } else { step.to_u64() }
+    if stride == 0 { return output }
+    let n = 0u64
+    while n < rows.len {
+        let index = if step < 0 { rows.len-n-1 } else { n }
+        output.push(rows[index].clone())
+        if rows.len-n <= stride { break }
+        n += stride
+    }
+    move output
+}
+
+// These statements come exclusively from the ORM. Its quoted identifiers
+// never contain '?' and its literal values are always bound. DatabaseWrapper
+// expects %s when there are parameters, and literal SQL otherwise.
+priv fn logic_execute(mut connection: DatabaseWrapper,mut db: bsqlite.Database,sql: str,args: [bsqlite.OwnedVal])
+    -> Vec<Vec<str>> needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let text = if args.len == 0 { sql.clone() } else { sql.replace("%","%%").replace("?","%s") }
+    connection.query(mut db,text,args)?
+}
+
+/// Evaluate at most once. Materialized rows use the same text view as
+/// QuerySet.all(), with the primary key first, in model field order.
+pub fn QuerySubscription.rows(mut result: QuerySubscription,mut connection: DatabaseWrapper,mut db: bsqlite.Database)
+    -> Vec<Vec<str>> needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    if result.cache is .Some(rows) { return rows.clone() }
+    let rows: Vec<Vec<str>> = []
+    if !read_impossible(result.query) {
+        let names = prefetch_columns(result.query.model)
+        let (sql,args) = db_select_sql(result.query,names,.SQLite)?
+        rows = logic_execute(mut connection,mut db,sql,args)?
+        if result.step is .Some(step) { rows = logic_step(rows,step) }
+    }
+    result.cache = .Some(rows.clone())
+    move rows
+}
+
+pub fn QuerySubscription.len(mut result: QuerySubscription,mut connection: DatabaseWrapper,mut db: bsqlite.Database)
+    -> u64 needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    if result.cache is .Some(rows) { return rows.len() }
+    result.rows(mut connection,mut db)?.len()
+}
+
+pub fn QuerySubscription.item(result: QuerySubscription) -> Vec<str> fails { OrmBatch9Error } {
+    if !result.single { fail OrmBatch9Error.TypeError("Expected an integer index.") }
+    let rows = result.cache ?? fail OrmBatch9Error.ValueError("Index has not been evaluated.")
+    rows.get_cloned(0) ?? fail OrmBatch9Error.ValueError("QuerySet index out of range.")
+}
+
+/// A plain slice does no I/O. Positions and stepped slices are evaluated
+/// eagerly, then backed by independent snapshots even if the table changes.
+pub fn QuerySet.subscript(q: QuerySet,mut connection: DatabaseWrapper,mut db: bsqlite.Database,key: QueryIndex)
+    -> QuerySubscription needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,OrmBatch9Error } {
+    let result = q.subscription(key)?
+    if result.single || result.step.is_some() {
+        let rows = result.rows(mut connection,mut db)?
+        if result.single && rows.is_empty() { fail OrmBatch9Error.ValueError("QuerySet index out of range.") }
+    }
+    move result
+}

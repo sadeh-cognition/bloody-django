@@ -1,0 +1,111 @@
+namespace briar
+
+priv fn logic_correlate(outer: Model,inner: Model,columns: [(str,str)],alias: str)
+    -> str fails { bsqlite.Error } {
+    let source = db_name(outer.table)?
+    let terms: Vec<str> = []
+    for (local,foreign) in columns {
+        let left = if local == "pk" { "id" } else { local.clone() }
+        let right = if foreign == "pk" { "id" } else { foreign.clone() }
+        let a = outer.field(left) ?? fail bsqlite.Error.Usage
+        let b = inner.field(right) ?? fail bsqlite.Error.Usage
+        if a.kind != b.kind {
+            let forward = a.kind == .Foreign(inner.table.clone()) && right == "id"
+            let reverse = b.kind == .Foreign(outer.table.clone()) && left == "id"
+            if !forward && !reverse { fail bsqlite.Error.Mismatch }
+        }
+        let lhs = db_name(left)?
+        let rhs = db_name(right)?
+        terms.push("$alias.$rhs = $source.$lhs")
+    }
+    std.text.join(terms," AND ")
+}
+
+// Give the inner relation its own naming scope. Its filters may already
+// contain correlated EXISTS expressions referring to the original table.
+// An outer correlation belongs after that scope and before LIMIT/OFFSET.
+priv fn logic_exists_sql(outer: Model,inner: QuerySet,on: [(str,str)],dialect: DbDialect,
+    mut args: Vec<bsqlite.OwnedVal>) -> str fails { bsqlite.Error } {
+    let table = db_name(inner.model.table)?
+    let alias = if std.text.ascii_lower_str(outer.table) == "_briar_related" { "_briar_inner" } else { "_briar_related" }
+    let link = logic_correlate(outer,inner.model,on,alias)?
+    if read_impossible(inner) { return "(1 = 0)" }
+    let where_clause = db_conditions(inner,dialect,mut args)?
+    let offset = if inner.skip_rows > 0 { " OFFSET ${inner.skip_rows}" } else { "" }
+    if link.is_empty() { return "EXISTS (SELECT 1 FROM $table$where_clause LIMIT 1$offset)" }
+    let source = "(SELECT * FROM $table$where_clause) AS $alias WHERE $link"
+    // The pinned Blood SQLite engine cannot decorrelate a WHERE EXISTS
+    // with an explicit LIMIT. EXISTS inherently stops at the first match.
+    // OFFSET k asks whether more than k rows match this particular parent.
+    if dialect == .SQLite {
+        if inner.skip_rows > 0 { return "((SELECT COUNT(*) FROM $source) > ${inner.skip_rows})" }
+        return "EXISTS (SELECT 1 FROM $source)"
+    }
+    "EXISTS (SELECT 1 FROM $source LIMIT 1$offset)"
+}
+
+priv fn logic_exists_part(outer: Model,inner: QuerySet,on: [(str,str)]) -> SubqueryPart fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = []
+    let scratch: Vec<bsqlite.OwnedVal> = []
+    let sqlite = logic_exists_sql(outer,inner,on,.SQLite,mut args)?
+    let postgres = logic_exists_sql(outer,inner,on,.PostgreSQL,mut scratch)?
+    SubqueryPart { sqlite,postgres,args: move args }
+}
+
+/// Add an optional correlation expressed as (outer column, inner column).
+/// Both models and the bound values are checked before any SQL executes.
+pub fn QuerySet.where_exists(q: QuerySet,inner: QuerySet,on: [(str,str)] = [],negate: bool = false)
+    -> QuerySet fails { bsqlite.Error } {
+    if q.is_sliced() { fail bsqlite.Error.Usage }
+    let part = logic_exists_part(q.model,inner,on)?
+    if negate {
+        part.sqlite = "NOT (${part.sqlite})"
+        part.postgres = "NOT (${part.postgres})"
+    }
+    let copy = q.clone()
+    copy.subqueries.push(move part)
+    move copy
+}
+
+/// A single Boolean projection. Inner ordering and selected columns do not
+/// affect existence. The outer QuerySet still controls filtering and order.
+pub fn QuerySet.project_exists(q: QuerySet,name: str,inner: QuerySet,on: [(str,str)] = [])
+    -> DbSelection fails { bsqlite.Error } {
+    let column = db_name(name)?
+    if q.model.field(name).is_some() || name.len() > 63 { fail bsqlite.Error.Usage }
+    let table = db_name(q.model.table)?
+    let part = logic_exists_part(q.model,inner,on)?
+    let args = part.args.clone()
+    let scratch: Vec<bsqlite.OwnedVal> = []
+    let a = db_suffix(q,.SQLite,mut args)?
+    let b = db_suffix(q,.PostgreSQL,mut scratch)?
+    let distinct = if q.distinct_rows { "DISTINCT " } else { "" }
+    DbSelection {
+        names: [name.clone()],kinds: [.Some(.Boolean)],args: move args,
+        sqlite: "SELECT $distinct${part.sqlite} AS $column FROM $table$a",
+        postgres: "SELECT $distinct${part.postgres} AS $column FROM $table$b",
+    }
+}
+
+/// Execute a projected query through the connection's wrappers. Debug logs
+/// include the actual submitted statement with placeholders, never raw values.
+pub fn DbSelection.logged_values(selection: DbSelection,mut connection: DatabaseWrapper,mut db: bsqlite.Database)
+    -> Vec<Vec<str>> needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let sql = db_selection_statement(selection,.SQLite)
+    logic_execute(mut connection,mut db,sql,selection.args)?
+}
+
+/// Restrict a relation by an unevaluated QuerySet over its target model.
+/// Either the name of the FK column or the conventional relation stem can
+/// be used. Check the target before compiling any nested SQL.
+pub fn QuerySet.related_to(q: QuerySet,field: str,related: QuerySet) -> QuerySet fails { OrmBatch9Error } {
+    validate_qs_slice(q.is_sliced(),"filter")?
+    let column = q.model.field(field) ?? q.model.field("${field}_id") ?? fail logic_field_error(q.model,field)
+    let .Foreign(table) = column.kind else { fail OrmBatch9Error.FieldError("Expected a foreign key.") }
+    if table != related.model.table {
+        fail OrmBatch9Error.ValueError("Cannot use QuerySet for \"${related.model.table}\": Use a QuerySet for \"$table\".")
+    }
+    let copy = q.clone()
+    copy.filter_query(column.name,.In,related,"id") catch { error => fail logic_failure(error) }
+    move copy
+}

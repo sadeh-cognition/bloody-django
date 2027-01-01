@@ -1,0 +1,119 @@
+namespace briar
+
+// Adapted from django/db/models/query.py and django/db/models/sql/query.py,
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+pub fn QuerySet.is_sliced(q: QuerySet) -> bool { q.skip_rows != 0 || q.max_rows.is_some() }
+
+priv fn logic_failure(error: bsqlite.Error) -> OrmBatch9Error {
+    if error == .Mismatch { return .ValueError("Invalid field value or mismatched field types.") }
+    .FieldError("Invalid query or field reference.")
+}
+
+/// Checked, immutable equivalent of appending a WHERE predicate.
+/// A slice must be consumed by logical() before adding another predicate.
+pub fn QuerySet.filtered(q: QuerySet,condition: Q) -> QuerySet fails { OrmBatch9Error } {
+    if !condition.is_empty() { validate_qs_slice(q.is_sliced(),"filter")? }
+    let copy = q.clone()
+    copy.where_q(condition)
+    move copy
+}
+
+priv fn logic_field_error(model: Model,key: str) -> OrmBatch9Error {
+    let names: Vec<str> = ["id"]
+    for field in model.fields {
+        names.push(field.name.clone())
+        if field.kind is .Foreign(_) && field.name.ends_with("_id") {
+            names.push(field.name[0..field.name.len()-3].clone())
+        }
+    }
+    names.sort()
+    let choices = std.text.join(names,", ")
+    .FieldError("Cannot resolve keyword '$key' into field. Choices are: $choices")
+}
+
+/// Replace all ordering, accepting "pk" and leading "-" as in Django.
+pub fn QuerySet.reordered(q: QuerySet,keys: [str]) -> QuerySet fails { OrmBatch9Error } {
+    validate_qs_slice(q.is_sliced(),"reorder")?
+    let copy = q.clone()
+    copy.ordering = []
+    for key in keys {
+        let descending = key.starts_with("-")
+        let name = if descending { key[1..key.len()].clone() } else { key.clone() }
+        let column = if name == "pk" { "id" } else { name.clone() }
+        if q.model.field(column).is_none() { fail logic_field_error(q.model,name) }
+        copy.order_by(column,descending)
+    }
+    move copy
+}
+
+/// A branch with a LIMIT or OFFSET cannot be filtered in place. Keep its
+/// entire ordering inside a primary-key subquery, including its bindings.
+/// A distinct sliced projection has to keep its ordering columns as well:
+/// distinct here always selects a full model row including the PK, so no
+/// projection can contain duplicate PKs and the inner DISTINCT is redundant.
+priv fn logic_normalize(q: QuerySet) -> QuerySet fails { bsqlite.Error } {
+    if !q.is_sliced() { return q.clone() }
+    let wrapped = q.model.objects()
+    let inner = q.clone()
+    inner.distinct_rows = false
+    wrapped.filter_query("id",.In,inner,"id")?
+    move wrapped
+}
+
+priv fn logic_term(q: QuerySet,dialect: DbDialect,mut args: Vec<bsqlite.OwnedVal>)
+    -> str fails { bsqlite.Error } {
+    let items: Vec<str> = []
+    if !q.condition.is_empty() { items.push(db_compile_q(q.model,q.condition,dialect,mut args)?) }
+    for part in q.subqueries {
+        items.push(if dialect == .SQLite { part.sqlite.clone() } else { part.postgres.clone() })
+        args.append_cloned(part.args)
+    }
+    if items.is_empty() { return "(1 = 1)" }
+    let joined = std.text.join(items," AND ")
+    "($joined)"
+}
+
+priv fn logic_binary(left: QuerySet,op: Connector,right: QuerySet,dialect: DbDialect,mut args: Vec<bsqlite.OwnedVal>)
+    -> str fails { bsqlite.Error } {
+    let lhs = logic_term(left,dialect,mut args)?
+    let rhs = logic_term(right,dialect,mut args)?
+    match op {
+        .And => "($lhs AND $rhs)",
+        .Or => "($lhs OR $rhs)",
+        .Xor => "(COALESCE($lhs, 1 = 0) <> COALESCE($rhs, 1 = 0))",
+    }
+}
+
+priv fn logic_join(left: QuerySet,op: Connector,right: QuerySet) -> QuerySet fails { bsqlite.Error } {
+    if left.subqueries.is_empty() && right.subqueries.is_empty() { return left.combine(op,right)? }
+    let args: Vec<bsqlite.OwnedVal> = []
+    let scratch: Vec<bsqlite.OwnedVal> = []
+    let sqlite = logic_binary(left,op,right,.SQLite,mut args)?
+    let postgres = logic_binary(left,op,right,.PostgreSQL,mut scratch)?
+    let out = left.model.objects()
+    out.distinct_rows = left.distinct_rows
+    out.ordering = if right.ordering.is_empty() { left.ordering.clone() } else { right.ordering.clone() }
+    out.subqueries.push(SubqueryPart { sqlite,postgres,args: move args })
+    move out
+}
+
+/// Compose two whole QuerySets without evaluating either. OR and XOR lift
+/// independently sliced operands into scalar PK membership tests. AND
+/// requires both operands to be unsliced. An unfiltered branch selects all
+/// rows, and SQL NULL contributes false to XOR parity.
+pub fn QuerySet.logical(left: QuerySet,op: Connector,right: QuerySet) -> QuerySet fails { OrmBatch9Error } {
+    if left.model != right.model { fail OrmBatch9Error.TypeError("Cannot combine queries on two different base models.") }
+    if read_impossible(left) { return if op == .And { left.clone() } else { right.clone() } }
+    if read_impossible(right) { return if op == .And { right.clone() } else { left.clone() } }
+    if op == .And && (left.is_sliced() || right.is_sliced()) {
+        fail OrmBatch9Error.TypeError("Cannot combine queries once a slice has been taken.")
+    }
+    let a = logic_normalize(left) catch { error => fail logic_failure(error) }
+    let b = logic_normalize(right) catch { error => fail logic_failure(error) }
+    if a.distinct_rows != b.distinct_rows {
+        fail OrmBatch9Error.TypeError("Cannot combine a unique query with a non-unique query.")
+    }
+    logic_join(a,op,b) catch { error => fail logic_failure(error) }
+}
