@@ -1,0 +1,358 @@
+namespace briar
+
+// Adapted from tests/admin_views/{tests,models,urls}.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv struct UserPortFixture {
+    site: UserAdminPortal,
+    session: str,
+    connection: DatabaseWrapper,
+}
+
+priv fn user_port_album() -> Model {
+    Model { table: "album",fields: [
+        Field { name: "owner",kind: .Foreign("auth_user"),nullable: true },
+        Field { name: "title",kind: .Text,max_length: 30 },
+    ] }
+}
+
+priv fn user_port_fixture(mut db: bsqlite.Database,groups_only: bool = false,alias: str = "admin")
+    -> UserPortFixture needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AdminError,AuthCatalogError,UserManagerError } {
+    let models = auth_models()
+    models.push(auth_user_profile_model())
+    models.push(admin_user_dates())
+    models.push(user_port_album())
+    models.append_cloned(auth_catalog_models())
+    db_migrate(mut db,[Migration { version: 1,models }],1)?
+    ensure_catalog_indexes(mut db)?
+    install_admin_log(mut db)?
+    let site = UserAdminPortal.new("/test_admin/$alias/",alias)?
+    site.portal.register(AdminPortalModel { model: user_port_album(),app_label: "admin_views",object_name: "Album" })?
+    let _ = site.catalog.create_permissions(mut db)?
+    // Match Django's fixture passwords without changing production defaults.
+    site.policy = AuthFormOptions { rules: [],minimum_password_bytes: 4 }
+    let manager = UserManager { rules: [],minimum_password_bytes: 4 }
+    let admin = manager.create_superuser(mut db,"super",.Some("super@example.com"),.Some("secret"))?
+    if !groups_only {
+        let _ = manager.create_user(mut db,"adduser",.None,.Some("secret"),true)?
+        let _ = manager.create_user(mut db,"changeuser",.None,.Some("secret"),true)?
+    }
+    let session = start_session(mut db,admin.user,"")?
+    UserPortFixture { site,session,connection: DatabaseWrapper.sqlite("default",true) }
+}
+
+priv fn UserPortFixture.request(mut fixture: UserPortFixture,mut db: bsqlite.Database,path: str,
+    data: [(str,str)] = []) -> UserAdminResult needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AuthFormError,ClientIssue } {
+    let factory = RequestFactory.new()
+    factory.secure = true
+    factory.load_cookies("sessionid=${fixture.session}")?
+    let req = if data.len == 0 { factory.get(path)? } else { factory.request(.Post,path,ClientOptions.form(data))? }
+    fixture.connection.queries_log = []
+    fixture.site.dispatch(req.web,mut db,mut fixture.connection)?
+}
+
+priv fn user_port_passwords() -> Vec<(str,str)> {
+    [("username","newuser"),("password1","newpassword"),("password2","newpassword")]
+}
+
+priv fn user_port_continue(mut fixture: UserPortFixture,mut db: bsqlite.Database,button: str)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AuthFormError,ClientIssue } {
+    let count = user_model().objects().count(mut db)?
+    let url = "/test_admin/admin/auth/user/add/"
+    let data = user_port_passwords()
+    if !button.is_empty() { data.push((button.clone(),"1")) }
+    let result = fixture.request(mut db,url,data)?
+    let user = find_user(mut db,"newuser")? ?? fail bsqlite.Error.NotFound
+    let edit = "/test_admin/admin/auth/user/${user.id}/change/"
+    let dest = if button == "_addanother" { url.clone() } else { edit.clone() }
+    assert result.response.status == 302
+    assert result.response.header("Location") == .Some(dest.clone())
+    assert user_model().objects().count(mut db)? == count+1
+    assert user_has_password(mut db,user)?
+    assert authenticate(mut db,"newuser","newpassword")?.is_some()
+    if button == "_addanother" {
+        let last = user_model().objects()
+        last.order_by("id",true)
+        last.limit(1)
+        assert last.all(mut db)?[0][0] == user.id
+    }
+    let fetched = fixture.request(mut db,dest)?
+    assert fetched.response.status == 200
+    if button == "_continue" {
+        let expected = "<li class=\"success\">The user “<a href=\"$edit\">newuser</a>” was added successfully. You may edit it again below.</li>"
+        assert fetched.html().contains(expected)
+        assert !fixture.request(mut db,dest)?.html().contains(expected)
+    }
+}
+
+test "django admin_views.tests.UserAdminTest.test_save_button" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db)?
+        user_port_continue(mut fixture,mut db,"")?
+    }
+}
+
+test "django admin_views.tests.UserAdminTest.test_save_continue_editing_button" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db)?
+        user_port_continue(mut fixture,mut db,"_continue")?
+    }
+}
+
+test "django admin_views.tests.UserAdminTest.test_save_add_another_button" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db)?
+        user_port_continue(mut fixture,mut db,"_addanother")?
+    }
+}
+
+test "django admin_views.tests.UserAdminTest.test_password_mismatch" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db)?
+        let result = fixture.request(mut db,"/test_admin/admin/auth/user/add/",
+            [("username","newuser"),("password1","newpassword"),("password2","mismatch")])?
+        assert result.response.status == 200
+        assert result.field_errors("password1").is_empty()
+        assert result.field_errors("password2") == ["The two password fields didn’t match."]
+        assert !result.html().contains("newpassword")
+        assert find_user(mut db,"newuser")?.is_none()
+    }
+}
+
+test "django admin_views.tests.UserAdminTest.test_form_url_present_in_context" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db,false,"admin3")?
+        fixture.site.password_defaults = [("form_url","pony")]
+        let first = user_model().objects().all(mut db)?[0][0]
+        let result = fixture.request(mut db,"/test_admin/admin3/auth/user/$first/password/")?
+        assert result.response.status == 200
+        assert result.context.get("form_url") == "pony"
+        assert result.html().contains("<form action=\"pony\" method=\"post\">")
+        assert result.html().contains("name=\"password1\"")
+    }
+}
+
+test "django admin_views.tests.GroupAdminTest.test_save_button" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db,true)?
+        let group = group_models()[0]
+        let count = group.objects().count(mut db)?
+        let result = fixture.request(mut db,"/test_admin/admin/auth/group/add/",[("name","newgroup")])?
+        let last = group.objects()
+        last.order_by("id",true)
+        last.limit(1)
+        assert last.all(mut db)?[0][1] == "newgroup"
+        assert group.objects().count(mut db)? == count+1
+        assert result.response.status == 302
+        let location = result.response.header("Location") ?? ""
+        assert location == "/test_admin/admin/auth/group/"
+        assert fixture.request(mut db,location)?.response.status == 200
+    }
+}
+
+// Adapted from tests/admin_views/tests.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn user_port_popup_form(mut fixture: UserPortFixture,mut db: bsqlite.Database,action: str)
+    -> str needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AuthFormError,ClientIssue } {
+    let owner = fixture.request(mut db,"/test_admin/admin/admin_views/album/add/")?
+    assert owner.response.status == 200
+    let link = if action == "add" { "add" } else { "change" }
+    assert owner.html().contains("class=\"related-widget-wrapper-link $link-related\" id=\"${link}_id_owner\"")
+    let target = if action == "add" { "add/" } else { "__fk__/$action/" }
+    let template = "/test_admin/admin/auth/user/$target"
+    assert owner.html().contains(template)
+    let url = "$template?_popup=1"
+    if action != "add" {
+        let user = find_user(mut db,"changeuser")? ?? fail bsqlite.Error.NotFound
+        url = url.replace("__fk__",user.id)
+    }
+    let popup = fixture.request(mut db,url)?
+    assert popup.response.status == 200
+    assert !popup.html().contains("name=\"_continue\"")
+    assert !popup.html().contains("name=\"_addanother\"")
+    assert popup.html().contains("name=\"_popup\"")
+    url
+}
+
+test "django admin_views.tests.UserAdminTest.test_user_fk_add_popup" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db)?
+        let url = user_port_popup_form(mut fixture,mut db,"add")?
+        let data = user_port_passwords()
+        data.append_cloned([("_popup","1"),("_save","1")])
+        let result = fixture.request(mut db,url,data)?
+        assert result.response.status == 200
+        assert result.html().contains("&quot;obj&quot;: &quot;newuser&quot;")
+        assert result.html().contains("popup_response.js")
+        assert find_user(mut db,"newuser")?.is_some()
+    }
+}
+
+test "django admin_views.tests.UserAdminTest.test_user_fk_change_popup" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db)?
+        let url = user_port_popup_form(mut fixture,mut db,"change")?
+        let data = user_port_passwords()
+        data.append_cloned([("last_login_0","2007-05-30"),("last_login_1","13:20:10"),
+            ("date_joined_0","2007-05-30"),("date_joined_1","13:20:10"),("_popup","1"),("_save","1")])
+        let result = fixture.request(mut db,url,data)?
+        assert result.response.status == 200
+        assert result.html().contains("&quot;obj&quot;: &quot;newuser&quot;")
+        assert result.html().contains("&quot;action&quot;: &quot;change&quot;")
+        let updated = find_user(mut db,"newuser")? ?? fail bsqlite.Error.NotFound
+        assert find_user(mut db,"changeuser")?.is_none()
+        assert authenticate(mut db,"newuser","secret")?.is_some()
+        let rows = db_rows(mut db,"SELECT last_login,date_joined FROM briar_admin_user_dates WHERE user_id=?",[updated.id.clone()])?
+        assert rows.len() == 1 && rows[0] == ["2007-05-30 13:20:10","2007-05-30 13:20:10"]
+    }
+}
+
+test "django admin_views.tests.UserAdminTest.test_user_fk_delete_popup" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db)?
+        let url = user_port_popup_form(mut fixture,mut db,"delete")?
+        let result = fixture.request(mut db,url,[("post","yes"),("_popup","1")])?
+        assert result.response.status == 200
+        assert result.html().contains("&quot;action&quot;: &quot;delete&quot;")
+        assert find_user(mut db,"changeuser")?.is_none()
+    }
+}
+
+test "django admin_views.tests.UserAdminTest.test_user_permission_performance" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db)?
+        let user = user_model().objects().all(mut db)?[0][0]
+        fixture.site.catalog.clear_cache()
+        let path = "/test_admin/admin/auth/user/$user/change/"
+        let result = fixture.request(mut db,path)?
+        assert result.response.status == 200
+        assert fixture.connection.queries_log.len() == 8
+        assert result.html().contains("auth.change_group") && result.html().contains("auth.view_user")
+        assert result.html().contains("name=\"groups\"")
+        assert fixture.request(mut db,path)?.response.status == 200
+        assert fixture.connection.queries_log.len() == 7
+    }
+}
+
+test "django admin_views.tests.GroupAdminTest.test_group_permission_performance" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db,true)?
+        let group = create_group(mut db,"test_group")?
+        fixture.site.catalog.clear_cache()
+        let path = "/test_admin/admin/auth/group/$group/change/"
+        let result = fixture.request(mut db,path)?
+        assert result.response.status == 200
+        assert fixture.connection.queries_log.len() == 6
+        assert result.html().contains("auth.change_group") && result.html().contains("auth.view_user")
+        assert !result.html().contains("name=\"groups\"")
+        assert fixture.request(mut db,path)?.response.status == 200
+        assert fixture.connection.queries_log.len() == 5
+    }
+}
+
+test "user admin honors default policy and rejects inconsistent or unauthorized writes" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db)?
+        fixture.site.policy = AuthFormOptions {}
+        let url = "/test_admin/admin/auth/user/add/"
+        let denied = fixture.request(mut db,url,user_port_passwords())?
+        assert denied.response.status == 200
+        assert !denied.field_errors("password2").is_empty()
+        assert find_user(mut db,"newuser")?.is_none()
+        let duplicate = user_port_passwords()
+        duplicate.push(("username","other"))
+        assert fixture.request(mut db,url,duplicate)?.response.status == 400
+        let member = find_user(mut db,"changeuser")? ?? fail bsqlite.Error.NotFound
+        fixture.session = start_session(mut db,member,"")?
+        assert fixture.request(mut db,url)?.response.status == 403
+        assert fixture.request(mut db,url,user_port_passwords())?.response.status == 403
+        for query in fixture.connection.queries_log {
+            assert !query.debug_line().contains(fixture.session)
+            assert !query.debug_line().contains("newpassword")
+        }
+        assert admin_log_model().objects().count(mut db)? == 0
+    }
+}
+
+test "user admin deletion clears registered nullable references and preserves the referring row" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db)?
+        let member = find_user(mut db,"changeuser")? ?? fail bsqlite.Error.NotFound
+        let id = member.id
+        let album = user_port_album()
+        let key = album.insert(mut db,[("owner",id.clone()),("title","Jazz")])?
+        let url = "/test_admin/admin/auth/user/$id/delete/"
+        assert fixture.request(mut db,url,[("post","yes")])?.response.status == 302
+        let row = album.get(mut db,key)? ?? fail bsqlite.Error.NotFound
+        assert row[1].is_empty() && row[2] == "Jazz"
+        assert admin_log_model().objects().count(mut db)? == 1
+    }
+}
+
+test "user admin password changes rotate the active session and keep the configured URL prefix" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db)?
+        let member = find_user(mut db,"changeuser")? ?? fail bsqlite.Error.NotFound
+        let theirs = start_session(mut db,member,"")?
+        let id = member.id
+        let url = "/test_admin/admin/auth/user/$id/password/"
+        let changed = fixture.request(mut db,url,[("set-password","Set password"),
+            ("password1","a changed password"),("password2","a changed password")])?
+        assert changed.response.status == 302
+        let location = changed.response.header("Location") ?? ""
+        assert location == "/test_admin/admin/auth/user/$id/change/"
+        let cookie = changed.response.header("Set-Cookie") ?? fail bsqlite.Error.NotFound
+        assert cookie.contains("HttpOnly") && cookie.contains("Secure")
+        assert session_user(mut db,theirs)?.is_none() && session_user(mut db,fixture.session)?.is_none()
+        fixture.session = http.Cookie.get(cookie,"sessionid") ?? fail bsqlite.Error.NotFound
+        assert fixture.request(mut db,location)?.response.status == 200
+    }
+}
+
+test "group admin rename keeps the same group identity and writes a history entry" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let fixture = user_port_fixture(mut db,true)?
+        let group = create_group(mut db,"Old")?
+        let url = "/test_admin/admin/auth/group/$group/change/"
+        let changed = fixture.request(mut db,url,[("name","Edited"),("_continue","1")])?
+        assert changed.response.status == 302 && changed.response.header("Location") == .Some(url.clone())
+        let row = group_models()[0].get(mut db,group)? ?? fail bsqlite.Error.NotFound
+        assert row[1] == "Edited"
+        assert admin_log_model().objects().count(mut db)? == 1
+    }
+}

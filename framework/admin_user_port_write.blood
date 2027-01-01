@@ -1,0 +1,158 @@
+namespace briar
+
+// Adapted from django/contrib/auth/admin.py and django/contrib/admin/options.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn user_port_add(site: UserAdminPortal,entry: AdminPortalModel,req: WebRequest,mut db: bsqlite.Database,
+    actor: User,session: str) -> UserAdminResult needs { std.sys.Fs,std.sys.Clock,PasswordEngine }
+    fails { bsqlite.Error,AuthFormError } {
+    let source = site.portal.model_url(entry)
+    let actor_id = db_integer(actor.id)?
+    if entry.model != user_model() {
+        let name = (req.post.get("name") ?? "").trim().clone()
+        if req.method == .Get || name.is_empty() || name.len() > 150 {
+            return user_port_form(site.portal,entry,req,.Add,"<input name=\"name\" maxlength=\"150\" required>")?
+        }
+        let id = db_atomic(mut db,|mut tx: bsqlite.Database| -> i64 {
+            account_admin_assert(mut tx,session,actor)?
+            let result = create_group(mut tx,name)?
+            let _ = admin_log_actions(mut tx,actor_id,entry.model,[(result,name.clone())],ADMIN_ADDITION)?
+            result
+        })?
+        if req.post.contains("_continue") { return user_port_redirect("$source$id/change/") }
+        if req.post.contains("_addanother") { return user_port_redirect("${source}add/") }
+        return user_port_redirect(source)
+    }
+    let form = AuthForm.admin_create(actor,site.policy.clone())
+    if req.method == .Post { form.bind(mut db,req.post.items())? }
+    if !form.is_valid() {
+        let result = user_port_form(site.portal,entry,req,.Add,form.render())?
+        result.errors = form.error_data()
+        return result
+    }
+    if db.is_in_transaction() { fail AuthFormError.NestedTransaction }
+    let candidate = form.cleaned("password1")
+    let again = req.post.contains("_addanother")
+    let popup = req.post.contains("_popup")
+    let user = db_atomic(mut db,|mut tx: bsqlite.Database| -> User {
+        account_admin_assert(mut tx,session,actor)?
+        let created = auth_persist(form,mut tx,candidate)?
+        let id = db_integer(created.id)?
+        let _ = auth_user_profile_model().insert(mut tx,[("user_id",created.id.clone()),("email","")])?
+        let _ = admin_log_actions(mut tx,actor_id,entry.model,[(id,created.username.clone())],ADMIN_ADDITION)?
+        if !popup && !again {
+            let raw = session_data(mut tx,session)? ?? fail AuthFormError.NotAuthorized
+            let data = std.json.decode<Map<str,std.json.Value>>(raw) ?? fail bsqlite.Error.Mismatch
+            let marker = std.json.decode<std.json.Value>(created.id) ?? fail bsqlite.Error.Corrupt
+            let _ = data.insert("_admin_added_user",move marker)
+            if !set_session_data(mut tx,session,std.json.encode(data))? { fail AuthFormError.NotAuthorized }
+        }
+        created
+    })?
+    if !form.disable {
+        let state = Record.new()
+        password_changed(candidate,site.policy.rules,auth_profile(form),mut state)
+    }
+    if popup { return user_port_popup(site.portal,req,db_integer(user.id)?,user.username,"add")? }
+    if again { return user_port_redirect("${source}add/") }
+    user_port_redirect("$source${user.id}/change/")
+}
+
+// Never accept a hash, role, or status through a rename request. Dates
+// maintained by the editor describe the profile only, not session expiry.
+priv fn user_port_dates(form: QueryDict) -> Option<(str,str)> {
+    let dates: Vec<str> = []
+    for field in ["last_login","date_joined"] {
+        let day = form.get("${field}_0") ?? ""
+        let clock = form.get("${field}_1") ?? ""
+        if day.is_empty() && clock.is_empty() { dates.push(""); continue }
+        let both = "$day $clock"
+        let control = FormField { name: field.clone(),kind: .DateTime }
+        if !control.validate(both).is_ok() { return .None }
+        dates.push(both)
+    }
+    .Some((dates[0].clone(),dates[1].clone()))
+}
+
+// Explicitly registered nullable user references implement SET_NULL on
+// deletion. Refuse to remove an owner of a required reference.
+priv fn user_port_detach(portal: AdminPortal,mut db: bsqlite.Database,id: i64)
+    needs { std.sys.Fs } fails { bsqlite.Error,AuthFormError } {
+    for entry in portal.models {
+        for field in entry.model.fields {
+            if field.kind != .Foreign("auth_user") { continue }
+            let table = db_name(entry.model.table)?
+            let key = entry.model.column(field.name)?
+            if field.nullable {
+                let _ = db_exec(mut db,"UPDATE $table SET $key=NULL WHERE $key=?",["$id"])?
+            } else if !db_rows(mut db,"SELECT id FROM $table WHERE $key=? LIMIT 1",["$id"])?.is_empty() {
+                fail AuthFormError.Invalid
+            }
+        }
+    }
+}
+
+priv fn user_port_edit(site: UserAdminPortal,req: WebRequest,mut db: bsqlite.Database,
+    actor: User,session: str,id: i64,deleting: bool) -> UserAdminResult
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error,AuthFormError } {
+    let rows = db_rows(mut db,"SELECT username,is_superuser FROM auth_user WHERE id=?",["$id"])?
+    if rows.len() != 1 { return user_port_status(404) }
+    if actor.id == "$id" || rows[0][1] == "1" { return user_port_status(403) }
+    let old = rows[0][0]
+    if deleting && req.method == .Get {
+        let html = "<form method=\"post\"><p>Delete ${html_escape(old)}?</p>"
+        html.push("<input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${html_escape(req.csrf_token)}\">")
+        if req.query.contains("_popup") { html.push("<input type=\"hidden\" name=\"_popup\" value=\"1\">") }
+        html.push("<button name=\"post\" value=\"yes\">Confirm deletion</button></form>")
+        return user_port_page(html)
+    }
+    if deleting && req.post.get("post") != .Some("yes") { return user_port_status(400) }
+    let target = if deleting { old.clone() } else { normalize_nfkc((req.post.get("username") ?? "").trim()) }
+    if !deleting && (!valid_username(target) || target.len() > 150 || target.is_empty()) { return user_port_status(400) }
+    let (last,joined) = user_port_dates(req.post) ?? return user_port_status(400)
+    db_atomic(mut db,|mut tx: bsqlite.Database| {
+        account_admin_assert(mut tx,session,actor)?
+        let current = db_rows(mut tx,"SELECT id FROM auth_user WHERE id=? AND username=? AND is_superuser=0",["$id",old.clone()])?
+        if current.len() != 1 { fail AuthFormError.Stale }
+        let flag = if deleting { ADMIN_DELETION } else { ADMIN_CHANGE }
+        let _ = admin_log_actions(mut tx,db_integer(actor.id)?,user_model(),[(id,target.clone())],flag)?
+        if deleting {
+            user_port_detach(site.portal,mut tx,id)?
+            if user_model().delete(mut tx,id)? != 1 { fail AuthFormError.Stale }
+        } else {
+            if old != target {
+                if auth_form_duplicate(mut tx,target)? { fail AuthFormError.Stale }
+                if user_model().update(mut tx,id,[("username",target.clone())])? != 1 { fail AuthFormError.Stale }
+                let _ = revoke_sessions(mut tx,id)?
+                recovery_account_event(mut tx,id)?
+            }
+            if req.post.contains("last_login_0") || req.post.contains("date_joined_0") {
+                let sql = "INSERT INTO briar_admin_user_dates (user_id,last_login,date_joined) VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET last_login=excluded.last_login,date_joined=excluded.date_joined"
+                let _ = db_exec(mut tx,sql,["$id",last.clone(),joined.clone()])?
+            }
+        }
+    })?
+    if req.post.contains("_popup") {
+        return user_port_popup(site.portal,req,id,target,if deleting { "delete" } else { "change" })?
+    }
+    let url = "${site.portal.root}auth/user/"
+    if !deleting && req.post.contains("_continue") { return user_port_redirect("$url$id/change/") }
+    if !deleting && req.post.contains("_addanother") { return user_port_redirect("${url}add/") }
+    user_port_redirect(url)
+}
+
+priv fn user_port_group_edit(site: UserAdminPortal,entry: AdminPortalModel,req: WebRequest,
+    mut db: bsqlite.Database,actor: User,session: str,id: i64) -> UserAdminResult
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,AuthFormError } {
+    let name = (req.post.get("name") ?? "").trim().clone()
+    if name.is_empty() || name.len() > 150 || name.contains("\0") { return user_port_status(400) }
+    db_atomic(mut db,|mut tx: bsqlite.Database| {
+        account_admin_assert(mut tx,session,actor)?
+        if entry.model.update(mut tx,id,[("name",name.clone())])? != 1 { fail AuthFormError.Stale }
+        let _ = admin_log_actions(mut tx,db_integer(actor.id)?,entry.model,[(id,name.clone())],ADMIN_CHANGE)?
+    })?
+    let url = site.portal.model_url(entry)
+    if req.post.contains("_continue") { return user_port_redirect("$url$id/change/") }
+    if req.post.contains("_addanother") { return user_port_redirect("${url}add/") }
+    user_port_redirect(url)
+}

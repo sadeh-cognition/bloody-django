@@ -1,0 +1,187 @@
+namespace briar
+
+// Adapted from django/contrib/auth/admin.py and django/contrib/admin/options.py
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// Superuser-only editor. Install auth_models(), auth_user_profile_model(),
+/// admin_user_dates(), auth_catalog_models(), the catalog indexes and admin
+/// log before use. Scope one editor and its content type cache to one DB.
+/// As with AccountAdmin, route writes through the application's CSRF gateway.
+pub struct UserAdminPortal {
+    pub portal: AdminPortal,
+    pub catalog: PermissionCatalog,
+    pub policy: AuthFormOptions = AuthFormOptions {},
+    /// Trusted mount-level arguments. Only a local form_url is accepted.
+    pub password_defaults: Vec<(str,str)> = [],
+}
+
+pub fn admin_user_dates() -> Model {
+    Model { table: "briar_admin_user_dates",fields: [
+        Field { name: "user_id",kind: .Foreign("auth_user"),unique: true },
+        Field { name: "last_login",kind: .Text,default_value: .Some("") },
+        Field { name: "date_joined",kind: .Text,default_value: .Some("") },
+    ] }
+}
+
+pub fn UserAdminPortal.new(root: str = "/admin/",name: str = "admin")
+    -> UserAdminPortal fails { AdminError,AuthCatalogError } {
+    let portal = AdminPortal.new(root,name)?
+    portal.register(AdminPortalModel { model: user_model(),app_label: "auth",object_name: "User",
+        options: ModelAdmin { object_label: "username",list_display: ["username"] } })?
+    portal.register(AdminPortalModel { model: group_models()[0].clone(),app_label: "auth",object_name: "Group",
+        options: ModelAdmin { object_label: "name",list_display: ["name"] } })?
+    let catalog = PermissionCatalog.new([
+        CatalogModel { app_label: "auth",name: "User" },
+        CatalogModel { app_label: "auth",name: "Group" },
+    ])?
+    UserAdminPortal { portal,catalog }
+}
+
+pub struct UserAdminResult {
+    pub response: http.Response,
+    pub context: Record = Record.new(),
+    pub errors: Map<str,Vec<FormIssue>> = Map.new(),
+}
+
+pub fn UserAdminResult.html(result: UserAdminResult) -> str { std.text.from_utf8_lossy(result.response.body.as_bytes()) }
+
+pub fn UserAdminResult.field_errors(result: UserAdminResult,key: str) -> Vec<str> {
+    let messages: Vec<str> = []
+    if result.errors.lookup(key) is .Some(issues) {
+        for issue in issues { messages.push(issue.message.clone()) }
+    }
+    messages
+}
+
+priv fn user_port_status(status: u16) -> UserAdminResult {
+    UserAdminResult { response: http.Response.status(status) }
+}
+
+priv fn user_port_page(html: str) -> UserAdminResult {
+    UserAdminResult { response: page(200,html.clone()).with_header("Cache-Control","private, no-store") }
+}
+
+priv fn user_port_redirect(url: str) -> UserAdminResult {
+    UserAdminResult { response: redirect_to(url) }
+}
+
+priv fn user_port_form(portal: AdminPortal,entry: AdminPortalModel,req: WebRequest,view: AdminPortalView,
+    fields: str) -> UserAdminResult fails { bsqlite.Error } {
+    let url = portal.model_url(entry)
+    // Only an authenticated superuser can reach this renderer.
+    let item = AdminPortalItem { entry: entry.clone(),name: entry.plural.clone(),
+        perms: AdminPortalPerms { add: true,change: true,view: true,delete: true },
+        admin_url: url.clone(),add_url: "${url}add/" }
+    let buttons = portal_buttons(portal,item,item.submit_row(view,req,portal.flags))?
+    let html = "<form method=\"post\"><input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${html_escape(req.csrf_token)}\">"
+    if req.query.contains("_popup") { html.push("<input type=\"hidden\" name=\"_popup\" value=\"1\">") }
+    html.push(fields)
+    html.push(buttons)
+    html.push("</form>")
+    user_port_page(html)
+}
+
+priv fn user_port_popup(portal: AdminPortal,req: WebRequest,id: i64,value: str,action: str)
+    -> UserAdminResult fails { bsqlite.Error } {
+    let key = std.json.encode("$id")
+    let label = std.json.encode(value)
+    let data = if action == "delete" { "{\"action\": \"delete\", \"value\": $key}" }
+        else if action == "change" { "{\"action\": \"change\", \"value\": $key, \"obj\": $label, \"new_value\": $key}" }
+        else { "{\"value\": $key, \"obj\": $label}" }
+    let renderer = AdminActionReview.new(portal.registry())
+    let result = renderer.popup_response(req,user_model(),data)?
+    UserAdminResult { response: result.response }
+}
+
+priv fn user_port_password(site: UserAdminPortal,req: WebRequest,mut db: bsqlite.Database,
+    actor: User,key: str,found: Resolution) -> UserAdminResult
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error,AuthFormError } {
+    let pk = found.captured.get("id") ?? return user_port_status(404)
+    let form_url = found.extra.get("form_url") ?? ""
+    if !form_url.is_empty() && !portal_slug(form_url) && !local_location(form_url) { return user_port_status(400) }
+    let rows = db_rows(mut db,"SELECT id,username,'',is_staff,is_superuser,is_active FROM auth_user WHERE id=?",[pk.clone()])?
+    if rows.len() != 1 { return user_port_status(404) }
+    let target = user_from_row(rows[0])
+    let context = Record.new()
+    context.set("form_url",form_url)
+    let base = site.portal.root
+    if req.method == .Get {
+        let form = AuthForm.admin_password(mut db,actor,target,site.policy.clone())?
+        let data = Context.new()
+        data.set("form_url",context.get("form_url"))
+        data.set("change","${base}auth/user/$pk/change/")
+        data.set("name",target.username)
+        data.set("csrf",req.csrf_token)
+        data.set_safe("fields",form.render())
+        data.set_bool("usable",user_has_password(mut db,target)?)
+        let engine = Templates.new()
+        let template = "admin/auth/user/change_password.html"
+        engine.add(template,r#"<a href="{{ change }}">{{ name }}</a><form{% if form_url %} action="{{ form_url }}"{% endif %} method="post"><input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf }}">{{ fields }}<button name="set-password">Set password</button>{% if usable %}<button name="unset-password">Disable password-based authentication</button>{% endif %}</form>"#)
+        let output = user_port_page(engine.render(template,data) ?? fail bsqlite.Error.Usage)
+        output.context = move context
+        return output
+    }
+    let cfg = AccountAdmin { policy: site.policy.clone() }
+    let result = account_admin_password(cfg,req,mut db,key,actor,target,db_integer(pk)?)?
+    let response = result.response
+    if response.status == 302 {
+        let location = response.header("Location") ?? ""
+        if location.starts_with("/admin/") {
+            let tail = location[7..location.len()].clone()
+            let redirect = redirect_to("$base$tail")
+            if response.header("Set-Cookie") is .Some(cookie) { redirect = redirect.with_header("Set-Cookie",cookie) }
+            response = move redirect
+        }
+    }
+    UserAdminResult { response,context }
+}
+
+/// Reads of the user and group change forms go through the supplied
+/// DatabaseWrapper, including authentication and cold content type loads.
+/// Write handlers revalidate the session and actor inside the transaction.
+pub fn UserAdminPortal.dispatch(mut site: UserAdminPortal,req: WebRequest,mut db: bsqlite.Database,
+    mut connection: DatabaseWrapper) -> UserAdminResult
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error,AuthFormError } {
+    let path = req.path_info.clone() ?? req.path.clone()
+    let prefix = site.portal.root
+    if !local_location(prefix) || !prefix.ends_with("/") || !local_location(path) { return user_port_status(400) }
+    if req.method != .Get && req.method != .Post { return user_port_status(405) }
+    let actor = search_review_actor(req,mut db,mut connection)? ?? return user_port_status(403)
+    let key = req.cookie("sessionid") ?? return user_port_status(403)
+    for name in req.post.keys() {
+        if req.post.getlist(name).len() > 1 { return user_port_status(400) }
+    }
+    if req.method == .Post && req.post.contains("_popup") != req.query.contains("_popup") { return user_port_status(400) }
+    for source in [req.query.clone(),req.post.clone()] {
+        if source.contains("_to_field") && source.getlist("_to_field") != ["id"] { return user_port_status(400) }
+    }
+    let password = route("auth_user_password_change","/auth/user/<int:id>/password/",[.Get,.Post])
+    let routes: Vec<Route> = []
+    include(mut routes,prefix,[password],site.portal.name,site.password_defaults)
+    if resolve(routes,path) is .Some(found) {
+        return user_port_password(site,req,mut db,actor,key,found)?
+    }
+    let found = site.portal.resolve(path) ?? return user_port_status(404)
+    let entry = found.entry ?? return user_port_status(404)
+    let user = entry.model == user_model()
+    let group = entry.model == group_models()[0]
+    if (user || group) && found.view == .Add {
+        return user_port_add(site,entry,req,mut db,actor,key)?
+    }
+    if (user || group) && found.view == .Change && req.method == .Get {
+        let id = std.num.parse_i64(found.object_id) ?? return user_port_status(404)
+        return user_port_read(mut site,entry,req,mut db,mut connection,id,key)?
+    }
+    if group && found.view == .Change && req.method == .Post {
+        let id = std.num.parse_i64(found.object_id) ?? return user_port_status(404)
+        return user_port_group_edit(site,entry,req,mut db,actor,key,id)?
+    }
+    if user && (found.view == .Delete || (found.view == .Change && req.method == .Post)) {
+        let id = std.num.parse_i64(found.object_id) ?? return user_port_status(404)
+        return user_port_edit(site,req,mut db,actor,key,id,found.view == .Delete)?
+    }
+    if req.method != .Get { return user_port_status(405) }
+    let result = site.portal.read(req,mut db)?
+    UserAdminResult { response: result.response }
+}
