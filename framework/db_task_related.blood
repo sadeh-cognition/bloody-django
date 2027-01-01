@@ -1,0 +1,168 @@
+namespace briar
+
+/// File-backed related operations. Each job opens its own connection and
+/// performs the complete write, including changes to the through table.
+pub struct TaskRelated {
+    priv path: str,
+    priv manager: DbManager,
+}
+
+pub fn DbManager.task_related(manager: DbManager,path: str) -> TaskRelated fails { bsqlite.Error } {
+    if path == ":memory:" || path.is_empty() || path.contains("\0") { fail bsqlite.Error.Usage }
+    if manager.parent.is_none() && manager.many.is_none() { fail bsqlite.Error.Usage }
+    TaskRelated { path: path.clone(),manager: manager.clone() }
+}
+
+priv enum TaskRelatedAction {
+    Create(Vec<(str,str)>), One, Count,
+    Resolve(ResolveMode,Vec<(str,str)>,Vec<(str,str)>,Option<Vec<(str,str)>>,Vec<(str,str)>),
+    Add(Vec<i64>,bool), Remove(Vec<i64>), Set(Vec<i64>,RelatedSetOptions), Clear(bool),
+}
+
+priv enum TaskRelatedResult { Row(ResolvedRow), Count(i64), Done }
+
+priv fn task_related_create(manager: DbManager,mut db: bsqlite.Database,values: [(str,str)])
+    -> ResolvedRow needs { std.sys.Fs } fails { bsqlite.Error } {
+    let model = manager.base.model
+    let fields = values.to_vec()
+    if manager.parent is .Some((column,owner)) {
+        for (key,_) in fields { if key == column { fail bsqlite.Error.Usage } }
+        fields.push((column.clone(),"$owner"))
+    }
+    let id = model.insert(mut db,fields)?
+    if manager.many is .Some((relation,owner)) {
+        let _ = relation.add_with(mut db,owner,[id],manager.through)?
+    }
+    let row = model.get(mut db,id)? ?? fail bsqlite.Error.NotFound
+    ResolvedRow { id,row,created: true }
+}
+
+priv fn task_related_change(manager: DbManager,mut db: bsqlite.Database,action: TaskRelatedAction)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if manager.many is .Some((relation,owner)) {
+        match action {
+            .Add(ids,_) => { let _ = relation.add_with(mut db,owner,ids,manager.through)? },
+            .Remove(ids) => { let _ = relation.remove(mut db,owner,ids)? },
+            .Set(ids,options) => {
+                if options.clear { let _ = relation.clear(mut db,owner)? }
+                let _ = relation.set_with(mut db,owner,ids,manager.through)?
+            },
+            .Clear(_) => { let _ = relation.clear(mut db,owner)? },
+            _ => fail bsqlite.Error.Usage,
+        }
+        return
+    }
+    let (column,id) = manager.parent ?? fail bsqlite.Error.Usage
+    let model = manager.base.model
+    let field = model.field(column) ?? fail bsqlite.Error.Usage
+    if !field.nullable { fail bsqlite.Error.Usage }
+    let reverse = NullableM2OManager { child_table: model.table.clone(),fk_col: column.clone(),
+        owner_model: "parent",owner_repr: "$id",owner_pk: .Some(id) }
+    match action {
+        .Add(ids,bulk) => { let _ = reverse.add(mut db,ids,bulk) catch { _ => fail bsqlite.Error.Constraint } },
+        .Remove(ids) => { let _ = reverse.remove(mut db,ids) catch { _ => fail bsqlite.Error.NotFound } },
+        .Set(ids,options) => { let _ = reverse.set(mut db,ids,options) catch { _ => fail bsqlite.Error.Constraint } },
+        .Clear(bulk) => { let _ = reverse.clear(mut db,bulk) catch { _ => fail bsqlite.Error.Constraint } },
+        _ => fail bsqlite.Error.Usage,
+    }
+}
+
+priv fn task_related_run(store: TaskRelated,action: TaskRelatedAction) -> TaskRelatedResult
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let db = open_database(store.path)?
+    defer bsqlite.Database.close(move db)
+    let manager = store.manager.clone()
+    match action {
+        .One => {
+            let row = manager.base.one(mut db) catch {
+                MatchError.NotFound => fail bsqlite.Error.NotFound,
+                MatchError.Multiple => fail bsqlite.Error.Mismatch,
+                _ => ?
+            }
+            return .Row(ResolvedRow { id: db_integer(row[0])?,row: move row,created: false })
+        },
+        .Count => return .Count(manager.base.count(mut db)?),
+        .Resolve(mode,lookup,values,create,through) => {
+            if !through.is_empty() { manager.through = through.clone() }
+            let result = manager.resolve(mut db,mode,lookup,|step: ResolveStep| -> WriteDefaults {
+                if step is .Create && create is .Some(initial) { return WriteDefaults.new(initial) }
+                WriteDefaults.new(values)
+            }) catch {
+                MatchError.NotFound => fail bsqlite.Error.NotFound,
+                MatchError.Multiple => fail bsqlite.Error.Mismatch,
+                ResolveError.Invalid(_) => fail bsqlite.Error.Usage,
+                _ => ?
+            }
+            return .Row(move result)
+        },
+        _ => {},
+    }
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> TaskRelatedResult {
+        if action is .Create(values) { return .Row(task_related_create(manager,mut tx,values)?) }
+        task_related_change(manager,mut tx,action)?
+        .Done
+    })?
+}
+
+priv fn task_related_schedule(store: TaskRelated,action: TaskRelatedAction) -> TaskRelatedResult
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let result = scope {
+        let job = fork { try task_related_run(store,action) }
+        job.join_ok()
+    }
+    result?
+}
+
+priv fn task_related_row(store: TaskRelated,action: TaskRelatedAction) -> ResolvedRow
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let .Row(row) = task_related_schedule(store,action)? else { fail bsqlite.Error.Mismatch }
+    row
+}
+
+pub fn TaskRelated.acreate(store: TaskRelated,values: [(str,str)] = []) -> ResolvedRow
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    task_related_row(store,.Create(values.to_vec()))?
+}
+
+pub fn TaskRelated.aget(store: TaskRelated) -> ResolvedRow
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    task_related_row(store,.One)?
+}
+
+pub fn TaskRelated.acount(store: TaskRelated) -> i64
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let .Count(n) = task_related_schedule(store,.Count)? else { fail bsqlite.Error.Mismatch }
+    n
+}
+
+pub fn TaskRelated.aget_or_create(store: TaskRelated,lookup: [(str,str)] = [],
+    defaults: [(str,str)] = [],through_defaults: [(str,str)] = []) -> ResolvedRow
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    task_related_row(store,.Resolve(.GetOrCreate,lookup.to_vec(),defaults.to_vec(),.None,through_defaults.to_vec()))?
+}
+
+pub fn TaskRelated.aupdate_or_create(store: TaskRelated,lookup: [(str,str)] = [],
+    defaults: [(str,str)] = [],create_defaults: Option<Vec<(str,str)>> = .None) -> ResolvedRow
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    task_related_row(store,.Resolve(.UpdateOrCreate,lookup.to_vec(),defaults.to_vec(),create_defaults.clone(),[]))?
+}
+
+pub fn TaskRelated.aadd(store: TaskRelated,ids: [i64],bulk: bool = true)
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let _ = task_related_schedule(store,.Add(ids.to_vec(),bulk))?
+}
+
+pub fn TaskRelated.aremove(store: TaskRelated,ids: [i64])
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let _ = task_related_schedule(store,.Remove(ids.to_vec()))?
+}
+
+pub fn TaskRelated.aset(store: TaskRelated,ids: [i64],options: RelatedSetOptions = RelatedSetOptions {})
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let _ = task_related_schedule(store,.Set(ids.to_vec(),options))?
+}
+
+pub fn TaskRelated.aclear(store: TaskRelated,bulk: bool = true)
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let _ = task_related_schedule(store,.Clear(bulk))?
+}
