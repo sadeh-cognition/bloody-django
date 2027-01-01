@@ -1,0 +1,222 @@
+namespace briar
+
+pub struct PgRowLock {
+    pub nowait: bool = false,
+    pub skip_locked: bool = false,
+    pub no_key: bool = false,
+    pub of: Vec<str> = [],
+}
+
+pub enum PgLockError {
+    Options(str), Field(str), Transaction(str), Database(sql.Error), Missing, Multiple,
+}
+
+/// Joins represent selected relations. An inner join excludes null relations
+/// before locking them. Paths may refer to a previously selected parent.
+pub struct PgLockJoin {
+    pub path: str,
+    pub model: Model,
+    pub local: str,
+    pub remote: str = "id",
+    pub parent: str = "self",
+}
+
+pub struct PgLockQuery {
+    priv base: QuerySet,
+    priv options: PgRowLock,
+    priv joins: Vec<PgLockJoin> = [],
+}
+
+pub struct PgLockPlan {
+    pub statement: str,
+    priv args: Vec<sql.Val>,
+    priv columns: Vec<str>,
+}
+
+pub fn QuerySet.pg_select_for_update(q: QuerySet,options: PgRowLock = PgRowLock {})
+    -> PgLockQuery fails { PgLockError } {
+    if options.nowait && options.skip_locked {
+        fail PgLockError.Options("The nowait option cannot be used with skip_locked.")
+    }
+    if q.distinct_rows { fail PgLockError.Options("PostgreSQL cannot lock DISTINCT results.") }
+    PgLockQuery { base: q.clone(),options: options.clone() }
+}
+
+pub fn PgLockQuery.select_for_update(query: PgLockQuery,options: PgRowLock) -> PgLockQuery fails { PgLockError } {
+    let next = query.base.pg_select_for_update(options)?
+    next.joins = query.joins.clone()
+    next
+}
+
+priv fn pg_lock_name(name: str) -> str fails { PgLockError } {
+    if name.len() > 63 { fail PgLockError.Field(name.clone()) }
+    db_name(name) ?? fail PgLockError.Field(name.clone())
+}
+
+priv fn pg_lock_source(q: PgLockQuery,path: str) -> Model fails { PgLockError } {
+    if path == "self" { return q.base.model.clone() }
+    for edge in q.joins { if edge.path == path { return edge.model.clone() } }
+    fail PgLockError.Field(path.clone())
+}
+
+pub fn PgLockQuery.select_related(mut q: PgLockQuery,edge: PgLockJoin) fails { PgLockError } {
+    let source = pg_lock_source(q,edge.parent)?
+    if edge.path == "self" || edge.path.is_empty() || source.field(edge.local).is_none() ||
+        edge.model.field(edge.remote).is_none() || (try pg_lock_source(q,edge.path)).is_ok() {
+        fail PgLockError.Field(edge.path.clone())
+    }
+    let _ = pg_lock_name(edge.path)?
+    let _ = pg_lock_name(edge.model.table)?
+    let proposed = q.clone()
+    proposed.joins.push(edge.clone())
+    let alias = pg_lock_alias(proposed,edge.path)?
+    if alias == pg_lock_alias(q,"self")? { fail PgLockError.Field(edge.path.clone()) }
+    for earlier in q.joins {
+        if alias == pg_lock_alias(q,earlier.path)? { fail PgLockError.Field(edge.path.clone()) }
+    }
+    q.joins.push(edge.clone())
+}
+
+/// A multi-table child shares its primary key with each immediate parent.
+/// Keep the parent path in the lock choices even for projections of child data.
+pub fn PgLockQuery.parent_link(mut q: PgLockQuery,name: str,model: Model,parent: str = "self")
+    fails { PgLockError } {
+    if name.contains("__") || name.is_empty() { fail PgLockError.Field(name.clone()) }
+    let path = if parent == "self" { name.clone() } else { "${parent}__${name}" }
+    q.select_related(PgLockJoin { path: move path,model: model.clone(),local: "id",parent: parent.clone() })?
+}
+
+priv fn pg_lock_alias(q: PgLockQuery,path: str) -> str fails { PgLockError } {
+    let source = pg_lock_source(q,path)?
+    if path == "self" { return pg_lock_name(source.table)? }
+    if source.table == q.base.model.table { return pg_lock_name(path)? }
+    for edge in q.joins {
+        if edge.path == path { break }
+        if edge.model.table == source.table { return pg_lock_name(path)? }
+    }
+    pg_lock_name(source.table)?
+}
+
+priv fn pg_lock_expr(q: PgLockQuery,key: str) -> str fails { PgLockError } {
+    let path = "self"
+    let column = key.clone()
+    let matched = 0
+    for edge in q.joins {
+        let prefix = "${edge.path}__"
+        if key.starts_with(prefix) && prefix.len() > matched {
+            matched = prefix.len()
+            column = key[matched..key.len()].clone()
+            path = edge.path.clone()
+        }
+    }
+    if column == "pk" { column = "id" }
+    let model = pg_lock_source(q,path)?
+    if model.field(column).is_none() { fail PgLockError.Field(key.clone()) }
+    let name = pg_lock_name(column)?
+    "${pg_lock_alias(q,path)?}.$name"
+}
+
+priv fn pg_lock_clause(q: PgLockQuery) -> str fails { PgLockError } {
+    let names: Vec<str> = []
+    let invalid: Vec<str> = []
+    let choices: Vec<str> = ["self"]
+    for edge in q.joins { choices.push(edge.path.clone()) }
+    for name in q.options.of {
+        if !choices.contains(name) { invalid.push(name.clone()); continue }
+        let alias = pg_lock_alias(q,name)?
+        if !names.contains(alias) { names.push(move alias) }
+    }
+    if !invalid.is_empty() {
+        let bad = std.text.join(invalid,", ")
+        let permitted = std.text.join(choices,", ")
+        fail PgLockError.Field("Invalid field name(s) given in select_for_update(of=(...)): $bad. Only relational fields followed in the query are allowed. Choices are: $permitted.")
+    }
+    let text = if q.options.no_key { " FOR NO KEY UPDATE" } else { " FOR UPDATE" }
+    if !names.is_empty() { text.push(" OF ${std.text.join(names,", ")}") }
+    if q.options.nowait { text.push(" NOWAIT") }
+    if q.options.skip_locked { text.push(" SKIP LOCKED") }
+    text
+}
+
+/// Build a bound statement. Prefixes use parameters, including for a
+/// concatenated projection, and never enter the generated SQL text.
+pub fn PgLockQuery.compile(q: PgLockQuery,columns: [str] = [],prefix: Option<str> = .None)
+    -> PgLockPlan fails { PgLockError } {
+    let names = columns.to_vec()
+    let base = q.base.clone()
+    let all: Vec<str> = ["id"]
+    for field in base.model.fields { all.push(field.name.clone()) }
+    if names.is_empty() { names = all.clone() }
+    let args: Vec<sql.Val> = []
+    let projection: Vec<str> = []
+    for key in names {
+        let expr = pg_lock_expr(q,key)?
+        if projection.is_empty() && prefix is .Some(text) {
+            args.push(.Text(text.clone()))
+            projection.push("CONCAT(CAST(? AS TEXT), $expr)")
+        } else { projection.push(move expr) }
+    }
+    base.max_rows = .None
+    base.skip_rows = 0
+    base.ordering = []
+    let (inner,params) = db_select_sql(base,all,.PostgreSQL) ?? fail PgLockError.Options("Invalid queryset.")
+    args.append_cloned(pg_args(params) catch { reason => fail PgLockError.Database(reason) })
+    let from = pg_lock_alias(q,"self")?
+    let text = "SELECT ${std.text.join(projection,", ")} FROM ($inner) AS $from"
+    for edge in q.joins {
+        let table = pg_lock_name(edge.model.table)?
+        let left = pg_lock_alias(q,edge.parent)?
+        let right = pg_lock_alias(q,edge.path)?
+        text.push(" INNER JOIN $table AS $right ON $left.${pg_lock_name(edge.local)?} = $right.${pg_lock_name(edge.remote)?}")
+    }
+    let order: Vec<str> = []
+    for (field,desc) in q.base.ordering {
+        let direction = if desc { " DESC" } else { " ASC" }
+        order.push("${pg_lock_expr(q,field)?}$direction")
+    }
+    if !order.is_empty() { text.push(" ORDER BY ${std.text.join(order,", ")}") }
+    if q.base.max_rows is .Some(limit) { text.push(" LIMIT $limit") }
+    if q.base.skip_rows > 0 { text.push(" OFFSET ${q.base.skip_rows}") }
+    text.push(pg_lock_clause(q)?)
+    PgLockPlan { statement: move text,args: move args,columns: move names }
+}
+
+pub fn PgLockPlan.execute(plan: PgLockPlan,scope_id: sql.TxScope = .Auto)
+    -> Vec<Vec<str>> needs { sql.Db } fails { PgLockError } {
+    if scope_id == .Auto {
+        fail PgLockError.Transaction("select_for_update cannot be used outside of a transaction.")
+    }
+    let result = sql.Db.run(scope_id,.Query,plan.statement,plan.args,0) catch { reason => fail PgLockError.Database(reason) }
+    let .Rows { rows } = result else { fail PgLockError.Database(.Internal) }
+    pg_strings(rows) catch { reason => fail PgLockError.Database(reason) }
+}
+
+pub fn PgLockQuery.get(q: PgLockQuery,tx: sql.Tx) -> Vec<str> needs { sql.Db } fails { PgLockError } {
+    q.compile()?.one(.In(tx.id()))?
+}
+
+pub fn PgLockPlan.one(plan: PgLockPlan,scope_id: sql.TxScope) -> Vec<str> needs { sql.Db } fails { PgLockError } {
+    let rows = plan.execute(scope_id)?
+    if rows.is_empty() { fail PgLockError.Missing }
+    if rows.len() != 1 { fail PgLockError.Multiple }
+    rows[0].clone()
+}
+
+pub fn PgLockQuery.exists(q: PgLockQuery,tx: sql.Tx) -> bool needs { sql.Db } fails { PgLockError } {
+    let limited = q.clone()
+    if limited.base.max_rows == .Some(0) { return false }
+    limited.base.limit(1)
+    // An existence test selects a base row only.
+    limited.options.of = ["self"]
+    !limited.compile(["pk"])?.execute(.In(tx.id()))?.is_empty()
+}
+
+pub fn PgLockPlan.records(plan: PgLockPlan,tx: sql.Tx) -> Vec<Map<str,str>> needs { sql.Db } fails { PgLockError } {
+    let results: Vec<Map<str,str>> = []
+    for values in plan.execute(.In(tx.id()))? {
+        let row: Map<str,str> = Map.new()
+        for i in 0..values.len() { row.insert(plan.columns[i].clone(),values[i].clone()) }
+        results.push(move row)
+    }
+    results
+}
