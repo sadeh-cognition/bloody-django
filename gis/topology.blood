@@ -1,0 +1,271 @@
+namespace briar
+
+/// Internal ABI for the Topology methods. Supply TopologyApi with provide.
+/// The ABI passes borrowed buffers, never GEOS handles, across the boundary.
+pub shareable extern service TopologyApi {
+    priv fn apply(code: i32,@ptr left: [u8],left_size: u64,@ptr right: [u8],right_size: u64,
+        number: f64,segments: i32,cap_style: i32,join_style: i32,mitre: f64,
+        @ptr mut out: [u8],capacity: u64) -> i32 = "briar_topology_apply"
+    priv fn measure(code: i32,@ptr left: [u8],left_size: u64,@ptr right: [u8],right_size: u64,
+        @ptr pattern: [u8],pattern_size: u64) -> f64 = "briar_topology_measure"
+}
+
+pub const TOPOLOGY_MAX_BYTES: u64 = 8388608
+
+/// An owned GEOS geometry represented as canonical little-endian WKB.
+/// Supports XY and XYZ data. Coordinates are planar. No projection or coordinate transformation is
+/// performed. Overlay results retain the left operand's SRID metadata.
+pub struct Topology {
+    priv encoded: Vec<u8>,
+    pub srid: Option<i64>,
+    pub geom_type: str,
+    pub num_coords: u64,
+}
+
+@derive(Copy)
+priv struct GeosArguments {
+    number: f64 = 0.0,
+    segments: i32 = 8,
+    cap_style: i32 = 1,
+    join_style: i32 = 1,
+    mitre: f64 = 5.0,
+}
+
+priv fn geometry_failure(error: GeometryError) -> GisError {
+    match error {
+        .Value(message) => .ValueError(message.clone()),
+        .Invalid(message) => .GEOSException(message.clone()),
+    }
+}
+
+priv fn geos_apply(code: i32,left: [u8],right: [u8],args: GeosArguments = GeosArguments {})
+    -> Vec<u8> needs { TopologyApi } fails { GisError } {
+    let capacity = 2048u64
+    for _ in 0..2 {
+        let out: Vec<u8> = Vec.filled(capacity,0)
+        let size = TopologyApi.apply(code,left,left.len,right,right.len,args.number,args.segments,
+            args.cap_style,args.join_style,args.mitre,mut out.items.slice_mut(0,capacity),capacity)
+        if size == -2 { fail GisError.ValueError("Measured geometries are unsupported by the overlay writer.") }
+        if size <= 0 || size.to_u64() > TOPOLOGY_MAX_BYTES { fail GisError.GEOSException("GEOS operation failed.") }
+        if size.to_u64() <= capacity { return out[0..size.to_u64()].to_vec() }
+        capacity = size.to_u64()
+    }
+    fail GisError.GEOSException("Inconsistent GEOS output length.")
+}
+
+priv fn geometry_result(data: [u8],srid: Option<i64>) -> Topology fails { GisError } {
+    let reader = GeometryReader {}
+    let description = reader.read_wkb(data) catch { e => fail geometry_failure(e) }
+    let id = srid
+    if id == .Some(0) { id = .None }
+    Topology { encoded: data.to_vec(),srid: id,geom_type: description.geom_type.clone(),num_coords: description.coordinates }
+}
+
+/// Validate text with the default GeometryReader before any native parse.
+/// The optional SRID prefix is kept outside the WKB representation.
+pub fn Topology.from_ewkt(value: str) -> Topology needs { TopologyApi } fails { GisError } {
+    if value.len() >= TOPOLOGY_MAX_BYTES { fail GisError.ValueError("Geometry input is too large.") }
+    let reader = GeometryReader {}
+    let header = reader.from_ewkt(value) catch { e => fail geometry_failure(e) }
+    if header.ordinates == .Some(4) { fail GisError.ValueError("Measured geometries are unsupported by the overlay writer.") }
+    let start = 0u64
+    let split: Option<u64> = try value.find(";")
+    if split is .Some(i) { start = i+1 }
+    let text = std.bytes.of_str(value[start..value.len()])
+    text.push(0)
+    geometry_result(geos_apply(0,text,[])?,header.srid)?
+}
+
+pub fn Topology.from_wkb(data: [u8]) -> Topology needs { TopologyApi } fails { GisError } {
+    if data.len > TOPOLOGY_MAX_BYTES { fail GisError.ValueError("Geometry input is too large.") }
+    let reader = GeometryReader {}
+    let header = reader.read_wkb(data) catch { e => fail geometry_failure(e) }
+    if header.ordinates == .Some(4) { fail GisError.ValueError("Measured geometries are unsupported by the overlay writer.") }
+    geometry_result(geos_apply(13,data,[])?,header.srid)?
+}
+
+pub fn Topology.wkb(shape: Topology) -> Vec<u8> { shape.encoded.clone() }
+
+pub fn Topology.collection(shapes: [Topology]) -> Topology fails { GisError } {
+    if shapes.len > TOPOLOGY_MAX_BYTES/5 { fail GisError.ValueError("Geometry input is too large.") }
+    let data: Vec<u8> = [1,7,0,0,0]
+    for i in 0..4 { data.push(((shapes.len >> (8*i)) & 255u64).to_u8()) }
+    let srid: Option<i64> = .None
+    if shapes.len > 0 { srid = shapes[0].srid }
+    for shape in shapes {
+        if shape.encoded.len() > TOPOLOGY_MAX_BYTES-data.len() { fail GisError.ValueError("Geometry input is too large.") }
+        for b in shape.encoded { data.push(b) }
+    }
+    geometry_result(data,srid)?
+}
+
+priv fn geos_measure(code: i32,left: [u8],right: [u8],pattern: str = "")
+    -> f64 needs { TopologyApi } fails { GisError } {
+    let bytes = std.bytes.of_str(pattern)
+    bytes.push(0)
+    let result = TopologyApi.measure(code,left,left.len,right,right.len,bytes,bytes.len())
+    if result < 0.0 || !result.is_finite() { fail GisError.GEOSException("GEOS measurement or predicate failed.") }
+    result
+}
+
+priv fn geos_text(code: i32,left: [u8],right: [u8]) -> str needs { TopologyApi } fails { GisError } {
+    let result = geos_apply(code,left,right)?
+    std.text.from_utf8_slice(result.view_of()) ?? fail GisError.GEOSException("Invalid GEOS response.")
+}
+
+/// Set operations corresponding to &, |, -, and ^. combine_assign replaces
+/// its receiver only when the operation and validation both succeed.
+@derive(Copy)
+pub enum SetOperator { And, Or, Sub, Xor }
+
+pub fn Topology.combine(shape: Topology,op: SetOperator,other: Topology)
+    -> Topology needs { TopologyApi } fails { GisError } {
+    let code: i32 = match op { .And => 1,.Or => 2,.Sub => 3,.Xor => 4 }
+    geometry_result(geos_apply(code,shape.encoded,other.encoded)?,shape.srid)?
+}
+
+pub fn Topology.combine_assign(mut shape: Topology,op: SetOperator,other: Topology)
+    needs { TopologyApi } fails { GisError } {
+    let replacement = shape.combine(op,other)?
+    shape = move replacement
+}
+
+pub fn Topology.normalized(shape: Topology) -> Topology needs { TopologyApi } fails { GisError } {
+    geometry_result(geos_apply(8,shape.encoded,[])?,shape.srid)?
+}
+
+pub fn Topology.normalize(mut shape: Topology) needs { TopologyApi } fails { GisError } {
+    let replacement = shape.normalized()?
+    shape = move replacement
+}
+
+pub fn Topology.relate(shape: Topology,other: Topology) -> str needs { TopologyApi } fails { GisError } {
+    geos_text(20,shape.encoded,other.encoded)?
+}
+
+/// Validate the matrix before inspecting the optional second operand.
+/// None represents a missing or invalid geometry in dynamically typed data.
+pub fn Topology.relate_pattern(shape: Topology,other: Option<Topology>,pattern: str)
+    -> bool needs { TopologyApi } fails { GisError } {
+    if pattern.len() != 9 { fail GisError.GEOSException("invalid intersection matrix pattern") }
+    for i in 0..pattern.len() {
+        let b = pattern.byte(i)
+        if b != 'T' && b != 'F' && b != '*' && b != '0' && b != '1' && b != '2' {
+            fail GisError.GEOSException("invalid intersection matrix pattern")
+        }
+    }
+    let partner = other.clone() ?? fail GisError.TypeError("Expected a geometry.")
+    geos_measure(5,shape.encoded,partner.encoded,pattern)? == 1.0
+}
+
+pub fn Topology.valid_reason(shape: Topology) -> str needs { TopologyApi } fails { GisError } {
+    geos_text(21,shape.encoded,[])?
+}
+
+pub fn Topology.wkt(shape: Topology) -> str needs { TopologyApi } fails { GisError } {
+    geos_text(22,shape.encoded,[])?
+}
+
+pub fn Topology.intersection(shape: Topology,other: Topology) -> Topology needs { TopologyApi } fails { GisError } {
+    shape.combine(.And,other)?
+}
+
+pub fn Topology.union(shape: Topology,other: Topology) -> Topology needs { TopologyApi } fails { GisError } {
+    shape.combine(.Or,other)?
+}
+
+pub fn Topology.difference(shape: Topology,other: Topology) -> Topology needs { TopologyApi } fails { GisError } {
+    shape.combine(.Sub,other)?
+}
+
+pub fn Topology.sym_difference(shape: Topology,other: Topology) -> Topology needs { TopologyApi } fails { GisError } {
+    shape.combine(.Xor,other)?
+}
+
+pub fn Topology.unary_union(shape: Topology) -> Topology needs { TopologyApi } fails { GisError } {
+    geometry_result(geos_apply(5,shape.encoded,[])?,shape.srid)?
+}
+
+pub fn Topology.merged(shape: Topology) -> Topology needs { TopologyApi } fails { GisError } {
+    geometry_result(geos_apply(6,shape.encoded,[])?,shape.srid)?
+}
+
+pub fn Topology.make_valid(shape: Topology) -> Topology needs { TopologyApi } fails { GisError } {
+    geometry_result(geos_apply(7,shape.encoded,[])?,shape.srid)?
+}
+
+pub fn Topology.interpolate(shape: Topology,distance: f64) -> Topology needs { TopologyApi } fails { GisError } {
+    geometry_result(geos_apply(11,shape.encoded,[],GeosArguments { number: distance })?,shape.srid)?
+}
+
+pub fn Topology.interpolate_normalized(shape: Topology,distance: f64) -> Topology needs { TopologyApi } fails { GisError } {
+    geometry_result(geos_apply(12,shape.encoded,[],GeosArguments { number: distance })?,shape.srid)?
+}
+
+pub fn Topology.equals(shape: Topology,other: Topology) -> bool needs { TopologyApi } fails { GisError } {
+    geos_measure(1,shape.encoded,other.encoded)? == 1.0
+}
+
+pub fn Topology.equals_exact(shape: Topology,other: Topology) -> bool needs { TopologyApi } fails { GisError } {
+    geos_measure(2,shape.encoded,other.encoded)? == 1.0
+}
+
+pub fn Topology.intersects(shape: Topology,other: Topology) -> bool needs { TopologyApi } fails { GisError } {
+    geos_measure(3,shape.encoded,other.encoded)? == 1.0
+}
+
+pub fn Topology.covers(shape: Topology,other: Topology) -> bool needs { TopologyApi } fails { GisError } {
+    geos_measure(4,shape.encoded,other.encoded)? == 1.0
+}
+
+pub fn Topology.contains(shape: Topology,other: Topology) -> bool needs { TopologyApi } fails { GisError } {
+    geos_measure(9,shape.encoded,other.encoded)? == 1.0
+}
+
+pub fn Topology.within(shape: Topology,other: Topology) -> bool needs { TopologyApi } fails { GisError } {
+    geos_measure(10,shape.encoded,other.encoded)? == 1.0
+}
+
+pub fn Topology.disjoint(shape: Topology,other: Topology) -> bool needs { TopologyApi } fails { GisError } {
+    geos_measure(11,shape.encoded,other.encoded)? == 1.0
+}
+
+pub fn Topology.crosses(shape: Topology,other: Topology) -> bool needs { TopologyApi } fails { GisError } {
+    geos_measure(12,shape.encoded,other.encoded)? == 1.0
+}
+
+pub fn Topology.overlaps(shape: Topology,other: Topology) -> bool needs { TopologyApi } fails { GisError } {
+    geos_measure(13,shape.encoded,other.encoded)? == 1.0
+}
+
+pub fn Topology.touches(shape: Topology,other: Topology) -> bool needs { TopologyApi } fails { GisError } {
+    geos_measure(14,shape.encoded,other.encoded)? == 1.0
+}
+
+pub fn Topology.valid(shape: Topology) -> bool needs { TopologyApi } fails { GisError } {
+    geos_measure(20,shape.encoded,[])? == 1.0
+}
+
+pub fn Topology.closed(shape: Topology) -> bool needs { TopologyApi } fails { GisError } {
+    geos_measure(21,shape.encoded,[])? == 1.0
+}
+
+pub fn Topology.distance(shape: Topology,other: Topology) -> f64 needs { TopologyApi } fails { GisError } {
+    geos_measure(6,shape.encoded,other.encoded)?
+}
+
+pub fn Topology.project(shape: Topology,other: Topology) -> f64 needs { TopologyApi } fails { GisError } {
+    geos_measure(7,shape.encoded,other.encoded)?
+}
+
+pub fn Topology.project_normalized(shape: Topology,other: Topology) -> f64 needs { TopologyApi } fails { GisError } {
+    geos_measure(8,shape.encoded,other.encoded)?
+}
+
+pub fn Topology.length(shape: Topology) -> f64 needs { TopologyApi } fails { GisError } {
+    geos_measure(22,shape.encoded,[])?
+}
+
+pub fn Topology.area(shape: Topology) -> f64 needs { TopologyApi } fails { GisError } {
+    geos_measure(23,shape.encoded,[])?
+}

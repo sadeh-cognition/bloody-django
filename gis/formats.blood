@@ -1,0 +1,283 @@
+namespace briar
+
+// Adapted from django/contrib/gis/geos/{io,prototypes/io}.py (Django 5.2.20).
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Each slice crosses the ABI as a pointer and a length. The only callers are
+/// the checked geometry operations below. All native handles are call-local.
+pub shareable extern service GeosCodecApi {
+    priv fn version(mut output: [u8]) -> i32 = "briar_geos_version"
+    priv fn convert(data: [u8],text_input: i32,text_output: i32,dim: i32,order: i32,
+        srid: i32,include: i32,trim: i32,precision: i32,mut output: [u8]) -> i64 = "briar_geos_convert"
+}
+
+@derive(std.Eq,std.Show)
+pub enum GeosFormatError {
+    GEOSException(str),
+    TypeError(str),
+    ValueError(str),
+    AttributeError(str),
+}
+
+pub fn geos_codec_version() -> str needs { GeosCodecApi } fails { GeosFormatError } {
+    let output: Vec<u8> = Vec.filled(128,0)
+    let size = GeosCodecApi.version(mut output.items.slice_mut(0,128))
+    if size < 1 || size > 128 { fail GeosFormatError.GEOSException("GEOS version unavailable.") }
+    std.text.from_utf8_lossy(output[0..size.to_u64()])
+}
+
+/// Dynamic input boundary. Text and Bytes are textual representations,
+/// Buffer is equivalent to a memoryview over raw WKB.
+pub enum GeosValue {
+    Text(str), Bytes(Vec<u8>), Buffer(Vec<u8>), Integer(i64), Number(f64), Boolean(bool), Null,
+}
+
+/// Owned canonical little-endian WKB representing XY or XYZ coordinates.
+/// SRID is kept separately so it can be changed without touching the bytes.
+/// Equality compares canonical bytes and SRID, not topological equivalence.
+@derive(std.Eq)
+pub struct GeosGeometry {
+    priv canonical: Vec<u8>,
+    priv kind: str,
+    priv empty: bool,
+    pub srid: i32 = 0,
+}
+
+pub fn GeosGeometry.geom_type(geom: GeosGeometry) -> str { geom.kind.clone() }
+pub fn GeosGeometry.is_empty(geom: GeosGeometry) -> bool { geom.empty }
+
+@derive(Copy)
+priv struct GeosConversion {
+    text_input: i32 = 0,
+    text_output: i32 = 0,
+    dim: i32 = 3,
+    order: i32 = 1,
+    include: i32 = 0,
+    trim: i32 = 0,
+    precision: i32 = -1,
+}
+
+priv fn geos_problem(problem: GeometryError) -> GeosFormatError {
+    match problem {
+        .Value(message) => .ValueError(message.clone()),
+        .Invalid(message) => .GEOSException(message.clone()),
+    }
+}
+
+// Bound the ABI copies. Size is queried again only if the initial buffer
+// turns out to be too small. The C bridge never writes partial results.
+priv fn geos_convert(input: [u8],options: GeosConversion,srid: i32)
+    -> (Vec<u8>,bool) needs { GeosCodecApi } fails { GeosFormatError } {
+    let n: u64 = std.num.min(65536,std.num.max(256,input.len+1))
+    for _ in 0..2 {
+        let data: Vec<u8> = Vec.filled(n,0)
+        let raw = GeosCodecApi.convert(input,options.text_input,options.text_output,options.dim,
+            options.order,srid,options.include,options.trim,options.precision,mut data.items.slice_mut(0,n))
+        if raw < 2 { fail GeosFormatError.GEOSException("GEOS could not read or write this geometry.") }
+        if raw > 33554433 { fail GeosFormatError.ValueError("Geometry output exceeds 32 MiB.") }
+        let length = raw.to_u64()
+        if length <= n {
+            if data[0] >= 2 { fail GeosFormatError.ValueError("Only XY and XYZ geometries are supported.") }
+            return (data[1..length].to_vec(),data[0] == 1)
+        }
+        n = length
+    }
+    fail GeosFormatError.GEOSException("Inconsistent GEOS output length.")
+}
+
+priv fn geos_normalize(data: [u8],description: GeometryDescription,options: GeosConversion)
+    -> GeosGeometry needs { GeosCodecApi } fails { GeosFormatError } {
+    let srid = description.srid ?? 0
+    if srid < -2147483648 || srid > 2147483647 { fail GeosFormatError.ValueError("SRID must fit a signed 32-bit integer.") }
+    if description.ordinates == .Some(4) { fail GeosFormatError.ValueError("Only XY and XYZ geometries are supported.") }
+    let (binary,empty) = geos_convert(data,options,srid.to_i32())?
+    let reader = GeometryReader {}
+    let normalized = reader.read_wkb(binary) catch { error => fail geos_problem(error) }
+    GeosGeometry { canonical: binary,kind: normalized.geom_type.clone(),empty,srid: srid.to_i32() }
+}
+
+priv fn geos_read_text(input: [u8],extended: bool)
+    -> GeosGeometry needs { GeosCodecApi } fails { GeosFormatError } {
+    if input.len > 8388608 { fail GeosFormatError.ValueError("Geometry input exceeds 8 MiB.") }
+    let reader = GeometryReader {}
+    let description = if extended {
+        reader.from_ewkt_bytes(input) catch { error => fail geos_problem(error) }
+    } else { reader.read_wkt_bytes(input) catch { error => fail geos_problem(error) } }
+    let start: u64 = 0
+    if description.srid.is_some() {
+        for i in 0..input.len { if input[i] == ';' { start = i+1; break } }
+    }
+    // A separate or suffixed M/ZM marker always ends a WKT word. Older
+    // GEOS readers otherwise accept a measure as if it were elevation.
+    for i in start..input.len {
+        if (input[i] == 'M' || input[i] == 'm') && (i+1 == input.len || !wkt_alpha(input[i+1])) {
+            fail GeosFormatError.ValueError("Only XY and XYZ geometries are supported.")
+        }
+    }
+    let bytes = input[start..input.len].to_vec()
+    bytes.push(0)
+    geos_normalize(bytes,description,GeosConversion { text_input: 1 })?
+}
+
+pub fn GeosGeometry.from_wkt(text: str) -> GeosGeometry needs { GeosCodecApi } fails { GeosFormatError } {
+    if text.len() > 8388608 { fail GeosFormatError.ValueError("Geometry input exceeds 8 MiB.") }
+    geos_read_text(std.bytes.of_str(text),true)?
+}
+
+pub fn GeosGeometry.from_wkb(data: [u8]) -> GeosGeometry needs { GeosCodecApi } fails { GeosFormatError } {
+    if data.len > 8388608 { fail GeosFormatError.ValueError("Geometry input exceeds 8 MiB.") }
+    let reader = GeometryReader {}
+    let description = reader.read_wkb(data) catch { error => fail geos_problem(error) }
+    let at = 1u64
+    let code = wkb_uint(data,mut at,data[0] == 1) catch { error => fail geos_problem(error) }
+    let iso = (code & 0xffffu64)/1000
+    if (code & 0x40000000u64) != 0 || iso == 2 || iso == 3 {
+        fail GeosFormatError.ValueError("Only XY and XYZ geometries are supported.")
+    }
+    geos_normalize(data,description,GeosConversion {})?
+}
+
+pub fn GeosGeometry.from_hex(text: str) -> GeosGeometry needs { GeosCodecApi } fails { GeosFormatError } {
+    if text.len() > 16777216 { fail GeosFormatError.ValueError("Geometry input exceeds 8 MiB.") }
+    let bytes = std.enc.hex_decode_vec(text) ?? fail GeosFormatError.GEOSException("Invalid WKB input.")
+    GeosGeometry.from_wkb(bytes)?
+}
+
+/// Preserve the binary64 inputs exactly, with no intermediate decimal rounding.
+pub fn GeosGeometry.point(x: f64,y: f64,z: Option<f64> = .None,srid: i32 = 0)
+    -> GeosGeometry needs { GeosCodecApi } fails { GeosFormatError } {
+    let binary = std.bytes.Bytes.new()
+    binary.push_byte(1)
+    binary.push_u32_le(if z.is_some() { 0x80000001u32 } else { 1u32 })
+    binary.push_u64_le(std.f64.to_bits(x))
+    binary.push_u64_le(std.f64.to_bits(y))
+    if z is .Some(value) { binary.push_u64_le(std.f64.to_bits(value)) }
+    let geometry = GeosGeometry.from_wkb(binary.view_of())?
+    geometry.srid = srid
+    geometry
+}
+
+@derive(Copy)
+pub struct WktReader {}
+
+pub fn WktReader.read(_reader: WktReader,input: GeosValue)
+    -> GeosGeometry needs { GeosCodecApi } fails { GeosFormatError } {
+    match input {
+        .Text(text) => geos_read_text(std.bytes.of_str(text),false)?,
+        .Bytes(bytes) => geos_read_text(bytes,false)?,
+        _ => fail GeosFormatError.TypeError("'wkt' must be bytes or str."),
+    }
+}
+
+@derive(Copy)
+pub struct WkbReader {}
+
+pub fn WkbReader.read(_reader: WkbReader,input: GeosValue)
+    -> GeosGeometry needs { GeosCodecApi } fails { GeosFormatError } {
+    match input {
+        .Text(text) => GeosGeometry.from_hex(text)?,
+        .Bytes(bytes) => {
+            let text = std.text.from_utf8_slice(bytes) ?? fail GeosFormatError.GEOSException("Invalid WKB input.")
+            GeosGeometry.from_hex(text)?
+        },
+        .Buffer(bytes) => GeosGeometry.from_wkb(bytes)?,
+        _ => fail GeosFormatError.TypeError("'wkb' must be bytes, str or memoryview."),
+    }
+}
+
+priv fn geos_dimension(kind: str,value: GeosValue) -> i32 fails { GeosFormatError } {
+    if value is .Integer(n) && (n == 2 || n == 3) { return n.to_i32() }
+    fail GeosFormatError.ValueError("$kind output dimension must be 2 or 3")
+}
+
+@derive(Copy)
+pub struct WktWriter {
+    priv dimension: i32 = 2,
+    pub trim: bool = false,
+    priv digits: Option<i32> = .None,
+}
+
+pub fn WktWriter.new(dim: i64 = 2,trim: bool = false,precision: Option<i64> = .None)
+    -> WktWriter fails { GeosFormatError } {
+    let output = WktWriter { trim }
+    output.set_outdim(.Integer(dim))?
+    if precision is .Some(digits) { output.set_precision(.Integer(digits))? }
+    output
+}
+
+pub fn WktWriter.outdim(writer: WktWriter) -> i32 { writer.dimension }
+pub fn WktWriter.precision(writer: WktWriter) -> Option<i32> { writer.digits }
+
+pub fn WktWriter.set_outdim(mut writer: WktWriter,value: GeosValue) fails { GeosFormatError } {
+    writer.dimension = geos_dimension("WKT",value)?
+}
+
+pub fn WktWriter.set_precision(mut writer: WktWriter,value: GeosValue) fails { GeosFormatError } {
+    if value is .Null { writer.digits = .None; return }
+    if value is .Integer(n) && n >= 0 {
+        if n > 100 { fail GeosFormatError.ValueError("WKT precision exceeds 100 decimal places.") }
+        writer.digits = .Some(n.to_i32())
+        return
+    }
+    fail GeosFormatError.AttributeError("WKT output rounding precision must be non-negative integer or None.")
+}
+
+pub fn WktWriter.write(writer: WktWriter,geom: GeosGeometry)
+    -> Vec<u8> needs { GeosCodecApi } fails { GeosFormatError } {
+    let options = GeosConversion { text_output: 1,dim: writer.dimension,precision: writer.digits ?? -1,
+        trim: if writer.trim { 1 } else { 0 } }
+    let (data,_) = geos_convert(geom.canonical,options,geom.srid)?
+    data
+}
+
+pub fn WktWriter.text(writer: WktWriter,geom: GeosGeometry)
+    -> str needs { GeosCodecApi } fails { GeosFormatError } {
+    let data = writer.write(geom)?
+    std.text.from_utf8_slice(data) ?? fail GeosFormatError.GEOSException("GEOS returned invalid text.")
+}
+
+pub fn GeosGeometry.wkt(geom: GeosGeometry) -> str needs { GeosCodecApi } fails { GeosFormatError } {
+    let writer = WktWriter.new(3,true)?
+    writer.text(geom)?
+}
+
+@derive(Copy)
+pub struct WkbWriter {
+    priv dimension: i32 = 2,
+    priv order: i32 = 1,
+    pub srid: bool = false,
+}
+
+pub fn WkbWriter.new(dim: i64 = 2) -> WkbWriter fails { GeosFormatError } {
+    WkbWriter { dimension: geos_dimension("WKB",.Integer(dim))? }
+}
+
+pub fn WkbWriter.outdim(writer: WkbWriter) -> i32 { writer.dimension }
+pub fn WkbWriter.byteorder(writer: WkbWriter) -> i32 { writer.order }
+
+pub fn WkbWriter.set_outdim(mut writer: WkbWriter,value: GeosValue) fails { GeosFormatError } {
+    writer.dimension = geos_dimension("WKB",value)?
+}
+
+pub fn WkbWriter.set_byteorder(mut writer: WkbWriter,value: GeosValue) fails { GeosFormatError } {
+    if value is .Integer(n) && (n == 0 || n == 1) { writer.order = n.to_i32(); return }
+    fail GeosFormatError.ValueError("Byte order parameter must be 0 (Big Endian) or 1 (Little Endian).")
+}
+
+pub fn WkbWriter.write(writer: WkbWriter,geom: GeosGeometry)
+    -> Vec<u8> needs { GeosCodecApi } fails { GeosFormatError } {
+    let empty_point = geom.kind == "Point" && geom.empty
+    if empty_point && !writer.srid {
+        fail GeosFormatError.ValueError("Empty point is not representable in WKB.")
+    }
+    // PostGIS uses two NaN ordinates to represent an empty point in EWKB.
+    let options = GeosConversion { dim: if empty_point { 2 } else { writer.dimension },order: writer.order,
+        include: if writer.srid { 1 } else { 0 } }
+    let (data,_) = geos_convert(geom.canonical,options,geom.srid)?
+    data
+}
+
+pub fn WkbWriter.write_hex(writer: WkbWriter,geom: GeosGeometry)
+    -> str needs { GeosCodecApi } fails { GeosFormatError } {
+    std.enc.hex_str_in(writer.write(geom)?,.Upper)
+}

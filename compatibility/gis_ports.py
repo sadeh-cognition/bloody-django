@@ -23,6 +23,11 @@ EVIDENCE = ports.FILES / "gis-ports.json"
 LIST = "gis_tests.geos_tests.test_mutable_list.ListMixinTest."
 SCOPES = (
     "gis_tests.gdal_tests.test_driver.DriverTest.",
+    "gis_tests.geos_tests.test_io.GEOSIOTest.",
+    "gis_tests.geos_tests.test_geos.GEOSTest.",
+    "gis_tests.gdal_tests.test_srs.SpatialRefTest.",
+    "gis_tests.test_geoforms.GeometryFieldTest.",
+    "gis_tests.gdal_tests.test_geom.OGRGeomTest.",
     "gis_tests.gdal_tests.test_envelope.EnvelopeTest.",
     "gis_tests.test_measure.AreaTest.",
     "gis_tests.test_measure.DistanceTest.",
@@ -33,7 +38,8 @@ SCOPES = (
 
 def source_hash():
     digest = hashlib.sha256()
-    for path in [CORE, *sorted(GIS.glob("*.blood")), GIS / "drivers.c", GIS / "package.lock", Path(__file__),
+    for path in [CORE, *sorted(GIS.glob("*.blood")), *sorted(GIS.glob("*.c")),
+                 GIS / "package.lock", Path(__file__),
                  ports.HOME / "port_status.py", ports.HOME / "uv.lock"]:
         digest.update(path.name.encode() + b"\0" + path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
     return digest.hexdigest()
@@ -126,11 +132,14 @@ def verify_native(directory, entries, manifest):
 def build_bridge(path, sanitize=False):
     native = path / "native"
     native.mkdir(exist_ok=True)
-    obj = native / "drivers.o"
     flags = ["-fsanitize=address", "-fno-omit-frame-pointer"] if sanitize else []
-    subprocess.run([os.environ.get("BLOOD_CC", "clang-18"), "-Wall", "-Wextra", "-Werror",
-                    "-fPIC", *flags, "-c", GIS / "drivers.c", "-o", obj], check=True)
-    subprocess.run(["ar", "rcs", native / "libbriargis.a", obj], check=True)
+    objects = []
+    for source in sorted(GIS.glob("*.c")):
+        target = native / (source.stem + ".o")
+        subprocess.run([os.environ.get("BLOOD_CC", "clang-18"), "-Wall", "-Wextra", "-Werror",
+                        "-fPIC", *flags, "-c", source, "-o", target], check=True)
+        objects.append(target)
+    subprocess.run(["ar", "rcs", native / "libbriargis.a", *objects], check=True)
 
 
 def prepare(path):
@@ -144,7 +153,7 @@ def prepare(path):
 
 def native(entries, manifest, reports, workspace):
     prepare(workspace)
-    env = {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}
+    env = {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1", "PROJ_NETWORK": "OFF"}
     for args in (["pkg", "fetch"], ["check", "--frozen"], ["lint", "--frozen"]):
         subprocess.run(["blood", *args], cwd=workspace, env=env, check=True)
     reports.mkdir(parents=True, exist_ok=True)
@@ -152,8 +161,17 @@ def native(entries, manifest, reports, workspace):
         if mode == "asan":
             build_bridge(workspace, sanitize=True)
         with (reports / f"{mode}.json").open("wb") as stream:
-            subprocess.run(["blood", "test", "--frozen", "--engine", "native", "--" + mode, "--json"],
-                           cwd=workspace, env=env, stdout=stream, check=True)
+            result = subprocess.run(["blood", "test", "--frozen", "--engine", "native", "--" + mode, "--json"],
+                                    cwd=workspace, env=env, stdout=stream, check=False)
+        if result.returncode:
+            try:
+                report = json.loads((reports / f"{mode}.json").read_bytes())
+            except ValueError:
+                report = {}
+            bad = [test for test in report.get("choices", []) if test["observation"]["stop"] != "Complete"]
+            for test in bad[:3]:
+                print(test["name"], test["observation"].get("detail", "")[:600], file=sys.stderr)
+            result.check_returncode()
     verify_native(reports, entries, manifest)
 
 
@@ -180,6 +198,7 @@ def main():
     if args.prepare:
         prepare(args.prepare)
         return
+    os.environ["PROJ_NETWORK"] = "OFF"
     digest = source_hash()
     entries, originals, manifest = plan()
     reference(args.archive, originals)

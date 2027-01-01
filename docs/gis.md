@@ -4,7 +4,7 @@ The optional GIS workspace reuses the [core point, geometry and bounding box typ
 
 ## Build and verify
 
-Use the project's Blood 0.0.26 toolchain on Linux x86-64. On Ubuntu 24.04, install `libgdal-dev`, `libgeos-c1t64`, `binutils` and `clang-18` alongside the standard build dependencies. Run these commands from a checkout.
+Use the project's Blood 0.0.26 toolchain on Linux x86-64. On Ubuntu 24.04, install `libgdal-dev`, `libgeos-dev`, `binutils` and `clang-18` alongside the standard build dependencies. Run these commands from a checkout.
 
 ~~~sh
 python3 compatibility/gis_ports.py --prepare /tmp/briar-gis-workspace
@@ -23,8 +23,12 @@ Choose a fresh workspace for `--prepare`. The last two commands replay the origi
 * [GeometryReader](../gis/geometry.blood) validates WKT and WKB structure, handles SRID and dimension markers, and bounds collection depth. It returns metadata. It does not construct a GEOS object or verify polygon topology.
 * [GdalDriver](../gis/drivers.blood) resolves named aliases and indices through the host's driver manager. The [C bridge](../gis/drivers.c) serializes registration and copies driver names into bounded buffers. Applications provide `DriverApi` and `GdalDrivers` as shown in the [driver tests](../gis/drivers_tests.blood). Installed drivers depend on the GDAL build.
 
+* [GEOS I/O](../gis/formats.blood) converts WKT, WKB and hex to owned coordinate bytes. [Topology](../gis/topology.blood) calls GEOS for planar operations such as intersection, union, difference, buffering, validity and distance. Set operators use explicit Blood methods. Use `equals` for topological equivalence and compare coordinates separately when order matters.
+* [SpatialReference](../gis/srs.blood) uses owned WKT snapshots and bounded GDAL calls. It accepts a limited grammar and EPSG identifiers. [CoordTransform](../gis/srs_transform.blood) transforms a single point with explicit axis order. Keep PROJ network access disabled.
+* [Geometry form fields](../gis/geometry_fields.blood) parse WKT, EWKT and [GeoJSON](../gis/geojson.blood), enforce geometry kinds and reject external coordinate references before calling GDAL. GeoJSON geometry members are rebuilt without arbitrary properties. Preserve the original feature separately if an application needs those properties.
+
 ## Limits
 
-The adapter tests run without a spatial database. They do not establish PostGIS or SpatiaLite support, spatial migrations, model-field storage, projection transformations, overlay operations, raster processing or map administration. The [combined list](../compatibility/reports/combined-outstanding.csv) is authoritative for unresolved definitions. Core markers remain in place for adapter-only methods to preserve the SQLite inventory.
+The adapter tests run without a spatial database. They do not establish PostGIS or SpatiaLite support, spatial migrations, model-field storage, arbitrary reprojection pipelines, raster processing or map administration. The [combined list](../compatibility/reports/combined-outstanding.csv) is authoritative for unresolved definitions. Core markers remain in place for adapter-only methods to preserve the SQLite inventory.
 
 The full verification command with `--postgres` also runs the isolated GIS suite before updating the combined report. The GIS suite itself does not need PostgreSQL or Docker.

@@ -1,0 +1,156 @@
+namespace briar
+
+// Adapted from django/contrib/gis/gdal/geojson.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+pub shareable extern service OgrJsonApi {
+    priv fn wkb(data: [u8], mut output: [u8]) -> i32 = "briar_geojson_to_wkb"
+}
+
+@derive(std.Eq)
+pub enum GeoJsonError {
+    Value(str),
+    Suspicious(str),
+}
+
+pub struct GeoJsonGeometry {
+    pub geometry: GeosGeometry,
+    pub srid: Option<i32> = .None,
+}
+
+priv fn geojson_invalid() -> GeoJsonError { .Value("Invalid geometry value.") }
+priv fn geojson_external() -> GeoJsonError { .Suspicious("GeoJSON input specified an external CRS.") }
+
+priv fn geojson_key(raw: str) -> str {
+    let end = raw.find("\u{0}") ?? raw.len()
+    std.text.lower(raw[0..end])
+}
+
+priv fn geojson_token(value: str, extra: u8 = 0) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !(c >= 97 && c <= 122 || c >= 48 && c <= 57 || (extra != 0 && c == extra)) { return false }
+    }
+    true
+}
+
+priv fn geojson_crs_name(name: str) -> Option<i32> fails { GeoJsonError } {
+    if name.contains("\u{0}") { fail GeoJsonError.Value("GeoJSON CRS name must not contain null characters.") }
+    let text = std.text.lower(name.trim())
+    if text == "wgs84" || text == "crs84" { return .Some(4326) }
+    if text == "crs27" { return .Some(4267) }
+    if text == "crs83" { return .Some(4269) }
+    let parts = text.split(":")
+    let authority = ""
+    let code = ""
+    if parts.len() == 2 && geojson_token(parts[1]) {
+        match parts[0] {
+            "epsg" | "epsga" | "esri" | "ogc" | "iau" | "iau2000" | "iau_2015" |
+            "ignf" | "mysql" | "nkg" | "nrcan" | "proj" => {},
+            _ => fail geojson_external(),
+        }
+        authority = parts[0].clone()
+        code = parts[1].clone()
+    } else if parts.len() == 7 && text.starts_with("urn:ogc:def:crs:") &&
+        geojson_token(parts[4],95) && (parts[5].is_empty() || geojson_token(parts[5],46)) && geojson_token(parts[6]) {
+        authority = parts[4].clone()
+        code = parts[6].clone()
+    } else { fail geojson_external() }
+    if authority == "ogc" && code == "crs84" { return .Some(4326) }
+    if authority == "epsg" || authority == "epsga" {
+        let n = std.num.parse_i64(code) ?? return .None
+        if n > 0 && n <= 2147483647 { return .Some(n.to_i32()) }
+    }
+    .None
+}
+
+priv fn geojson_crs(value: std.json.Value) -> Option<i32> fails { GeoJsonError } {
+    if value is .Null { return .None }
+    let crs = std.json.decode<Map<str,std.json.Value>>(std.json.encode(value)) ??
+        fail GeoJsonError.Value("GeoJSON CRS must be an object.")
+    for key in crs.keys_view() {
+        if geojson_key(key) != "type" { continue }
+        let item = crs.get_cloned(key) ?? fail geojson_invalid()
+        if item is .Str { value: label } {
+            let kind = std.text.lower(label)
+            if kind.starts_with("link") || kind.starts_with("url") { fail geojson_external() }
+        }
+    }
+    let srid: Option<i32> = .None
+    for key in crs.keys_view() {
+        if geojson_key(key) != "properties" { continue }
+        let item = crs.get_cloned(key) ?? fail geojson_invalid()
+        let properties = std.json.decode<Map<str,std.json.Value>>(std.json.encode(item)) ?? continue
+        for property in properties.keys_view() {
+            if geojson_key(property) != "name" { continue }
+            let name = properties.get_cloned(property) ?? fail geojson_invalid()
+            let .Str { value: text } = name else { fail GeoJsonError.Value("GeoJSON CRS name must be a string.") }
+            srid = geojson_crs_name(text)?
+        }
+    }
+    srid
+}
+
+// Rebuild from geometry members only. Arbitrary properties, CRS strings and
+// feature metadata cannot reach GDAL. Reject non-numeric coordinate tokens.
+priv fn geojson_members(text: str,depth: u64,limit: u64) -> (str,Option<i32>) fails { GeoJsonError } {
+    if depth > 198 { fail geojson_invalid() }
+    let object = std.json.decode<Map<str,std.json.Value>>(text) ??
+        fail GeoJsonError.Value("GeoJSON geometry must be an object.")
+    let srid: Option<i32> = .None
+    let children: Vec<str> = []
+    for key in object.keys_view() {
+        let member = geojson_key(key)
+        if member == "crs" { srid = geojson_crs(object.get_cloned(key) ?? fail geojson_invalid())? }
+        if member == "geometry" {
+            let json = std.json.encode(object.get_cloned(key) ?? fail geojson_invalid())
+            let _ = geojson_members(json,depth+1,limit)?
+        }
+        if member == "geometries" {
+            let json = std.json.encode(object.get_cloned(key) ?? fail geojson_invalid())
+            let members = std.json.decode<Vec<std.json.Value>>(json) ?? fail geojson_invalid()
+            for item in members {
+                let (child,_) = geojson_members(std.json.encode(item),depth+1,limit)?
+                children.push(move child)
+            }
+        }
+    }
+    let value = object.get_cloned("type") ?? fail geojson_invalid()
+    let .Str { value: kind } = value else { fail geojson_invalid() }
+    if kind == "GeometryCollection" {
+        if depth >= limit || !object.contains("geometries") { fail geojson_invalid() }
+        let nested = std.text.join(children,",")
+        return ("{\"type\":\"GeometryCollection\",\"geometries\":[$nested]}",srid)
+    }
+    match kind {
+        "Point" | "MultiPoint" | "LineString" | "MultiLineString" | "Polygon" | "MultiPolygon" => {},
+        _ => fail geojson_invalid(),
+    }
+    let coords = std.json.encode(object.get_cloned("coordinates") ?? fail geojson_invalid())
+    if !coords.starts_with("[") { fail geojson_invalid() }
+    for i in 0..coords.len() {
+        let c = coords.byte(i)
+        if !(c >= 48 && c <= 57 || c == 91 || c == 93 || c == 44 || c == 45 || c == 46 ||
+            c == 43 || c == 101 || c == 69 || c == 32) { fail geojson_invalid() }
+    }
+    ("{\"type\":\"$kind\",\"coordinates\":$coords}",srid)
+}
+
+pub fn GeoJsonGeometry.from_json(text: str,limit: u64 = MAX_GEOM_COLLECTIONS)
+    -> GeoJsonGeometry needs { OgrJsonApi, GeosCodecApi } fails { GeoJsonError } {
+    if text.len() > 8388608 { fail geojson_invalid() }
+    let (canonical,srid) = geojson_members(text,0,limit)?
+    let input = std.bytes.of_str(canonical)
+    input.push(0)
+    let out: Vec<u8> = Vec.filled(512,0)
+    let n = OgrJsonApi.wkb(input,mut out.items.slice_mut(0,512))
+    if n < 1 || n > 8388608 { fail geojson_invalid() }
+    if n > 512 {
+        out.resize_u8(n.to_u64(),0)
+        if OgrJsonApi.wkb(input,mut out.items.slice_mut(0,n.to_u64())) != n { fail geojson_invalid() }
+    }
+    let geometry = GeosGeometry.from_wkb(out[0..n.to_u64()]) ?? fail geojson_invalid()
+    if srid is .Some(id) { geometry.srid = id }
+    GeoJsonGeometry { geometry: move geometry, srid }
+}
