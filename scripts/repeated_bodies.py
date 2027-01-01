@@ -9,7 +9,7 @@ import hashlib
 import io
 import re
 
-DECLARATION = re.compile(r'^test "(django|postgres) ([\w.]+)"\s*\{', re.MULTILINE)
+DECLARATION = re.compile(r'^test "(django|postgres|related) ([\w.]+)"\s*\{', re.MULTILINE)
 END = re.compile(r'^\}[ \t]*$', re.MULTILINE)
 HEADER = ("body_sha256", "group_size", "method", "source", "line", "upstream")
 
@@ -33,12 +33,14 @@ def literal_only(body):
     return not names - bindings - {"let"}
 
 
-def bodies(path, source):
+def bodies(path, source, additional=()):
     """Use the project's standalone closing brace or single-line test convention."""
     consumed = 0
     for match in DECLARATION.finditer(source):
         start = match.end()
         label = match[2]
+        if match[1] == "related" and label not in additional:
+            continue
         line = source.count("\n", 0, match.start()) + 1
         if match.start() < consumed:
             raise ValueError(f"{path}:{line} overlapping test declarations")
@@ -65,11 +67,11 @@ def fixture_only(body):
     return not re.search(r'\b[a-z_]\w*\s*(?:<[^>]+>)?\s*\(', LITERALS.sub(" ", body))
 
 
-def inventory(sources, upstream, expected, reviewed=(), retired=None):
+def inventory(sources, upstream, expected, reviewed=(), retired=None, additional=()):
     groups = defaultdict(list)
     seen = set()
     for path, source in sources:
-        for name, line, body in bodies(path, source):
+        for name, line, body in bodies(path, source, additional):
             if name in seen or name not in upstream:
                 raise ValueError(f"{path}:{line} unknown or duplicate method {name}")
             if retired and retired.get(name) == hashlib.sha256(body.encode()).hexdigest():
@@ -96,14 +98,14 @@ def inventory(sources, upstream, expected, reviewed=(), retired=None):
     return out.getvalue(), count
 
 
-def verify(files, postgres, gis, write=False, translations=None):
+def verify(files, postgres, gis, write=False, translations=None, docs=None):
     root = files.parent.parent
     sources = ((p.relative_to(root).as_posix(), p.read_text(encoding="utf-8"))
                for directory in ("framework", "postgres", "gis", "gettext")
                for p in sorted((root / directory).glob("*_tests.blood")))
     with (files / "port-status.csv").open(encoding="utf-8", newline="") as stream:
         index = {row["source_name"]: row for row in csv.DictReader(stream)}
-    expected = {key for key, row in index.items() if row["status"] == "ported"} | set(postgres) | set(gis) | set(translations or {})
+    expected = {key for key, row in index.items() if row["status"] == "ported"} | set(postgres) | set(gis) | set(translations or {}) | set(docs or {})
     reviewed = set()
     findings = files.parent / "audits" / "fixtures-09cfa47.csv"
     if findings.is_file():
@@ -118,7 +120,7 @@ def verify(files, postgres, gis, write=False, translations=None):
             retired = {row["method"]: row["retired_body_sha256"] for row in csv.DictReader(stream)
                        if row["retired_body_sha256"]}
     output, count = inventory(sources, {key: row["upstream"] for key, row in index.items()},
-                              expected, reviewed, retired)
+                              expected, reviewed, retired, docs or {})
     dest = files / "repeated-bodies.csv"
     if write:
         dest.write_text(output, newline="", encoding="utf-8")

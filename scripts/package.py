@@ -24,6 +24,7 @@ PATTERNS = (
     "gis/fixtures/geoapp.json", "gis/fixtures/distapp.json", "gis/fixtures/geogapp.json", "gis/fixtures/relatedapp.json",
     "gis/fixtures/texas.dbf", "gis/fixtures/*/*", "gis/*.c", "gis/package.lock", "compatibility/reports/gis-ports.json",
     "gettext/*.blood", "gettext/cli/main.blood", "gettext/package.lock", "compatibility/reports/gettext-ports.json",
+    "compatibility/reports/docutils-ports.json",
     "postgres/*.blood", "postgres/package.lock", "postgres/test_pg.py",
     "scripts/*.py", "scripts/*.sh", "scripts/consumer_tests.blood", "scripts/consumer_upload_tests.blood", "scripts/popup_probe.blood", "docs/*.md", "docs/benchmark.json",
     "notices/blood/LICENSE", "notices/blood/THIRD-PARTY-NOTICES.md", "notices/blood/UNICODE-LICENSE.txt",

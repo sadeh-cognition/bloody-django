@@ -8,6 +8,7 @@ python3 scripts/test_pending.py
 python3 scripts/test_postgres_ports.py
 python3 scripts/test_gis_ports.py
 python3 scripts/test_gettext_ports.py
+python3 scripts/test_doc_ports.py
 python3 scripts/test_gettext_controls.py
 python3 scripts/test_repeated_bodies.py
 python3 scripts/test_review_dashboard.py
@@ -67,6 +68,8 @@ if [[ " $* " == *"--postgres"* ]]; then
   uv run --locked --extra postgres --extra gis python gis_ports.py
 fi
 if [[ " $* " == *"--postgres"* || " $* " == *"--gettext"* ]]; then
+  export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
+  uv run --locked --with docutils==0.23.2 python doc_ports.py
   python3 ../scripts/postgres_report.py --write
 fi
 if [[ " $* " == *"--load"* ]]; then
