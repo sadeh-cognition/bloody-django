@@ -22,8 +22,8 @@ def history(directory):
         yield review, rows
 
 
-def render(reviews, current, postgres, outstanding):
-    """Call only after validation of the core and both PostgreSQL reports."""
+def render(reviews, current, postgres, outstanding, gis=None):
+    """Call only after validation of the core, GIS and both PostgreSQL reports."""
     output = io.StringIO(newline="")
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(["review", "method", "finding", "status", "implementation", "source", "line",
@@ -42,6 +42,14 @@ def render(reviews, current, postgres, outstanding):
             line = source["line"]
             results = [source["python"], source["release"], source["asan"]]
             implementation = "core" if status == "ported" else ""
+            if gis and name in gis:
+                if status == "ported" or name in postgres:
+                    raise ValueError(f"Duplicate credit for {name}")
+                path = "gis/" + gis[name][0]
+                line = gis[name][1]
+                status = "ported"
+                implementation = "GIS"
+                results = ["pass"] * 3
             if name in postgres:
                 if status == "ported":
                     raise ValueError(f"Duplicate credit for {name}")
@@ -62,11 +70,11 @@ def render(reviews, current, postgres, outstanding):
     return output.getvalue(), counts
 
 
-def verify(directory, postgres, combined, write):
+def verify(directory, postgres, combined, write, gis=None):
     with (directory / "port-status.csv").open(newline="", encoding="utf-8") as file:
         core = {r["source_name"]: r for r in csv.DictReader(file)}
     outstanding = {row["method"] for row in csv.DictReader(io.StringIO(combined))}
-    report, counts = render(history(directory.parent / "audits"), core, postgres, outstanding)
+    report, counts = render(history(directory.parent / "audits"), core, postgres, outstanding, gis)
     path = directory / "replacement-status.csv"
     if write:
         path.write_text(report, encoding="utf-8", newline="")

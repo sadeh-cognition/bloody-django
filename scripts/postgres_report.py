@@ -6,11 +6,15 @@ import io
 
 import outstanding
 from port_report import ports, audit as audit_primary
+import gis_ports
 import postgres_ports
 import replacement_report
 
 
-def combine(open_text, postgres):
+def combine(open_text, postgres, gis=None):
+    gis = gis or {}
+    if postgres.keys() & gis.keys():
+        raise ValueError("Duplicate method across adapters")
     source = csv.DictReader(io.StringIO(open_text))
     if not source.fieldnames or "method" not in source.fieldnames:
         raise ValueError("Invalid baseline columns")
@@ -30,11 +34,16 @@ def combine(open_text, postgres):
                 raise ValueError(f"Not a PostgreSQL-only passing original: {name}")
             covered.add(name)
             continue
+        if name in gis:
+            if not name.startswith("gis_tests.") or "passed" in (row["django_sqlite"], row["django_postgres"]):
+                raise ValueError(f"Not an isolated GIS original: {name}")
+            covered.add(name)
+            continue
         writer.writerow(row)
         counts["open"] += 1
         counts["applicable"] += int("passed" in (row["django_sqlite"], row["django_postgres"]))
-    if covered != set(postgres):
-        raise ValueError("PostgreSQL labels absent from the open baseline")
+    if covered != (set(postgres) | set(gis)):
+        raise ValueError("Adapter labels absent from the open baseline")
     return output.getvalue(), counts
 
 
@@ -44,18 +53,19 @@ def verify(write=False):
     if primary != areas or baseline != (ports.FILES / "outstanding.csv").read_text(encoding="utf-8"):
         raise ValueError("Outdated baseline. Rebuild the method reports")
     labels = postgres_ports.audit()
-    combined, counts = combine(baseline, labels)
+    gis = gis_ports.audit()
+    combined, counts = combine(baseline, labels, gis)
     dest = ports.FILES / "combined-outstanding.csv"
     if write:
         dest.write_text(combined, encoding="utf-8", newline="")
     elif dest.read_text(encoding="utf-8") != combined:
         raise ValueError("Stale combined list. Run python3 scripts/postgres_report.py --write")
-    replacement_report.verify(ports.FILES, labels, combined, write)
+    replacement_report.verify(ports.FILES, labels, combined, write, gis)
     totals = sum(primary.values(), Counter())
-    direct = totals["ported"] + len(labels)
+    direct = totals["ported"] + len(labels) + len(gis)
     if direct + counts["open"] != sum(totals.values()):
         raise ValueError("Combined port accounting mismatch")
-    print(f"{direct:,} named adaptations, including {len(labels):,} PostgreSQL-only cases. "
+    print(f"{direct:,} named adaptations, including {len(labels):,} PostgreSQL-only and {len(gis):,} GIS cases. "
           f"{counts['open']:,} unresolved, of which {counts['applicable']:,} passed in Django.")
     return counts["open"]
 
