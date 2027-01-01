@@ -13,6 +13,8 @@ python3 scripts/outstanding.py --require-complete
 
 After changing a label or moving a test or marker, run `python3 scripts/outstanding.py --write` to regenerate the list and the table below. This command never creates pass records. The method report and native summary are historical until `python3 scripts/port_report.py --check-doc` validates their source fingerprint against the checkout.
 
+The [placeholder review](placeholder-audit.md) links the original 1,929 flagged methods and a later set of 1,843 repeated helper calls to their before and after source locations.
+
 ## Reading the evidence
 
 The table below counts named adaptations separately from partial and unreviewed methods. A green build establishes that selected tests pass. It cannot certify that each Blood test exercises the same inputs, code paths and assertions as its Django counterpart.

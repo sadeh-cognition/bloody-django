@@ -1,0 +1,61 @@
+# Django test replacements
+
+The [initial audit](../compatibility/audits/placeholders-d2b0845.csv) links
+each flagged Django method to the Blood source at
+[`d2b0845`](https://github.com/sadeh-cognition/bloody-django/commit/d2b0845)
+and [`5f8f27b`](https://github.com/sadeh-cognition/bloody-django/commit/5f8f27b).
+The disposition column describes that second snapshot. The
+[current inventory](porting.md) changes as more ports land.
+
+| Original test body | Replaced | Pending | Total |
+| --- | ---: | ---: | ---: |
+| Asserted a literal true value | 206 | 672 | 878 |
+| Assigned true and asserted the local variable | 25 | 133 | 158 |
+| Created an HTTP 200 response and checked its status | 63 | 589 | 652 |
+| Created another HTTP response and checked its status | 0 | 97 | 97 |
+| Checked only a valid settings configuration | 25 | 119 | 144 |
+| **Total** | **319** | **1,610** | **1,929** |
+
+A replacement has a named Blood test exercising the feature. A pending
+record has a source location and no native verdict. Passing a named test
+does not by itself establish equivalence to every assertion in Django.
+
+## Repeated helper calls
+
+A [second review](../compatibility/audits/repetitions-060d3ae.csv) records
+the 1,843 labels removed in the change from `060d3ae` to `5f8f27b`.
+It includes a before and after link, Django method link, original label,
+normalized test body digest and the standalone test retaining the check.
+Reviewers compared examples from each family with their upstream behavior.
+The review did not examine every assertion manually.
+
+| Area | Labels removed | Standalone tests |
+| --- | ---: | ---: |
+| GIS | 643 | 9 |
+| PostgreSQL and backend helpers | 936 | 10 |
+| Logging, settings and views | 85 | 6 |
+| Shell | 24 | 2 |
+| Application cache | 37 | 5 |
+| Storage, translation and static files | 79 | 3 |
+| Test runner and utilities | 39 | 2 |
+| **Total** | **1,843** | **37** |
+
+The 37 tests retain 176 distinct helper bodies. Of the removed labels, 264
+previously received direct credit and 1,579 received partial credit. For
+example, checking `ST_Area` SQL cannot demonstrate driver loading. Validating
+a filename cannot show that an interrupted upload is cleaned up. The full
+upstream behaviors remain open until covered by genuine ports.
+
+## Three discrepancies from the first review
+
+- A no-op migration plan now records the squashed migration when all of its
+  constituent migrations are present. The original probe checks all three
+  ledger entries.
+- Admin URL simplification is exercised against all 94 pairs from Django.
+- The password-change form accepts Django's nine-character fixture under
+  an explicit eight-character minimum. The default application minimum is
+  still 12. The test verifies both the old and new credentials.
+
+Remaining work includes the open methods and semantic review of other
+short adaptations, particularly static assets, migration serialization,
+model-field checks and test-runner parallelism.
