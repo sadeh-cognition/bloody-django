@@ -29,6 +29,20 @@ class ReplayTests(unittest.TestCase):
             self.assertIn("Another 1 passed", html)
             self.assertIn("The strict gate fails", html)
 
+    def test_export_joins_overlapping_audits_without_double_counting(self):
+        opening = [self.open, dict(self.open, method="pg", django_postgres="passed"),
+                   dict(self.open, method="unconfirmed")]
+        history = [{"method": self.open["method"], "review": review} for review in ("second", "first")]
+        extra = {self.open["method"]: ("passed", "browser needed", "Selenium with Chrome")}
+        with tempfile.TemporaryDirectory() as work:
+            review_dashboard.export_open(Path(work), "1234abc", opening, history, extra)
+            rows = review_dashboard.records(Path(work), "open-methods")
+        self.assertEqual([r["reference_pass"] for r in rows], ["supplement", "original", "unconfirmed"])
+        self.assertEqual(rows[0]["audits"], "first | second")
+        self.assertEqual(rows[0]["supplement_details"], "Selenium with Chrome")
+        self.assertTrue(rows[0]["blood"].endswith("/1234abc/framework/f.blood#L1"))
+        self.assertFalse(rows[-1]["audits"])
+
     def test_browser_subset_must_match_remaining_skips(self):
         browser = dict(self.runtime[1], python="passed")
         updated = probe.supplement(self.extra, [browser], "Chrome", "requires dependency")

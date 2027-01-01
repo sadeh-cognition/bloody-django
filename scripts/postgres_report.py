@@ -67,7 +67,7 @@ def verify(write=False):
     if direct + counts["open"] != sum(totals.values()):
         raise ValueError("Combined port accounting mismatch")
     print(f"{direct:,} named adaptations, including {len(labels):,} PostgreSQL-only and {len(gis):,} GIS cases. "
-          f"{counts['open']:,} unresolved, of which {counts['applicable']:,} passed in Django.")
+          f"{counts['open']:,} unresolved, of which {counts['applicable']:,} passed in the original SQLite or PostgreSQL inventories.")
     repeated = repeated_bodies.verify(ports.FILES, labels, gis, write)
     print(f"{repeated:,} named methods share test bodies. Review compatibility/reports/repeated-bodies.csv")
     return counts["open"] + repeated

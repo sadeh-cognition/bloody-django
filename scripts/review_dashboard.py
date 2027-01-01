@@ -45,10 +45,32 @@ def named_rows(ports, postgres, gis, unresolved, reviews):
         yield (name, kind, path, str(line), index[name]["upstream"], review)
 
 
+def export_open(out, revision, remaining, historical, probes):
+    """Emit one row per open definition even if it appeared in several audits."""
+    reviews = {}
+    for entry in historical:
+        reviews.setdefault(entry["method"], []).append(entry["review"])
+    url = f"https://github.com/sadeh-cognition/bloody-django/blob/{revision}/framework/"
+    with (out / "open-methods.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(("method", "status", "reference_pass", "django_sqlite", "django_postgres",
+                         "supplement", "original_skip", "supplement_details", "audits", "upstream", "blood"))
+        for row in remaining:
+            method = row["method"]
+            source = f'{url}{row["blood_file"]}#L{row["line"]}'
+            sqlite, pg = row["django_sqlite"], row["django_postgres"]
+            result, reason, details = probes.get(method, ("", "", ""))
+            observed = "original" if "passed" in (sqlite, pg) else (
+                "supplement" if result == "passed" else "unconfirmed")
+            writer.writerow((method, row["status"], observed, sqlite, pg, result, reason, details,
+                             " | ".join(sorted(reviews.get(method, []))), row["upstream"], source))
+
+
 def render(out, revision, remaining, historical, repeated, named, probes=None):
     if not re.fullmatch(r"[a-f0-9]{7,40}", revision):
         raise ValueError("Use a hexadecimal Git revision")
     probes = probes or {}
+    export_open(out, revision, remaining, historical, probes)
     rows = []
     for r in remaining:
         rows.append([0, r["method"], r["status"], "framework/" + r["blood_file"], r["line"],
@@ -145,7 +167,7 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:10px 
 <h1>Remaining Django work</h1>
 <p>COUNTS. A named adaptation links a passing Blood test to a Django method. It does not establish full behavior or production readiness.</p>
 <p>OPENDETAILS <b>STRICTSTATUS</b></p>
-<p><a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="skips-42e6c3b.csv">Original skips</a> · <a href="expanded-42e6c3b.csv">Expanded replay</a> · <a href="selenium-42e6c3b.csv">Selenium</a> · <a href="py314-42e6c3b.csv">Python 3.14</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
+<p><a href="open-methods.csv">Download open methods and evidence</a> · <a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="skips-42e6c3b.csv">Original skips</a> · <a href="expanded-42e6c3b.csv">Expanded replay</a> · <a href="selenium-42e6c3b.csv">Selenium</a> · <a href="py314-42e6c3b.csv">Python 3.14</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
 <nav aria-label="Report"><button>Open methods</button><button>Original placeholders</button><button>Repeated helpers</button><button>Current body review</button><button>Named adaptations</button><button>Literal checks</button><button>Fixture checks</button><button>Rechecked methods</button></nav>
 <p id="info"></p>
 <div class="line"><input type="search" id="search" aria-label="Search methods" placeholder="Search a test name or Blood file">

@@ -24,7 +24,7 @@ Together, the optional runs established 372 additional definitions with passing 
 
 The [probe](../scripts/replay_skips.py) validates Django and the source archive against `compatibility/uv.lock`, selects concrete cases by the recorded defining method and requires exactly one result per case. A skipped case can contain multiple skipped subtests. The CSV joins their reasons and counts the case once. All outcomes are supplemental. They never change the original inventory, grant native credit or remove a method from the strict gate.
 
-The [dashboard](../scripts/review_dashboard.py) shows both original database columns and the results of this replay. Search a skip reason, or select **Passed with extra dependencies** to see newly confirmed work. The dashboard checks the historical files against their recorded digests and hides replay entries for methods that have since been ported.
+The [dashboard](../scripts/review_dashboard.py) shows both original database columns and the results of this replay. Search a skip reason, or select **Passed with extra dependencies** to see newly confirmed work. Download `open-methods.csv` for a single row per unresolved definition, including each historical audit that flagged it. Its `reference_pass` column distinguishes original passes, supplemental passes and cases still unconfirmed in these runs. The dashboard checks the historical files against their recorded digests and hides replay entries for methods that have since been ported.
 
 ## Reproduce the comparison
 
