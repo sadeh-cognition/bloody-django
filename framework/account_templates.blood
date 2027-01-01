@@ -1,0 +1,148 @@
+namespace briar
+
+/// Conventional authentication names including all four recovery routes.
+pub fn account_routes() -> Vec<Route> {
+    let paths = auth_view_routes()
+    paths.append_move(password_reset_routes())
+    paths
+}
+
+@derive(Copy,std.Eq)
+pub enum AccountHint { Username, VerifiedEmail, Omit }
+
+pub struct AccountPages {
+    pub auth: AuthViews = AuthViews {},
+    pub reset: PasswordResetViews,
+    pub site_title: str = "Django site admin",
+    pub username_hint: AccountHint = .Username,
+    pub templates: Templates = Templates.new(),
+    pub hosts: Vec<str> = ["localhost","127.0.0.1"],
+}
+
+priv fn account_layout_key(name: str) -> str {
+    match name {
+        "password_change" => "registration/password_change_form.html",
+        "password_reset" => "registration/password_reset_form.html",
+        _ => "registration/$name.html",
+    }
+}
+
+priv fn account_title(name: str,validlink: bool) -> str {
+    match name {
+        "password_reset" => "Password reset",
+        "password_reset_done" => "Password reset sent",
+        "password_reset_complete" => "Password reset complete",
+        "password_reset_confirm" => if validlink { "Enter new password" } else { "Password reset unsuccessful" },
+        "password_change" => "Password change",
+        "password_change_done" => "Password change successful",
+        "login" => "Log in",
+        "logout" => "Logged out",
+        _ => "",
+    }
+}
+
+/// Accept either canonical decimal account IDs or URL-safe base64 of their
+/// decimal representation. The recovery token still authorizes the operation.
+priv fn account_uid(raw: str) -> Option<str> {
+    if raw.len() > 26 { return .None }
+    let id = raw.clone()
+    let direct: Option<i64> = try std.num.parse_i64(raw)
+    if direct.is_none() {
+        let bytes = urlsafe_base64_decode(raw) ?? return .None
+        if urlsafe_base64_encode(bytes) != raw { return .None }
+        id = std.text.from_utf8_slice(bytes) ?? return .None
+    }
+    let n = std.num.parse_i64(id) ?? return .None
+    if n <= 0 || "$n" != id { return .None }
+    .Some(move id)
+}
+
+priv fn account_form_markup(body: str,hint: str) -> str {
+    let content = body.clone()
+    if content.starts_with("<h1>") {
+        if (try content.find("</h1>")) is .Ok(end) { content = content[end+5..content.len()].clone() }
+    }
+    if !hint.is_empty() {
+        let opening = "<form method=\"post\">"
+        let markup = "<input class=\"hidden\" autocomplete=\"username\" value=\"${html_escape(hint)}\">"
+        content = content.replace(opening,"$opening$markup")
+    }
+    content
+}
+
+priv fn account_render(pages: AccountPages,name: str,mut result: ResetPage,error: bool,hint: str)
+    fails { TemplateError } {
+    if result.response.status != 200 { return }
+    let title = account_title(name,result.validlink)
+    if title.is_empty() { return }
+    let ctx = Context.new()
+    ctx.set("title",title)
+    ctx.set("error_prefix",if error { "Error: " } else { "" })
+    ctx.set("site_title",pages.site_title)
+    ctx.set("username_hint",hint)
+    let body = std.text.from_utf8_lossy(result.response.body.as_bytes())
+    let content = account_form_markup(body,hint)
+    if name == "password_reset_confirm" && result.validlink {
+        content = "<p>Please enter your new password twice so we can verify you typed it in correctly.</p>$content"
+    }
+    ctx.set_safe("content",content)
+    let key = account_layout_key(name)
+    let fallback = "<!doctype html><html><head><meta charset=\"utf-8\"><title>{{ error_prefix }}{{ title }} | {{ site_title }}</title></head><body><main><h1>{{ title }}</h1>{{ content }}</main></body></html>"
+    let html = if pages.templates.sources.contains(key) { pages.templates.render(key,ctx)? }
+        else { render_template(fallback,ctx)? }
+    result.response.body = page(200,move html).body
+}
+
+/// Use after Gateway has enforced method, body, origin and CSRF checks.
+/// The second host check is useful when reusing an admin reset handler.
+/// Only return the response to the browser. The messages are private.
+pub fn AccountPages.dispatch(pages: AccountPages,req: WebRequest,mut db: bsqlite.Database,
+    tokens: PasswordResetTokens,mut logger: Logger,routes: [Route] = []) -> ResetPage
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,SignatureProvider,PasswordEngine }
+    fails { bsqlite.Error,SigningError,ResetViewError,AuthFormError,AuthViewError,RecoveryError,BackendError,EmailError,TemplateError,LoggingError } {
+    let host = req.header("Host") ?? ""
+    let parsed = split_domain_port(host)
+    if !valid_authority(host) || !validate_host(parsed.0,pages.hosts) {
+        logger.emit(LogRecord { logger: "django.security.DisallowedHost",level: .Error,
+            message: "Invalid HTTP_HOST header.",status_code: .Some(400) })?
+        return ResetPage { response: http.Response.status(400) }
+    }
+    let paths = if routes.len == 0 { account_routes() } else { routes.to_vec() }
+    let matched = resolve(paths,req.path) ?? return ResetPage { response: http.Response.status(404) }
+    if !matched.methods.contains(req.method) && !(req.method == .Head && matched.methods.contains(.Get)) {
+        return ResetPage { response: http.Response.status(405) }
+    }
+    let current = req.clone()
+    current.match_info = matched.clone()
+    let name = matched.name.clone()
+    if !name.starts_with("password_reset") {
+        let answer = pages.auth.dispatch(current,mut db,paths)?
+        let problem = req.method == .Post && answer.form.is_some()
+        let result = ResetPage { response: move answer.response }
+        account_render(pages,name,mut result,problem,"")?
+        return result
+    }
+    if name == "password_reset_confirm" {
+        let raw = matched.args.get("uidb64") ?? fail ResetViewError.MissingParameters
+        let uid = account_uid(raw) ?? ""
+        let args = matched.args.mutable_copy()
+        args.set("uidb64",uid) ?? fail ResetViewError.MissingParameters
+        current.match_info.args = move args
+    }
+    let options = pages.reset.clone()
+    options.show_username = false
+    let result = options.dispatch(current,mut db,tokens,paths)?
+    let hint = ""
+    if result.validlink && pages.username_hint != .Omit {
+        let uid = current.match_info.args.get("uidb64") ?? fail ResetViewError.MissingParameters
+        let session = Session.from_request(current,mut db,reset_session_opts())?
+        if session.get("_password_reset_user") == .Some(.Text(uid.clone())) &&
+            session.get("_password_reset_token") is .Some(.Text(proof)) &&
+            recovery_find(mut db,uid)? is .Some(state) && recovery_verify(tokens,state,proof,now_seconds())? {
+            hint = if pages.username_hint == .VerifiedEmail { state.address.clone() } else { state.user.username.clone() }
+        }
+    }
+    let problem = req.method == .Post && (name == "password_reset" || result.validlink)
+    account_render(pages,name,mut result,problem,hint)?
+    result
+}

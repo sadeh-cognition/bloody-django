@@ -1,0 +1,138 @@
+namespace briar
+
+/// Optional organization membership for applications using the registration
+/// form. Membership conveys no framework permissions.
+pub fn account_organization_model() -> Model {
+    Model { table: "auth_account_organization",fields: [Field { name: "name",kind: .Text,unique: true }] }
+}
+
+pub fn account_membership_model() -> Model {
+    Model { table: "auth_account_membership",fields: [
+        Field { name: "user_id",kind: .Foreign("auth_user") },
+        Field { name: "organization_id",kind: .Foreign("auth_account_organization") },
+    ] }
+}
+
+pub fn account_organizations(mut db: bsqlite.Database,user: User) -> Vec<(str,str)>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let output: Vec<(str,str)> = []
+    let query = "SELECT o.id,o.name FROM auth_account_organization o JOIN auth_account_membership m ON o.id=m.organization_id WHERE m.user_id=? ORDER BY m.id"
+    for row in db_rows(mut db,query,[user.id.clone()])? { output.push((row[0].clone(),row[1].clone())) }
+    output
+}
+
+pub struct RegistrationOptions {
+    pub manager: UserManager = UserManager {},
+    pub username_field: str = "username",
+    pub password_required: bool = true,
+    pub duplicate_message: str = "A user with that username already exists.",
+}
+
+pub struct UserCreationForm {
+    priv fields: Form,
+    priv options: RegistrationOptions,
+    priv includes_username: bool,
+    priv organizations: bool = false,
+    priv saved: bool = false,
+}
+
+pub fn UserCreationForm.new(selection: [FormField] = [],options: RegistrationOptions = RegistrationOptions {}) -> UserCreationForm {
+    let fields = Form.new()
+    let selected = selection.to_vec()
+    if selected.is_empty() { selected.push(FormField { name: options.username_field.clone(),max_length: 150 }) }
+    let names: Vec<str> = ["password","password1","password2","orgs"]
+    let includes_username = false
+    for field in selected {
+        if field.name.is_empty() || names.contains(field.name) || field.kind == .Password || field.kind == .MultipleSelect { continue }
+        if field.name == options.username_field { includes_username = true }
+        names.push(field.name.clone())
+        fields.add(field.clone())
+    }
+    fields.add(auth_password_field("password1","Password",options.password_required))
+    fields.add(auth_password_field("password2","Password confirmation",options.password_required))
+    UserCreationForm { fields: move fields,options: options.clone(),includes_username }
+}
+
+/// Restrict choices to the memberships this caller has authorized.
+pub fn UserCreationForm.allow_organizations(mut form: UserCreationForm,choices: [(str,str)]) {
+    if form.organizations { return }
+    form.organizations = true
+    form.fields.add(FormField { name: "orgs",kind: .MultipleSelect,choices: choices.to_vec() })
+}
+
+pub fn UserCreationForm.bind(mut form: UserCreationForm,mut db: bsqlite.Database,data: [(str,str)])
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    form.fields.bind(data)
+    if form.includes_username {
+        let key = form.options.username_field.clone()
+        account_check_username(mut form.fields,key)
+        let name = form.fields.cleaned(key)
+        if !name.is_empty() && auth_form_duplicate(mut db,name)? {
+            form.fields.add_error(key,form.options.duplicate_message,"unique")
+        }
+    }
+    let password = form.fields.cleaned("password1")
+    let again = form.fields.cleaned("password2")
+    if password != again {
+        form.fields.add_error("password2","The two password fields didn’t match.","password_mismatch")
+        return
+    }
+    if password.is_empty() { return }
+    let profile: Vec<(str,str)> = []
+    for field in form.fields.fields {
+        if field.kind != .Password { profile.push((field.name.clone(),form.fields.cleaned(field.name))) }
+    }
+    let manager = form.options.manager
+    if !auth_valid_minimum(manager.minimum_password_bytes) || password.len() < manager.minimum_password_bytes || password.len() > 4096 {
+        form.fields.add_error("password2","Invalid password length.","password_length")
+    }
+    for issue in validate_password(password,manager.rules,profile) {
+        form.fields.add_error("password2",issue.message,issue.code)
+    }
+}
+
+pub fn UserCreationForm.is_valid(form: UserCreationForm) -> bool { form.fields.is_valid() }
+pub fn UserCreationForm.errors(form: UserCreationForm,name: str) -> Vec<str> { form.fields.error_list(name) }
+
+/// Missing passwords create disabled credentials. Forms omitting the login
+/// field require a server-generated name at save time.
+pub fn UserCreationForm.save(mut form: UserCreationForm,mut db: bsqlite.Database,assigned_name: str = "")
+    -> User needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error,AuthFormError,UserManagerError } {
+    if form.saved { fail AuthFormError.AlreadySaved }
+    if !form.is_valid() { fail AuthFormError.Invalid }
+    if db.is_in_transaction() { fail AuthFormError.NestedTransaction }
+    let name = if form.includes_username { form.fields.cleaned(form.options.username_field) } else { username_field_value(assigned_name) }
+    if name.is_empty() || !valid_username(name) || name.len() > 150 { fail AuthFormError.Invalid }
+    let value = form.fields.cleaned("password1")
+    if form.options.password_required && value.is_empty() { fail AuthFormError.Invalid }
+    let secret: Option<str> = if value.is_empty() { .None } else { .Some(value.clone()) }
+    let user = User { id: "",username: name.clone(),staff: false,superuser: false }
+    let account = ManagedUser { user: user.clone(),email: normalize_email(form.fields.cleaned("email")) }
+    let hash = managed_credential(form.options.manager,account,secret)?
+    let uid = db_atomic(mut db,|mut tx: bsqlite.Database| -> str {
+        if auth_form_duplicate(mut tx,name)? { fail AuthFormError.Stale }
+        let id = user_model().insert(mut tx,[("username",name.clone()),("password",hash.clone())])?
+        for field in form.fields.fields {
+            if field.kind == .Password || field.name == form.options.username_field || field.name == "orgs" { continue }
+            let attribute = form.fields.cleaned(field.name)
+            let profile_value = if field.name == "email" { normalize_email(attribute) } else { attribute.clone() }
+            account_attribute_save(mut tx,"$id",field.name,profile_value)?
+        }
+        let seen: Vec<str> = []
+        if form.organizations {
+            for org in form.fields.cleaned_list("orgs") {
+                if seen.contains(org) { continue }
+                seen.push(org.clone())
+                let _ = account_membership_model().insert(mut tx,[("user_id","$id"),("organization_id",org.clone())])?
+            }
+        }
+        "$id"
+    })?
+    form.saved = true
+    user.id = uid.clone()
+    account.user.id = uid.clone()
+    managed_notify(form.options.manager,account,secret)
+    let _ = form.fields.data.fields.remove("password1")
+    let _ = form.fields.data.fields.remove("password2")
+    user
+}
