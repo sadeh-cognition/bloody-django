@@ -1,0 +1,116 @@
+namespace briar
+
+// Adapted from django/contrib/contenttypes/{models,migrations/0002_remove_content_type_name}.py
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// Rebuild a fresh manager from the historical app registry. Its own
+/// model set (and hence its cached ContentType.definition values) never
+/// depends on a live global app registry.
+pub fn ProjectState.content_catalog(state: ProjectState) -> PermissionCatalog fails { AuthCatalogError } {
+    if state.get("contenttypes.contenttype").is_none() {
+        fail AuthCatalogError.Missing("contenttypes.contenttype")
+    }
+    let entries: Vec<CatalogModel> = []
+    for item in state.models {
+        if item.abstract_base { continue }
+        let base = ""
+        if item.proxy {
+            if item.definition.options.bases.len() != 1 { fail AuthCatalogError.Configuration("Expected one concrete base.") }
+            base = state_target(item,item.definition.options.bases[0])
+        }
+        entries.push(CatalogModel { app_label: item.app.clone(),name: item.definition.model.clone(),concrete: base })
+    }
+    PermissionCatalog.new(entries)?
+}
+
+/// Keys retain the requested model identity even if several proxies
+/// resolve to the same concrete content type.
+pub fn PermissionCatalog.content_map(mut catalog: PermissionCatalog,mut db: bsqlite.Database,
+    models: [CatalogModel],concrete: bool = true) -> Map<str,ContentType>
+    needs { std.sys.Fs } fails { bsqlite.Error,AuthCatalogError } {
+    let values = catalog.get_for_models(mut db,models,concrete)?
+    let result: Map<str,ContentType> = Map.new()
+    for i in 0..models.len { result.insert(models[i].key(),values[i].clone()) }
+    result
+}
+
+/// A proxy reads the concrete table but retains its own model declaration.
+/// Loading selected fields never changes the logical model identity.
+pub struct CatalogRecord {
+    pub row: DbInstance,
+    pub declaration: CatalogModel,
+}
+
+pub fn ContentTarget.only(target: ContentTarget,catalog: PermissionCatalog,mut db: bsqlite.Database,
+    key: str,fields: [str]) -> CatalogRecord needs { std.sys.Fs }
+    fails { bsqlite.Error,AuthCatalogError,DbFunctionError,InstanceError } {
+    let declaration = catalog.definition(key) ?? fail AuthCatalogError.Missing(key.clone())
+    if catalog.concrete_model(declaration)?.key() != target.kind.key() {
+        fail AuthCatalogError.Configuration("A proxy must query its concrete model's table.")
+    }
+    let query = target.model.objects()
+    query.where_q(target.scope)
+    let row = query.load_plan()?.only(fields)?.get(mut db)?
+    CatalogRecord { row,declaration }
+}
+
+/// Two physical connections and independent caches. Ordinary misses on
+/// the read database use the write router for a get-or-create. Explicit
+/// migration aliases bypass that routing decision.
+pub struct RoutedContentTypes {
+    pub router: ConnectionRouter,
+    pub primary: PermissionCatalog,
+    pub other: PermissionCatalog,
+}
+
+pub fn RoutedContentTypes.new(models: [CatalogModel],router: ConnectionRouter = ConnectionRouter {})
+    -> RoutedContentTypes fails { AuthCatalogError } {
+    RoutedContentTypes { router: router.clone(),primary: PermissionCatalog.new(models)?,other: PermissionCatalog.new(models)? }
+}
+
+pub fn RoutedContentTypes.clear_cache(mut stores: RoutedContentTypes) {
+    stores.primary.clear_cache()
+    stores.other.clear_cache()
+}
+
+pub fn RoutedContentTypes.get_for_model(mut stores: RoutedContentTypes,mut primary: bsqlite.Database,
+    mut other: bsqlite.Database,model: CatalogModel,concrete: bool = true) -> ContentType
+    needs { std.sys.Fs } fails { bsqlite.Error,AuthCatalogError,OrmBatch7Error } {
+    let read = stores.router.db_for_read("contenttypes","ContentType")?
+    let key = if concrete { stores.primary.concrete_model(model)? } else { model.clone() }
+    let name = std.text.lower(key.name)
+    let existing = if read == "default" { stores.primary.by_natural_key(mut primary,key.app_label,name)? }
+        else if read == "other" { stores.other.by_natural_key(mut other,key.app_label,name)? }
+        else { fail AuthCatalogError.Configuration("Unknown database '$read'.") }
+    if existing is .Some(value) { return value.clone() }
+    let write = stores.router.db_for_write("contenttypes","ContentType")?
+    if write == "default" { return stores.primary.get_for_model(mut primary,key,false)? }
+    if write == "other" { return stores.other.get_for_model(mut other,key,false)? }
+    fail AuthCatalogError.Configuration("Unknown database '$write'.")
+}
+
+priv fn fill_historical_names(state: ProjectState,mut db: bsqlite.Database)
+    -> u64 needs { std.sys.Fs } fails { bsqlite.Error,ContentLinkError,StateError } {
+    let definition = state.get("contenttypes.contenttype") ?? fail StateError.Missing("contenttypes.contenttype")
+    let has_name = definition.get_field("name").is_some()
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> u64 {
+        let rows = db_rows(mut tx,"SELECT id,app_label,model FROM briar_content_type",[])?
+        for row in rows {
+            let item = state.get("${row[1]}.${row[2]}")
+            let value = if item is .Some(found) { found.definition.model.clone() } else { row[2].clone() }
+            if !has_name { fail ContentLinkError.AttributeError("property 'name' of 'ContentType' object has no setter") }
+            let _ = db_exec(mut tx,"UPDATE briar_content_type SET name=? WHERE id=?",[value,row[0].clone()])?
+        }
+        rows.len()
+    })?
+}
+
+/// Reverse the legacy name migration on the connection selected by
+/// the schema editor. A modern ContentType.name is a read-only property.
+pub fn ProjectState.add_legacy_name(state: ProjectState,alias: str,mut primary: bsqlite.Database,mut other: bsqlite.Database)
+    -> u64 needs { std.sys.Fs } fails { bsqlite.Error,ContentLinkError,StateError } {
+    if alias == "default" { return fill_historical_names(state,mut primary)? }
+    if alias == "other" { return fill_historical_names(state,mut other)? }
+    fail StateError.Invalid("Unknown database '$alias'.")
+}

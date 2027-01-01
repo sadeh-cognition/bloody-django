@@ -1,0 +1,123 @@
+namespace briar
+
+// Adapted from django/contrib/contenttypes/management/__init__.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq)
+pub struct ContentTypeRename {
+    pub app_label: str,
+    pub old_model: str,
+    pub new_model: str,
+}
+
+pub enum ContentOperation { Schema(u64,SchemaChange),RenameContentType(ContentTypeRename) }
+
+/// An ordered, application-owned history. Each schema change has a
+/// version on the SQLite ledger. Injected data operations share that
+/// version and execute in reverse order when migrating to zero.
+pub struct ContentHistory {
+    pub app_label: str,
+    pub changes: Vec<SchemaChange>,
+}
+
+pub struct AppliedContentMigration {
+    pub operations: Vec<ContentOperation> = [],
+    pub renamed: u64 = 0,
+    pub conflicts: u64 = 0,
+    pub missing: u64 = 0,
+    pub backwards: bool,
+    pub alias: str,
+}
+
+pub fn ContentHistory.inject(history: ContentHistory,available: bool = true) -> Vec<ContentOperation> {
+    let output: Vec<ContentOperation> = []
+    for i in 0..history.changes.len() {
+        let change = history.changes[i]
+        output.push(.Schema(i+1,change.clone()))
+        if change.kind != .RenameModel || !available { continue }
+        output.push(.RenameContentType(ContentTypeRename { app_label: history.app_label.clone(),
+            old_model: std.text.lower(change.model),new_model: std.text.lower(change.target) }))
+    }
+    output
+}
+
+priv fn migrate_content_key(mut manager: PermissionCatalog,mut db: bsqlite.Database,
+    rename: ContentTypeRename,mut report: AppliedContentMigration)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let source = if report.backwards { rename.new_model.clone() } else { rename.old_model.clone() }
+    let destination = if report.backwards { rename.old_model.clone() } else { rename.new_model.clone() }
+    let found = manager.by_natural_key(mut db,rename.app_label,source)?
+    let .Some(before) = found else { report.missing += 1; return }
+    // Preserve both rows if a stale natural key already occupies the
+    // destination. Other errors must roll back the schema change too.
+    if manager.by_natural_key(mut db,rename.app_label,destination)?.is_some() {
+        report.conflicts += 1
+        return
+    }
+    let count = db_exec(mut db,"UPDATE briar_content_type SET model=? WHERE id=? AND app_label=? AND model=?",
+        [destination,"${before.id}",rename.app_label.clone(),source])?
+    if count != 1 { fail bsqlite.Error.Mismatch }
+    report.renamed += 1
+    manager.clear_cache()
+}
+
+priv fn migrate_content_database(history: ContentHistory,mut manager: PermissionCatalog,mut db: bsqlite.Database,
+    alias: str,backwards: bool,allowed: bool) -> AppliedContentMigration
+    needs { std.sys.Fs } fails { bsqlite.Error,StateError,AuthCatalogError } {
+    let state = ProjectState {}
+    let versions: Vec<Migration> = []
+    for item in history.changes {
+        if item.kind != .CreateModel && item.kind != .RenameModel { fail StateError.Unsupported(item.model.clone()) }
+        versions.push(state.step(history.app_label,item,versions.len()+1)?)
+        state.apply(history.app_label,item)?
+    }
+    let final_models: Vec<CatalogModel> = []
+    for model in state.models {
+        final_models.push(CatalogModel { app_label: model.app.clone(),name: model.definition.model.clone() })
+    }
+    let plan = history.inject(allowed)
+    manager.clear_cache()
+    let fresh = manager.clone()
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> AppliedContentMigration {
+        let local = fresh.clone()
+        let current = if table_names(mut tx)?.contains("briar_migrations") {
+            db_rows(mut tx,"SELECT version FROM briar_migrations",[])?.len()
+        } else { 0u64 }
+        // Verify that the existing ledger is a prefix of this history.
+        db_apply(mut tx,versions,current)?
+        let report = AppliedContentMigration { backwards,alias: alias.clone() }
+        let included = false
+        for op in plan {
+            if op is .Schema(version,_) { included = if backwards { version <= current } else { version > current } }
+            if included { report.operations.push(op.clone()) }
+        }
+        let steps = report.operations.clone()
+        for i in 0..steps.len() {
+            let at = if backwards { steps.len()-i-1 } else { i }
+            match steps[at] {
+                .Schema(version,_) => {
+                    let target = if backwards { version-1 } else { version }
+                    db_apply(mut tx,versions,target)?
+                },
+                .RenameContentType(rename) => migrate_content_key(mut local,mut tx,rename,mut report)?,
+            }
+        }
+        // Missing keys are ignored by RenameContentType. Create the
+        // surviving models' types in the post-migration phase.
+        if allowed && !backwards {
+            for model in final_models { let _ = local.get_for_model(mut tx,model,false)? }
+        }
+        report
+    })?
+}
+
+/// Uses the selected migration connection even if ordinary writes would
+/// be routed elsewhere. Invoke only with the history owning this ledger.
+pub fn RoutedContentTypes.migrate(mut stores: RoutedContentTypes,mut primary: bsqlite.Database,
+    mut other: bsqlite.Database,history: ContentHistory,alias: str = "default",backwards: bool = false)
+    -> AppliedContentMigration needs { std.sys.Fs } fails { bsqlite.Error,StateError,AuthCatalogError } {
+    let allowed = stores.router.allow_migrate(alias,"contenttypes","ContentType")
+    if alias == "default" { return migrate_content_database(history,mut stores.primary,mut primary,alias,backwards,allowed)? }
+    if alias == "other" { return migrate_content_database(history,mut stores.other,mut other,alias,backwards,allowed)? }
+    fail StateError.Invalid("Unknown database '$alias'.")
+}

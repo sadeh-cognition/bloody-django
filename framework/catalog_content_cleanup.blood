@@ -1,0 +1,88 @@
+namespace briar
+
+// Adapted from django/contrib/contenttypes/management/commands/remove_stale_contenttypes.py
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// Add a physical dependent table to the interactive warning inventory.
+/// Include every table participating in the SQLite cascade.
+pub struct ContentDependent {
+    pub model: Model,
+    pub label: str,
+}
+
+priv fn content_deletion_graph(links: [ContentDependent]) -> DeletionCatalog fails { DeletionError,bsqlite.Error } {
+    let models = auth_catalog_models()
+    for entry in links {
+        if entry.label.trim().is_empty() || entry.label.contains("\n") || entry.label.contains("\r") {
+            fail DeletionError.Invalid("Expected a dependent model label.")
+        }
+        models.push(entry.model.clone())
+    }
+    DeletionCatalog.new(models)?
+}
+
+priv fn content_deletion_prompt(items: [ContentType],previews: [DeletePreview],links: [ContentDependent]) -> str {
+    let message = "Some content types in your database are stale and can be deleted.\nAny objects that depend on these content types will also be deleted.\nThe content types and dependent objects that would be deleted are:\n\n"
+    for i in 0..items.len {
+        let item = items[i]
+        message.push("    - Content type for ${item.app_label}.${item.model}\n")
+        let counted: Vec<str> = []
+        for obj in previews[i].objects {
+            if obj.table == "briar_content_type" || counted.contains(obj.table) { continue }
+            counted.push(obj.table.clone())
+            let count = 0u64
+            for other in previews[i].objects { if other.table == obj.table { count += 1 } }
+            let label = if obj.table == "briar_permission" { "auth.Permission" } else { obj.table.clone() }
+            for link in links { if link.model.table == obj.table { label = link.label.clone() } }
+            message.push("    - $count $label object(s)\n")
+        }
+    }
+    message.push("\nThis list doesn't include any cascade deletions to data outside of Django\nmodels (uncommon).\n\nAre you sure you want to delete these content types?\nIf you're unsure, answer 'no'.\n")
+    message
+}
+
+/// Review each application's full dependency graph before prompting.
+/// Confirmation happens outside the transaction. Recollect under the
+/// writer lock to reject unreviewed changes and preserve the permission
+/// safety checks of remove_stale().
+pub fn PermissionCatalog.remove_stale_interactive(mut catalog: PermissionCatalog,mut db: bsqlite.Database,
+    links: [ContentDependent],confirm: fn(str) -> str,installed_apps: [str] = [],
+    include_stale_apps: bool = false,verbosity: u64 = 1) -> CatalogCleanup
+    needs { std.sys.Fs } fails { bsqlite.Error,DeletionError,AuthCatalogError } {
+    catalog.clear_cache()
+    let candidates = catalog.stale(mut db,installed_apps,include_stale_apps)?
+    let graph = content_deletion_graph(links)?
+    let root = auth_catalog_models()[0].clone()
+    let result = CatalogCleanup {}
+    let processed: Vec<str> = []
+    let fresh = catalog.clone()
+    for item in candidates {
+        if processed.contains(item.app_label) { continue }
+        processed.push(item.app_label.clone())
+        let group: Vec<ContentType> = []
+        let snapshots: Vec<DeletePreview> = []
+        for candidate in candidates {
+            if candidate.app_label != item.app_label { continue }
+            group.push(candidate.clone())
+            snapshots.push(root.deletion(graph,.Some(candidate.id))?.preview(mut db)?)
+        }
+        let prompt = content_deletion_prompt(group,snapshots,links)
+        result.output.push(prompt)
+        if confirm("$prompt\nType 'yes' to continue, or 'no' to cancel: ") != "yes" {
+            if verbosity >= 2 { result.output.push("Stale content types remain.\n") }
+            continue
+        }
+        let removed = db_atomic(mut db,|mut tx: bsqlite.Database| -> CatalogCleanup {
+            for i in 0..group.len() {
+                let revised = root.deletion(graph,.Some(group[i].id))?.preview(mut tx)?
+                if revised.objects != snapshots[i].objects { fail AuthCatalogError.Stale }
+            }
+            let manager = fresh.clone()
+            manager.remove_stale(mut tx,group)?
+        })?
+        result.removed.append_cloned(removed.removed)
+        if verbosity >= 2 { result.output.push(removed.output) }
+    }
+    result
+}

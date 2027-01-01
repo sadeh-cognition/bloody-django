@@ -1,0 +1,99 @@
+namespace briar
+
+// Adapted from django/contrib/contenttypes/views.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Explicit model metadata for Site relations. A separate Site model is
+/// permitted for a swappable or app-specific site directory. It must have
+/// a domain field and use the standard integer primary key.
+pub enum ContentSiteLink {
+    Many(Model,str,str),
+    Foreign(str),
+}
+
+pub struct ContentSiteBinding {
+    pub content_type_id: i64,
+    pub sites: Model = publication_site_model(),
+    pub links: Vec<ContentSiteLink>,
+}
+
+priv fn check_content_site_edge(source: Model,column: str,to: Model) fails { SiteError } {
+    let edge = source.field(column) ?? fail SiteError.Invalid("Missing site relation '$column'.")
+    if edge.kind != .Foreign(to.table.clone()) { fail SiteError.Invalid("Invalid site relation '$column'.") }
+}
+
+/// The first attached site is deterministic by primary key. Prefer the
+/// current domain when present, then another attached site, then a
+/// non-null foreign key, and finally the current site.
+priv fn content_site_domain(binding: ContentSiteBinding,target: ContentTarget,mut db: bsqlite.Database,
+    pk: i64,current: str) -> str needs { std.sys.Fs } fails { bsqlite.Error,SiteError } {
+    let domain = binding.sites.field("domain") ?? fail SiteError.Invalid("Expected a site domain.")
+    if domain.kind != .Text { fail SiteError.Invalid("Expected a textual site domain.") }
+    let scoped = target.model.objects()
+    scoped.where_q(target.scope)
+    scoped.filter("id",.Eq,"$pk")
+    if !scoped.exists(mut db)? { return current.clone() }
+    for link in binding.links {
+        let .Many(table,owner,site) = link else { continue }
+        check_content_site_edge(table,owner,target.model)?
+        check_content_site_edge(table,site,binding.sites)?
+        let join_name = db_name(table.table)?
+        let site_name = db_name(binding.sites.table)?
+        let owner_column = db_name(owner)?
+        let site_column = db_name(site)?
+        let sql = "SELECT s.domain FROM $site_name AS s INNER JOIN $join_name AS j ON j.$site_column=s.id WHERE j.$owner_column=? ORDER BY CASE WHEN s.domain=? THEN 0 ELSE 1 END,s.id LIMIT 1"
+        let found = db_rows(mut db,sql,["$pk",current.clone()])?
+        if !found.is_empty() { return site_authority(found[0][0])? }
+    }
+    for link in binding.links {
+        let .Foreign(column) = link else { continue }
+        check_content_site_edge(target.model,column,binding.sites)?
+        let values = scoped.values(mut db,[column.clone()])?
+        if values.is_empty() || values[0][0].is_empty() { continue }
+        let query = binding.sites.objects()
+        query.filter("id",.Eq,values[0][0])
+        let domains = query.values(mut db,["domain"])?
+        if !domains.is_empty() { return site_authority(domains[0][0])? }
+    }
+    current.clone()
+}
+
+/// Dispatch on the same connection as the content catalog. All site
+/// inputs come from a registered SiteDirectory or validated Host header.
+/// A transaction keeps the FK, object and site reads consistent.
+pub fn ContentShortcut.dispatch_sites(view: ContentShortcut,mut db: bsqlite.Database,req: WebRequest,
+    directory: SiteDirectory,relations: [ContentSiteBinding],server: RequestAuthority = RequestAuthority {})
+    -> HttpResponse needs { std.sys.Fs } fails { bsqlite.Error,ContentLinkError,DisallowedHost,ResponseError,SiteError } {
+    let path = req.path_info.clone() ?? req.path.clone()
+    let parts = path.split("/")
+    if parts.len() != 5 || parts[0] != "" || parts[1] != "shortcut" || parts[4] != "" { return HttpResponse.new("",404)? }
+    let kind = std.num.parse_i64(parts[2]) ?? return HttpResponse.new("",404)?
+    let pk = std.num.parse_i64(parts[3]) ?? return HttpResponse.new("",404)?
+    let authority = server.clone()
+    authority.secure = req.secure
+    if req.header("Host") is .Some(host) { authority.host = .Some(host.clone()) }
+    let data = relations.to_vec()
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> HttpResponse {
+        let handler = view.clone()
+        let sites = directory.clone()
+        let selected = sites.resolve(mut tx,authority)?
+        let domain = match selected {
+            .Stored(value) => value.domain.clone(),
+            .Request(value) => value.domain.clone(),
+        }
+        if directory.installed {
+            for target in view.targets {
+                if target.kind.id != kind { continue }
+                for binding in data {
+                    if binding.content_type_id == kind {
+                        domain = content_site_domain(binding,target,mut tx,pk,domain)?
+                        break
+                    }
+                }
+                break
+            }
+        }
+        handler.site = .Some(domain)
+        handler.dispatch(mut tx,req,authority)?
+    })?
+}
