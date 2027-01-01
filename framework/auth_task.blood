@@ -1,0 +1,160 @@
+namespace briar
+
+/// Each operation opens its own migrated SQLite file on a scoped worker.
+/// The caller keeps only the opaque session key, never a live connection.
+pub struct AuthTaskDatabase {
+    pub store: SessionDatabase,
+    pub backend: str = "briar.ModelBackend",
+}
+
+pub struct AuthTaskSession {
+    pub database: AuthTaskDatabase,
+    pub key: Option<str> = .None,
+    pub warning: Option<str> = .None,
+}
+
+pub enum AuthTaskError {
+    Database(bsqlite.Error),
+    Backend(BackendError),
+    MissingUser(str),
+    Invalid,
+}
+
+priv enum AuthTask {
+    Authenticate(str,str), Login(User,Option<str>), Current, Logout, Refresh(str),
+}
+
+priv struct AuthTaskResult {
+    priv key: Option<str> = .None,
+    priv identity: Option<AuthIdentity> = .None,
+}
+
+priv fn auth_worker(state: AuthTaskSession,action: AuthTask)
+    -> AuthTaskResult needs { std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine }
+    fails { AuthTaskError } {
+    let db = open_database(state.database.store.path) catch { e => fail AuthTaskError.Database(e) }
+    defer bsqlite.Database.close(move db)
+    let previous = state.key ?? ""
+    let chain = AuthBackends.new([AuthBackend.database(state.database.backend)]) catch { e => fail AuthTaskError.Backend(e) }
+    match action {
+        .Authenticate(name,password) => {
+            let result = chain.identify(mut db,name,password) catch { e => fail AuthTaskError.Database(e) }
+            if result is .Ok(identity) { return AuthTaskResult { identity: .Some(identity.clone()) } }
+            return AuthTaskResult {}
+        },
+        .Logout => {
+            if !previous.is_empty() { end_session(mut db,previous) catch { e => fail AuthTaskError.Database(e) } }
+            return AuthTaskResult {}
+        },
+        .Current => {
+            let user = chain.resume(mut db,previous) catch { e => fail AuthTaskError.Database(e) }
+            if user.is_none() { return AuthTaskResult {} }
+            return AuthTaskResult { key: .Some(previous.clone()),identity: move user }
+        },
+        .Login(candidate,backend) => {
+            let user = find_user(mut db,candidate.username) catch { e => fail AuthTaskError.Database(e) } ?? fail AuthTaskError.Invalid
+            if !candidate.active || !user.active || candidate.id != user.id { fail AuthTaskError.Invalid }
+            let name = chain.select_backend(backend) catch { e => fail AuthTaskError.Backend(e) }
+            let key = start_task_session(chain,mut db,user,previous,name)?
+            return AuthTaskResult { key: .Some(move key),identity: .Some(AuthIdentity { user: move user,backend: move name }) }
+        },
+        .Refresh(id) => {
+            let current = chain.resume(mut db,previous) catch { e => fail AuthTaskError.Database(e) } ?? fail AuthTaskError.Invalid
+            if current.user.id != id { fail AuthTaskError.Invalid }
+            let key = start_task_session(chain,mut db,current.user,previous,current.backend)?
+            return AuthTaskResult { key: .Some(move key),identity: .Some(move current) }
+        },
+    }
+}
+
+priv fn start_task_session(chain: AuthBackends,mut db: bsqlite.Database,user: User,previous: str,backend: str)
+    -> str needs { std.sys.Random,std.sys.Clock,std.sys.Fs } fails { AuthTaskError } {
+    // The backend was already checked against the configured chain.
+    let key: Option<str> = try chain.start(mut db,user,previous,.Some(backend.clone()))
+    key ?? fail AuthTaskError.Invalid
+}
+
+priv fn auth_schedule(state: AuthTaskSession,action: AuthTask) -> AuthTaskResult
+    needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AuthTaskError } {
+    let result = scope {
+        let task = fork { try auth_worker(state,action) }
+        task.join_ok()
+    }
+    result?
+}
+
+pub fn AuthTaskSession.aauthenticate(state: AuthTaskSession,name: str,password: str) -> Option<AuthIdentity>
+    needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AuthTaskError } {
+    auth_schedule(state,.Authenticate(name.clone(),password.clone()))?.identity
+}
+
+pub enum AuthFallback { Missing, Anonymous, Authenticated(User) }
+
+/// Establish a session for an identity already verified by trusted application
+/// code. Use aauthenticate for credentials received from a client.
+pub fn AuthTaskSession.alogin(mut state: AuthTaskSession,candidate: Option<User>,
+    backend: Option<str> = .None,fallback: AuthFallback = .Missing)
+    needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AuthTaskError } {
+    state.warning = .None
+    let user = candidate.clone()
+    if user.is_none() {
+        state.warning = .Some("Fallback to request.auser() when user is None will be removed.")
+        match fallback {
+            .Missing => fail AuthTaskError.MissingUser("'HttpRequest' object has no attribute 'auser'"),
+            .Anonymous => fail AuthTaskError.MissingUser("'AnonymousUser' object has no attribute '_meta'"),
+            .Authenticated(person) => { user = .Some(person.clone()) },
+        }
+    }
+    let selected = user ?? fail AuthTaskError.Invalid
+    state.key = auth_schedule(state,.Login(move selected,backend.clone()))?.key
+}
+
+pub fn AuthTaskSession.aget_user(mut state: AuthTaskSession) -> Option<User>
+    needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AuthTaskError } {
+    let result = auth_schedule(state,.Current)?
+    state.key = move result.key
+    let identity = result.identity ?? return .None
+    .Some(identity.user.clone())
+}
+
+pub fn AuthTaskSession.alogout(mut state: AuthTaskSession)
+    needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AuthTaskError } {
+    state.key = auth_schedule(state,.Logout)?.key
+}
+
+pub fn AuthTaskSession.aupdate_session_auth_hash(mut state: AuthTaskSession,user: User)
+    needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AuthTaskError } {
+    state.key = auth_schedule(state,.Refresh(user.id.clone()))?.key
+}
+
+pub fn TestClient.asession(client: TestClient,store: AuthTaskDatabase)
+    -> AuthTaskSession needs { std.sys.Clock } {
+    AuthTaskSession { database: store.clone(),key: client.cookie("sessionid") }
+}
+
+pub fn TestClient.aforce_login(mut client: TestClient,store: AuthTaskDatabase,
+    user: User,backend: Option<str> = .None)
+    needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AuthTaskError,ClientIssue } {
+    let state = client.asession(store)
+    state.alogin(.Some(user.clone()),backend)?
+    let key = state.key ?? fail AuthTaskError.Invalid
+    let response = session_redirect("/",key,client.settings.scheme == "https")
+    let cookie = response.header("Set-Cookie") ?? fail AuthTaskError.Invalid
+    client.set_cookie(cookie) catch { error => { state.alogout()?; fail error } }
+}
+
+pub fn TestClient.alogin(mut client: TestClient,store: AuthTaskDatabase,name: str,password: str)
+    -> bool needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine }
+    fails { AuthTaskError,ClientIssue } {
+    let state = client.asession(store)
+    let identity = state.aauthenticate(name,password)? ?? return false
+    client.aforce_login(store,identity.user,.Some(identity.backend.clone()))?
+    true
+}
+
+pub fn TestClient.alogout(mut client: TestClient,store: AuthTaskDatabase)
+    needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AuthTaskError } {
+    let state = client.asession(store)
+    state.alogout()?
+    client.clear_cookies()
+}
