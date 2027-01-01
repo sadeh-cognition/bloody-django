@@ -1,0 +1,144 @@
+namespace briar
+
+/// A compiled project's settings select applications from an explicit
+/// catalog. A directory module and a file module use the same import key.
+/// Register trusted configuration at build time or load it from JSON.
+@derive(std.Json)
+pub struct ProjectCommandSettings {
+    pub installed_apps: Vec<str>,
+    pub databases: Vec<str> = ["default"],
+    pub silenced: Vec<str> = [],
+}
+
+pub struct ManagementWorkspace {
+    pub project: str,
+    pub core: CommandRegistry,
+    pub checks: CheckRegistry = CheckRegistry {},
+    pub apps: Vec<CommandApp> = [],
+    pub configured: Option<ProjectCommandSettings> = .None,
+    priv modules: Map<str,ProjectCommandSettings> = Map.new(),
+}
+
+pub fn ManagementWorkspace.add_module(mut workspace: ManagementWorkspace,path: str,settings: ProjectCommandSettings)
+    fails { CommandError } {
+    let name = path.clone()
+    if name.ends_with("/__init__.json") { name = name[0..name.len()-14].clone() }
+    else if name.ends_with(".json") { name = name[0..name.len()-5].clone() }
+    let parts = name.replace("/",".").split(".")
+    for item in parts {
+        if !command_identifier(item) { fail CommandError.Configuration("Invalid settings module.") }
+    }
+    let key = std.text.join(parts,".")
+    if workspace.modules.contains(key) { fail CommandError.Configuration("Duplicate settings module '$key'.") }
+    workspace.modules.insert(key,settings.clone())
+}
+
+pub fn ManagementWorkspace.register_json(mut workspace: ManagementWorkspace,path: str,raw: str)
+    fails { CommandError } {
+    if raw.len() > 1048576 { fail CommandError.Configuration("Settings file too large.") }
+    let profile = std.json.decode<ProjectCommandSettings>(raw) ?? fail CommandError.Configuration("Invalid project settings.")
+    workspace.add_module(path,profile)?
+}
+
+pub fn ManagementWorkspace.load_json(mut workspace: ManagementWorkspace,path: str,file: str)
+    needs { std.sys.Fs } fails { CommandError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file,1048576) ?? fail CommandError.Configuration("Cannot read project settings.")
+    let raw = std.text.from_utf8_slice(bytes) ?? fail CommandError.Configuration("Settings must be UTF-8.")
+    workspace.register_json(path,raw)?
+}
+
+@derive(Copy,std.Eq)
+pub enum ManagementEntry { Admin, Project }
+
+priv struct ManagementSelection {
+    priv name: str = "",
+    priv check_argv: Vec<str> = [],
+}
+
+priv fn management_select(entry: ManagementEntry,project: str,argv: [str],env: str)
+    -> ManagementSelection fails { CommandError } {
+    let result = ManagementSelection { name: env.clone() }
+    if entry == .Project && result.name.is_empty() { result.name = "$project.settings" }
+    let i: u64 = 0
+    let options = true
+    while i < argv.len {
+        let word = argv[i].clone()
+        i += 1
+        if word == "--" { options = false }
+        if i > 2 && options && word.starts_with("--settings=") {
+            result.name = word[11..word.len()].clone()
+        } else if i > 2 && options && word == "--settings" {
+            if i == argv.len || argv[i].starts_with("-") { fail CommandError.Usage("argument --settings: expected one argument") }
+            result.name = argv[i].clone()
+            i += 1
+        } else {
+            result.check_argv.push(word.clone())
+        }
+    }
+    result
+}
+
+priv fn management_modules(workspace: ManagementWorkspace,entry: ManagementEntry,selected: str)
+    -> Option<ProjectCommandSettings> fails { CommandError } {
+    if workspace.configured.is_some() { return workspace.configured.clone() }
+    if selected.is_empty() { return .None }
+    if workspace.modules.get_cloned(selected) is .Some(settings) { return .Some(settings.clone()) }
+    if entry == .Project && !selected.contains(".") {
+        let full = "${workspace.project}.$selected"
+        if workspace.modules.get_cloned(full) is .Some(settings) { return .Some(settings.clone()) }
+    }
+    fail CommandError.Configuration("No module named '$selected'")
+}
+
+priv fn management_invoke(workspace: ManagementWorkspace,entry: ManagementEntry,argv: [str],env: str)
+    -> CommandResult fails { CommandError } {
+    let action = if argv.len > 1 { argv[1].clone() } else { "help" }
+    let selection = management_select(entry,workspace.project,argv,env)?
+    if action == "startproject" || action == "startapp" || action == "version" || action == "--version" {
+        return workspace.core.run_from_argv(argv)
+    }
+    let profile = management_modules(workspace,entry,selection.name)?
+    let registry = workspace.core.clone()
+    let .Some(settings) = profile else {
+        if action == "check" { fail CommandError.Configuration("Requested setting INSTALLED_APPS, but settings are not configured.") }
+        let result = registry.run_from_argv(argv)
+        if result.code != 0 { result.stderr = "No Django settings specified.\n${result.stderr}" }
+        return result
+    }
+    let labels: Vec<str> = []
+    for app_name in settings.installed_apps {
+        let installed = for app in workspace.apps {
+            if app.name != app_name { continue }
+            labels.push(app.label.clone())
+            registry.install(app.clone())?
+            break true
+        } else { false }
+        if !installed { fail CommandError.Configuration("ModuleNotFoundError: No module named '$app_name'") }
+    }
+    if action == "check" {
+        return workspace.checks.run_from_argv(selection.check_argv,labels,settings.databases,settings.silenced)?
+    }
+    registry.run_from_argv(argv)
+}
+
+/// Resolve the settings argument before loading apps or looking up the
+/// command. An environment value is not a command-line option.
+pub fn ManagementWorkspace.invoke(workspace: ManagementWorkspace,entry: ManagementEntry,argv: [str],
+    environment: str = "") -> CommandResult {
+    management_invoke(workspace,entry,argv,environment) catch {
+        CommandError.Command(msg,code) => CommandResult { code,stderr: "CommandError: $msg\n" },
+        CommandError.Usage(msg) => CommandResult { code: 2,stderr: "$msg\n" },
+        CommandError.Configuration(msg) | CommandError.Unknown(msg) => CommandResult { code: 1,stderr: "$msg\n" },
+    }
+}
+
+pub fn ManagementWorkspace.execute(workspace: ManagementWorkspace,entry: ManagementEntry,program: str)
+    -> u8 needs { std.sys.Env,std.sys.Stdio } fails { std.sys.IoError } {
+    let argv: Vec<str> = [program.clone()]
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(value) { argv.push(value.clone()); i += 1 }
+    let result = workspace.invoke(entry,argv,std.sys.Env.var("DJANGO_SETTINGS_MODULE") ?? "")
+    if !result.stdout.is_empty() { std.sys.Stdio.write_out(result.stdout)? }
+    if !result.stderr.is_empty() { std.sys.Stdio.write_err_bytes(std.bytes.of_str(result.stderr))? }
+    result.code
+}
