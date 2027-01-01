@@ -1,0 +1,162 @@
+namespace briar
+
+// Adapted from django/conf/urls/i18n.py and django/urls/base.py in Django
+// 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+@derive(std.Eq,std.Show)
+pub enum I18nPatternError { ImproperlyConfigured(str), InvalidPrefix(str) }
+
+/// Route metadata remains immutable. Expand the translated portions at
+/// resolution time so independent requests and language blocks cannot leak.
+pub enum I18nPattern {
+    Plain(Route),
+    Translated(Route),
+    Include(str,str,Vec<I18nPattern>),
+    TranslatedInclude(str,str,Vec<I18nPattern>),
+    Prefixed(Vec<I18nPattern>),
+}
+
+pub struct I18nPatterns {
+    pub languages: LanguagePolicy,
+    pub catalog: Catalog,
+    pub patterns: Vec<I18nPattern>,
+    pub prefix_default_language: bool = true,
+}
+
+pub fn I18nPatterns.uses_prefix(urls: I18nPatterns) -> bool {
+    if !urls.languages.enabled { return false }
+    for item in urls.patterns { if item is .Prefixed(_) { return true } }
+    false
+}
+
+priv fn i18n_route(urls: I18nPatterns, source: Route, lang: str, translated: bool) -> Route {
+    let item = source.clone()
+    if translated && urls.languages.enabled {
+        if !item.expression.is_empty() { item.expression = urls.catalog.gettext(lang,item.expression) }
+        if !item.pattern.is_empty() { item.pattern = urls.catalog.gettext(lang,item.pattern) }
+    }
+    if !item.pattern.is_empty() && !item.pattern.starts_with("/") { item.pattern = "/${item.pattern}" }
+    if item.pattern.is_empty() && item.expression.is_empty() { item.pattern = "/" }
+    item
+}
+
+priv fn i18n_include(mut out: Vec<Route>, base: str, namespace_name: str, children: [Route])
+    fails { I18nPatternError } {
+    let prefix = base.clone()
+    if prefix.starts_with("^") {
+        prefix = prefix[1..prefix.len()].clone()
+        let literal = for c in ".^$*+?{}[]\\|()".chars() {
+            let glyph = ""
+            std.text.push_char(mut glyph,c)
+            if prefix.contains(glyph) { break false }
+        } else { true }
+        if !literal {
+            include_regex(mut out,base,children,namespace_name) ?? fail I18nPatternError.InvalidPrefix(base.clone())
+            return
+        }
+    }
+    if !prefix.starts_with("/") { prefix = "/$prefix" }
+    include(mut out,prefix,children,namespace_name)
+}
+
+priv fn i18n_expand(urls: I18nPatterns, patterns: [I18nPattern], lang: str, depth: u64) -> Vec<Route>
+    fails { I18nPatternError } {
+    if depth > 64 { fail I18nPatternError.ImproperlyConfigured("Too many nested URL configurations.") }
+    let out: Vec<Route> = []
+    for item in patterns {
+        match item {
+            .Plain(r) => out.push(i18n_route(urls,r,lang,false)),
+            .Translated(r) => out.push(i18n_route(urls,r,lang,true)),
+            .Include(prefix,ns,children) | .TranslatedInclude(prefix,ns,children) => {
+                let base = if urls.languages.enabled && item is .TranslatedInclude(_,_,_) {
+                    urls.catalog.gettext(lang,prefix)
+                } else { prefix.clone() }
+                let group = i18n_expand(urls,children,lang,depth+1)?
+                i18n_include(mut out,base,ns,group)?
+            },
+            .Prefixed(children) => {
+                if depth != 0 && urls.languages.enabled {
+                    fail I18nPatternError.ImproperlyConfigured("Using i18n_patterns in an included URLconf is not allowed.")
+                }
+                let group = i18n_expand(urls,children,lang,depth+1)?
+                if !urls.languages.enabled || (!urls.prefix_default_language && lang == urls.languages.default_language) {
+                    for route_item in group { out.push(route_item.clone()) }
+                } else {
+                    // include() quotes regex metacharacters in a literal prefix.
+                    include(mut out,"/$lang/",group)
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Empty language is translation.override(None), using LANGUAGE_CODE
+/// verbatim. Request negotiation may instead select a supported variant.
+pub fn I18nPatterns.routes(urls: I18nPatterns, language: str = "") -> Vec<Route> fails { I18nPatternError } {
+    let lang = if language.is_empty() { urls.languages.default_language.clone() } else { language.clone() }
+    if urls.uses_prefix() {
+        if lang.is_empty() || lang == "." || lang == ".." || lang.contains("/") || lang.contains("\\") ||
+            lang.contains("?") || lang.contains("#") || !http.is_valid_header("Content-Language",lang) {
+            fail I18nPatternError.InvalidPrefix(lang.clone())
+        }
+    }
+    i18n_expand(urls,urls.patterns,lang,0)?
+}
+
+priv fn i18n_reverse(routes: [Route], name: str, kwargs: [(str,str)], positional: [str]) -> Option<str> {
+    reverse(routes,name,kwargs,positional)
+}
+
+pub fn I18nPatterns.reverse(urls: I18nPatterns, name: str, language: str = "",
+    kwargs: [(str,str)] = [], positional: [str] = []) -> Option<str> fails { I18nPatternError } {
+    i18n_reverse(urls.routes(language)?,name,kwargs,positional)
+}
+
+/// Translate an existing URL, retaining the authority and query/fragment
+/// spelling. This deliberately does not validate redirect destinations.
+pub fn I18nPatterns.translate_url(urls: I18nPatterns, url: str, target: str, active: str = "") -> str
+    fails { I18nPatternError } {
+    let end = std.num.min<u64>(url.find("?") ?? url.len(),url.find("#") ?? url.len())
+    let path = url[0..end].clone()
+    let start: u64 = 0
+    if uri_scheme_end(path) is .Some(colon) { start = colon+1 }
+    if path[start..end].starts_with("//") {
+        start = path.find_from("/",start+2) ?? return url.clone()
+    }
+    let decoded = ""
+    std.enc.push_percent_decode_lossy(mut decoded,path[start..end])
+    let .Some(info) = resolve(urls.routes(active)?,decoded) else { return url.clone() }
+    let .Some(translated) = urls.reverse(info.name,target,info.args.items(),info.positional)? else { return url.clone() }
+    let prefix = url[0..start].clone()
+    let suffix = url[end..url.len()].clone()
+    "$prefix$translated$suffix"
+}
+
+/// URL tags inside language blocks consult the same catalog as resolution.
+/// Context.set_routes() switches back to a fixed table.
+pub fn Context.set_i18n_patterns(mut ctx: Context, urls: I18nPatterns, language: str = "") {
+    let lang = if language.is_empty() { urls.languages.default_language.clone() } else { language.clone() }
+    ctx.localize(urls.catalog,lang)
+    ctx.localized_routes = .Some((urls.clone(),lang.clone()))
+}
+
+/// Resolve in the current language, then reverse under the target language.
+/// The caller's active context is unchanged, including on lookup failure.
+pub fn Context.translate_url(ctx: Context, url: str, target: str) -> str fails { I18nPatternError } {
+    let .Some((urls,fallback)) = ctx.localized_routes else { return url.clone() }
+    urls.translate_url(url,target,i18n_context_language(ctx,fallback))?
+}
+
+// An isolated include hides ordinary variables. Its active translation
+// language still applies to URL reversing, including nested language tags.
+priv fn i18n_context_language(ctx: Context, fallback: str) -> str {
+    let code = ctx.values.get("LANGUAGE_CODE")
+    if code.is_empty() { fallback.clone() } else { code.clone() }
+}
+
+priv fn i18n_inherit_routes(mut isolated: Context, ctx: Context) {
+    if ctx.localized_routes is .Some((urls,fallback)) {
+        isolated.localized_routes = .Some((urls.clone(),i18n_context_language(ctx,fallback)))
+    }
+}
