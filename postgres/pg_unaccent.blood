@@ -1,0 +1,101 @@
+namespace briar
+
+// PostgreSQL bilateral transform, based on django/contrib/postgres/lookups.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Hits include the stored column value as well as the unaccented value.
+/// As in a SQL comparison, rows with either operand NULL never match.
+pub struct PgUnaccentHit {
+    pub id: i64,
+    pub text: str,
+    pub normalized: str,
+}
+
+pub enum PgUnaccentNeedle { Value(str), Field(str) }
+
+priv fn pg_unaccent_column(model: Model, column: str) -> str fails { sql.Error } {
+    let .Some(field) = model.field(column) else { fail sql.Error.Usage }
+    if field.kind != .Text || column.len() > 63 { fail sql.Error.Usage }
+    model.column(column) ?? fail sql.Error.Usage
+}
+
+priv fn pg_unaccent_predicate(op: Lookup) -> str fails { sql.Error } {
+    let fold = op == .IExact || op == .IContains || op == .IStartsWith || op == .IEndsWith
+    let lhs = if fold { "upper(normalized)" } else { "normalized" }
+    let rhs = if fold { "upper(needle)" } else { "needle" }
+    // Literal substring operations also handle %, _, and backslashes
+    // introduced by the unaccent dictionary during the transformation.
+    match op {
+        .Eq | .IExact => "$lhs = $rhs",
+        .Ne => "$lhs <> $rhs",
+        .Lt => "$lhs < $rhs",
+        .Lte => "$lhs <= $rhs",
+        .Gt => "$lhs > $rhs",
+        .Gte => "$lhs >= $rhs",
+        .Contains | .IContains => "strpos($lhs, $rhs) > 0",
+        .StartsWith | .IStartsWith => "left($lhs, char_length($rhs)) = $rhs",
+        .EndsWith | .IEndsWith => "right($lhs, char_length($rhs)) = $rhs",
+        .IsNull => fail sql.Error.Usage,
+    }
+}
+
+/// Compile an accent-insensitive comparison without executing it. Both
+/// inputs use the database's unaccent dictionary. Values remain bound.
+pub fn QuerySet.pg_unaccent_statement(q: QuerySet, column: str, op: Lookup, needle: PgUnaccentNeedle)
+    -> (str, Vec<sql.Val>) fails { sql.Error } {
+    let field = pg_unaccent_column(q.model,column)?
+    let columns: Vec<str> = ["id",column.clone()]
+    let args: Vec<sql.Val> = []
+    let input = match needle {
+        .Value(term) => {
+            if term.contains("\0") { fail sql.Error.Usage }
+            args.push(sql.text(term))
+            "CAST(? AS TEXT)"
+        },
+        .Field(other) => {
+            let other_field = pg_unaccent_column(q.model,other)?
+            if column != other { columns.push(other.clone()) }
+            "CAST(src.$other_field AS TEXT)"
+        },
+    }
+    // PostgreSQL requires every DISTINCT ordering expression to be selected.
+    if q.distinct_rows {
+        for (sort_key,_) in q.ordering {
+            if !columns.contains(sort_key) { columns.push(sort_key.clone()) }
+        }
+    }
+    let (inner,params) = db_select_sql(q,columns,.PostgreSQL) ?? fail sql.Error.Usage
+    args.append_move(pg_args(params)?)
+    let value = "CAST(src.$field AS TEXT)"
+    let projected = "SELECT src.id, $value AS original, unaccent($value) AS normalized, unaccent($input) AS needle FROM ($inner) AS src"
+    let predicate = pg_unaccent_predicate(op)?
+    ("SELECT id, original, normalized FROM ($projected) AS transformed WHERE $predicate ORDER BY id", move args)
+}
+
+priv fn pg_unaccent_matches(q: QuerySet, column: str, op: Lookup, needle: PgUnaccentNeedle)
+    -> Vec<PgUnaccentHit> needs { sql.Db } fails { sql.Error } {
+    let (statement,args) = q.pg_unaccent_statement(column,op,needle)?
+    let rows = pg_read(.Query,statement,args)?
+    let hits: Vec<PgUnaccentHit> = []
+    for row in rows.items {
+        if row.vals.len() != 3 { fail sql.Error.Decode }
+        let .Int(id) = row.vals[0] else { fail sql.Error.Decode }
+        let .Text(original) = row.vals[1] else { fail sql.Error.Decode }
+        let .Text(normalized) = row.vals[2] else { fail sql.Error.Decode }
+        hits.push(PgUnaccentHit { id, text: original.clone(), normalized: normalized.clone() })
+    }
+    hits
+}
+
+/// Match a literal after removing accents on both sides. The input
+/// queryset's filters and slice are applied before this terminal lookup.
+pub fn QuerySet.pg_unaccent(q: QuerySet, column: str, op: Lookup, term: str)
+    -> Vec<PgUnaccentHit> needs { sql.Db } fails { sql.Error } {
+    pg_unaccent_matches(q,column,op,.Value(term.clone()))?
+}
+
+/// Match two text fields on the same row after removing accents.
+pub fn QuerySet.pg_unaccent_field(q: QuerySet, column: str, op: Lookup, other: str)
+    -> Vec<PgUnaccentHit> needs { sql.Db } fails { sql.Error } {
+    pg_unaccent_matches(q,column,op,.Field(other.clone()))?
+}
