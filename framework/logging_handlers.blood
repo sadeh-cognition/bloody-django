@@ -1,0 +1,147 @@
+namespace briar
+
+/// Convert application failures to public status codes while keeping
+/// diagnostics on the server. Security messages must already be safe for
+/// operators. In particular do not include raw user-supplied host headers.
+pub enum RequestLogProblem {
+    NotFound, PermissionDenied, MultiPartParserError,
+    SuspiciousOperation(str), DisallowedHost(str), Uncaught(LogException),
+}
+
+pub shareable service LoggingViews {
+    fn patterns() -> Vec<Route>
+    fn respond(req: WebRequest) -> Result<http.Response,RequestLogProblem>
+}
+
+/// Use after request parsing and CSRF checks. An optional language policy
+/// can redirect unprefixed GET/HEAD paths to configured language routes.
+pub struct LogDispatch {
+    pub allowed_hosts: Option<Vec<str>> = .None,
+    pub languages: Option<LanguagePolicy> = .None,
+}
+
+priv fn logging_resolve(config: LogDispatch, req: WebRequest)
+    -> Result<http.Response,RequestLogProblem> needs { LoggingViews } {
+    if config.allowed_hosts is .Some(hosts) {
+        let authority = RequestAuthority { host: req.header("Host") }
+        if (try authority.get_host(hosts)) is .Err(_) { return .Err(.DisallowedHost("Invalid HTTP_HOST header.")) }
+    }
+    let routes = LoggingViews.patterns()
+    let .Some(info) = resolve(routes,req.path) else {
+        if config.languages is .Some(policy) && (req.method == .Get || req.method == .Head) &&
+            policy.from_path(req.path).is_none() {
+            let code = policy.from_request(.Some(req.clone()))
+            let path = "/$code${req.path}"
+            if resolve(routes,path).is_some() {
+                let query = req.raw_query ?? req.query.urlencode()
+                let url = if query.is_empty() { path.clone() } else { "$path?$query" }
+                return .Ok(redirect_to(url))
+            }
+        }
+        return .Ok(http.Response.status(404))
+    }
+    if !info.methods.contains(req.method) && !(req.method == .Head && info.methods.contains(.Get)) {
+        return .Ok(http.Response.wrong_method(view_allow(info.methods)))
+    }
+    let request = req.clone()
+    request.match_info = info.clone()
+    LoggingViews.respond(request)
+}
+
+priv fn logging_task(config: LogDispatch, req: WebRequest)
+    -> Result<http.Response,RequestLogProblem> needs { LoggingViews, std.tasks.Tasks } {
+    scope {
+        let task = fork { logging_resolve(config,req) }
+        task.join_ok()
+    }
+}
+
+priv fn logging_status(problem: RequestLogProblem) -> (u16,str,LogException) {
+    match problem {
+        .NotFound => (404,"Not Found",LogException { kind: "Http404" }),
+        .PermissionDenied => (403,"Forbidden (Permission denied)",LogException { kind: "PermissionDenied" }),
+        .MultiPartParserError => (400,"Bad request (Unable to parse request body)",LogException { kind: "MultiPartParserError" }),
+        .SuspiciousOperation(text) => (400,text.clone(),LogException { kind: "SuspiciousOperation" }),
+        .DisallowedHost(text) => (400,text.clone(),LogException { kind: "DisallowedHost" }),
+        .Uncaught(diagnostic) => (500,"Internal Server Error",diagnostic.clone()),
+    }
+}
+
+/// Can also wrap outcomes from an existing router. Successful responses
+/// and redirects are quiet. A security error has its own channel and does
+/// not generate a second django.request warning.
+pub fn Logger.finish_request(mut logger: Logger, req: WebRequest, move result: Result<http.Response,RequestLogProblem>,
+    peer: str = "", request_id: u64 = 0)
+    -> LogResponse needs { std.sys.Random, std.sys.Clock } fails { LoggingError } {
+    let request = LogRequest.snapshot(req,logger.include_path,peer,request_id)
+    if result is .Err(problem) {
+        let (code,message,exception) = logging_status(problem)
+        let reply = LogResponse.new(http.Response.status(code))
+        if problem is .SuspiciousOperation(_) || problem is .DisallowedHost(_) {
+            let channel = "django.security.${exception.kind}"
+            logger.log_response(mut reply,"%s",[.Text(message.clone())],.Some(request.clone()),
+                .Some(.Error),.Some(exception.clone()),.Some(move channel))?
+        } else {
+            logger.log_response(mut reply,"%s: %s",[.Text(message.clone()),.Text(request.path.clone())],
+                .Some(request.clone()),.None,.Some(exception.clone()))?
+        }
+        return reply
+    }
+    let .Ok(raw) = result else { fail LoggingError.MissingResponse }
+    let reply = LogResponse.new(raw.clone())
+    if raw.status >= 400 {
+        let phrase = http.reason(raw.status)
+        if phrase.is_empty() { phrase = "Unknown Status Code" }
+        logger.log_response(mut reply,"%s: %s",[.Text(phrase.clone()),.Text(request.path.clone())],
+            .Some(request.clone()))?
+    }
+    reply
+}
+
+pub fn Logger.dispatch(mut logger: Logger, req: WebRequest, config: LogDispatch = LogDispatch {})
+    -> LogResponse needs { LoggingViews, std.sys.Random, std.sys.Clock } fails { LoggingError } {
+    logger.finish_request(req,logging_resolve(config,req))?
+}
+
+pub fn Logger.dispatch_task(mut logger: Logger, req: WebRequest, config: LogDispatch = LogDispatch {})
+    -> LogResponse needs { LoggingViews, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { LoggingError } {
+    logger.finish_request(req,logging_task(config,req))?
+}
+
+pub struct ServerFormatter {
+    pub palette: ColorPalette = ColorPalette {},
+    pub timestamp: bool = false,
+}
+
+priv fn server_color_role(code: u16) -> str {
+    if code >= 200 && code < 300 { return "HTTP_SUCCESS" }
+    if code >= 100 && code < 200 { return "HTTP_INFO" }
+    if code == 304 { return "HTTP_NOT_MODIFIED" }
+    if code >= 300 && code < 400 { return "HTTP_REDIRECT" }
+    if code == 404 { return "HTTP_NOT_FOUND" }
+    if code >= 400 && code < 500 { return "HTTP_BAD_REQUEST" }
+    "HTTP_SERVER_ERROR"
+}
+
+pub fn ServerFormatter.format(formatter: ServerFormatter, record: LogRecord, server_time: Option<str> = .None)
+    -> str needs { std.sys.Clock } fails { ZoneError } {
+    let text = logging_escape(record.message,false)
+    if record.status_code is .Some(status) && status != 0 {
+        text = formatter.palette.style(server_color_role(status),text)
+    }
+    if !formatter.timestamp { return text }
+    let time = ""
+    if server_time is .Some(supplied) { time = logging_escape(supplied,false) }
+    else {
+        let value = TimeZone.utc().from_unix(now_seconds())?
+        time = format_datetime(value,"d/M/Y H:i:s")?
+    }
+    "[$time] $text"
+}
+
+pub fn server_log_line(record: LogRecord, server_time: Option<str> = .None)
+    -> str needs { std.sys.Clock } fails { ZoneError } {
+    let formatter = ServerFormatter { timestamp: true }
+    let output = formatter.format(record,server_time)?
+    "$output\n"
+}

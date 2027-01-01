@@ -1,0 +1,214 @@
+namespace briar
+
+// Adapted from tests/logging_tests/tests.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django. The outbox holds validated MIME
+// deliveries. No test connects to an external transport.
+
+priv fn logging_admin_handler() -> AdminEmailHandler {
+    AdminEmailHandler { settings: MailSettings { admins: [("whatever admin","admin@example.com")] } }
+}
+
+priv fn logging_error_record() -> LogRecord {
+    LogRecord { logger: "name", level: .Error, message: "message" }
+}
+
+test "django logging_tests.tests.AdminEmailHandlerTest.test_fail_silently" {
+    provide { std.sys.Host } {
+        let handler = logging_admin_handler()
+        assert handler.connection().fail_silently
+        let box = MailOutbox { capacity: 0 }
+        assert !handler.emit(mut box,logging_error_record())
+        assert box.messages.is_empty()
+    }
+}
+
+test "django logging_tests.tests.AdminEmailHandlerTest.test_accepts_args" {
+    provide { std.sys.Host } {
+        let handler = logging_admin_handler()
+        handler.settings.prefix = "-SuperAwesomeSubject-"
+        let logger = Logger.django()
+        logger.email = .Some(move handler)
+        logger.log(.Error,"Custom message that says '%s' and '%s'",[.Text("ping"),.Text("pong")])?
+        assert logger.outbox.messages.len() == 1
+        let message = logger.outbox.messages[0].original
+        assert message.to == ["admin@example.com"]
+        assert message.subject == "-SuperAwesomeSubject-ERROR: Custom message that says 'ping' and 'pong'"
+    }
+}
+
+test "django logging_tests.tests.AdminEmailHandlerTest.test_accepts_args_and_request" {
+    provide { std.sys.Host } {
+        let handler = logging_admin_handler()
+        handler.settings.prefix = "-SuperAwesomeSubject-"
+        handler.internal_ips = ["127.0.0.1"]
+        let logger = Logger.django()
+        logger.email = .Some(move handler)
+        logger.log(.Error,"Custom message that says '%s' and '%s'",[.Text("ping"),.Text("pong")],
+            .Some(logging_request("/")?),.Some(403))?
+        assert logger.outbox.messages.len() == 1
+        let message = logger.outbox.messages[0].original
+        assert message.to == ["admin@example.com"]
+        assert message.subject == "-SuperAwesomeSubject-ERROR (internal IP): Custom message that says 'ping' and 'pong'"
+    }
+}
+
+test "django logging_tests.tests.AdminEmailHandlerTest.test_subject_accepts_newlines" {
+    provide { std.sys.Host } {
+        let handler = logging_admin_handler()
+        handler.settings.prefix = ""
+        let logger = Logger.django()
+        logger.email = .Some(move handler)
+        assert logger.outbox.messages.is_empty()
+        logger.log(.Error,"Message \r\n with newlines")?
+        assert logger.outbox.messages.len() == 1
+        let subject = logger.outbox.messages[0].original.subject
+        assert !subject.contains("\r") && !subject.contains("\n")
+        assert subject == "ERROR: Message \\r\\n with newlines"
+    }
+}
+
+priv fn logging_test_transport(mut box: MailOutbox, delivery: MailDelivery) -> bool {
+    assert delivery.recipients == ["admin@example.com"]
+    assert delivery.original.subject == "[Django] ERROR: All work and no play makes Jack a dull boy"
+    // The test transport can accept deliveries even with the default
+    // outbox disabled, so an accidental fallback cannot pass this case.
+    box.messages.push(delivery.clone())
+    true
+}
+
+test "django logging_tests.tests.AdminEmailHandlerTest.test_uses_custom_email_backend" {
+    provide { std.sys.Host } {
+        let handler = logging_admin_handler()
+        handler.backend = .Custom(logging_test_transport)
+        let logger = Logger.django()
+        logger.outbox.capacity = 0
+        logger.email = .Some(move handler)
+        logger.log(.Error,"All work and no play makes Jack a dull boy")?
+        assert logger.outbox.messages.len() == 1
+    }
+}
+
+test "django logging_tests.tests.AdminEmailHandlerTest.test_emit_non_ascii" {
+    provide { std.sys.Host } {
+        let handler = logging_admin_handler()
+        let box = MailOutbox {}
+        let record = logging_error_record()
+        record.request = .Some(logging_request("/º")?)
+        assert handler.emit(mut box,record)
+        assert box.messages.len() == 1
+        let message = box.messages[0].original
+        assert message.to == ["admin@example.com"]
+        assert message.subject == "[Django] ERROR (EXTERNAL IP): message"
+        assert message.body.contains("Report at /º")
+    }
+}
+
+priv layer LogManagerMail: AdminLogSender needs { std.sys.Clock, std.sys.Random } {
+    fn send_mail(mut box: MailOutbox, settings: MailSettings, conn: LogMailConnection, email: EmailMessage) -> bool {
+        let message = email.clone()
+        message.to = []
+        for (_,address) in settings.managers { message.to.push(address.clone()) }
+        conn.send(mut box,message) ?? false
+    }
+}
+
+test "django logging_tests.tests.AdminEmailHandlerTest.test_customize_send_mail_method" {
+    provide { std.sys.Host, LogManagerMail } {
+        let handler = AdminEmailHandler { settings: MailSettings { managers: [("manager","manager@example.com")] } }
+        let box = MailOutbox {}
+        assert box.messages.is_empty()
+        assert handler.emit_using(mut box,logging_error_record())
+        assert box.messages.len() == 1
+        assert box.messages[0].original.to == ["manager@example.com"]
+    }
+}
+
+test "django logging_tests.tests.AdminEmailHandlerTest.test_disallowed_host_doesnt_crash" {
+    provide { std.sys.Host, LoggingTestViews } {
+        let source = RequestFactory.new()
+        source.host = "evil.com"
+        let request = source.get("/")?
+        let config = LogDispatch { allowed_hosts: .Some(["example.com"]) }
+        for html in [false,true] {
+            let handler = logging_admin_handler()
+            handler.include_html = html
+            let logger = Logger { email: .Some(move handler) }
+            let reply = logger.dispatch(request.web,config)?
+            assert reply.response is .Some(raw) && raw.status == 400
+            assert logger.records.len() == 1 && logger.records[0].logger == "django.security.DisallowedHost"
+            assert logger.outbox.messages.len() == 1
+            let email = logger.outbox.messages[0].original
+            assert !email.body.contains("evil.com")
+            assert !email.alternatives.is_empty() == html
+        }
+    }
+}
+
+test "django logging_tests.tests.AdminEmailHandlerTest.test_default_exception_reporter_class" {
+    let handler = logging_admin_handler()
+    assert handler.reporter is .ExceptionReporter
+    assert handler.reporter.report(logging_error_record()) == "Report"
+}
+
+priv fn logging_test_report(_record: LogRecord) -> str { "custom traceback text" }
+
+test "django logging_tests.tests.AdminEmailHandlerTest.test_custom_exception_reporter_is_used" {
+    provide { std.sys.Host } {
+        let handler = logging_admin_handler()
+        handler.reporter = .Custom(logging_test_report)
+        let record = logging_error_record()
+        record.request = .Some(logging_request("/")?)
+        let box = MailOutbox {}
+        assert handler.emit(mut box,record)
+        assert box.messages.len() == 1
+        assert box.messages[0].original.body == "message\n\ncustom traceback text"
+    }
+}
+
+test "django logging_tests.tests.AdminEmailHandlerTest.test_emit_no_form_tag" {
+    provide { std.sys.Host } {
+        let handler = logging_admin_handler()
+        handler.include_html = true
+        let box = MailOutbox {}
+        assert handler.emit(mut box,logging_error_record())
+        assert box.messages.len() == 1
+        let message = box.messages[0].original
+        assert message.subject == "[Django] ERROR: message"
+        assert message.alternatives.len() == 1
+        let .Text(body) = message.alternatives[0].content else { assert false; return }
+        assert body.contains("<div id=\"traceback\">") && !body.contains("<form")
+    }
+}
+
+priv fn logging_unexpected_subject(_text: str) -> str {
+    assert false
+    ""
+}
+
+test "django logging_tests.tests.AdminEmailHandlerTest.test_emit_no_admins" {
+    provide { std.sys.Host } {
+        let handler = AdminEmailHandler { format_subject: .Some(logging_unexpected_subject) }
+        let box = MailOutbox {}
+        assert !handler.emit(mut box,logging_error_record())
+        assert box.messages.is_empty()
+    }
+}
+
+priv fn logging_untrusted_report(_record: LogRecord) -> str { "<form action='/fake'>report</form>" }
+
+test "admin email escapes HTML from a custom reporter and suppresses mail while debugging" {
+    provide { std.sys.Host } {
+        let handler = logging_admin_handler()
+        handler.include_html = true
+        handler.reporter = .Custom(logging_untrusted_report)
+        let logger = Logger { debug: true, email: .Some(move handler) }
+        logger.log(.Error,"error")?
+        assert logger.outbox.messages.is_empty()
+        logger.debug = false
+        logger.log(.Error,"error")?
+        assert logger.outbox.messages.len() == 1
+        let .Text(html) = logger.outbox.messages[0].original.alternatives[0].content else { assert false; return }
+        assert !html.contains("<form") && html.contains("&lt;form")
+    }
+}

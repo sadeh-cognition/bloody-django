@@ -1,0 +1,233 @@
+namespace briar
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LogLevel { Debug, Info, Warning, Error }
+
+pub fn LogLevel.name(level: LogLevel) -> str {
+    match level { .Debug => "DEBUG", .Info => "INFO", .Warning => "WARNING", .Error => "ERROR" }
+}
+
+pub fn LogLevel.number(level: LogLevel) -> u16 {
+    match level { .Debug => 10, .Info => 20, .Warning => 30, .Error => 40 }
+}
+
+pub fn LogLevel.for_status(status: u16) -> LogLevel {
+    match log_level_for_status(status.to_u64()) {
+        "WARNING" => .Warning, "ERROR" => .Error, _ => .Info,
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LoggingError { MissingResponse, InvalidFormat, TooLarge, InvalidLogger }
+
+/// Store an explicit snapshot, never the request body, query parameters,
+/// headers, credentials, CSRF token or files. Supply a trusted peer address
+/// separately when the email handler needs the internal/external distinction.
+@derive(std.Eq)
+pub struct LogRequest {
+    pub method: http.Method,
+    pub path: str,
+    pub peer: str = "",
+    pub request_id: u64 = 0,
+}
+
+pub fn LogRequest.snapshot(req: WebRequest, include_path: bool = false, peer: str = "", request_id: u64 = 0) -> LogRequest {
+    let path = "[redacted]"
+    if include_path {
+        let start = req.path.find("?") ?? req.path.len()
+        let cut = req.path.find("#") ?? req.path.len()
+        let size = if cut < start { cut } else { start }
+        if size <= 8192 { path = req.path[0..size].clone() }
+    }
+    LogRequest { method: req.method, path: move path, peer: peer.clone(), request_id }
+}
+
+/// Application-approved diagnostic text only. Frame labels are optional.
+@derive(std.Eq)
+pub struct LogException {
+    pub kind: str,
+    pub summary: str = "",
+    pub frames: Vec<str> = [],
+}
+
+pub struct LogRecord {
+    pub logger: str = "django",
+    pub level: LogLevel,
+    pub message: str,
+    pub status_code: Option<u16> = .None,
+    pub request: Option<LogRequest> = .None,
+    pub exception: Option<LogException> = .None,
+}
+
+pub struct CallbackFilter {
+    pub callback: fn(mut Vec<LogRecord>,LogRecord) -> bool,
+    pub state: Vec<LogRecord> = [],
+}
+
+pub fn CallbackFilter.filter(mut filter: CallbackFilter, record: LogRecord) -> bool {
+    let call = filter.callback
+    call(mut filter.state,record)
+}
+
+priv fn logging_escape(text: str, ascii: bool) -> str {
+    let out = ""
+    for ch in text.chars() {
+        let code: u32 = ch
+        if code == 10 { out.push("\\n") }
+        else if code == 13 { out.push("\\r") }
+        else if code == 9 { out.push("\\t") }
+        else if ascii && code == 92 { out.push("\\\\") }
+        else if code < 32 || (code >= 127 && code <= 159) || code == 8232 || code == 8233 || (ascii && code >= 127) {
+            let width = if code < 256 { 2u64 } else if code <= 65535 { 4u64 } else { 8u64 }
+            let prefix = if width == 2 { "\\x" } else if width == 4 { "\\u" } else { "\\U" }
+            out.push(prefix)
+            let n = code.to_u64()
+            let digits = ""
+            for _i in 0..width {
+                let index = n % 16
+                let hex = "0123456789abcdef"
+                let d = hex[index..index+1].clone()
+                digits = "$d$digits"
+                n = n / 16
+            }
+            out.push(digits)
+        } else { std.text.push_char(mut out,ch) }
+    }
+    out
+}
+
+/// Formatting uses a deliberately small, typed subset of Python's percent
+/// formatting. Strings passed as arguments use unicode_escape by default.
+pub fn log_message(pattern: str, args: [DataValue] = [], escape_args: bool = true)
+    -> str fails { LoggingError } {
+    if pattern.len() > 65536 || args.len > 128 { fail LoggingError.TooLarge }
+    if args.len == 0 { return logging_escape(pattern,false) }
+    let out = ""
+    let pending = false
+    let at = 0u64
+    for ch in pattern.chars() {
+        if !pending {
+            if ch == '%' { pending = true } else { std.text.push_char(mut out,ch) }
+            continue
+        }
+        pending = false
+        if ch == '%' { out.push("%"); continue }
+        if at >= args.len { fail LoggingError.InvalidFormat }
+        if ch == 's' {
+            if args[at] is .Text(text) {
+                if text.len() > 65536 { fail LoggingError.TooLarge }
+                out.push(logging_escape(text,escape_args))
+            } else { out.push(args[at].repr()) }
+        } else if ch == 'd' && args[at] is .Integer(value) { out.push("$value") }
+        else { fail LoggingError.InvalidFormat }
+        if out.len() > 65536 { fail LoggingError.TooLarge }
+        at += 1
+    }
+    if pending || at != args.len { fail LoggingError.InvalidFormat }
+    logging_escape(out,false)
+}
+
+/// Keep one wrapper with the response across middleware boundaries.
+/// A successful logging call marks that response even if a filter hides it.
+pub struct LogResponse {
+    pub response: Option<http.Response>,
+    priv logged: bool = false,
+}
+
+pub fn LogResponse.new(move response: http.Response) -> LogResponse {
+    LogResponse { response: .Some(move response) }
+}
+
+pub fn LogResponse.was_logged(response: LogResponse) -> bool { response.logged }
+
+@derive(Copy, std.Eq)
+pub enum LogFormat { Message, Named }
+
+/// Bounded, caller-owned capture for a request or a batch. Drain records
+/// to the application's sink and use clear() before reusing a full buffer.
+pub struct Logger {
+    pub name: str = "django.request",
+    pub minimum: LogLevel = .Info,
+    pub debug: bool = false,
+    pub console: bool = false,
+    pub format: LogFormat = .Message,
+    pub filter: Option<CallbackFilter> = .None,
+    pub records: Vec<LogRecord> = [],
+    pub capacity: u64 = 256,
+    pub dropped: u64 = 0,
+    pub include_path: bool = false,
+    pub email: Option<AdminEmailHandler> = .None,
+    pub outbox: MailOutbox = MailOutbox {},
+}
+
+pub fn Logger.django(debug: bool = false) -> Logger { Logger { name: "django", console: true, debug } }
+
+pub fn Logger.clear(mut logger: Logger) {
+    logger.records = []
+    logger.dropped = 0
+}
+
+pub fn Logger.output(logger: Logger) -> str {
+    let text = ""
+    for entry in logger.records {
+        if logger.format == .Named {
+            let name = entry.logger.clone()
+            let level = entry.level.name()
+            text.push("$level:$name:")
+        }
+        text.push(logging_escape(entry.message,false))
+        text.push("\n")
+        if entry.exception is .Some(exc) {
+            for frame in exc.frames {
+                text.push("  ")
+                text.push(logging_escape(frame,false))
+                text.push("\n")
+            }
+            text.push(logging_escape(exc.kind,false))
+            if !exc.summary.is_empty() { text.push(": "); text.push(logging_escape(exc.summary,false)) }
+            text.push("\n")
+        }
+    }
+    text
+}
+
+pub fn Logger.emit(mut logger: Logger, record: LogRecord)
+    needs { std.sys.Random, std.sys.Clock } fails { LoggingError } {
+    if record.logger.trim().is_empty() || record.logger.len() > 255 || logging_escape(record.logger,false) != record.logger {
+        fail LoggingError.InvalidLogger
+    }
+    if record.level.number() < logger.minimum.number() { return }
+    if logger.filter is .Some(original) {
+        let filter = original.clone()
+        let keep = filter.filter(record)
+        logger.filter = .Some(move filter)
+        if !keep { return }
+    }
+    if !logger.debug && record.level == .Error && logger.email is .Some(handler) {
+        let _ = handler.emit(mut logger.outbox,record)
+    }
+    if logger.console && !check_debug_log_filter(DebugLogFilterSpec { debug_mode: logger.debug }) { return }
+    if logger.records.len() >= logger.capacity { logger.dropped += 1; return }
+    logger.records.push(record.clone())
+}
+
+pub fn Logger.log(mut logger: Logger, level: LogLevel, pattern: str, args: [DataValue] = [],
+    request: Option<LogRequest> = .None, status: Option<u16> = .None)
+    needs { std.sys.Random, std.sys.Clock } fails { LoggingError } {
+    let record = LogRecord { logger: logger.name.clone(), level, message: log_message(pattern,args,false)?,
+        request: request.clone(), status_code: status }
+    logger.emit(record)?
+}
+
+pub fn Logger.log_response(mut logger: Logger, mut response: LogResponse, pattern: str,
+    args: [DataValue] = [], request: Option<LogRequest> = .None, level: Option<LogLevel> = .None,
+    exception: Option<LogException> = .None, category: Option<str> = .None)
+    needs { std.sys.Random, std.sys.Clock } fails { LoggingError } {
+    if response.logged { return }
+    let .Some(reply) = response.response else { fail LoggingError.MissingResponse }
+    let status = reply.status
+    let entry = LogRecord { logger: category.clone() ?? logger.name.clone(), level: level ?? LogLevel.for_status(status),
+        message: log_message(pattern,args)?, request: request.clone(), status_code: .Some(status), exception: exception.clone() }
+    logger.emit(entry)?
+    response.logged = true
+}

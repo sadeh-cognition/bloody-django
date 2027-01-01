@@ -1,0 +1,112 @@
+namespace briar
+
+@derive(Copy)
+pub enum LogReporter { ExceptionReporter, Custom(fn(LogRecord) -> str) }
+
+/// A short report intentionally excludes stack locals and raw request data.
+pub fn LogReporter.report(reporter: LogReporter, record: LogRecord) -> str {
+    if reporter is .Custom(render) {
+        let custom = render(record.clone())
+        return custom.clone()
+    }
+    let heading = "Report"
+    if record.exception is .Some(exc) { heading = logging_escape(exc.kind,false) }
+    if record.request is .Some(req) {
+        heading.push(" at ")
+        heading.push(logging_escape(req.path,false))
+    }
+    if record.exception is .Some(exc) {
+        for frame in exc.frames {
+            heading.push("\n  ")
+            heading.push(logging_escape(frame,false))
+        }
+    }
+    heading
+}
+
+@derive(Copy)
+pub enum LogMailBackend { Outbox, Custom(fn(mut MailOutbox,MailDelivery) -> bool) }
+
+@derive(Copy)
+pub struct LogMailConnection {
+    pub backend: LogMailBackend = .Outbox,
+    pub fail_silently: bool = true,
+}
+
+priv fn logging_deliver(connection: LogMailConnection, mut box: MailOutbox, email: EmailMessage)
+    -> bool needs { std.sys.Random, std.sys.Clock } fails { EmailError } {
+    if email.recipients().is_empty() { return false }
+    if connection.backend is .Custom(submit) {
+        let prepared = email.prepare()?
+        return submit(mut box,prepared)
+    }
+    box.send(email)? == 1
+}
+
+pub fn LogMailConnection.send(connection: LogMailConnection, mut box: MailOutbox, email: EmailMessage)
+    -> bool needs { std.sys.Random, std.sys.Clock } fails { EmailError } {
+    logging_deliver(connection,mut box,email) catch {
+        error => { if connection.fail_silently { return false }; fail error }
+    }
+}
+
+pub struct AdminEmailHandler {
+    pub settings: MailSettings = MailSettings {},
+    pub internal_ips: Vec<str> = [],
+    pub include_html: bool = false,
+    pub backend: LogMailBackend = .Outbox,
+    pub reporter: LogReporter = .ExceptionReporter,
+    pub format_subject: Option<fn(str) -> str> = .None,
+}
+
+pub fn AdminEmailHandler.connection(handler: AdminEmailHandler) -> LogMailConnection {
+    LogMailConnection { backend: handler.backend }
+}
+
+/// Override only the delivery step while keeping reporting, subject
+/// escaping and the configured connection. Use emit_using() for a custom
+/// layer. The standard path skips report formatting when admins are empty.
+pub service AdminLogSender {
+    fn send_mail(mut box: MailOutbox, settings: MailSettings, conn: LogMailConnection, email: EmailMessage) -> bool
+}
+
+priv layer DefaultAdminSender: AdminLogSender needs { std.sys.Random, std.sys.Clock } {
+    fn send_mail(mut box: MailOutbox, _settings: MailSettings, conn: LogMailConnection, email: EmailMessage) -> bool {
+        conn.send(mut box,email) ?? false
+    }
+}
+
+pub fn AdminEmailHandler.emit(handler: AdminEmailHandler, mut box: MailOutbox, record: LogRecord)
+    -> bool needs { std.sys.Random, std.sys.Clock } {
+    if handler.settings.admins.is_empty() { return false }
+    provide { DefaultAdminSender } { handler.emit_using(mut box,record) }
+}
+
+pub fn AdminEmailHandler.emit_using(handler: AdminEmailHandler, mut box: MailOutbox, record: LogRecord)
+    -> bool needs { AdminLogSender } {
+    let subject = record.level.name()
+    if record.request is .Some(req) {
+        if !req.peer.is_empty() && handler.internal_ips.contains(req.peer) { subject.push(" (internal IP)") }
+        else { subject.push(" (EXTERNAL IP)") }
+    }
+    subject.push(": ")
+    subject.push(record.message)
+    if handler.format_subject is .Some(format) {
+        let result = format(subject.clone())
+        subject = result.clone()
+    }
+    let prefix = handler.settings.prefix.clone()
+    let clean = logging_escape(subject,false)
+    let report = handler.reporter.report(record)
+    let message = logging_escape(record.message,false)
+    let recipients: Vec<str> = []
+    for (_,address) in handler.settings.admins { recipients.push(address.clone()) }
+    let email = EmailMessage.new("$prefix$clean",.Some("$message\n\n$report"),handler.settings.server_email,recipients)
+    if handler.include_html {
+        let text = html_escape(report)
+        let markup = "<div id=\"traceback\"><pre>$text</pre></div>"
+        let attached = try email.attach_alternative(.Some(.Text(move markup)),.Some("text/html"))
+        if attached.is_err() { return false }
+    }
+    AdminLogSender.send_mail(mut box,handler.settings,handler.connection(),email)
+}
