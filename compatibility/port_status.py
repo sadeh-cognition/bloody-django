@@ -142,6 +142,9 @@ MIXINS = {
     "csrf_tests.tests.CsrfViewMiddlewareTestMixin": "CsrfViewMiddlewareTests",
     "order_with_respect_to.base_tests.BaseOrderWithRespectToTests": "order_with_respect_to.tests.OrderWithRespectToBaseTests",
     "model_fields.test_generatedfield.GeneratedFieldTestMixin": "StoredGeneratedFieldTests",
+    "forms_tests.tests.test_renderers.SharedTests": "DjangoTemplatesTests",
+    "template_backends.test_dummy.TemplateStringsTests": "template_backends.test_django.DjangoTemplatesTests",
+    "template_tests.tests.TemplateTestMixin": "DebugTemplateTests",
 }
 
 
