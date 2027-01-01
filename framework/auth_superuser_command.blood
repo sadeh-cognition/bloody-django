@@ -1,0 +1,180 @@
+namespace briar
+
+/// Interactive, non-secret input. Passwords travel only via PasswordConsole.
+/// A .None result cancels provisioning without persisting an account.
+pub service ProvisioningConsole {
+    fn is_terminal() -> bool
+    fn read_field(prompt: str) -> Option<str>
+}
+
+pub struct SuperuserOptions {
+    pub username: Option<str> = .None,
+    pub email: Option<str> = .None,
+    pub verbosity: u8 = 1,
+}
+
+/// Operator-only provisioning for the standard auth_user + auth_user_profile
+/// schema. The caller must enforce administrative authorization.
+pub struct SuperuserCommand {
+    pub manager: UserManager = UserManager {},
+    pub username_label: str = "username",
+}
+
+priv fn provision_label(command: SuperuserCommand) -> str {
+    let label = command.username_label.clone()
+    for c in label.chars() {
+        let first = std.text.from_scalar(c)
+        return "${std.text.upper(first)}${label[first.len()..label.len()]}"
+    }
+    "Username"
+}
+
+priv fn provision_username(command: SuperuserCommand, mut db: bsqlite.Database, name: str)
+    -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if name.is_empty() { return .Some("${provision_label(command)} cannot be blank.") }
+    let count = std.text.char_count(name)
+    if count > 150 { return .Some("Ensure this value has at most 150 characters (it has $count).") }
+    let normalized = normalize_nfkc(name)
+    if normalized.len() > 150 { return .Some("Use at most 150 username bytes.") }
+    if !valid_username(normalized) {
+        return .Some("Enter a valid username. This value may contain only letters, numbers, and @/./+/-/_ characters.")
+    }
+    if find_user(mut db,normalized)?.is_some() {
+        return .Some("Error: That ${command.username_label} is already taken.")
+    }
+    .None
+}
+
+priv fn provision_email(email: str) -> bool {
+    email.is_empty() || (email.len() <= 254 && mail_header(email) && form_email(email) && (try mail_scalar(email)).is_ok())
+}
+
+priv fn provision_success(move output: CommandResult, options: SuperuserOptions) -> CommandResult {
+    if options.verbosity > 0 { output.write("Superuser created successfully.") }
+    output
+}
+
+/// No prompts and no password source. The account has an unusable password
+/// until a separate authorized operation enrolls a credential.
+pub fn SuperuserCommand.no_input(command: SuperuserCommand, mut db: bsqlite.Database, options: SuperuserOptions)
+    -> CommandResult needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error, UserManagerError } {
+    let output = CommandResult {}
+    let .Some(name) = options.username else {
+        return password_command_failure(move output,"You must use --username with --noinput.")
+    }
+    if provision_username(command,mut db,name)? is .Some(message) {
+        return password_command_failure(move output,message)
+    }
+    let .Some(email) = options.email else {
+        return password_command_failure(move output,"You must use --email with --noinput.")
+    }
+    if !provision_email(email) { return password_command_failure(move output,"Enter a valid email address.") }
+    let _ = command.manager.create_superuser(mut db,name,.Some(email.clone()))?
+    provision_success(move output,options)
+}
+
+pub fn SuperuserCommand.no_input_on(command: SuperuserCommand, connections: ConnectionHandler,
+    options: SuperuserOptions, alias: str = "default") -> CommandResult
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PasswordEngine }
+    fails { bsqlite.Error, DbConnectionError, UserManagerError } {
+    let db = command_account_db(connections,alias)?
+    defer bsqlite.Database.close(move db)
+    command.no_input(mut db,options)?
+}
+
+priv fn provision_cancel(move output: CommandResult) -> CommandResult {
+    password_command_failure(move output,"\nOperation cancelled.")
+}
+
+priv fn provision_error(message: str) -> str {
+    // Whitelist diagnostic text. A custom validator can include the actual
+    // password in a returned message. Never forward arbitrary diagnostics.
+    match message {
+        "This password is entirely numeric." => "This password is entirely numeric.",
+        "The password is too similar to the username." => "The password is too similar to the username.",
+        "This password is too common." => "This password is too common.",
+        _ => "Password does not meet the configured requirements.",
+    }
+}
+
+pub fn SuperuserCommand.interactive(command: SuperuserCommand, mut db: bsqlite.Database,
+    options: SuperuserOptions = SuperuserOptions {}) -> CommandResult
+    needs { std.sys.Fs, PasswordEngine, PasswordConsole, ProvisioningConsole }
+    fails { bsqlite.Error, UserManagerError } {
+    let output = CommandResult {}
+    if !ProvisioningConsole.is_terminal() {
+        output.write("Superuser creation skipped due to not running in a TTY.")
+        return output
+    }
+    if db.is_in_transaction() { fail UserManagerError.NestedTransaction }
+    if !auth_valid_minimum(command.manager.minimum_password_bytes) {
+        fail UserManagerError.Invalid("Invalid password policy.")
+    }
+    let suggestion = suggested_username(mut db)?
+    let label = provision_label(command)
+    let prompt = if suggestion.is_empty() { "$label: " } else { "$label (leave blank to use '$suggestion'): " }
+    let username = options.username.clone()
+    if username is .Some(name) {
+        if name.is_empty() { return password_command_failure(move output,"$label cannot be blank.") }
+        if provision_username(command,mut db,name)? is .Some(issue) {
+            output.write(issue,true)
+            username = .None
+        }
+    }
+    for _ in 0..32 {
+        if username.is_some() { break }
+        let .Some(input) = ProvisioningConsole.read_field(prompt) else { return provision_cancel(move output) }
+        let name = if input.is_empty() { suggestion.clone() } else { input.trim().clone() }
+        if provision_username(command,mut db,name)? is .Some(issue) {
+            if issue.starts_with("Error: ") { output.write(issue,true) }
+            else { output.write("Error: $issue",true) }
+            continue
+        }
+        username = .Some(move name)
+    }
+    let .Some(name) = username else { return provision_cancel(move output) }
+    let address = options.email.clone()
+    if address is .Some(email) && !provision_email(email) {
+        return password_command_failure(move output,"Enter a valid email address.")
+    }
+    for _ in 0..32 {
+        if address.is_some() { break }
+        let .Some(email) = ProvisioningConsole.read_field("Email address: ") else { return provision_cancel(move output) }
+        if !provision_email(email) {
+            output.write("Error: Enter a valid email address.",true)
+            continue
+        }
+        address = .Some(email.clone())
+    }
+    if address.is_none() { return provision_cancel(move output) }
+    for _ in 0..32 {
+        let .Some(first) = PasswordConsole.read_secret("Password: ") else { return provision_cancel(move output) }
+        let .Some(second) = PasswordConsole.read_secret("Password (again): ") else { return provision_cancel(move output) }
+        if first != second {
+            output.write("Error: Your passwords didn't match.",true)
+            continue
+        }
+        if first.trim().is_empty() {
+            output.write("Error: Blank passwords aren't allowed.",true)
+            continue
+        }
+        let _ = command.manager.create_superuser(mut db,name,address,.Some(first.clone())) catch {
+            UserManagerError.Invalid(message) => {
+                output.write(provision_error(message),true)
+                continue
+            },
+            e => fail e,
+        }
+        return provision_success(move output,options)
+    }
+    provision_cancel(move output)
+}
+
+pub fn SuperuserCommand.interactive_on(command: SuperuserCommand, connections: ConnectionHandler,
+    options: SuperuserOptions = SuperuserOptions {}, alias: str = "default") -> CommandResult
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PasswordEngine, PasswordConsole, ProvisioningConsole }
+    fails { bsqlite.Error, DbConnectionError, UserManagerError } {
+    let db = command_account_db(connections,alias)?
+    defer bsqlite.Database.close(move db)
+    command.interactive(mut db,options)?
+}
