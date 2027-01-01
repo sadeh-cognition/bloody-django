@@ -64,3 +64,7 @@ Use `client.asend(method,path,options)?` inside a task provider such as `std.tas
 `client.auto_csrf = true` supplies valid tokens for all unsafe requests through `send` and `asend`. The default is false. Explicit token headers take precedence. Configure `ClientSetup` and call `TestClient.configured()?` to customize client creation per test.
 
 A response carries both a snapshot of the submitted environment in `request.meta` and a typed request in `request.web`. Call `request.web.test_environ()?` to reconstruct the environment. The router propagates a route's optional `view_class` name to its resolution. Store application-specific request metadata in `WebRequest.attributes`. Context processors receive this metadata when the request context is copied.
+
+## Handled view failures
+
+Implement `FallibleClientViews` and provide `CaptureClientFailures` with `ClientRecorder`. A view returns a typed error or an HTTP response. Calling `client.checked` propagates the error after restoring the enclosing request's recorder frame. With `raise_exception: false`, examine `events.exception` alongside the 500 response. Errors include the kind, message, arguments and request frames. Frames identify the path and handler, without a Python interpreter traceback. The response body contains no captured error details. Use a separate recorder per concurrent client.

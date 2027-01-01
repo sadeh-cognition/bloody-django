@@ -1,0 +1,138 @@
+namespace briar
+
+// Django 5.2.20 tests/test_client and tests/test_client_regress.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+priv fn throw_missing_key(data: QueryDict,key: str) -> Result<http.Response,ClientException> {
+    let value = data.require(key) ?? return .Err(ClientException {
+        kind: "KeyError",message: "'$key'",arguments: [key.clone()] })
+    .Ok(http.Response.ok(move value))
+}
+
+priv layer FailingClientViews(move db_path: str): FallibleClientViews
+    needs { std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine,ClientProbe } {
+    fn patterns() -> Vec<Route> {
+        let routes: Vec<Route> = []
+        for name in ["get_view","broken_view","two_arg_exception","nesting_exception_view","staff_only"] {
+            routes.push(route(name,"/$name/",[.Get]))
+        }
+        routes.push(route("not_found","/<path:remaining>",[.Get]))
+        routes
+    }
+    fn dispatch(request: WebRequest) -> Result<http.Response,ClientException> {
+        match request.match_info.name {
+            "get_view" => .Ok(fixture_get(request)),
+            "broken_view" => throw_missing_key(request.query,"Oops! Looks like you wrote some bad code."),
+            "two_arg_exception" => .Err(ClientException { kind: "TwoArgException",message: "('one', 'two')",arguments: ["one","two"] }),
+            "nesting_exception_view" => {
+                provide { DjangoClientFixture } {
+                    let child = fixture_client() ?? return .Ok(http.Response.status(500))
+                    let r = child.checked(.Get,"/get_view/") ?? return .Ok(http.Response.status(500))
+                    if r.response.raw.status != 200 { return .Ok(http.Response.status(500)) }
+                }
+                .Err(ClientException { kind: "Exception",message: "exception message" })
+            },
+            "staff_only" => {
+                let db = open_database(db_path) ?? return .Ok(http.Response.status(500))
+                defer bsqlite.Database.close(move db)
+                let backends = client_auth_chain() ?? return .Ok(http.Response.status(500))
+                let user = backends.current_user(mut db,request.cookie("sessionid") ?? "") ?? return .Ok(http.Response.status(500))
+                if !user.staff { return .Err(ClientException { kind: "CustomTestException",message: "Staff only" }) }
+                .Ok(http.Response.ok(user.username.clone()))
+            },
+            _ => {
+                let views = ErrorViews {}
+                views.templates.add("404.html","{% if unclosed %}")
+                let page = views.page_not_found(request) catch {
+                    TemplateError.Syntax => return .Err(ClientException { kind: "TemplateSyntaxError",message: "404.html" }),
+                    _ => return .Ok(http.Response.status(500)),
+                }
+                .Ok(http.Response.status(page.status_code()))
+            },
+        }
+    }
+}
+
+priv fn expected_client_error(mut c: TestClient,path: str) -> ClientException
+    needs { Site,ClientProbe,PasswordEngine,std.sys.Clock,std.sys.Random } fails { ClientIssue } {
+    let _ = c.checked(.Get,path) catch {
+        ClientException { kind,message,arguments,frames } => return ClientException {
+            kind: kind.clone(),message: message.clone(),arguments: arguments.clone(),frames: frames.clone() },
+        e => fail e,
+    }
+    fail ClientIssue.Assertion("Expected a client exception for $path")
+}
+
+test "django test_client.tests.ClientTest.test_exc_info" {
+    provide { std.sys.Host,PasswordEngine,ClientRecorder,FailingClientViews(""),CaptureClientFailures } {
+        let c = fixture_client()?
+        let r = c.checked(.Get,"/broken_view/",ClientOptions {},false)?
+        assert r.response.raw.status == 500
+        let error = r.events.exception ?? fail ClientIssue.Assertion("Missing exception")
+        assert error.kind == "KeyError" && error.message == "'Oops! Looks like you wrote some bad code.'"
+        assert error.arguments == ["Oops! Looks like you wrote some bad code."]
+        assert error.frames == [("/broken_view/","broken_view")]
+        assert !r.response.text()?.contains("Oops!")
+    }
+}
+
+test "django test_client.tests.ClientTest.test_exc_info_none" {
+    provide { std.sys.Host,PasswordEngine,ClientRecorder,FailingClientViews(""),CaptureClientFailures } {
+        let c = fixture_client()?
+        let response = c.checked(.Get,"/get_view/")?
+        assert response.response.raw.status == 200 && response.events.exception.is_none()
+    }
+}
+
+test "django test_client.tests.ClientTest.test_exception_following_nested_client_request" {
+    provide { std.sys.Host,PasswordEngine,ClientRecorder,FailingClientViews(""),CaptureClientFailures } {
+        let c = fixture_client()?
+        let e = expected_client_error(mut c,"/nesting_exception_view/")?
+        assert e.kind == "Exception" && e.message == "exception message"
+        assert e.frames == [("/nesting_exception_view/","nesting_exception_view")]
+    }
+}
+
+test "django test_client.tests.ClientTest.test_response_raises_multi_arg_exception" {
+    provide { std.sys.Host,PasswordEngine,ClientRecorder,FailingClientViews(""),CaptureClientFailures } {
+        let c = fixture_client()?
+        let e = expected_client_error(mut c,"/two_arg_exception/")?
+        assert e.kind == "TwoArgException" && e.arguments == ["one","two"]
+    }
+}
+
+test "django test_client.tests.ClientTest.test_view_with_exception" {
+    provide { std.sys.Host,PasswordEngine,ClientRecorder,FailingClientViews(""),CaptureClientFailures } {
+        let c = fixture_client()?
+        assert expected_client_error(mut c,"/broken_view/")?.kind == "KeyError"
+    }
+}
+
+test "django test_client_regress.tests.TemplateExceptionTests.test_bad_404_template" {
+    provide { std.sys.Host,PasswordEngine,ClientRecorder,FailingClientViews(""),CaptureClientFailures } {
+        let c = fixture_client()?
+        let e = expected_client_error(mut c,"/no_such_view/")?
+        assert e.kind == "TemplateSyntaxError" && e.message == "404.html"
+    }
+}
+
+test "django test_client_regress.tests.ExceptionTests.test_exception_cleared" {
+    provide { std.sys.Host,PasswordEngine,ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("client-errors")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db)?
+        let staff = backend_principal(mut db,"staff","password")?
+        let _ = db_exec(mut db,"UPDATE auth_user SET is_staff=1 WHERE id=?",[staff.id.clone()])?
+        let chain = client_auth_chain()?
+        let c = fixture_client()?
+        provide { FailingClientViews(path.clone()),CaptureClientFailures } {
+            assert c.login(mut db,chain,"testclient","password")?
+            assert expected_client_error(mut c,"/staff_only/")?.kind == "CustomTestException"
+            assert c.login(mut db,chain,"staff","password")?
+            let result = c.checked(.Get,"/staff_only/")?
+            assert result.events.exception.is_none() && result.response.text()? == "staff"
+        }
+    }
+}
