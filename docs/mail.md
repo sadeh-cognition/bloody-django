@@ -50,7 +50,7 @@ For private stored files, call `email.attach_file(store, key)?` with a `FileStor
 
 `MailSettings.notify(mut box, .Admins, subject, body)?` and the corresponding `.Managers` call use configured name/address pairs and skip empty lists. Configure `prefix` and `server_email` for your application.
 
-An application can implement the `EnvelopeMail.submit` service and call `email.send()?`. The service receives the prepared envelope and message. A transport must use the envelope recipient list, including Bcc, and support the selected transfer encodings. The existing text-only Sendmail layer reads visible headers and cannot implement that contract. No SMTP client, TLS setup, authentication, retries or network delivery are included here.
+An application can implement the `EnvelopeMail.submit` service and call `email.send()?`. The service receives the prepared envelope and message. A transport must use the envelope recipient list, including Bcc, and support the selected transfer encodings. The existing text-only Sendmail layer reads visible headers and cannot implement that contract. The core leaves network delivery to the application. The separate [SMTP build](smtp.md) can submit messages to a local IPv4 relay. It has no retry queue or outbound provider.
 
 ## Encoding and local sessions
 

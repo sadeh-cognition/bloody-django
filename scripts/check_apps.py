@@ -183,9 +183,10 @@ def project(work):
     package = manifest.read_text()
     assert package.count("Package {") == 1 and "ffi: Ffi" not in package
     manifest.write_text(package.replace("Package {", "Package {\n    ffi: Ffi {}"))
-    uploads = extensions.with_name("consumer_upload_tests.blood")
-    (root / "app" / uploads.name).write_bytes(uploads.read_bytes())
-    command("blood", "test", "--frozen", "--engine", "native", f"app/{uploads.name}", cwd=root)
+    optional = ["consumer_upload_tests.blood", "consumer_admin_site_tests.blood"]
+    for name in optional:
+        (root / "app" / name).write_bytes(extensions.with_name(name).read_bytes())
+    command("blood", "test", "--frozen", "--engine", "native", *("app/" + name for name in optional), cwd=root)
     print("PASS  generated workspace, native build, note submission, rollback and upgrade", flush=True)
 
 

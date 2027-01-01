@@ -37,3 +37,9 @@ cat "$work/results/status.csv"
 The script verifies the user editor sources, makes a disposable copy, runs all 19 editor tests, then disables five behaviors one at a time. It checks the exact failed test names, rejected or skipped tests and exit status, restores the file after each change and reruns the original suite. The controls cover the one-shot session message, validation errors, assigned permissions, deletion guard and case-only username change. Review the test expectations and update the script's source digests together when changing that suite.
 
 Session messages reserve `_admin_added_user`. Opaque session data cannot carry a message and will cause the save to roll back. Case-insensitive conflicts use SQLite `NOCASE`, which does not provide full Unicode case folding. The deletion check assumes trusted schemas with single-column relationships to numeric ID fields.
+
+## Test a generated application
+
+The [generated project check](../scripts/check_apps.py) exercises staff documentation, trusted login redirects and user deletion through the public package. The default tests validate the CSRF submission before invoking the editor. A separate [gateway test](../scripts/consumer_admin_site_tests.blood) mounts an application-owned site layer that needs `PasswordEngine`. The pinned compiler requires the application to opt in to native code for that layer. The test changes the manifest only in a disposable copy. The generated default permissions stay unchanged.
+
+The gateway test verifies that a nonstaff account and a submission without CSRF proof receive HTTP 403. An unknown dependent row causes HTTP 409 with no deletion or log entry. Declaring the owner relationship allows the same request to succeed. The test then checks the session identities, audit log and persisted SQL null value.

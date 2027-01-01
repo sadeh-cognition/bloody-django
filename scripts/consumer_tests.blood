@@ -643,3 +643,154 @@ test "a generated app can parse test server arguments with aliases" {
     assert ctx.args.text("addrport") == "8001"
     assert ctx.args.flag("skip_checks")
 }
+
+test "a generated site can restrict its external login authority and preserve repeated search values" {
+    provide { std.sys.Host } {
+        let db = briar.open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let factory = briar.RequestFactory.new()
+        factory.host = "notes.example"
+        factory.secure = true
+        let request = factory.get("/private/?q=a&q=b")?.web
+        request.match_info.name = "private"
+        let middleware = briar.LoginRequiredMiddleware {
+            login_url: "https://login.example/session/?next=/default/",
+            return_origin: "https://notes.example",
+        }
+        let trust = briar.LoginRedirectTrust { authorities: ["login.example"] }
+        let result = middleware.process_links(mut db,request,trust)?
+        let expected = "https://login.example/session/?next=https%3A//notes.example/private/%3Fq%3Da%26q%3Db"
+        assert result is .Redirect(redirect) && redirect.header("Location") == .Some(expected)
+        trust.authorities = ["other.example"]
+        let _ = middleware.process_links(mut db,request,trust) catch {
+            briar.AccessError.InvalidConfiguration => return,
+            _ => ?
+        }
+        fail bsqlite.Error.Usage
+    }
+}
+
+test "a generated site can publish staff documentation for its own routes" {
+    provide { std.sys.Host, briar.PasswordEngine } {
+        let docs = briar.AdminDocs { base: "/staff/docs/", models: briar.doc_auth_models() }
+        docs.pages.engines.register("journal",briar.Templates.new())
+        docs.pages.engines.register("secondary",briar.Templates.new())
+        docs.pages.template_docs.push(briar.DocLibraryEntry {
+            name: "extends", docstring: "Used by :view:`journal.views.Archive`."
+        })
+        let route = briar.route("journal:archive","/archive/",[.Get])
+        docs.pages.register_view(move route,briar.AdminView.Callable("journal.views","Archive"),
+            "Browse notes by :model:`auth.User`.\n\nUse <author> & date.")
+        let routes = docs.view_patterns()
+        assert briar.reverse(routes,"journal:archive",[]) == .Some("/archive/")
+        let view = briar.reverse(routes,"django-admindocs-views-detail",
+            [("view","journal.views.Archive")]) ?? fail bsqlite.Error.NotFound
+        let model = briar.reverse(routes,"django-admindocs-models-detail",
+            [],["auth","user"]) ?? fail bsqlite.Error.NotFound
+        assert view == "/staff/docs/views/journal.views.Archive/"
+        assert model == "/staff/docs/models/auth.user/"
+        let matched = briar.resolve(routes,model) ?? fail bsqlite.Error.NotFound
+        assert matched.args.get("app_label") == .Some("auth")
+        assert matched.args.get("model_name") == .Some("user")
+
+        let db = briar.open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        briar.db_migrate(mut db,[briar.Migration { version: 1, models: briar.auth_models() }],1)?
+        let _ = briar.create_user(mut db,"editor","a local test password",.Superuser)?
+        let user = briar.find_user(mut db,"editor")? ?? fail bsqlite.Error.NotFound
+        let token = briar.start_session(mut db,user,"")?
+        let browser = briar.RequestFactory.new()
+        browser.load_cookies("sessionid=$token")?
+        let request = browser.get(view)?
+        let response = docs.serve(request.web,mut db)?
+        assert response.status == 200
+        let body = std.text.from_utf8_lossy(response.body.as_bytes())
+        assert body.contains("<h1>journal.views.Archive</h1>")
+        assert body.contains("href=\"$model\">auth.User</a>")
+        assert body.contains("Use &lt;author&gt; &amp; date.")
+        let detail = docs.serve(browser.get(model)?.web,mut db)?
+        assert detail.status == 200
+        assert std.text.from_utf8_lossy(detail.body.as_bytes()).contains("<h1>auth.User</h1>")
+        let tags = docs.serve(browser.get("/staff/docs/tags/")?.web,mut db)?
+        assert tags.status == 200
+        let index = std.text.from_utf8_lossy(tags.body.as_bytes())
+        assert index.contains("<h3 id=\"built_in-extends\">extends</h3>")
+        assert index.contains("href=\"$view\">journal.views.Archive</a>")
+        briar.end_session(mut db,token)?
+        let denied = docs.serve(request.web,mut db)?
+        assert denied.status == 302
+        assert denied.header("Location") == .Some("/admin/login/?next=$view")
+    }
+}
+
+test "a generated site protects profile deletion and can retain unlisted records with a null owner" {
+    provide { std.sys.Host, briar.PasswordEngine } {
+        let db = briar.open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let album = briar.Model { table: "library_album", fields: [
+            briar.Field { name: "owner", kind: .Foreign("auth_user"), nullable: true },
+            briar.Field { name: "title", kind: .Text, max_length: 100 },
+        ] }
+        let models = briar.auth_models()
+        models.push(briar.backend_session_model())
+        models.push(briar.auth_user_profile_model())
+        models.push(briar.admin_user_dates())
+        models.push(album.clone())
+        models.append_cloned(briar.auth_catalog_models())
+        briar.db_migrate(mut db,[briar.Migration { version: 1, models }],1)?
+        briar.ensure_catalog_indexes(mut db)?
+        briar.install_admin_log(mut db)?
+        let manager = briar.UserManager {}
+        let _ = manager.create_superuser(mut db,"curator",.None,.Some("mango picnic 73!"))?
+        let member = manager.create_user(mut db,"archivist",.None,.Some("tulip candle 45!"))?
+        let id = member.user.id
+        let record = album.insert(mut db,[("owner",id.clone()),("title","Jazz")])?
+        let chain = briar.AuthBackends.new([briar.AuthBackend.database()])?
+        let settings = briar.Settings { scheme: "https",allowed_hosts: ["library.example"] }
+        let visitor = briar.TestClient.new(settings,"library.example")?
+        let editor = briar.TestClient.new(settings,"library.example")?
+        assert visitor.login(mut db,chain,"archivist","tulip candle 45!")?
+        assert editor.login(mut db,chain,"curator","mango picnic 73!")?
+        let path = "/staff/auth/user/$id/delete/"
+
+        let portal = briar.UserAdminPortal.new("/staff/","staff")?
+        let connection = briar.DatabaseWrapper.sqlite()
+        let factory = briar.RequestFactory.new([("Origin","https://library.example")])
+        factory.secure = true
+        factory.host = "library.example"
+        let ordinary = visitor.cookie("sessionid") ?? fail bsqlite.Error.NotFound
+        factory.load_cookies("sessionid=$ordinary")?
+        assert portal.dispatch(factory.get(path)?.web,mut db,mut connection)?.response.status == 403
+        let key = editor.cookie("sessionid") ?? fail bsqlite.Error.NotFound
+        let csrf = briar.CsrfState {}
+        let token = csrf.token()?
+        let secret = csrf.secret
+        factory.load_cookies("sessionid=$key; csrftoken=$secret")?
+        let confirmation = factory.get(path)?
+        confirmation.web.csrf_token = token.clone()
+        let page = portal.dispatch(confirmation.web,mut db,mut connection)?
+        assert page.response.status == 200 && page.html().contains("archivist") && page.html().contains(token)
+        let fields = briar.ClientOptions.form([("post","yes"),("csrfmiddlewaretoken",token.clone())])
+        let request = factory.request(.Post,path,fields)?.web
+        let input = briar.CsrfSubmission { method: request.method, host: factory.host.clone(),
+            origin: request.header("Origin"), post_token: request.post.get("csrfmiddlewaretoken") ?? "" }
+        input.verify(settings,request.cookie("csrftoken"))?
+        assert portal.dispatch(request,mut db,mut connection)?.response.status == 409
+        assert visitor.identity(mut db,chain)?.is_some()
+        assert briar.admin_log_model().objects().count(mut db)? == 0
+        assert (album.get(mut db,record)? ?? fail bsqlite.Error.NotFound)[1] == id
+
+        // Declaring the owner relationship does not publish an album editor.
+        let opted_in = briar.UserAdminPortal.new("/staff/","staff",[album.clone()])?
+        assert !opted_in.portal.registry().is_registered(album)
+        let result = opted_in.dispatch(request,mut db,mut connection)?
+        assert result.response.status == 302 && result.response.header("Location") == .Some("/staff/auth/user/")
+        assert visitor.identity(mut db,chain)?.is_none()
+        assert editor.identity(mut db,chain)?.is_some()
+        assert briar.find_user(mut db,"archivist")?.is_none()
+        assert briar.admin_log_model().objects().count(mut db)? == 1
+        let kept = album.get(mut db,record)? ?? fail bsqlite.Error.NotFound
+        assert kept[1].is_empty() && kept[2] == "Jazz"
+        assert briar.db_rows(mut db,"SELECT owner IS NULL FROM library_album",[])? == [["1"]]
+    }
+}
