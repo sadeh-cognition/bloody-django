@@ -59,7 +59,7 @@ A view fault or a rendering failure runs exception hooks inside out. An unhandle
 
 ## Task middleware
 
-Implement `MiddlewareWorkers` as a shareable Blood service and provide `std.tasks.Tasks`. Call `TaskMiddleware.load(entries,async_client,debug)?` during setup. Each `MiddlewareMode` declares its name and sync and async capabilities. Factories run from the innermost layer out. The registry calls `setup` once per entry. Returning `.Skip` preserves the inner mode. In debug mode the chain records handler adaptations and skipped entries.
+Implement `MiddlewareWorkers` as a shareable Blood service and provide `std.tasks.Tasks`. Call `TaskMiddleware.load(entries, MiddlewareOptions { async_client: true, debug: true })?` during setup. Each `MiddlewareMode` declares its name and sync and async capabilities. Factories run from the innermost layer out. The registry calls `setup` once per entry. Returning `.Skip` preserves the inner mode. In debug mode the chain records handler adaptations and skipped entries.
 
 Use `dispatch(request)?` on an already resolved request or `route(request,.Some(patterns))?` to resolve a route. The service receives the selected name, phase, dispatch mode and request-local exchange. Return the updated exchange. Middleware can intercept in the request or view phase, transform a deferred page before rendering, handle a view or render error, or replace a response. The handler phase receives the resolved view name. The result includes the response, request notes and structured diagnostics. Keep diagnostics private.
 
