@@ -1,0 +1,255 @@
+namespace briar
+
+// PostgreSQL text and pattern indexes, adapted from the Django 5.2.20
+// schema editor. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+@derive(Copy,std.Eq)
+pub enum PgCharacter { Text, Varchar(u64) }
+
+/// Varchar(0) means varchar with no length limit. A positive dimension
+/// count wraps the scalar type in PostgreSQL array brackets.
+@derive(std.Eq)
+pub struct PgCharacterField {
+    pub name: str,
+    pub storage: PgCharacter,
+    pub dimensions: u64 = 0,
+    pub collation: str = "",
+    pub indexed: bool = false,
+    pub unique: bool = false,
+    pub nullable: bool = false,
+}
+
+/// Created columns carry their table OID and attribute number. Schema edits
+/// must use one transaction and a stable search path. Discard handles on rollback.
+pub struct PgCharacterColumn {
+    priv table: str,
+    priv field: PgCharacterField,
+    priv schema: str,
+    priv oid: str,
+    priv number: str,
+    priv unique_name: str,
+    priv pattern: bool,
+    priv relation: bool,
+}
+
+pub fn PgCharacterColumn.field(column: PgCharacterColumn) -> PgCharacterField { column.field.clone() }
+
+priv fn pg_col_ident(name: str) -> str fails { sql.Error } {
+    pg_ix_name(name) ?? fail sql.Error.Usage
+}
+
+priv fn pg_col_locale(name: str) -> str fails { sql.Error } {
+    if name.is_empty() || name.len() > 63 { fail sql.Error.Usage }
+    for c in std.bytes.of_str(name) {
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' && c != '.' && c != '@' { fail sql.Error.Usage }
+    }
+    "\"$name\""
+}
+
+/// Django's index naming convention. All identifiers here are ASCII.
+pub fn pg_column_index_name(table: str,names: [str],suffix: str = "") -> str fails { sql.Error } {
+    let _ = pg_col_ident(table)?
+    if names.len == 0 { fail sql.Error.Usage }
+    for key in names { let _ = pg_col_ident(key)? }
+    if !suffix.is_empty() { let _ = pg_col_ident(suffix)? }
+    let key_list = names.to_vec()
+    let columns = std.text.join(key_list,"_")
+    let compact = std.text.join(key_list,"")
+    let digest = db_hash_md5("$table$compact")
+    let part = "${digest[0..8]}$suffix"
+    let full = "${table}_${columns}_$part"
+    if full.len() <= 63 { return full }
+    if part.len() > 21 { part = part[0..21].clone() }
+    let available = (63u64-part.len())/2-1
+    let a = if table.len() > available { table[0..available].clone() } else { table.clone() }
+    let b = if columns.len() > available { columns[0..available].clone() } else { columns.clone() }
+    let candidate = "${a}_${b}_$part"
+    if candidate.starts_with("_") { return "D${candidate[0..candidate.len()-1]}" }
+    candidate
+}
+
+pub fn PgCharacterField.db_type(field: PgCharacterField) -> str fails { sql.Error } {
+    if field.dimensions > 6 { fail sql.Error.Usage }
+    let storage = match field.storage {
+        .Text => "text",
+        .Varchar(width) => {
+            if width > 10485760 { fail sql.Error.Usage }
+            if width == 0 { "varchar" } else { "varchar($width)" }
+        },
+    }
+    storage.push(std.text.repeat("[]",field.dimensions))
+    if !field.collation.is_empty() { storage.push(" COLLATE ${pg_col_locale(field.collation)?}") }
+    storage
+}
+
+priv fn pg_col_pattern(field: PgCharacterField) -> bool needs { sql.Db } fails { sql.Error } {
+    if (!field.unique && !field.indexed) || field.dimensions != 0 { return false }
+    if field.collation.is_empty() { return true }
+    let _ = pg_col_locale(field.collation)?
+    let query = "SELECT collisdeterministic FROM pg_catalog.pg_collation WHERE collname=CAST(? AS text) AND pg_catalog.pg_collation_is_visible(oid) AND collencoding IN (-1,pg_catalog.pg_char_to_encoding(current_setting('server_encoding'))) ORDER BY collencoding DESC LIMIT 1"
+    let rows = pg_strings(pg_read(.Query,query,[sql.text(field.collation)])?)?
+    if rows.len() != 1 { fail sql.Error.Usage }
+    rows[0][0] == "1"
+}
+
+priv fn pg_col_identity(table: str,key: str) -> (str,str,str) needs { sql.Db } fails { sql.Error } {
+    let query = "SELECT attrelid::text,attnum::text,n.nspname::text FROM pg_catalog.pg_attribute JOIN pg_catalog.pg_class t ON t.oid=attrelid JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace WHERE attrelid=pg_catalog.to_regclass(?) AND attname=CAST(? AS text) AND NOT attisdropped"
+    let rows = pg_strings(pg_read(.Query,query,[sql.text(pg_col_ident(table)?),sql.text(key)])?)?
+    if rows.len() != 1 { fail sql.Error.Usage }
+    (rows[0][0].clone(),rows[0][1].clone(),rows[0][2].clone())
+}
+
+priv fn pg_col_check(column: PgCharacterColumn) needs { sql.Db } fails { sql.Error } {
+    let table = pg_col_ident(column.table)?
+    let _ = sql.exec("LOCK TABLE $table IN ACCESS EXCLUSIVE MODE",[])?
+    let (oid,number,schema) = pg_col_identity(column.table,column.field.name)?
+    if schema != column.schema || oid != column.oid || number != column.number { fail sql.Error.Usage }
+}
+
+priv fn pg_col_create_index(raw: str,field: PgCharacterField,pattern: bool)
+    needs { sql.Db } fails { sql.Error } {
+    let table = pg_col_ident(raw)?
+    let key = pg_col_ident(field.name)?
+    let suffix = if pattern { "_like" } else { "" }
+    let name = pg_col_ident(pg_column_index_name(raw,[field.name.clone()],suffix)?)?
+    let op = if !pattern { "" } else if field.storage == .Text { " text_pattern_ops" } else { " varchar_pattern_ops" }
+    let _ = sql.exec("CREATE INDEX $name ON $table ($key$op)",[])?
+}
+
+priv fn pg_col_drop_index(column: PgCharacterColumn,pattern: bool) needs { sql.Db } fails { sql.Error } {
+    let suffix = if pattern { "_like" } else { "" }
+    let name = pg_column_index_name(column.table,[column.field.name.clone()],suffix)?
+    let model = Model { table: column.table.clone(),fields: [] }
+    let info = model.pg_index_info(name)? ?? fail sql.Error.Usage
+    if info.method != "btree" || info.unique || !info.predicate.is_empty() || info.columns != [column.field.name.clone()] {
+        fail sql.Error.Usage
+    }
+    let schema = pg_col_ident(info.schema)?
+    let index = pg_col_ident(name)?
+    let _ = sql.exec("DROP INDEX $schema.$index",[])?
+}
+
+priv fn pg_col_install(field: PgCharacterField,raw: str,create: bool,parent: Option<(str,str)>)
+    -> PgCharacterColumn needs { sql.Db } fails { sql.Error } {
+    if field.name == "id" { fail sql.Error.Usage }
+    let table = pg_col_ident(raw)?
+    let key = pg_col_ident(field.name)?
+    let pattern = pg_col_pattern(field)?
+    let definition = "$key ${field.db_type()?}"
+    if !field.nullable { definition.push(" NOT NULL") }
+    if field.unique { definition.push(" UNIQUE") }
+    if parent is .Some(target) {
+        let source = pg_col_ident(target.0)?
+        let ref_key = pg_col_ident(target.1)?
+        definition.push(" REFERENCES $source ($ref_key) DEFERRABLE INITIALLY DEFERRED")
+    }
+    let statement = if create {
+        "CREATE TABLE $table (id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,$definition)"
+    } else { "ALTER TABLE $table ADD COLUMN $definition" }
+    let _ = sql.exec(statement,[])?
+    let (oid,number,schema) = pg_col_identity(raw,field.name)?
+    let unique_name = ""
+    if field.unique {
+        let query = "SELECT conname::text FROM pg_catalog.pg_constraint WHERE conrelid=CAST(? AS oid) AND contype='u' AND conkey=ARRAY[CAST(? AS smallint)]"
+        let found = pg_strings(pg_read(.Query,query,[sql.text(oid),sql.text(number)])?)?
+        if found.len() != 1 { fail sql.Error.Decode }
+        unique_name = found[0][0].clone()
+    }
+    if field.indexed && !field.unique { pg_col_create_index(raw,field,false)? }
+    if pattern { pg_col_create_index(raw,field,true)? }
+    PgCharacterColumn { table: raw.clone(),field: field.clone(),schema: move schema,oid: move oid,number: move number,
+        unique_name: move unique_name,pattern,relation: parent.is_some() }
+}
+
+pub fn PgCharacterField.create_table(field: PgCharacterField,table: str)
+    -> PgCharacterColumn needs { sql.Db } fails { sql.Error } {
+    pg_col_install(field,table,true,.None)?
+}
+
+pub fn PgCharacterField.add(field: PgCharacterField,table: str)
+    -> PgCharacterColumn needs { sql.Db } fails { sql.Error } {
+    pg_col_install(field,table,false,.None)?
+}
+
+pub fn PgCharacterColumn.create_one_to_one(parent: PgCharacterColumn,table: str,name: str)
+    -> PgCharacterColumn needs { sql.Db } fails { sql.Error } {
+    if !parent.field.unique { fail sql.Error.Usage }
+    pg_col_check(parent)?
+    let child = parent.field.clone()
+    child.name = name.clone()
+    child.nullable = false
+    pg_col_install(child,table,true,.Some((parent.table.clone(),parent.field.name.clone())))?
+}
+
+/// Change type, length, collation, uniqueness and indexing together. Avoid
+/// casting via USING varchar(n), which PostgreSQL would truncate silently.
+pub fn PgCharacterColumn.alter(mut column: PgCharacterColumn,next: PgCharacterField)
+    needs { sql.Db } fails { sql.Error } {
+    let old = column.field.clone()
+    if old == next { return }
+    if old.name != next.name || old.dimensions != next.dimensions || column.relation { fail sql.Error.Usage }
+    let table = pg_col_ident(column.table)?
+    let key = pg_col_ident(old.name)?
+    let datatype = next.db_type()?
+    // PostgreSQL can resize a varchar directly. Preserve both the B-tree
+    // pattern index and unrelated foreign keys, without rebuilding either.
+    let width_only = old.clone()
+    width_only.storage = next.storage
+    if width_only == next && old.storage is .Varchar(_) && next.storage is .Varchar(_) {
+        let schema = pg_col_ident(column.schema)?
+        let _ = sql.exec("ALTER TABLE $schema.$table ALTER COLUMN $key TYPE $datatype",[])?
+        column.field = next.clone()
+        return
+    }
+    let pattern = pg_col_pattern(next)?
+    let change_type = next.storage != old.storage || next.collation != old.collation
+    let was_indexed = old.indexed && !old.unique
+    let indexed = next.indexed && !next.unique
+    pg_col_check(column)?
+    if column.pattern && (!pattern || change_type) { pg_col_drop_index(column,true)? }
+    if was_indexed && !indexed { pg_col_drop_index(column,false)? }
+    let unique_name = column.unique_name.clone()
+    if old.unique && !next.unique {
+        let constraint = pg_col_ident(unique_name)?
+        let rows = pg_read(.Query,"SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid=CAST(? AS oid) AND contype='u' AND conname=CAST(? AS text) AND conkey=ARRAY[CAST(? AS smallint)]",[sql.text(column.oid),sql.text(unique_name),sql.text(column.number)])?
+        if rows.items.len() != 1 { fail sql.Error.Usage }
+        let _ = sql.exec("ALTER TABLE $table DROP CONSTRAINT $constraint",[])?
+        unique_name = ""
+    }
+    if change_type {
+        let target = datatype.clone()
+        if next.collation.is_empty() && !old.collation.is_empty() { target.push(" COLLATE \"default\"") }
+        let _ = sql.exec("ALTER TABLE $table ALTER COLUMN $key TYPE $target",[])?
+    }
+    if next.nullable != old.nullable {
+        let action = if next.nullable { "DROP" } else { "SET" }
+        let _ = sql.exec("ALTER TABLE $table ALTER COLUMN $key $action NOT NULL",[])?
+    }
+    if !old.unique && next.unique {
+        unique_name = pg_column_index_name(column.table,[next.name.clone()],"_uniq")?
+        let constraint = pg_col_ident(unique_name)?
+        let _ = sql.exec("ALTER TABLE $table ADD CONSTRAINT $constraint UNIQUE ($key)",[])?
+    }
+    if !was_indexed && indexed { pg_col_create_index(column.table,next,false)? }
+    if pattern && (!column.pattern || change_type) { pg_col_create_index(column.table,next,true)? }
+    column.unique_name = move unique_name
+    column.pattern = pattern
+    column.field = next.clone()
+}
+
+pub fn PgCharacterColumn.indexes(column: PgCharacterColumn) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let query = "SELECT c.relname::text FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid WHERE i.indrelid=CAST(? AS oid) AND i.indkey[0]=CAST(? AS smallint) AND i.indnkeyatts=1 ORDER BY 1"
+    let names: Vec<str> = []
+    for row in pg_strings(pg_read(.Query,query,[sql.text(column.oid),sql.text(column.number)])?)? {
+        names.push(row[0].clone())
+    }
+    names
+}
+
+pub fn PgCharacterColumn.collation(column: PgCharacterColumn) -> str needs { sql.Db } fails { sql.Error } {
+    let query = "SELECT c.collname::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_collation c ON c.oid=a.attcollation WHERE a.attrelid=CAST(? AS oid) AND a.attnum=CAST(? AS smallint)"
+    let names = pg_strings(pg_read(.Query,query,[sql.text(column.oid),sql.text(column.number)])?)?
+    if names.len() != 1 { fail sql.Error.Decode }
+    names[0][0].clone()
+}

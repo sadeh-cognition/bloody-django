@@ -1,0 +1,296 @@
+namespace briar
+
+// Adapted from tests/schema/tests.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+// Capture live SQL statements while delegating each call to the database.
+priv service PgColumnLog { fn statements() -> Vec<str> }
+priv layer PgColumnCapture: sql.Db,PgColumnLog needs { sql.Db } {
+    let calls: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn statements() -> Vec<str> {
+        calls.with(|mut current: Vec<str>| -> Vec<str> { current.clone() })
+    }
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(scope: sql.TxScope,kind: sql.BatchKind,statement: str,params: [sql.Val],id: u64)
+        -> sql.BatchOut fails { sql.Error } {
+        calls.with(|mut current: Vec<str>| { current.push(statement.clone()) })
+        sql.Db.run(scope,kind,statement,params,id)?
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        calls.with(|mut current: Vec<str>| { current.push(s.clone()) })
+        sql.Db.exec_script(s)?
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(id: u64) fails { sql.Error } { sql.Db.commit(id)? }
+    fn rollback(id: u64) fails { sql.Error } { sql.Db.rollback(id)? }
+}
+
+priv fn pg_column_has_index(table: str,column: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let query = "SELECT 1 FROM pg_catalog.pg_index i JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0] WHERE i.indrelid=pg_catalog.to_regclass(?) AND a.attname=CAST(? AS text)"
+    !pg_read(.Query,query,[sql.text(table),sql.text(column)])?.items.is_empty()
+}
+
+priv fn pg_column_sequence_type(table: str,sequence: str) -> str needs { sql.Db } fails { sql.Error } {
+    let query = "SELECT data_type::text FROM pg_catalog.pg_sequences WHERE schemaname=current_schema() AND sequencename=CAST(? AS text)"
+    let rows = pg_strings(pg_read(.Query,query,[sql.text(sequence)])?)?
+    assert sequence.starts_with(table)
+    if rows.len() != 1 { fail sql.Error.Decode }
+    rows[0][0].clone()
+}
+
+test "postgres schema.tests.SchemaTests.test_inline_fk" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_column_test_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            defer { let _ = (try sql.Db.rollback(tx)).ok() }
+            provide { sql.InTx(tx) } {
+                pg_column_test_schema()?
+                let author = PgSchemaTable { name: "schema_author" }
+                let _ = PgCharacterField { name: "name",storage: .Varchar(255) }.create_table(author.name)?
+                let book = PgTableEditor.new(PgSchemaTable { name: "schema_book" })
+                book.create()?
+                book.add_reference(PgInlineReference { column: "author_id",target: author.clone(),cascade: true })?
+                book.add_character(PgCharacterField { name: "title",storage: .Varchar(100),indexed: true })?
+                book.flush()?
+                let note = PgTableEditor.new(PgSchemaTable { name: "schema_note" })
+                note.create()?
+                assert !note.table.references("book_id",book.table)?
+                provide { PgColumnCapture } {
+                    note.add_reference(PgInlineReference { column: "book_id",target: book.table.clone(),cascade: true })?
+                    let statements = PgColumnLog.statements()
+                    assert statements.len() == 2 && statements[0].contains("REFERENCES")
+                    assert statements[1].starts_with("SET CONSTRAINTS")
+                }
+                for statement in note.deferred_sql()? {
+                    assert !(statement.sql.starts_with("ALTER TABLE") && statement.sql.contains("ADD CONSTRAINT"))
+                }
+                note.flush()?
+                assert note.table.references("book_id",book.table)?
+            }
+        }
+    }
+}
+
+test "postgres schema.tests.SchemaTests.test_add_inline_fk_index_update_data" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_column_test_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            defer { let _ = (try sql.Db.rollback(tx)).ok() }
+            provide { sql.InTx(tx) } {
+                pg_column_test_schema()?
+                let node = PgTableEditor.new(PgSchemaTable { name: "schema_node" })
+                node.create()?
+                let inserted = pg_strings(pg_read(.Returning,"INSERT INTO schema_node DEFAULT VALUES RETURNING id",[])?)?
+                let id = std.num.parse_i64(inserted[0][0]) ?? fail sql.Error.Decode
+                node.add_reference(PgInlineReference { column: "new_parent_fk_id",target: node.table.clone(),
+                    target_column: "id",width: .Big,nullable: true,cascade: true })?
+                assert sql.exec("UPDATE schema_node SET new_parent_fk_id=?", [.Int(id)])? == 1
+                node.defer_index("new_parent_fk_id","new_parent_inline_fk_idx")?
+                node.flush()?
+                assert pg_column_has_index(node.table.name,"new_parent_fk_id")?
+                assert node.table.references("new_parent_fk_id",node.table)?
+                assert pg_strings(pg_read(.Query,"SELECT new_parent_fk_id FROM schema_node",[])?)? == inserted
+            }
+        }
+    }
+}
+
+test "postgres schema.tests.SchemaTests.test_add_inline_fk_update_data" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_column_test_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            defer { let _ = (try sql.Db.rollback(tx)).ok() }
+            provide { sql.InTx(tx) } {
+                pg_column_test_schema()?
+                let node = PgTableEditor.new(PgSchemaTable { name: "schema_node" })
+                let _ = sql.exec("CREATE TABLE schema_node (node_id serial PRIMARY KEY,parent_id integer REFERENCES schema_node(node_id))",[])?
+                let inserted = pg_strings(pg_read(.Returning,"INSERT INTO schema_node DEFAULT VALUES RETURNING node_id",[])?)?
+                let id = std.num.parse_i64(inserted[0][0]) ?? fail sql.Error.Decode
+                node.add_reference(PgInlineReference { column: "new_parent_fk_id",target: node.table.clone(),
+                    target_column: "node_id",width: .Regular,nullable: true,cascade: true })?
+                assert sql.exec("UPDATE schema_node SET new_parent_fk_id=?", [.Int(id)])? == 1
+                node.flush()?
+                assert pg_column_has_index(node.table.name,"new_parent_fk_id")?
+                assert node.table.references("new_parent_fk_id",node.table)?
+                assert pg_strings(pg_read(.Query,"SELECT new_parent_fk_id FROM schema_node",[])?)? == inserted
+            }
+        }
+    }
+}
+
+test "postgres schema.tests.SchemaTests.test_rename_column_renames_deferred_sql_references" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_column_test_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            defer { let _ = (try sql.Db.rollback(tx)).ok() }
+            provide { sql.InTx(tx) } {
+                pg_column_test_schema()?
+                let author = PgSchemaTable { name: "schema_author" }
+                let _ = PgCharacterField { name: "name",storage: .Varchar(255) }.create_table(author.name)?
+                let book = PgTableEditor.new(PgSchemaTable { name: "schema_book" })
+                book.create()?
+                book.add_reference(PgInlineReference { column: "author_id",target: author.clone(),cascade: true })?
+                book.add_character(PgCharacterField { name: "title",storage: .Varchar(100),indexed: true })?
+                book.rename("title","renamed_title")?
+                book.rename("author_id","renamed_author_id")?
+                let statements = book.deferred_sql()?
+                assert statements.len() > 0
+                for statement in statements {
+                    assert !statement.references_column("book","title")
+                    assert !statement.references_column("book","author_id")
+                    assert !statement.references_column(book.table.name,"title")
+                    assert !statement.references_column(book.table.name,"author_id")
+                    assert statement.references_column(book.table.name,"renamed_title") || statement.references_column(book.table.name,"renamed_author_id")
+                }
+                book.flush()?
+                assert book.table.references("renamed_author_id",author)?
+                assert pg_column_has_index(book.table.name,"renamed_title")?
+                assert pg_column_has_index(book.table.name,"renamed_author_id")?
+            }
+        }
+    }
+}
+
+test "postgres schema.tests.SchemaTests.test_namespaced_db_table_foreign_key_reference" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_column_test_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            defer { let _ = (try sql.Db.rollback(tx)).ok() }
+            provide { sql.InTx(tx) } {
+                pg_column_test_schema()?
+                let schema = "django_schema_tests_${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+                let _ = sql.exec("CREATE SCHEMA $schema",[])?
+                let author = PgTableEditor.new(PgSchemaTable { name: "schema_author" })
+                let book = PgTableEditor.new(PgSchemaTable { name: "schema_book",schema: schema.clone() })
+                author.create()?
+                book.create()?
+                book.add_reference(PgInlineReference { column: "author_id",target: author.table.clone(),cascade: true })?
+                book.flush()?
+                assert book.table.references("author_id",author.table)?
+                assert pg_column_has_index(book.table.quoted()?,"author_id")?
+            }
+        }
+    }
+}
+
+test "postgres schema.tests.SchemaTests.test_alter_serial_auto_field_to_bigautofield" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_column_test_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            defer { let _ = (try sql.Db.rollback(tx)).ok() }
+            provide { sql.InTx(tx) } {
+                pg_column_test_schema()?
+                let table = PgSchemaTable { name: "schema_serialautofield" }
+                let _ = sql.exec("CREATE TABLE schema_serialautofield (id smallserial NOT NULL PRIMARY KEY)",[])?
+                let sequence = "schema_serialautofield_id_seq"
+                table.alter_serial("id",.Big)?
+                assert pg_column_sequence_type(table.name,sequence)? == "bigint"
+                table.alter_serial("id",.Regular,"renamed_id")?
+                assert pg_column_sequence_type(table.name,sequence)? == "integer"
+                let row = pg_read(.Returning,"INSERT INTO schema_serialautofield DEFAULT VALUES RETURNING renamed_id",[])?
+                assert pg_strings(row)? == [["1"]]
+            }
+        }
+    }
+}
+
+test "postgres schema.tests.SchemaTests.test_alter_field_default_doesnt_perform_queries" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_column_test_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            defer { let _ = (try sql.Db.rollback(tx)).ok() }
+            provide { sql.InTx(tx) } {
+                pg_column_test_schema()?
+                let table = PgSchemaTable { name: "schema_authorwithdefaultheight" }
+                let _ = sql.exec("CREATE TABLE schema_authorwithdefaultheight (id bigserial PRIMARY KEY,name varchar(255) NOT NULL)",[])?
+                let height = PgPositiveColumn { table: move table,column: "height",nullable: true,default_value: .Some(42) }
+                height.add()?
+                let initial = height.default_value ?? fail sql.Error.Usage
+                provide { PgColumnCapture } {
+                    height.alter(true,.Some(initial*2))?
+                    assert PgColumnLog.statements().is_empty()
+                }
+                assert height.default_value == .Some(84)
+            }
+        }
+    }
+}
+
+test "postgres schema.tests.SchemaTests.test_unique_no_unnecessary_fk_drops" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_column_test_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            defer { let _ = (try sql.Db.rollback(tx)).ok() }
+            provide { sql.InTx(tx) } {
+                pg_column_test_schema()?
+                let field = PgCharacterField { name: "name",storage: .Varchar(254),unique: true }
+                let column = field.create_table("schema_author")?
+                let author = PgSchemaTable { name: "schema_author" }
+                let book = PgTableEditor.new(PgSchemaTable { name: "schema_book" })
+                book.create()?
+                book.add_reference(PgInlineReference { column: "author_id",target: author.clone(),cascade: true })?
+                book.flush()?
+                field.storage = .Varchar(255)
+                provide { PgColumnCapture } {
+                    column.alter(field)?
+                    let calls = PgColumnLog.statements()
+                    assert calls.len() == 1 && calls[0].contains("ALTER COLUMN")
+                }
+                assert book.table.references("author_id",author)?
+            }
+        }
+    }
+}
+
+test "postgres schema.tests.SchemaTests.test_unique_and_reverse_m2m" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_column_test_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            defer { let _ = (try sql.Db.rollback(tx)).ok() }
+            provide { sql.InTx(tx) } {
+                pg_column_test_schema()?
+                let tag = PgSchemaTable { name: "schema_tag" }
+                let _ = PgCharacterField { name: "title",storage: .Varchar(255) }.create_table(tag.name)?
+                let field = PgCharacterField { name: "slug",storage: .Varchar(50),unique: true,indexed: true }
+                let column = field.add(tag.name)?
+                let book = PgTableEditor.new(PgSchemaTable { name: "schema_book" })
+                book.create()?
+                let membership = PgTableEditor.new(PgSchemaTable { name: "schema_book_tags" })
+                membership.create()?
+                membership.add_reference(PgInlineReference { column: "book_id",target: book.table.clone(),cascade: true })?
+                membership.add_reference(PgInlineReference { column: "tag_id",target: tag.clone(),cascade: true })?
+                membership.flush()?
+                let _ = sql.exec("ALTER TABLE schema_book_tags ADD UNIQUE (book_id,tag_id)",[])?
+                field.storage = .Varchar(75)
+                provide { PgColumnCapture } {
+                    column.alter(field)?
+                    let calls = PgColumnLog.statements()
+                    assert calls.len() == 1 && calls[0].contains("ALTER COLUMN")
+                }
+                let _ = sql.exec("INSERT INTO schema_tag(title,slug) VALUES ('foo','foo')",[])?
+                let _ = sql.exec("SAVEPOINT duplicate_slug",[])?
+                assert (try sql.exec("INSERT INTO schema_tag(title,slug) VALUES ('bar','foo')",[])) is .Err(.UniqueViolation)
+                let _ = sql.exec("ROLLBACK TO SAVEPOINT duplicate_slug",[])?
+                assert membership.table.references("tag_id",tag)?
+            }
+        }
+    }
+}

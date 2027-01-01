@@ -1,0 +1,136 @@
+namespace briar
+
+/// PostgreSQL supports deferrable plain keys as constraints. Expression,
+/// partial, covering and NULLS DISTINCT keys use standalone unique indexes.
+@derive(std.Eq)
+pub enum PgUniqueKey { Column(str), Upper(str), Lower(str) }
+
+@derive(std.Eq)
+pub struct PgColumnUnique {
+    pub name: str,
+    pub keys: Vec<PgUniqueKey>,
+    pub include: Vec<str> = [],
+    pub starts_with: Option<(str,str)> = .None,
+    pub nulls_distinct: Option<bool> = .None,
+    pub deferrable: Option<PgDeferral> = .None,
+}
+
+priv fn pg_unique_keys_are_plain(rule: PgColumnUnique) -> bool {
+    if !rule.include.is_empty() || rule.starts_with.is_some() || rule.nulls_distinct.is_some() { return false }
+    for key in rule.keys { if !(key is .Column(_)) { return false } }
+    true
+}
+
+priv fn pg_unique_mode(mode: PgDeferral) -> str {
+    if mode == .Deferred { "DEFERRED" } else { "IMMEDIATE" }
+}
+
+pub fn PgColumnUnique.create_sql(rule: PgColumnUnique,model: Model) -> PgIndexSql fails { sql.Error } {
+    let name = pg_col_ident(rule.name)?
+    let table = pg_col_ident(model.table)?
+    let keys: Vec<str> = []
+    let refs: Vec<str> = []
+    let payload: Vec<str> = []
+    if rule.keys.is_empty() || rule.keys.len()+rule.include.len() > 32 { fail sql.Error.Usage }
+    for part in rule.keys {
+        let field = match part {
+            .Column(key) => key.clone(),
+            .Upper(key) => key.clone(),
+            .Lower(key) => key.clone(),
+        }
+        let col = pg_ex_column(model,field)?
+        if !(part is .Column(_)) {
+            let item = model.field(field) ?? fail sql.Error.Usage
+            if item.kind != .Text { fail sql.Error.Usage }
+        }
+        let expression = match part {
+            .Column(_) => col.clone(),.Upper(_) => "UPPER($col)",.Lower(_) => "LOWER($col)",
+        }
+        if keys.contains(expression) { fail sql.Error.Usage }
+        keys.push(move expression)
+        if !refs.contains(field) { refs.push(field.clone()) }
+    }
+    let columns = std.text.join(keys,", ")
+    let statement = ""
+    if pg_unique_keys_are_plain(rule) {
+        statement = "ALTER TABLE $table ADD CONSTRAINT $name UNIQUE ($columns)"
+        if rule.deferrable is .Some(mode) { statement.push(" DEFERRABLE INITIALLY ${pg_unique_mode(mode)}") }
+    } else {
+        if rule.deferrable.is_some() { fail sql.Error.Usage }
+        statement = "CREATE UNIQUE INDEX $name ON $table ($columns)"
+        for field in rule.include {
+            let col = pg_ex_column(model,field)?
+            if payload.contains(col) || keys.contains(col) { fail sql.Error.Usage }
+            payload.push(move col)
+            if !refs.contains(field) { refs.push(field.clone()) }
+        }
+        if !payload.is_empty() { statement.push(" INCLUDE (${std.text.join(payload,", ")})") }
+        if rule.nulls_distinct is .Some(distinct) {
+            statement.push(if distinct { " NULLS DISTINCT" } else { " NULLS NOT DISTINCT" })
+        }
+        if rule.starts_with is .Some(filter) {
+            let field = model.field(filter.0) ?? fail sql.Error.Usage
+            if field.kind != .Text { fail sql.Error.Usage }
+            let col = pg_ex_column(model,filter.0)?
+            let prefix = pg_ex_literal(filter.1)?
+            statement.push(" WHERE starts_with($col, $prefix)")
+            if !refs.contains(filter.0) { refs.push(filter.0.clone()) }
+        }
+    }
+    PgIndexSql { sql: move statement,table: model.table.clone(),columns: move refs }
+}
+
+pub fn PgColumnUnique.add(rule: PgColumnUnique,model: Model) -> PgIndexSql needs { sql.Db } fails { sql.Error } {
+    let definition = rule.create_sql(model)?
+    let _ = sql.exec(definition.sql,[])?
+    definition
+}
+
+pub fn PgColumnUnique.remove(rule: PgColumnUnique,model: Model) needs { sql.Db } fails { sql.Error } {
+    let _ = rule.create_sql(model)?
+    let table = pg_col_ident(model.table)?
+    let name = pg_col_ident(rule.name)?
+    let _ = sql.exec("LOCK TABLE $table IN ACCESS EXCLUSIVE MODE",[])?
+    let info = model.pg_index_info(rule.name)? ?? fail sql.Error.Usage
+    if !info.unique || info.method != "btree" || info.include != rule.include { fail sql.Error.Usage }
+    if pg_unique_keys_are_plain(rule) {
+        let sql_text = "SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid=pg_catalog.to_regclass(?) AND conname=CAST(? AS text) AND contype='u'"
+        if pg_read(.Query,sql_text,[sql.text(table),sql.text(rule.name)])?.items.len() != 1 { fail sql.Error.Usage }
+        let _ = sql.exec("ALTER TABLE $table DROP CONSTRAINT $name",[])?
+    } else {
+        let schema = pg_col_ident(info.schema)?
+        let _ = sql.exec("DROP INDEX $schema.$name",[])?
+    }
+}
+
+/// Affect matching deferrable constraints in this transaction. Use unique
+/// constraint names within a schema because SET CONSTRAINTS is schema-scoped.
+pub fn PgColumnUnique.set_mode(rule: PgColumnUnique,mode: PgDeferral) needs { sql.Db } fails { sql.Error } {
+    if rule.deferrable.is_none() || !pg_unique_keys_are_plain(rule) { fail sql.Error.Usage }
+    let name = pg_col_ident(rule.name)?
+    let _ = sql.exec("SET CONSTRAINTS $name ${pg_unique_mode(mode)}",[])?
+}
+
+/// Match Django's introspection convention. NULL positions are expressions,
+/// and trailing entries include non-key covering columns.
+pub fn PgColumnUnique.columns(rule: PgColumnUnique,model: Model) -> Vec<Option<str>>
+    needs { sql.Db } fails { sql.Error } {
+    let table = pg_col_ident(model.table)?
+    let query = r#"SELECT a.attname::text
+        FROM pg_catalog.pg_index i
+        JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid
+        CROSS JOIN LATERAL generate_series(0,i.indnatts-1) p
+        LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[p]
+        WHERE i.indrelid=pg_catalog.to_regclass(?) AND c.relname=CAST(? AS text)
+        AND i.indisunique ORDER BY p"#
+    let rows = pg_read(.Query,query,[sql.text(table),sql.text(rule.name)])?
+    let result: Vec<Option<str>> = []
+    for row in rows.items {
+        match row.vals[0] {
+            .Null => { result.push(.None) },
+            .Text(key) => { result.push(.Some(key.clone())) },
+            _ => fail sql.Error.Decode,
+        }
+    }
+    result
+}
