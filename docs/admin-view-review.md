@@ -2,6 +2,8 @@
 
 `AdminPortal` serves an authenticated HTML interface for explicitly registered SQLite models. It builds on `AdminSite`, the result grid, the database session store, and `TemplateResponse`. You can mount it alongside the generated administration views. It does not replace the default routes.
 
+See [optional admin handlers](admin-handlers.md) for staff links, text shortcuts, form assets, user and group editing, related saves and nested deletion.
+
 ## Register models
 
 Keep the database table separate from the human-readable name. A model can live under a different app or use a localized plural label. All configuration is application-owned.

@@ -86,3 +86,7 @@ Run `blood test --frozen --engine native mail*_tests.blood services_tests.blood`
 ## Wire format check
 
 Run `python3 scripts/check_mail.py` from the repository root in Linux or WSL. It uses a private temporary directory and an independent Python MIME parser. The check verifies the blind recipient is present in the envelope and absent from the message bytes, then checks the decoded headers, text and HTML alternatives, binary attachment and nested email. It does not submit a message for delivery.
+
+## International recovery addresses
+
+`set_verified_international_email` records a verified contact. Verify ownership before calling it. `PasswordResetForm.international()` opts in to bare mailbox addresses with Unicode letters or numbers in the local part. The ordinary form keeps its stricter defaults. The opt-in path preserves the intended recipient in a [local outbox](../framework/mail_international.blood). It does not negotiate SMTPUTF8. Do not pass international addresses to an ASCII-only transport.
