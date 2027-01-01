@@ -1,0 +1,137 @@
+namespace briar
+
+/// ASGI frames delimit the body independently of the untrusted length header.
+/// The hard cap covers the entire request, including multipart data. Per-form
+/// and raw-body limits are checked only when those representations are read.
+pub struct AsgiInput {
+    pub max_bytes: u64 = 1048576,
+    pub max_fields: u64 = 1000,
+    pub limits: RequestLimits = RequestLimits {},
+    priv bytes: Vec<u8> = [],
+    priv done: bool = false,
+    priv gone: bool = false,
+}
+
+pub fn AsgiInput.received(input: AsgiInput) -> u64 { input.bytes.len() }
+pub fn AsgiInput.complete(input: AsgiInput) -> bool { input.done && !input.gone }
+pub fn AsgiInput.disconnected(input: AsgiInput) -> bool { input.gone }
+
+pub fn AsgiInput.disconnect(mut input: AsgiInput) {
+    input.gone = true
+    input.bytes = []
+}
+
+pub fn AsgiInput.receive(mut input: AsgiInput,kind: str,body: [u8] = [],more_body: bool = false)
+    fails { Batch15Error } {
+    if kind == "http.disconnect" { input.disconnect(); return }
+    if input.gone { fail Batch15Error.ValueError("The client disconnected.") }
+    if input.done {
+        fail Batch15Error.ValueError("Invalid ASGI message after request body: $kind")
+    }
+    if kind != "http.request" {
+        fail Batch15Error.ValueError("Invalid ASGI message while reading request body: $kind")
+    }
+    if input.received() > input.max_bytes || body.len > input.max_bytes-input.received() {
+        input.disconnect()
+        fail Batch15Error.RequestDataTooBig("Request exceeds the transport limit.")
+    }
+    for byte in body { input.bytes.push(byte) }
+    input.done = !more_body
+}
+
+pub fn AsgiInput.request(input: AsgiInput,method: http.Method,content_type: str)
+    -> RequestBody fails { RequestBodyError } {
+    if !input.complete() { fail RequestBodyError.Length }
+    RequestBody.new(method,content_type,input.bytes,.None,input.max_fields,input.max_bytes,input.limits)?
+}
+
+/// A caller-owned set of validated uploads. Always close the set after use.
+/// The storage directory must be private and outside any served directories.
+pub struct AsgiMultipart {
+    pub fields: QueryDict,
+    priv files: Vec<UploadedFile>,
+    priv stored: Vec<(u64,str)> = [],
+    priv root: str,
+}
+
+pub fn AsgiMultipart.count(form: AsgiMultipart) -> u64 { form.files.len() }
+
+pub fn AsgiMultipart.on_disk(form: AsgiMultipart,index: u64) -> bool {
+    for pair in form.stored { if pair.0 == index { return true } }
+    false
+}
+
+pub fn AsgiMultipart.read(form: AsgiMultipart,field: str,limit: u64 = 1048576)
+    -> Vec<u8> needs { std.sys.Fs } fails { UploadError } {
+    let i = form.files.len()
+    while i > 0 {
+        i -= 1
+        if form.files[i].field != field { continue }
+        for pair in form.stored {
+            if pair.0 == i { return read_upload(form.root,pair.1,limit)? }
+        }
+        if form.files[i].data.len() > limit { fail UploadError.Limit }
+        return form.files[i].data.clone()
+    }
+    fail UploadError.Invalid
+}
+
+pub fn AsgiMultipart.close(mut form: AsgiMultipart) needs { std.sys.Fs } fails { UploadError } {
+    let left: Vec<(u64,str)> = []
+    for pair in form.stored {
+        if (try delete_upload(form.root,pair.1)).is_err() { left.push(pair.clone()) }
+    }
+    form.files = []
+    form.stored = move left
+    if !form.stored.is_empty() { fail UploadError.Storage }
+}
+
+pub fn AsgiInput.multipart(input: AsgiInput,media: str,root: str,file_memory: u64 = 2621440)
+    -> AsgiMultipart needs { std.sys.Fs,std.sys.Random } fails { UploadError } {
+    if !input.complete() { fail UploadError.Invalid }
+    let slices = UploadSlices { memory: if input.received() > file_memory { 0 } else { file_memory } }
+    let data = decode_multipart(media,input.bytes,input.max_fields,input.max_bytes,
+        upload_append,input.limits,mut slices)?
+    let form = AsgiMultipart { fields: QueryDict { pairs: move data.pairs },files: move data.files,root: root.clone() }
+    errdefer { let _ = try form.close() }
+    for (index,start,size) in slices.ranges {
+        let key = store_upload_bytes(root,input.bytes[start..start+size])?
+        form.stored.push((index,move key))
+    }
+    // Base64 values must first be decoded and validated by the part parser.
+    for i in 0..form.files.len() {
+        if form.files[i].data.len() > slices.memory {
+            let key = store_upload_bytes(root,form.files[i].data)?
+            form.stored.push((i,move key))
+            form.files[i].data = []
+        }
+    }
+    form
+}
+
+pub enum AsgiQuery { Text(str), Bytes(Vec<u8>) }
+
+pub struct AsgiScope {
+    pub kind: str = "http",
+    pub method: http.Method = .Get,
+    pub path: str = "/",
+    pub root_path: str = "",
+    pub query: AsgiQuery = .Text(""),
+    pub headers: Vec<(str,str)> = [],
+}
+
+pub fn AsgiScope.headers_of(scope_data: AsgiScope) -> HttpHeaders {
+    HttpHeaders.from_environ(normalize_asgi_headers(scope_data.headers))
+}
+
+pub fn AsgiScope.request(scope_data: AsgiScope,input: AsgiInput) -> RequestBody fails { RequestBodyError } {
+    let media = scope_data.headers_of().get("Content-Type") ?? ""
+    input.request(scope_data.method,media)?
+}
+
+pub fn AsgiScope.multipart(scope_data: AsgiScope,input: AsgiInput,root: str,file_memory: u64 = 2621440)
+    -> AsgiMultipart needs { std.sys.Fs,std.sys.Random } fails { UploadError } {
+    if scope_data.method != .Post { fail UploadError.Invalid }
+    let media = scope_data.headers_of().get("Content-Type") ?? fail UploadError.Invalid
+    input.multipart(media,root,file_memory)?
+}

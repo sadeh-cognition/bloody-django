@@ -1,0 +1,142 @@
+namespace briar
+
+// From Django 5.2.20 tests/asgi/tests.py. See compatibility/LICENSE.Django.
+priv const ASGI_TOO_BIG: str = "Request body exceeded settings.DATA_UPLOAD_MAX_MEMORY_SIZE."
+
+priv fn asgi_raw(text: str,limit: Option<u64>,media: str = "application/octet-stream") -> RequestBody
+    fails { Batch15Error,RequestBodyError } {
+    let source = AsgiInput { limits: RequestLimits { memory: limit } }
+    let spec = AsgiScope { method: .Post, headers: [("content-type",media.clone())] }
+    source.receive("http.request",std.bytes.of_str(text))?
+    spec.request(source)?
+}
+
+test "django asgi.tests.MaxMemorySizeASGITests.test_body_size_not_exceeded_without_content_length" {
+    let req = asgi_raw("xxxxx",.Some(5))?
+    assert req.body()? == std.bytes.of_str("xxxxx")
+}
+
+test "django asgi.tests.MaxMemorySizeASGITests.test_body_size_exceeded_without_content_length" {
+    let req = asgi_raw("xxxxxxxxxx",.Some(5))?
+    assert (try req.body()) is .Err(reason) && reason.message() == ASGI_TOO_BIG
+}
+
+test "django asgi.tests.MaxMemorySizeASGITests.test_body_size_check_fires_before_read" {
+    let req = asgi_raw("xxxxxxxxxx",.Some(5))?
+    assert (try req.body()) is .Err(reason) && reason.message() == ASGI_TOO_BIG
+    assert !req.started && !req.cached && req.stream.remaining() == 10
+}
+
+test "django asgi.tests.MaxMemorySizeASGITests.test_post_size_exceeded_without_content_length" {
+    let req = asgi_raw("a=xxxxxxxxxx",.Some(5),"application/x-www-form-urlencoded")?
+    assert (try req.post()) is .Err(reason) && reason.message() == ASGI_TOO_BIG
+}
+
+test "django asgi.tests.MaxMemorySizeASGITests.test_no_limit" {
+    let text = std.text.repeat("x",100)
+    let req = asgi_raw(text,.None)?
+    assert req.body()? == std.bytes.of_str(text)
+}
+
+test "django asgi.tests.MaxMemorySizeASGITests.test_read_body_no_limit" {
+    let input = AsgiInput { limits: RequestLimits { memory: .None } }
+    let chunk = std.bytes.of_str(std.text.repeat("x",100))
+    input.receive("http.request",chunk,true)?
+    assert !input.complete()
+    input.receive("http.request",chunk,false)?
+    let req = input.request(.Post,"application/octet-stream")?
+    assert req.read() == std.bytes.of_str(std.text.repeat("x",200))
+}
+
+test "django asgi.tests.MaxMemorySizeASGITests.test_non_multipart_body_size_enforced" {
+    let req = asgi_raw(std.text.repeat("x",100),.Some(10))?
+    assert (try req.body()) is .Err(reason) && reason.message() == ASGI_TOO_BIG
+}
+
+priv fn check_asgi_file(short_length: bool)
+    needs { std.sys.Fs,std.sys.Random } fails { UploadError,Batch15Error } {
+    let value = std.text.repeat("x",100)
+    let preamble = "--testboundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.txt\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    let bytes = std.bytes.of_str("${preamble}${value}\r\n--testboundary--\r\n")
+    let length = if short_length { "9" } else { "${bytes.len()}" }
+    let limits = if short_length { RequestLimits {} } else { RequestLimits { memory: .Some(10) } }
+    let input = AsgiInput { limits }
+    let spec = AsgiScope { method: .Post, headers: [
+        ("content-type","multipart/form-data; boundary=testboundary"),("content-length",length.clone()),
+    ] }
+    assert spec.headers_of().get("Content-Length") == .Some(length.clone())
+    input.receive("http.request",bytes)?
+    let form = spec.multipart(input,"/private",10)?
+    assert form.count() == 1 && form.on_disk(0) && form.files[0].data.is_empty()
+    assert form.read("file")? == std.bytes.of_str(value)
+    let key = form.stored[0].1.clone()
+    form.close()?
+    assert (try read_upload("/private",key)).is_err()
+}
+
+test "django asgi.tests.MaxMemorySizeASGITests.test_multipart_file_upload_not_limited_by_data_upload_max" {
+    provide { std.sys.MemFs,std.sys.Random.Fixed } { check_asgi_file(false)? }
+}
+
+test "django asgi.tests.MaxMemorySizeASGITests.test_multipart_file_upload_limited_by_file_upload_max" {
+    provide { std.sys.MemFs,std.sys.Random.Fixed } { check_asgi_file(true)? }
+}
+
+priv fn receive_all_chunks(media: str) -> RequestBody fails { Batch15Error,RequestBodyError } {
+    let source = AsgiInput { limits: RequestLimits { memory: .Some(15) } }
+    source.receive("http.request",std.bytes.of_str("xxxxxxxxxx"),true)?
+    source.receive("http.request",std.bytes.of_str("yyyyyyyyyy"),true)?
+    assert source.received() == 20 && !source.complete()
+    source.receive("http.request",std.bytes.of_str("zzzzzzzzzz"))?
+    assert source.complete() && source.received() == 30
+    source.request(.Post,media)?
+}
+
+test "django asgi.tests.MaxMemorySizeASGITests.test_read_body_buffers_all_chunks" {
+    let req = receive_all_chunks("application/octet-stream")?
+    assert (try req.body()) is .Err(.BodyTooLarge)
+    assert req.read() == std.bytes.of_str("xxxxxxxxxxyyyyyyyyyyzzzzzzzzzz")
+}
+
+test "django asgi.tests.MaxMemorySizeASGITests.test_read_body_multipart_not_limited" {
+    let req = receive_all_chunks("multipart/form-data; boundary=testboundary")?
+    assert req.read() == std.bytes.of_str("xxxxxxxxxxyyyyyyyyyyzzzzzzzzzz")
+}
+
+test "ASGI transport cap discards partial data even with an unlimited application budget" {
+    let input = AsgiInput { max_bytes: 3,limits: RequestLimits { memory: .None } }
+    input.receive("http.request",[255,0],true)?
+    assert (try input.request(.Post,"")) is .Err(.Length)
+    assert (try input.receive("http.request",[1,2])) is .Err(.RequestDataTooBig(_))
+    assert input.disconnected() && input.received() == 0
+    assert (try input.request(.Post,"")) is .Err(.Length)
+}
+
+test "django asgi.tests.ASGITest.test_meta_not_modified_with_repeat_headers" {
+    let spec = AsgiScope {}
+    for i in 0..200000 { spec.headers.push(("foo","bar")) }
+    let entries = normalize_asgi_headers(spec.headers)
+    // Each entry is one write to the environ. Combining happens before that.
+    assert entries.len() == 1 && entries[0].0 == "HTTP_FOO"
+    let headers = HttpHeaders.from_environ(entries)
+    let combined = headers.get("foo") ?? ""
+    assert combined.split(",").len() == 200000
+    let expected = std.text.repeat("bar,",199999)
+    expected.push("bar")
+    assert combined == expected
+}
+
+test "django asgi.tests.ASGITest.test_underscores_in_headers_ignored" {
+    let spec = AsgiScope { headers: [("some_header","1")] }
+    let entries = normalize_asgi_headers(spec.headers)
+    assert entries.is_empty()
+    let h = spec.headers_of()
+    assert h.get("Some_Header").is_none() && h.get("Some-Header").is_none()
+}
+
+test "ASGI metadata leaves content headers unprefixed and joins case variants" {
+    let raw = [("Content-Type","text/plain"),("content-length","77"),("Referer","Scotland"),("referer","Wales")]
+    let values = normalize_asgi_headers(raw)
+    assert values.len() == 3 && values[0].0 == "CONTENT_TYPE" && values[1].0 == "CONTENT_LENGTH"
+    assert values[2].0 == "HTTP_REFERER" && values[2].1 == "Scotland,Wales"
+}
