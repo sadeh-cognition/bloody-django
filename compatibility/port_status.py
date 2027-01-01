@@ -141,6 +141,7 @@ MIXINS = {
     "sessions_tests.tests.SessionTestsMixin": "DatabaseSessionTests",
     "csrf_tests.tests.CsrfViewMiddlewareTestMixin": "CsrfViewMiddlewareTests",
     "order_with_respect_to.base_tests.BaseOrderWithRespectToTests": "order_with_respect_to.tests.OrderWithRespectToBaseTests",
+    "model_fields.test_generatedfield.GeneratedFieldTestMixin": "StoredGeneratedFieldTests",
 }
 
 
