@@ -1,0 +1,158 @@
+namespace briar
+
+// Model draft conventions adapted from django/core/management/commands/inspectdb.py
+// (Django 5.2.20). Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django. The adapter has no Python dependency.
+
+priv fn pg_inspect_literal(value: str) -> str {
+    let quote = if value.contains("'") && !value.contains("\"") { "\"" } else { "'" }
+    let text = quote.clone()
+    for ch in value.chars() {
+        let c: u32 = ch
+        if c == 92 { text.push("\\\\") }
+        else if c == 10 { text.push("\\n") }
+        else if c == 13 { text.push("\\r") }
+        else if c == 9 { text.push("\\t") }
+        else if c < 32 || c == 127 {
+            let code = std.enc.hex_str([c.to_u8()])
+            text.push("\\x$code")
+        }
+        else if (c == 39 && quote == "'") || (c == 34 && quote == "\"") {
+            text.push("\\")
+            text.push_char(ch)
+        }
+        else { text.push_char(ch) }
+    }
+    text.push(quote)
+    text
+}
+
+priv fn pg_inspect_class(table: str) -> str {
+    let name = ""
+    let start = true
+    for ch in table.chars() {
+        let lower = std.text.lower_char(ch)
+        let upper = std.text.upper_char(ch)
+        let value = if start { upper } else { lower }
+        let c: u32 = value
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { name.push_char(value) }
+        start = lower == upper
+    }
+    if name.is_empty() || name == "None" || name == "True" || name == "False" { return "Table$name" }
+    if std.text.is_ascii_digit(name.byte(0)) { return "Table$name" }
+    name
+}
+
+priv fn pg_inspect_attr(column: PgColumnInfo, used: Vec<str>) -> str {
+    let name = ""
+    for i in 0..column.name.len() {
+        let b = column.name.byte(i)
+        if std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) { name.push_char(std.text.Char(b.to_u32())) }
+        else if !name.is_empty() && !name.ends_with("_") { name.push("_") }
+    }
+    name = std.text.lower(name)
+    if !column.foreign_table.is_empty() && name.ends_with("_id") { name = name[0..name.len()-3].clone() }
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { name = "field_$name" }
+    if name.ends_with("_") { name.push("field") }
+    match name {
+        "and" | "as" | "assert" | "async" | "await" | "break" | "class" | "continue" | "def" |
+        "del" | "elif" | "else" | "except" | "finally" | "for" | "from" | "global" | "if" | "import" |
+        "in" | "is" | "lambda" | "nonlocal" | "not" | "or" | "pass" | "raise" | "return" | "try" |
+        "while" | "with" | "yield" | "objects" | "pk" => name.push("_field"),
+        _ => {},
+    }
+    let base = name.clone()
+    let k = 0u64
+    while used.contains(name) { name = "${base}_$k"; k += 1 }
+    name
+}
+
+priv fn pg_inspect_line(column: PgColumnInfo, name: str, unique: bool, single_pk: bool) -> str {
+    let args: Vec<str> = []
+    let field = column.field_type.clone()
+    let prefix = "models."
+    let review = false
+    let dbcolumn = name.clone()
+    if !column.foreign_table.is_empty() {
+        args.push(pg_inspect_literal(pg_inspect_class(column.foreign_table)))
+        args.push("models.DO_NOTHING")
+        if column.foreign_column != "id" {
+            args.push("to_field=${pg_inspect_literal(column.foreign_column)}")
+        }
+        field = if unique || single_pk { "OneToOneField" } else { "ForeignKey" }
+        dbcolumn.push("_id")
+    }
+    else if field.ends_with("RangeField") { prefix = "django.contrib.postgres.fields." }
+    else if field.is_empty() { field = "TextField"; review = true }
+    if dbcolumn != column.name { args.push("db_column=${pg_inspect_literal(column.name)}") }
+    if single_pk { args.push("primary_key=True") }
+    else if unique && column.foreign_table.is_empty() { args.push("unique=True") }
+    if !column.max_length.is_empty() { args.push("max_length=${column.max_length}") }
+    if column.nullable { args.push("blank=True"); args.push("null=True") }
+    if !column.comment.is_empty() { args.push("db_comment=${pg_inspect_literal(column.comment)}") }
+    let body = std.text.join(args,", ")
+    let line = "    $name = $prefix$field($body)"
+    if review { line.push("  # Field type requires review.") }
+    if column.generated { line.push("  # Generated expression requires review.") }
+    line
+}
+
+pub fn PgInspectedTable.render(table: PgInspectedTable) -> str {
+    let names: Vec<str> = []
+    let keys: Vec<str> = []
+    let out = "class ${pg_inspect_class(table.relation.name)}(models.Model):\n"
+    for column in table.columns {
+        let name = pg_inspect_attr(column,names)
+        if column.primary { keys.push(pg_inspect_literal(name)) }
+        names.push(move name)
+    }
+    if keys.len() > 1 {
+        let fields = std.text.join(keys,", ")
+        out.push("    pk = models.CompositePrimaryKey($fields)\n")
+    }
+    for i in 0..table.columns.len() {
+        let col = table.columns[i]
+        let primary = col.primary && keys.len() == 1
+        if primary && col.name == "id" && col.field_type == "AutoField" && col.comment.is_empty() { continue }
+        out.push(pg_inspect_line(col,names[i],table.unique_columns.contains(col.name),primary))
+        out.push("\n")
+    }
+    if table.unsupported_unique { out.push("    # A unique constraint could not be introspected.\n") }
+    out.push("    class Meta:\n        managed = False")
+    if table.relation.kind == .View || table.relation.kind == .MaterializedView {
+        out.push("  # Created from a view. Don't remove.")
+    }
+    if table.relation.kind == .Partition { out.push("  # Created from a partition. Don't remove.") }
+    out.push("\n        db_table = ${pg_inspect_literal(table.relation.name)}\n")
+    if !table.relation.comment.is_empty() {
+        out.push("        db_table_comment = ${pg_inspect_literal(table.relation.comment)}\n")
+    }
+    if !table.unique_groups.is_empty() {
+        let tuples: Vec<str> = []
+        for group in table.unique_groups {
+            let fields: Vec<str> = []
+            for name in group {
+                for i in 0..table.columns.len() {
+                    if table.columns[i].name == name { fields.push(pg_inspect_literal(names[i])) }
+                }
+            }
+            if fields.len() > 1 {
+                let body = std.text.join(fields,", ")
+                tuples.push("($body)")
+            }
+        }
+        let groups = std.text.join(tuples,", ")
+        out.push("        unique_together = ($groups,)\n")
+    }
+    out
+}
+
+/// Return a human-reviewable draft only. No generated code is run.
+pub fn PgInspection.render(options: PgInspection) -> str needs { sql.Db } fails { sql.Error } {
+    let text = "# Review model drafts before use.\nfrom django.db import models\nimport django.contrib.postgres.fields\n"
+    for table in options.catalog()? {
+        text.push("\n\n")
+        text.push(table.render())
+    }
+    text
+}

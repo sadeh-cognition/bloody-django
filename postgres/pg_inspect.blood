@@ -1,0 +1,176 @@
+namespace briar
+
+// Catalog access for PostgreSQL 16/17. Bind all schema/table selectors.
+// Schema-qualified lookups also work for names which need quoting in DDL.
+@derive(Copy, std.Eq, std.Show)
+pub enum PgRelationKind { Table, Foreign, View, MaterializedView, Partition, PartitionedTable }
+
+pub struct PgInspection {
+    pub schema: str,
+    pub include_views: bool = false,
+    pub include_partitions: bool = false,
+    pub tables: Vec<str> = [],
+    pub table_name_filter: Option<fn(str) -> bool> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PgRelationInfo {
+    pub schema: str,
+    pub name: str,
+    pub kind: PgRelationKind,
+    pub comment: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PgSequenceInfo { pub table: str, pub column: str, pub name: str }
+
+@derive(std.Eq, std.Show)
+pub struct PgColumnInfo {
+    pub name: str,
+    pub type_name: str,
+    pub field_type: str,
+    pub nullable: bool,
+    pub comment: str,
+    pub max_length: str,
+    pub auto: bool,
+    pub generated: bool,
+    pub primary: bool,
+    pub foreign_table: str,
+    pub foreign_column: str,
+    pub foreign_schema: str,
+}
+
+pub struct PgInspectedTable {
+    pub relation: PgRelationInfo,
+    pub columns: Vec<PgColumnInfo>,
+    pub unique_groups: Vec<Vec<str>> = [],
+    pub unsupported_unique: bool = false,
+    pub unique_columns: Vec<str> = [],
+}
+
+pub fn PgInspection.relations(options: PgInspection) -> Vec<PgRelationInfo> needs { sql.Db } fails { sql.Error } {
+    let query = r#"SELECT c.relname::text,c.relkind::text,c.relispartition,
+        pg_catalog.obj_description(c.oid,'pg_class')
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace=n.oid
+        WHERE n.nspname=CAST(? AS text) AND c.relkind IN ('r','p','v','m','f')
+        ORDER BY c.relname"#
+    let found: Vec<PgRelationInfo> = []
+    for row in pg_strings(pg_read(.Query,query,[sql.text(options.schema)])?)? {
+        let kind: PgRelationKind = match row[1] {
+            "r" => .Table, "p" => .PartitionedTable, "f" => .Foreign,
+            "v" => .View, "m" => .MaterializedView,
+            _ => fail sql.Error.Decode,
+        }
+        if row[2] == "1" { kind = .Partition }
+        if !options.include_partitions && kind == .Partition { continue }
+        if !options.include_views && (kind == .View || kind == .MaterializedView) { continue }
+        if !options.tables.is_empty() && !options.tables.contains(row[0]) { continue }
+        if options.table_name_filter is .Some(allow) && !allow(row[0]) { continue }
+        found.push(PgRelationInfo { schema: options.schema.clone(),name: row[0].clone(),kind,comment: row[3].clone() })
+    }
+    found
+}
+
+/// Resolve both identity and serial sequence ownership by dependency, even
+/// after a sequence rename. Never advance the sequence to discover its name.
+pub fn PgInspection.sequences(options: PgInspection, table: str) -> Vec<PgSequenceInfo>
+    needs { sql.Db } fails { sql.Error } {
+    let query = r#"SELECT t.relname::text,a.attname::text,s.relname::text
+        FROM pg_catalog.pg_class t JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+        JOIN pg_catalog.pg_depend d ON d.refobjid=t.oid AND d.refclassid='pg_catalog.pg_class'::regclass
+            AND d.classid='pg_catalog.pg_class'::regclass AND d.deptype IN ('a','i')
+        JOIN pg_catalog.pg_class s ON s.oid=d.objid AND s.relkind='S'
+        JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attnum=d.refobjsubid
+        WHERE n.nspname=CAST(? AS text) AND t.relname=CAST(? AS text)
+        ORDER BY a.attnum,s.relname"#
+    let result: Vec<PgSequenceInfo> = []
+    for row in pg_strings(pg_read(.Query,query,[sql.text(options.schema),sql.text(table)])?)? {
+        result.push(PgSequenceInfo { table: row[0].clone(),column: row[1].clone(),name: row[2].clone() })
+    }
+    result
+}
+
+priv fn pg_inspect_type(t: str, auto: bool) -> str {
+    match t {
+        "int2" => if auto { "SmallAutoField" } else { "SmallIntegerField" },
+        "int4" => if auto { "AutoField" } else { "IntegerField" },
+        "int8" => if auto { "BigAutoField" } else { "BigIntegerField" },
+        "float4" | "float8" => "FloatField", "bool" => "BooleanField",
+        "varchar" | "bpchar" => "CharField", "text" => "TextField", "bytea" => "BinaryField",
+        "date" => "DateField", "time" => "TimeField", "timestamp" | "timestamptz" => "DateTimeField",
+        "interval" => "DurationField", "uuid" => "UUIDField", "jsonb" => "JSONField",
+        "int4range" => "IntegerRangeField", "int8range" => "BigIntegerRangeField",
+        "numrange" => "DecimalRangeField", "tstzrange" => "DateTimeRangeField",
+        "daterange" => "DateRangeField",
+        _ => "",
+    }
+}
+
+pub fn PgInspection.describe(options: PgInspection, table: str) -> Vec<PgColumnInfo>
+    needs { sql.Db } fails { sql.Error } {
+    let query = r#"SELECT a.attname::text,t.typname::text,NOT a.attnotnull,
+        pg_catalog.col_description(c.oid,a.attnum),
+        CASE WHEN t.typname IN ('varchar','bpchar') AND a.atttypmod>4 THEN (a.atttypmod-4)::text END,
+        a.attidentity<>'' OR pg_catalog.pg_get_serial_sequence(pg_catalog.quote_ident(n.nspname)||'.'||pg_catalog.quote_ident(c.relname),a.attname) IS NOT NULL,
+        a.attgenerated<>'', EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid=c.oid AND i.indisprimary
+            AND a.attnum=ANY((i.indkey::smallint[])[0:i.indnkeyatts-1])),
+        fk.target,fk.column_name,fk.target_schema,t.typnamespace='pg_catalog'::regnamespace
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
+        JOIN pg_catalog.pg_type t ON t.oid=a.atttypid
+        LEFT JOIN LATERAL (
+          SELECT ref.relname::text AS target,col.attname::text AS column_name,ns.nspname::text AS target_schema
+          FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class ref ON ref.oid=k.confrelid
+          JOIN pg_catalog.pg_namespace ns ON ns.oid=ref.relnamespace
+          JOIN pg_catalog.pg_attribute col ON col.attrelid=k.confrelid AND col.attnum=k.confkey[1]
+          WHERE k.conrelid=c.oid AND k.contype='f' AND k.conkey=ARRAY[a.attnum]
+          ORDER BY k.oid LIMIT 1
+        ) fk ON true
+        WHERE n.nspname=CAST(? AS text) AND c.relname=CAST(? AS text)
+        AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"#
+    let result: Vec<PgColumnInfo> = []
+    for row in pg_strings(pg_read(.Query,query,[sql.text(options.schema),sql.text(table)])?)? {
+        let auto = row[5] == "1"
+        result.push(PgColumnInfo {
+            name: row[0].clone(),type_name: row[1].clone(),nullable: row[2] == "1",comment: row[3].clone(),
+            max_length: row[4].clone(),auto,generated: row[6] == "1",primary: row[7] == "1",
+            foreign_table: row[8].clone(),foreign_column: row[9].clone(),foreign_schema: row[10].clone(),
+            field_type: if row[11] == "1" { pg_inspect_type(row[1],auto) } else { "" },
+        })
+    }
+    result
+}
+
+priv fn pg_inspect_unique(mut model: PgInspectedTable) needs { sql.Db } fails { sql.Error } {
+    let query = r#"SELECT i.indexrelid::text,a.attname::text,i.indpred IS NOT NULL,i.indnkeyatts
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        JOIN pg_catalog.pg_index i ON i.indrelid=c.oid
+        CROSS JOIN LATERAL generate_series(0,i.indnkeyatts-1) AS k(pos)
+        LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND i.indkey[k.pos]=a.attnum
+        WHERE n.nspname=CAST(? AS text) AND c.relname=CAST(? AS text)
+        AND i.indisunique AND NOT i.indisprimary AND i.indisvalid
+        ORDER BY i.indexrelid,k.pos"#
+    let last = ""
+    let group: Vec<str> = []
+    for row in pg_strings(pg_read(.Query,query,[sql.text(model.relation.schema),sql.text(model.relation.name)])?)? {
+        if row[0] != last {
+            if group.len() > 1 { model.unique_groups.push(group.clone()) }
+            group = []
+            last = row[0].clone()
+        }
+        if row[1].is_empty() || row[2] == "1" { model.unsupported_unique = true; continue }
+        if row[3] == "1" { model.unique_columns.push(row[1].clone()) }
+        else { group.push(row[1].clone()) }
+    }
+    if group.len() > 1 { model.unique_groups.push(move group) }
+}
+
+pub fn PgInspection.catalog(options: PgInspection) -> Vec<PgInspectedTable> needs { sql.Db } fails { sql.Error } {
+    let output: Vec<PgInspectedTable> = []
+    for item in options.relations()? {
+        let model = PgInspectedTable { relation: item.clone(),columns: options.describe(item.name)? }
+        pg_inspect_unique(mut model)?
+        output.push(move model)
+    }
+    output
+}
