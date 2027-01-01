@@ -33,11 +33,16 @@ The [optional runner](../compatibility/README.md#compare-sqlite-and-postgresql-t
 
 Compared to SQLite, 923 skips and one expected failure became passes. Another 106 passes became skips, and three skips became expected failures. Of the 7,347 named ports verified against Django on SQLite, 20 reference methods were skipped by PostgreSQL. Those cover database-specific collation, NULL behavior, duration extraction, rounding, generated columns, JSON containment, time zone handling and window ranges. The [cross-backend report](porting.md#what-ran-in-django) counts each source definition once. These numbers measure Django's Python implementations. The native adapter has its own narrower PostgreSQL checks.
 
-## Native tests on main
+## Native verification
 
-[Briar's native report](../compatibility/reports/native.json) records 8,118 passing Blood tests in release mode and the same 8,118 with each of AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer. These include 7,347 named Django ports, 131 partial adaptations and 640 additional tests. Each of the 7,347 named source methods also passed in the pinned Python implementation. No skips occurred in the named Python run. A separate default upstream sample ran 483 Python tests with seven skips.
+Use [the method review](porting.md) for the current inventory, including incomplete and unreviewed cases. The [mapping](../compatibility/reports/port-status.csv) and [native summary](../compatibility/reports/native.json) describe a specific tested snapshot. Check that the summary matches your checkout before quoting the counts.
 
-The [method review](porting.md) and [mapping](../compatibility/reports/port-status.csv) account for all 16,802 inventory entries. The strict completeness check still fails on 9,455 unresolved entries. Applicability has not been determined for all of them.
+```sh
+python3 scripts/port_report.py --check-doc
+python3 scripts/port_report.py --require-complete
+```
+
+The first command checks source fingerprints, reference labels, native verdict totals and documentation. Run `bash scripts/verify.sh` on Linux to regenerate stale evidence. The second command fails while any method is partial, unreviewed or missing. A passing run of matching test names still requires a review of the inputs, assertions and observable behavior. CI uploads the compatibility artifact only after successful verification and package checks.
 
 ## Blood comparisons
 
