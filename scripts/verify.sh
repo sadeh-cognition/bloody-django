@@ -7,6 +7,7 @@ python3 scripts/test_native_reports.py
 python3 scripts/test_pending.py
 python3 scripts/test_postgres_ports.py
 python3 scripts/test_gis_ports.py
+python3 scripts/test_gettext_ports.py
 python3 scripts/test_repeated_bodies.py
 python3 scripts/test_review_dashboard.py
 python3 scripts/test_replay_skips.py
@@ -54,11 +55,17 @@ if [[ " $* " == *"--browser"* ]]; then
   uv run --locked --extra browser python browser_smoke.py
   uv run --locked --extra browser python popup_smoke.py
 fi
+if [[ " $* " == *"--gettext"* ]]; then
+  export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
+  uv run --locked python gettext_ports.py
+fi
 if [[ " $* " == *"--postgres"* ]]; then
   python3 ../postgres/test_pg.py --upstream --version 16
   python3 ../postgres/test_pg.py --upstream --version 17
   export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
   uv run --locked --extra postgres --extra gis python gis_ports.py
+fi
+if [[ " $* " == *"--postgres"* || " $* " == *"--gettext"* ]]; then
   python3 ../scripts/postgres_report.py --write
 fi
 if [[ " $* " == *"--load"* ]]; then

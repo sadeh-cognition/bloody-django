@@ -96,14 +96,14 @@ def inventory(sources, upstream, expected, reviewed=(), retired=None):
     return out.getvalue(), count
 
 
-def verify(files, postgres, gis, write=False):
+def verify(files, postgres, gis, write=False, translations=None):
     root = files.parent.parent
     sources = ((p.relative_to(root).as_posix(), p.read_text(encoding="utf-8"))
-               for directory in ("framework", "postgres", "gis")
+               for directory in ("framework", "postgres", "gis", "gettext")
                for p in sorted((root / directory).glob("*_tests.blood")))
     with (files / "port-status.csv").open(encoding="utf-8", newline="") as stream:
         index = {row["source_name"]: row for row in csv.DictReader(stream)}
-    expected = {key for key, row in index.items() if row["status"] == "ported"} | set(postgres) | set(gis)
+    expected = {key for key, row in index.items() if row["status"] == "ported"} | set(postgres) | set(gis) | set(translations or {})
     reviewed = set()
     findings = files.parent / "audits" / "fixtures-09cfa47.csv"
     if findings.is_file():

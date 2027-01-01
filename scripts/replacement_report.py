@@ -25,8 +25,8 @@ def history(directory):
         yield review, rows
 
 
-def render(reviews, current, postgres, outstanding, gis=None):
-    """Call only after validation of the core, GIS and both PostgreSQL reports."""
+def render(reviews, current, postgres, outstanding, gis=None, translations=None):
+    """Call only after validation of the core, GIS, gettext and both PostgreSQL reports."""
     output = io.StringIO(newline="")
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(["review", "method", "finding", "status", "implementation", "source", "line",
@@ -45,21 +45,16 @@ def render(reviews, current, postgres, outstanding, gis=None):
             line = source["line"]
             results = [source["python"], source["release"], source["asan"]]
             implementation = "core" if status == "ported" else ""
-            if gis and name in gis:
-                if status == "ported" or name in postgres:
-                    raise ValueError(f"Duplicate credit for {name}")
-                path = "gis/" + gis[name][0]
-                line = gis[name][1]
-                status = "ported"
-                implementation = "GIS"
-                results = ["pass"] * 3
-            if name in postgres:
+            for methods, folder, kind in ((gis, "gis", "GIS"), (translations, "gettext", "GNU gettext"),
+                                          (postgres, "postgres", "PostgreSQL 16 and 17")):
+                if not methods or name not in methods:
+                    continue
                 if status == "ported":
                     raise ValueError(f"Duplicate credit for {name}")
-                path = "postgres/" + postgres[name][0]
-                line = postgres[name][1]
+                path = folder + "/" + methods[name][0]
+                line = methods[name][1]
                 status = "ported"
-                implementation = "PostgreSQL 16 and 17"
+                implementation = kind
                 results = ["pass"] * 3
             if (status == "ported") == (name in outstanding):
                 raise ValueError(f"Contradictory outstanding status for {name}")
@@ -73,11 +68,11 @@ def render(reviews, current, postgres, outstanding, gis=None):
     return output.getvalue(), counts
 
 
-def verify(directory, postgres, combined, write, gis=None):
+def verify(directory, postgres, combined, write, gis=None, translations=None):
     with (directory / "port-status.csv").open(newline="", encoding="utf-8") as file:
         core = {r["source_name"]: r for r in csv.DictReader(file)}
     outstanding = {row["method"] for row in csv.DictReader(io.StringIO(combined))}
-    report, counts = render(history(directory.parent / "audits"), core, postgres, outstanding, gis)
+    report, counts = render(history(directory.parent / "audits"), core, postgres, outstanding, gis, translations)
     path = directory / "replacement-status.csv"
     if write:
         path.write_text(report, encoding="utf-8", newline="")

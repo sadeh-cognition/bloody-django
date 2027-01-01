@@ -6,15 +6,17 @@ import io
 
 import outstanding
 from port_report import ports, audit as audit_primary
+import gettext_ports
 import gis_ports
 import postgres_ports
 import replacement_report
 import repeated_bodies
 
 
-def combine(open_text, postgres, gis=None):
+def combine(open_text, postgres, gis=None, translations=None):
     gis = gis or {}
-    if postgres.keys() & gis.keys():
+    translations = translations or {}
+    if postgres.keys() & gis.keys() or (postgres.keys() | gis.keys()) & translations.keys():
         raise ValueError("Duplicate method across adapters")
     source = csv.DictReader(io.StringIO(open_text))
     if not source.fieldnames or "method" not in source.fieldnames:
@@ -35,6 +37,12 @@ def combine(open_text, postgres, gis=None):
                 raise ValueError(f"Not a PostgreSQL-only passing original: {name}")
             covered.add(name)
             continue
+        if name in translations:
+            if (not name.startswith(gettext_ports.SCOPE) and name != gettext_ports.MERGE
+                    or row["django_sqlite"] != "skipped" or row["django_postgres"] != "skipped"):
+                raise ValueError(f"Not an isolated gettext original: {name}")
+            covered.add(name)
+            continue
         if name in gis:
             if not name.startswith("gis_tests.") or "passed" in (row["django_sqlite"], row["django_postgres"]):
                 raise ValueError(f"Not an isolated GIS original: {name}")
@@ -43,7 +51,7 @@ def combine(open_text, postgres, gis=None):
         writer.writerow(row)
         counts["open"] += 1
         counts["applicable"] += int("passed" in (row["django_sqlite"], row["django_postgres"]))
-    if covered != (set(postgres) | set(gis)):
+    if covered != (set(postgres) | set(gis) | set(translations)):
         raise ValueError("Adapter labels absent from the open baseline")
     return output.getvalue(), counts
 
@@ -55,20 +63,21 @@ def verify(write=False):
         raise ValueError("Outdated baseline. Rebuild the method reports")
     labels = postgres_ports.audit()
     gis = gis_ports.audit()
-    combined, counts = combine(baseline, labels, gis)
+    translations = gettext_ports.audit()
+    combined, counts = combine(baseline, labels, gis, translations)
     dest = ports.FILES / "combined-outstanding.csv"
     if write:
         dest.write_text(combined, encoding="utf-8", newline="")
     elif dest.read_text(encoding="utf-8") != combined:
         raise ValueError("Stale combined list. Run python3 scripts/postgres_report.py --write")
-    replacement_report.verify(ports.FILES, labels, combined, write, gis)
+    replacement_report.verify(ports.FILES, labels, combined, write, gis, translations)
     totals = sum(primary.values(), Counter())
-    direct = totals["ported"] + len(labels) + len(gis)
+    direct = totals["ported"] + len(labels) + len(gis) + len(translations)
     if direct + counts["open"] != sum(totals.values()):
         raise ValueError("Combined port accounting mismatch")
-    print(f"{direct:,} named adaptations, including {len(labels):,} PostgreSQL-only and {len(gis):,} GIS cases. "
+    print(f"{direct:,} named adaptations, including {len(labels):,} PostgreSQL-only, {len(gis):,} GIS and {len(translations):,} gettext cases. "
           f"{counts['open']:,} unresolved, of which {counts['applicable']:,} passed in the original SQLite or PostgreSQL inventories.")
-    repeated = repeated_bodies.verify(ports.FILES, labels, gis, write)
+    repeated = repeated_bodies.verify(ports.FILES, labels, gis, write, translations)
     print(f"{repeated:,} named methods share test bodies. Review compatibility/reports/repeated-bodies.csv")
     return counts["open"] + repeated
 
