@@ -1,0 +1,292 @@
+namespace briar
+
+/// Storage uses a PostgreSQL hstore column and the adapter's integer id.
+/// The map is sent as one bound parameter, never interpolated into SQL.
+priv fn hstore_quote(value: str) -> str {
+    let escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$escaped\""
+}
+
+priv fn HStore.wire(store: HStore) -> str {
+    let entries: Vec<str> = []
+    for (name, value) in store.entries {
+        let key = hstore_quote(name)
+        let item = if value is .Some(s) { hstore_quote(s) } else { "NULL" }
+        entries.push("$key=>$item")
+    }
+    std.text.join(entries, ", ")
+}
+
+priv fn hstore_names(model: Model, name: str) -> (str, str) fails { sql.Error } {
+    if name == "id" || model.table.len() > 63 || name.len() > 63 { fail sql.Error.Usage }
+    let table = db_name(model.table) ?? fail sql.Error.Usage
+    let field = model.column(name) ?? fail sql.Error.Usage
+    (table, field)
+}
+
+priv fn hstore_insert(m: Model, column: str, parts: Vec<str>, params: [sql.Val], array: bool)
+    -> i64 needs { sql.Db } fails { sql.Error } {
+    let (table, name) = hstore_names(m, column)?
+    let content = std.text.join(parts, ", ")
+    let expr = if array { "CAST(ARRAY[$content] AS hstore[])" } else { content.clone() }
+    let rows = pg_read(.Returning, "INSERT INTO $table ($name) VALUES ($expr) RETURNING id", params)?
+    if rows.items.len() != 1 || rows.items[0].vals.len() != 1 { fail sql.Error.Decode }
+    let .Int(id) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+    id
+}
+
+pub fn Model.pg_insert_hstore(m: Model, column: str, value: Option<HStore>) -> i64
+    needs { sql.Db } fails { sql.Error } {
+    if value is .Some(store) {
+        return hstore_insert(m, column, ["CAST(? AS hstore)"], [.Text(store.wire())], false)?
+    }
+    hstore_insert(m, column, ["CAST(NULL AS hstore)"], [], false)?
+}
+
+pub fn Model.pg_insert_hstore_array(m: Model, column: str, values: [HStore]) -> i64
+    needs { sql.Db } fails { sql.Error } {
+    let parts: Vec<str> = []
+    let params: Vec<sql.Val> = []
+    for store in values {
+        parts.push("CAST(? AS hstore)")
+        params.push(.Text(store.wire()))
+    }
+    hstore_insert(m, column, parts, params, true)?
+}
+
+/// Fetch an array of non-null maps. A missing row is a decode error,
+/// a null column returns None, and an empty array returns Some([]).
+pub fn Model.pg_hstore_array(m: Model, column: str, id: i64) -> Option<Vec<HStore>>
+    needs { sql.Db } fails { sql.Error } {
+    let (table, name) = hstore_names(m, column)?
+    let items = "ARRAY(SELECT hstore_to_json(v) FROM unnest($name) WITH ORDINALITY AS u(v, i) ORDER BY i)"
+    let stmt = "SELECT CASE WHEN $name IS NULL THEN NULL ELSE CAST(array_to_json($items) AS text) END FROM $table WHERE id = ?"
+    let rows = pg_read(.Query, stmt, [.Int(id)])?
+    if rows.items.len() != 1 || rows.items[0].vals.len() != 1 { fail sql.Error.Decode }
+    if rows.items[0].vals[0] is .Null { return .None }
+    let .Text(raw) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+    let values = std.json.decode<Vec<std.json.Value>>(raw) ?? fail sql.Error.Decode
+    let stores: Vec<HStore> = []
+    for item in values { stores.push(HStore.parse(std.json.encode(item)) ?? fail sql.Error.Decode) }
+    .Some(move stores)
+}
+
+@derive(Copy, std.Eq)
+pub enum HStoreText { Exact, IExact, Contains, IContains, StartsWith, IStartsWith, EndsWith, IEndsWith, Regex, IRegex }
+
+pub enum HStoreLookup {
+    All, Exact(HStore), Contains(HStore), ContainedBy(HStore), In(Vec<HStore>),
+    HasKey(str), HasKeys(Vec<str>), HasAnyKeys(Vec<str>),
+    Keys(Vec<str>), Values(Vec<str>), KeysContain(Vec<str>), ValuesOverlap(Vec<str>),
+    Key(str, HStoreText, str), KeyNull(str, bool), CompareLiteralKey(str, str, str),
+}
+
+/// Consume an iterator once while constructing an IN predicate.
+pub fn HStoreLookup.from_iter(next: () -> Option<HStore> from { next }) -> HStoreLookup {
+    let values: Vec<HStore> = []
+    loop {
+        let .Some(store) = next() else { break }
+        values.push(move store)
+    }
+    .In(move values)
+}
+
+pub fn HStoreLookup.has_keys(keys: [HStoreAtom]) -> HStoreLookup {
+    let names: Vec<str> = []
+    for key in keys { names.push(key.convert() ?? "None") }
+    .HasKeys(move names)
+}
+
+pub fn HStoreLookup.key_equals(key: str, value: HStoreAtom) -> HStoreLookup {
+    let .Some(item) = value.convert() else { return .KeyNull(key.clone(), true) }
+    .Key(key.clone(), .Exact, move item)
+}
+
+priv fn hstore_strings(values: [str], mut params: Vec<sql.Val>) -> str {
+    let parts: Vec<str> = []
+    for s in values {
+        params.push(.Text(s.clone()))
+        parts.push("CAST(? AS text)")
+    }
+    let body = std.text.join(parts, ", ")
+    "CAST(ARRAY[$body] AS text[])"
+}
+
+priv fn hstore_text_compare(lhs: str, op: HStoreText, value: str, mut params: Vec<sql.Val>) -> str {
+    if op == .Exact || op == .Regex || op == .IRegex {
+        let token = if op == .Exact { "=" } else if op == .Regex { "~" } else { "~*" }
+        params.push(.Text(value.clone()))
+        return "$lhs $token CAST(? AS text)"
+    }
+    let insensitive = op == .IExact || op == .IStartsWith || op == .IEndsWith || op == .IContains
+    let token = if insensitive { "ILIKE" } else { "LIKE" }
+    let prefix = if op == .StartsWith || op == .IStartsWith || op == .IExact { "" } else { "%" }
+    let suffix = if op == .EndsWith || op == .IEndsWith || op == .IExact { "" } else { "%" }
+    let escaped = value.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    params.push(.Text("$prefix$escaped$suffix"))
+    "$lhs $token CAST(? AS text) ESCAPE '!'"
+}
+
+priv fn HStoreLookup.render(lookup: HStoreLookup, field: str, mut params: Vec<sql.Val>) -> str {
+    match lookup {
+        .All => "TRUE",
+        .Exact(store) => {
+            params.push(.Text(store.wire()))
+            "$field = CAST(? AS hstore)"
+        }
+        .Contains(store) => {
+            params.push(.Text(store.wire()))
+            "$field @> CAST(? AS hstore)"
+        }
+        .ContainedBy(store) => {
+            params.push(.Text(store.wire()))
+            "$field <@ CAST(? AS hstore)"
+        }
+        .In(values) => {
+            if values.is_empty() { return "FALSE" }
+            let parts: Vec<str> = []
+            for item in values {
+                parts.push("CAST(? AS hstore)")
+                params.push(.Text(item.wire()))
+            }
+            let body = std.text.join(parts, ", ")
+            "$field IN ($body)"
+        }
+        .HasKey(key) => {
+            params.push(.Text(key.clone()))
+            "exist($field, CAST(? AS text))"
+        }
+        .HasKeys(keys) => {
+            let array = hstore_strings(keys, mut params)
+            "akeys($field) @> $array"
+        }
+        .HasAnyKeys(keys) => {
+            let array = hstore_strings(keys, mut params)
+            "akeys($field) && $array"
+        }
+        .Keys(keys) => {
+            let array = hstore_strings(keys, mut params)
+            "akeys($field) = $array"
+        }
+        .Values(values) => {
+            let array = hstore_strings(values, mut params)
+            "avals($field) = $array"
+        }
+        .KeysContain(keys) => {
+            let array = hstore_strings(keys, mut params)
+            "akeys($field) @> $array"
+        }
+        .ValuesOverlap(values) => {
+            let array = hstore_strings(values, mut params)
+            "avals($field) && $array"
+        }
+        .Key(key, op, value) => {
+            params.push(.Text(key.clone()))
+            hstore_text_compare("($field -> CAST(? AS text))", op, value, mut params)
+        }
+        .KeyNull(key, missing) => {
+            params.push(.Text(key.clone()))
+            let check = if missing { "IS NULL" } else { "IS NOT NULL" }
+            "($field -> CAST(? AS text)) $check"
+        }
+        .CompareLiteralKey(key, literal, other_key) => {
+            params.push(.Text(key.clone()))
+            params.push(.Text(literal.clone()))
+            params.push(.Text(other_key.clone()))
+            "($field -> CAST(? AS text)) = (CAST(? AS hstore) -> CAST(? AS text))"
+        }
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum HStoreScope { Direct, IdSubquery, CorrelatedValue }
+
+pub struct HStoreOptions {
+    pub annotate_key: Option<str> = .None,
+    pub order_key: Option<str> = .None,
+    pub descending: bool = false,
+    pub scope: HStoreScope = .Direct,
+}
+
+pub struct HStoreRow {
+    pub id: i64,
+    pub value: Option<HStore>,
+    pub annotation: Option<str>,
+}
+
+/// Apply a lookup to the projected rows of a QuerySet. Bound parameters
+/// appear in lexical order, including annotations and subqueries.
+pub fn QuerySet.pg_hstore(q: QuerySet, column: str, lookup: HStoreLookup, options: HStoreOptions = HStoreOptions {})
+    -> Vec<HStoreRow> needs { sql.Db } fails { sql.Error } {
+    let (table, name) = hstore_names(q.model, column)?
+    let (inner, bindings) = db_select_sql(q, ["id", column.clone()], .PostgreSQL) ?? fail sql.Error.Usage
+    let args: Vec<sql.Val> = []
+    let annotation = "CAST(NULL AS text)"
+    if options.annotate_key is .Some(key) {
+        annotation = "b.$name -> CAST(? AS text)"
+        args.push(.Text(key.clone()))
+    }
+    for value in pg_args(bindings)? { args.push(value.clone()) }
+    let predicate = match options.scope {
+        .Direct => lookup.render("b.$name", mut args),
+        .IdSubquery => {
+            let condition = lookup.render("i.$name", mut args)
+            "b.id IN (SELECT i.id FROM $table AS i WHERE $condition)"
+        }
+        .CorrelatedValue => {
+            let expr = "(SELECT i.$name FROM $table AS i WHERE i.id = b.id)"
+            lookup.render(expr, mut args)
+        }
+    }
+    let ordering = "b.id"
+    if options.order_key is .Some(key) {
+        let direction = if options.descending { "DESC" } else { "ASC" }
+        ordering = "(b.$name -> CAST(? AS text)) $direction, b.id"
+        args.push(.Text(key.clone()))
+    }
+    let stmt = "SELECT b.id, CAST(hstore_to_json(b.$name) AS text), $annotation FROM ($inner) AS b WHERE $predicate ORDER BY $ordering"
+    let rows = pg_read(.Query, stmt, args)?
+    let output: Vec<HStoreRow> = []
+    for row in rows.items {
+        if row.vals.len() != 3 { fail sql.Error.Decode }
+        let .Int(id) = row.vals[0] else { fail sql.Error.Decode }
+        let value: Option<HStore> = match row.vals[1] {
+            .Null => .None,
+            .Text(raw) => .Some(HStore.parse(raw) ?? fail sql.Error.Decode),
+            _ => fail sql.Error.Decode,
+        }
+        let projected: Option<str> = match row.vals[2] {
+            .Null => .None,
+            .Text(text) => .Some(text.clone()),
+            _ => fail sql.Error.Decode,
+        }
+        output.push(HStoreRow { id, value: move value, annotation: move projected })
+    }
+    output
+}
+
+/// Replace a map or write SQL NULL, returning the affected row count.
+pub fn Model.pg_update_hstore(m: Model, id: i64, column: str, value: Option<HStore>) -> i64
+    needs { sql.Db } fails { sql.Error } {
+    let (table, name) = hstore_names(m, column)?
+    let payload: sql.Val = match value {
+        .Some(store) => .Text(store.wire()),
+        .None => .Null,
+    }
+    sql.exec("UPDATE $table SET $name = CAST(? AS hstore) WHERE id = ?", [move payload, .Int(id)])?
+}
+
+/// Apply a server-side patch without reading the whole row. A null column
+/// starts as an empty map. Keys in remove are deleted after applying changes.
+pub fn Model.pg_patch_hstore(m: Model, id: i64, column: str, changes: HStore, remove: [str] = []) -> i64
+    needs { sql.Db } fails { sql.Error } {
+    let (table, name) = hstore_names(m, column)?
+    let args: Vec<sql.Val> = [.Text(changes.wire())]
+    let merged = "coalesce($name, CAST('' AS hstore)) || CAST(? AS hstore)"
+    if remove.len > 0 {
+        let keys = hstore_strings(remove, mut args)
+        merged = "delete(($merged), $keys)"
+    }
+    args.push(.Int(id))
+    sql.exec("UPDATE $table SET $name = $merged WHERE id = ?", args)?
+}
