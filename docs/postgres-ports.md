@@ -9,6 +9,9 @@ pooling and the supported migration operations.
 | --- | --- |
 | DISTINCT ON | [Query implementation](../postgres/pg_distinct.blood) and [seven ordering, projection and join cases](../postgres/pg_distinct_tests.blood). Call `pg_distinct()`, specify the keys with `distinct(fields)`, then order by the same leading fields before calling `values()`. |
 | Locking reads | [Transactions, contention and related tables](postgres-locking.md) |
+| Server-side cursors | [Chunked reads, projections and transaction lifetimes](postgres-cursors.md) |
+| Bulk writes | [Model insert batches](postgres-unnest.md) and [typed column updates, generated UUIDs and timestamps](postgres-typed-writes.md) |
+| Extension types | [OID cache, connection callbacks and migration drafts](postgres-type-discovery.md) |
 | Backend settings and SQL | [Connections, join coercion, casts and flushing](pg-backend.md) |
 | Inspecting a database | [Catalogs, model drafts, sequences and comments](postgres-inspectdb.md) |
 | Schema operations | [Extensions, collations and staged checks](postgres-operations.md) |
@@ -21,7 +24,7 @@ pooling and the supported migration operations.
 | Range columns | [Bounds, queries and validation](postgres-ranges.md) and [widgets, bindings and fixtures](postgres-range-forms.md) |
 | JSON fields | [JSONB projections and predicates](pg-jsonfield.md) |
 | hstore | [Storage, queries and fixture conversion](pg-hstore.md) |
-| Text search | [Vectors, ranking, snippets and trigrams](postgres-search.md) |
+| Text search | [Vectors, ranking, snippets and trigrams](postgres-search.md) and [headline annotations](postgres-headline.md) |
 | Accent handling | [Bilateral comparisons](postgres-unaccent.md) |
 
 Application databases need their own schema and extension provisioning. Read

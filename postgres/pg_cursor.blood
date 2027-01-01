@@ -1,0 +1,306 @@
+namespace briar
+
+/// Fetching uses a transaction-bound named PostgreSQL cursor by default.
+/// The disabled setting materializes all rows on the first next() instead.
+pub struct PgIteratorOptions {
+    pub chunk_size: u64 = 2000,
+    pub disable_server_side_cursors: bool = false,
+    /// Controls repeated constants in coalesced ordering expressions only.
+    /// Filter values always stay bound through sql.pg.
+    pub server_side_binding: Option<bool> = .None,
+    pub order_coalesce: Option<(str,str)> = .None,
+    pub shape: PgIteratorShape = .Objects,
+    pub columns: Vec<PgIteratorColumn> = [],
+    pub count_annotations: Vec<(str,str)> = [],
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PgIteratorShape { Objects, Values, ValuesList, Flat }
+
+pub enum PgIteratorColumn { Field(str), Count(str), Annotation(str) }
+
+@derive(std.Eq, std.Show)
+pub struct PgCursorObject {
+    pub table: str,
+    pub id: i64,
+    pub fields: Vec<(str,sql.Val)>,
+}
+
+@derive(std.Eq, std.Show)
+pub enum PgCursorRow {
+    Object(PgCursorObject),
+    Values(Vec<(str,sql.Val)>),
+    Tuple(Vec<sql.Val>),
+    Flat(sql.Val),
+}
+
+pub struct PgIterator {
+    priv table: str,
+    priv shape: PgIteratorShape,
+    priv names: Vec<str>,
+    priv statement: str,
+    priv args: Vec<sql.Val>,
+    priv chunk_size: u64,
+    priv disabled: bool,
+    priv hidden: bool,
+}
+
+priv fn pg_cursor_field(model: Model, name: str) -> str fails { sql.Error } {
+    if model.field(name).is_none() { fail sql.Error.Usage }
+    pg_ix_name(name) ?? fail sql.Error.Usage
+}
+
+priv fn pg_cursor_count(model: Model, name: str) -> str fails { sql.Error } {
+    let column = pg_cursor_field(model,name)?
+    "COUNT($column)"
+}
+
+priv fn pg_cursor_projection(model: Model, options: PgIteratorOptions,mut names: Vec<str>)
+    -> (str,bool) fails { sql.Error } {
+    let aggregate = false
+    let fields = options.columns.clone()
+    if options.shape == .Objects && !fields.is_empty() { fail sql.Error.Usage }
+    if options.shape == .Flat && fields.len() != 1 { fail sql.Error.Usage }
+    let aliases: Vec<str> = []
+    for (alias,source) in options.count_annotations {
+        let _ = pg_ix_name(alias) ?? fail sql.Error.Usage
+        let _ = pg_cursor_field(model,source)?
+        if aliases.contains(alias) || model.field(alias).is_some() { fail sql.Error.Usage }
+        aliases.push(alias.clone())
+    }
+    if fields.is_empty() {
+        fields.push(.Field("id"))
+        for field in model.fields { fields.push(.Field(field.name.clone())) }
+        for alias in aliases { fields.push(.Annotation(alias.clone())) }
+    }
+    let projection: Vec<str> = []
+    let seq = 0u64
+    for field in fields {
+        let name = ""
+        let item = ""
+        match field {
+            .Field(column) => {
+                name = column.clone()
+                item = pg_cursor_field(model,column)?
+            },
+            .Count(column) => {
+                aggregate = true
+                item = pg_cursor_count(model,column)?
+                while true {
+                    seq += 1
+                    name = "count$seq"
+                    if model.field(name).is_none() && !aliases.contains(name) && !names.contains(name) { break }
+                }
+            },
+            .Annotation(alias) => {
+                aggregate = true
+                name = alias.clone()
+                for (key,column) in options.count_annotations {
+                    if key == alias { item = pg_cursor_count(model,column)?; break }
+                }
+                if item.is_empty() { fail sql.Error.Usage }
+            },
+        }
+        if names.contains(name) { fail sql.Error.Usage }
+        let label = pg_ix_name(name) ?? fail sql.Error.Usage
+        names.push(move name)
+        projection.push("$item AS $label")
+    }
+    (std.text.join(projection,", "),aggregate)
+}
+
+/// Compile a reusable lazy plan. Count expressions group by the base
+/// primary key. Projection names and expression aliases remain independent.
+pub fn QuerySet.pg_iterator(q: QuerySet, options: PgIteratorOptions = PgIteratorOptions {})
+    -> PgIterator fails { sql.Error } {
+    if options.chunk_size == 0 || options.chunk_size > 2147483647 { fail sql.Error.Usage }
+    let table = pg_ix_name(q.model.table) ?? fail sql.Error.Usage
+    let names: Vec<str> = []
+    let (projection,aggregate) = pg_cursor_projection(q.model,options,mut names)?
+    let arguments: Vec<sql.Val> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    let predicate = db_conditions(q,.PostgreSQL,mut params) ?? fail sql.Error.Usage
+    let order: Vec<str> = []
+    let hidden = false
+    let arg_after = Option<str>.None
+    if options.order_coalesce is .Some((name,value)) {
+        if !q.ordering.is_empty() { fail sql.Error.Usage }
+        let field = q.model.field(name) ?? fail sql.Error.Usage
+        if field.kind != .Text { fail sql.Error.Usage }
+        let col = pg_cursor_field(q.model,name)?
+        // Keep the select and order expressions distinct in server-binding
+        // mode. PostgreSQL may reject a DISTINCT query with separate slots.
+        let bind = options.server_side_binding ?? false
+        let rhs = if bind { "?" } else { pg_ex_literal(value)? }
+        let expr = "COALESCE($col, $rhs)"
+        if q.distinct_rows {
+            projection.push(", $expr")
+            hidden = true
+            if bind { arguments.push(sql.text(value)) }
+        }
+        order.push(expr.clone())
+        if bind { arg_after = .Some(value.clone()) }
+    }
+    for (column,desc) in q.ordering {
+        let col = pg_cursor_field(q.model,column)?
+        let direction = if desc { "DESC" } else { "ASC" }
+        order.push("$col $direction")
+    }
+    arguments.append_cloned(pg_args(params)?)
+    if arg_after is .Some(value) { arguments.push(sql.text(value)) }
+    let marker = if q.distinct_rows { "DISTINCT " } else { "" }
+    let statement = "SELECT $marker$projection FROM $table$predicate"
+    if aggregate { statement.push(" GROUP BY \"id\"") }
+    if !order.is_empty() { statement.push(" ORDER BY ${std.text.join(order,", ")}") }
+    if q.max_rows is .Some(n) { statement.push(" LIMIT $n") }
+    if q.skip_rows > 0 { statement.push(" OFFSET ${q.skip_rows}") }
+    PgIterator { table: q.model.table.clone(),shape: options.shape,names: move names,
+        statement: move statement,args: move arguments,chunk_size: options.chunk_size,
+        disabled: options.disable_server_side_cursors,hidden }
+}
+
+priv fn PgIterator.decode(plan: PgIterator,row: sql.Record) -> PgCursorRow fails { sql.Error } {
+    let n = plan.names.len()
+    let extra = if plan.hidden { 1u64 } else { 0u64 }
+    if n == 0 || row.vals.len() != n+extra { fail sql.Error.Decode }
+    if plan.shape == .Flat { return .Flat(row.vals[0].clone()) }
+    if plan.shape == .ValuesList {
+        let tuple: Vec<sql.Val> = []
+        for i in 0..n { tuple.push(row.vals[i].clone()) }
+        return .Tuple(move tuple)
+    }
+    let first = if plan.shape == .Objects { 1u64 } else { 0u64 }
+    let fields: Vec<(str,sql.Val)> = []
+    for i in first..n { fields.push((plan.names[i].clone(),row.vals[i].clone())) }
+    if plan.shape == .Values { return .Values(move fields) }
+    let .Int(id) = row.vals[0] else { fail sql.Error.Decode }
+    .Object(PgCursorObject { table: plan.table.clone(),id,fields: move fields })
+}
+
+priv fn pg_cursor_read(tx_id: u64,statement: str,params: [sql.Val]) -> Vec<sql.Record>
+    needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.In(tx_id),.Query,statement,params,0)? else { fail sql.Error.Internal }
+    rows.items.clone()
+}
+
+/// The server name is scoped to the current connection. Use a vacant
+/// numbered slot so overlapping iterators never close one another's portal.
+priv fn pg_cursor_name(tx_id: u64) -> str needs { sql.Db } fails { sql.Error } {
+    let query = r#"SELECT '_django_curs_' || slot::text
+        FROM generate_series(1,(SELECT count(*)+1 FROM pg_catalog.pg_cursors)) AS slots(slot)
+        WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_cursors c
+                          WHERE c.name='_django_curs_' || slot::text)
+        LIMIT 1"#
+    let rows = pg_cursor_read(tx_id,query,[])?
+    if rows.len() != 1 { fail sql.Error.Internal }
+    let .Text(value) = rows[0].vals[0] else { fail sql.Error.Decode }
+    pg_ix_name(value) ?? fail sql.Error.Internal
+}
+
+priv struct PgCursorState {
+    tx_id: u64,
+    plan: PgIterator,
+    portal: str = "",
+    batch: Vec<sql.Record> = [],
+    offset: u64 = 0,
+    started: bool = false,
+    done: bool = false,
+}
+
+/// Only borrowed by the callback that owns this transaction-bound iterator.
+pub linear struct PgCursor { priv state: PgCursorState }
+
+priv fn PgCursorState.release(state: PgCursorState) needs { sql.Db } fails { sql.Error } {
+    if !state.portal.is_empty() {
+        let _ = sql.Db.run(.In(state.tx_id),.Exec,"CLOSE ${state.portal}",[],0)?
+    }
+}
+
+pub fn PgCursor.close(mut cursor: PgCursor) needs { sql.Db } fails { sql.Error } {
+    cursor.state.release()?
+    cursor.state.portal = ""
+    cursor.state.batch = []
+    cursor.state.done = true
+}
+
+priv fn PgCursorState.fill(mut state: PgCursorState) needs { sql.Db } fails { sql.Error } {
+    state.offset = 0
+    if !state.started {
+        state.started = true
+        if state.plan.disabled {
+            state.batch = pg_cursor_read(state.tx_id,state.plan.statement,state.plan.args)?
+            return
+        }
+        let name = pg_cursor_name(state.tx_id)?
+        let declare = "DECLARE $name NO SCROLL CURSOR WITHOUT HOLD FOR ${state.plan.statement}"
+        let _ = sql.Db.run(.In(state.tx_id),.Exec,declare,state.plan.args,0)?
+        state.portal = move name
+    }
+    if state.plan.disabled { state.batch = []; return }
+    let fetch = "FETCH FORWARD ${state.plan.chunk_size} FROM ${state.portal}"
+    state.batch = pg_cursor_read(state.tx_id,fetch,[])?
+}
+
+/// Issue DECLARE only on demand. A short final batch remains available up to
+/// the next call, when reaching the end closes the server-side cursor.
+pub fn PgCursor.next(mut cursor: PgCursor) -> Option<PgCursorRow> needs { sql.Db } fails { sql.Error } {
+    if cursor.state.done { return .None }
+    errdefer { cursor.state.done = true }
+    if cursor.state.offset >= cursor.state.batch.len() {
+        cursor.state.fill()?
+        if cursor.state.batch.is_empty() {
+            cursor.close()?
+            return .None
+        }
+    }
+    let value = cursor.state.plan.decode(cursor.state.batch[cursor.state.offset])?
+    cursor.state.offset += 1
+    .Some(move value)
+}
+
+priv fn pg_cursor_end(move cursor: PgCursor) needs { sql.Db } {
+    let PgCursor { state } = move cursor
+    if !state.portal.is_empty() { let _ = (try state.release()).ok() }
+}
+
+/// Scope the cursor to an active transaction. Successful return propagates
+/// close errors. On failure teardown preserves the original error.
+@inline
+pub fn PgIterator.with_cursor<T>(plan: PgIterator, tx: sql.Tx,
+    body: |mut PgCursor| -> T from { body } fails E,
+) -> T needs { sql.Db } fails { sql.Error, E } {
+    let handle = PgCursor { state: PgCursorState { tx_id: tx.id(),plan: plan.clone() } }
+    defer pg_cursor_end(move handle)
+    let result = body(mut handle)?
+    handle.close()?
+    result
+}
+
+/// Convert one unannotated object to a typed DBRecord without retaining
+/// earlier batches. The primary key remains available on the original object.
+pub fn pg_cursor_record<T: DBRecord>(object: PgCursorObject) -> T fails { sql.Error } {
+    let model = T.model()
+    if model.table != object.table || model.fields.len() != object.fields.len() { fail sql.Error.Usage }
+    let cells: Vec<str> = ["${object.id}"]
+    for i in 0..model.fields.len() {
+        let field = model.fields[i]
+        if object.fields[i].0 != field.name { fail sql.Error.Usage }
+        let value = object.fields[i].1
+        let text = match field.kind {
+            .Text => {
+                let .Text(s) = value else { fail sql.Error.Decode }
+                s.clone()
+            },
+            .Boolean => {
+                let .Bool(b) = value else { fail sql.Error.Decode }
+                if b { "1" } else { "0" }
+            },
+            .Integer | .Foreign(_) => {
+                let .Int(n) = value else { fail sql.Error.Decode }
+                "$n"
+            },
+        }
+        cells.push(move text)
+    }
+    T.decode_record(cells) ?? fail sql.Error.Decode
+}
