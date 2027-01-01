@@ -1,0 +1,286 @@
+namespace briar
+
+// Adapted from django/contrib/admin/{views/main,templatetags/admin_list}.py
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+@derive(std.Eq,std.Show)
+pub enum AdminBrowseError { AttributeError(str),ValueError(str) }
+
+/// A display column can render a real field, a method, a property or a
+/// callback. The ordering expression is independent of the displayed value.
+pub struct AdminBrowseColumn {
+    pub name: str,
+    pub heading: str = "",
+    pub ordering: Option<AdminResultOrder> = .None,
+    pub offset_days: i32 = 0,
+    pub boolean: Option<bool> = .None,
+    pub empty_value: Option<str> = .None,
+    pub choices: Vec<WidgetChoice> = [],
+    pub compute: Option<fn(Record,i64) -> Result<FormValue,AdminBrowseError>> = .None,
+    pub render: Option<fn(Record) -> HtmlValue> = .None,
+}
+
+pub fn AdminBrowseColumn.checked(column: AdminBrowseColumn) -> AdminBrowseColumn fails { AdminBrowseError } {
+    if column.boolean.is_some() && column.empty_value.is_some() {
+        fail AdminBrowseError.ValueError("The boolean and empty_value arguments to the @display decorator are mutually exclusive.")
+    }
+    column.clone()
+}
+
+/// All column definitions and scopes come from trusted application code.
+/// The caller may narrow the unsliced queryset passed to AdminPortal.browse.
+pub struct AdminBrowseSpec {
+    pub columns: Vec<AdminBrowseColumn> = [],
+    pub sortable_by: Option<Vec<str>> = .None,
+    pub get_sortable_by: Option<fn(WebRequest) -> Vec<str>> = .None,
+    pub change_url: bool = true,
+    pub key_field: str = "id",
+    pub filters: Vec<AdminListFilter> = [],
+    pub relations: Vec<AdminRelationFilter> = [],
+    pub limit_choices_to: Vec<(str,Q)> = [],
+    pub presentation: AdminFilterPresentation = AdminFilterPresentation {},
+    pub zone: Option<TimeZone> = .None,
+}
+
+pub struct AdminBrowsePage {
+    pub page: AdminPortalPage,
+    pub ordering_columns: Vec<(u64,str)> = [],
+    pub rows: Vec<Record> = [],
+    pub count: u64 = 0,
+}
+
+pub fn AdminBrowsePage.html(result: AdminBrowsePage) -> str { result.page.html() }
+
+priv struct BrowseColumn {
+    item: AdminBrowseColumn,
+    number: u64,
+    order: Option<AdminResultOrder>,
+    sortable: bool,
+    token: str,
+}
+
+priv fn browse_columns(spec: AdminBrowseSpec,entry: AdminPortalModel,req: WebRequest,actions: bool)
+    -> Vec<BrowseColumn> fails { AdminBrowseError,bsqlite.Error } {
+    let source = spec.columns.clone()
+    if source.is_empty() {
+        for name in entry.options.list_display { source.push(AdminBrowseColumn { name: name.clone() }) }
+    }
+    let names: Vec<str> = []
+    let allowed = spec.sortable_by.clone()
+    if spec.get_sortable_by is .Some(resolve) { allowed = .Some(resolve(req).clone()) }
+    let columns: Vec<BrowseColumn> = []
+    for i in 0..source.len() {
+        let column = source[i].checked()?
+        let key = column.name.clone()
+        let number = if actions { i+1 } else { i }
+        let token = if key == "<lambda>" { "lambda$number" } else { key.clone() }
+        let _ = db_name(token)?
+        if names.contains(token) { fail bsqlite.Error.Usage }
+        names.push(token.clone())
+        let field = entry.model.field(key)
+        let order = column.ordering.clone()
+        if field.is_some() && order.is_none() { order = .Some(AdminResultOrder { field: key.clone() }) }
+        if field.is_none() && key != "__str__" && column.compute.is_none() && column.render.is_none() { fail bsqlite.Error.Usage }
+        if order is .Some(value) { let _ = entry.model.column(admin_column(value.field))? }
+        let sortable = order.is_some()
+        if allowed is .Some(keys) && !keys.contains(key) { sortable = false }
+        if column.heading.is_empty() { column.heading = inline_first(token.replace("_"," ")) }
+        columns.push(BrowseColumn { item: move column,number,order,sortable,token })
+    }
+    columns
+}
+
+priv struct BrowseSort {
+    indicators: Vec<(u64,str)> = [],
+    terms: Vec<str> = [],
+    keys: Vec<str> = [],
+}
+
+priv fn browse_add_order(mut sort: BrowseSort,model: Model,order: AdminResultOrder,offset: i32,reverse: bool,
+    column: Option<u64>) fails { bsqlite.Error } {
+    let key = admin_column(order.field)
+    let expr = model.column(key)?
+    if order.upper { expr = "UPPER($expr)" }
+    if offset != 0 { expr = "datetime($expr, '$offset days')" }
+    if sort.keys.contains(expr) { return }
+    sort.keys.push(expr.clone())
+    let desc = order.descending != reverse
+    let direction = if desc { "DESC" } else { "ASC" }
+    let nulls = if order.nulls_last { if reverse { " NULLS FIRST" } else { " NULLS LAST" } } else { "" }
+    sort.terms.push("$expr $direction$nulls")
+    if column is .Some(n) { sort.indicators.push((n,if reverse { "desc" } else { "asc" })) }
+}
+
+// Resolve submitted positions against the rendered list, including any
+// permission-dependent checkbox column. Never treat a query parameter as SQL.
+priv fn browse_order(scope: QuerySet,columns: [BrowseColumn],raw: str)
+    -> BrowseSort fails { bsqlite.Error } {
+    let sort = BrowseSort {}
+    if !raw.is_empty() && raw.len() <= 256 {
+        for value in raw.split(".") {
+            let reverse = value.starts_with("-")
+            let n = std.num.parse_u64(if reverse { value[1..value.len()] } else { value }) ?? continue
+            for column in columns {
+                if n != column.number || !column.sortable { continue }
+                if column.order is .Some(order) {
+                    browse_add_order(mut sort,scope.model,order,column.item.offset_days,reverse,.Some(n))?
+                }
+            }
+        }
+    }
+    let defaults = sort.terms.is_empty()
+    for (field,desc) in scope.ordering {
+        let number: Option<u64> = .None
+        if defaults {
+            for column in columns {
+                if column.order is .Some(order) && order.field == field && !order.upper && column.item.offset_days == 0 {
+                    number = .Some(column.number)
+                    break
+                }
+            }
+        }
+        browse_add_order(mut sort,scope.model,AdminResultOrder { field: field.clone() },0,desc,number)?
+    }
+    browse_add_order(mut sort,scope.model,AdminResultOrder { field: "id" },0,true,.None)?
+    sort
+}
+
+priv fn browse_rows(mut db: bsqlite.Database,query: QuerySet,sort: BrowseSort,page: PageRange)
+    -> Vec<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scope = query.clone()
+    scope.ordering = []
+    let keys: Vec<str> = ["id"]
+    for field in scope.model.fields { keys.push(field.name.clone()) }
+    let (select,args) = db_select_sql(scope,keys,.SQLite)?
+    let ordering = std.text.join(sort.terms,", ")
+    let limit = page.end-page.start
+    let sql = "SELECT * FROM ($select) result ORDER BY $ordering LIMIT $limit OFFSET ${page.start}"
+    db_strings(db.query_params(sql,args)?)?
+}
+
+priv fn browse_immediate(ctx: AdminPortalContext,move response: http.Response) -> AdminBrowsePage {
+    AdminBrowsePage { page: portal_immediate(ctx,move response) }
+}
+
+priv fn browse_rows_page(portal: AdminPortal,req: WebRequest,mut db: bsqlite.Database,base: QuerySet,
+    spec: AdminBrowseSpec,route: AdminPortalRoute,context: AdminPortalContext,item: AdminPortalItem)
+    -> AdminBrowsePage needs { std.sys.Fs,std.sys.Clock } fails { AdminFilterError,AdminBrowseError,bsqlite.Error } {
+    let ctx = context.clone()
+    let actor = ctx.actor ?? fail bsqlite.Error.Usage
+    let site = portal.registry()
+    let entry = item.entry.clone()
+    let registered = admin_authorized_list(site,mut db,actor,base)? ?? return browse_immediate(ctx,http.Response.status(403))
+    let selected = entry.model.field(spec.key_field) ?? fail bsqlite.Error.Usage
+    if spec.key_field != "id" && (!selected.unique || selected.nullable) { fail bsqlite.Error.Usage }
+    let params = req.query.clone()
+    let actions = site.get_actions(mut db,actor,base.model,params.contains("_popup"))?
+    let columns = browse_columns(spec,entry,req,!actions.is_empty())?
+    let query = admin_ordered_scope(registered,actor,base)?
+    let sort = browse_order(query,columns,params.get("o") ?? "")?
+    let fields = registered.options.list_filter.clone()
+    let filters = spec.filters.clone()
+    for column in columns {
+        if column.item.choices.is_empty() || !fields.contains(column.item.name) { continue }
+        let option = AdminListFilter { field: column.item.name.clone(),kind: .Choices }
+        for choice in column.item.choices { option.labels.push((.Some(choice.value.clone()),choice.label.clone())) }
+        filters.push(move option)
+    }
+    let plan = admin_simple_filters(mut db,base,params,fields,[])?
+    if entry.date_hierarchy is .Some(path) {
+        for suffix in ["year","month","day"] { plan.reserved.push("${path}__$suffix") }
+    }
+    for path in spec.relations { admin_relation_menu(site,mut db,actor,base,params,path,mut plan)? }
+    for name in params.keys() {
+        if !plan.reserved.contains(name) && name != "e" { fail AdminFilterError.IncorrectLookupParameters }
+    }
+    if params.get("_to_field") is .Some(name) && name != "id" && name != spec.key_field {
+        return browse_immediate(ctx,http.Response.status(400))
+    }
+    admin_apply_search(site,registered,mut db,actor,mut query,params.get("q") ?? "")?
+    let active = admin_apply_filters(mut query,fields,params,filters) catch {
+        bsqlite.Error.Mismatch => fail AdminFilterError.IncorrectLookupParameters,
+        error => fail error,
+    }
+    query.where_q(plan.condition)
+    query.subqueries.append_cloned(plan.subqueries)
+    let hierarchy = browse_hierarchy(site,mut db,actor,mut query,entry,params,spec.zone.clone() ?? TimeZone.utc())?
+    let count = query.count(mut db)?.to_u64()
+    let paginator = Paginator.new(count,registered.options.list_per_page) ?? fail bsqlite.Error.Usage
+    let page = paginator.get_page(.Text(params.get("p") ?? "1")) ?? fail AdminFilterError.IncorrectLookupParameters
+    let menus = admin_filter_menus(site,mut db,actor,base,fields,params,filters)?
+    browse_limit_choices(site,mut db,actor,base.model,params,spec,mut menus)?
+    menus.append_cloned(plan.menus)
+    let data = browse_rows(mut db,query,sort,page)?
+    let rows: Vec<Record> = []
+    for row in data { rows.push(portal_full_row(base.model,row)) }
+    let result = AdminChangeList { filters: menus, result_list: data,result_count: count,full_result_count: .None,
+        paginator,page,can_show_all: false,show_all: false,ordering: [],messages: [],active_filters: active,search_help_text: "" }
+    admin_present_filters(site,mut db,actor,registered,base,params,filters,[],plan,spec.presentation,mut result)?
+    let html = hierarchy.clone()
+    html.push(browse_render(entry,spec,item,columns,sort,actions,params,rows,result,now_seconds())?)
+    ctx.title = if item.perms.change { "Select ${entry.singular} to change" } else { "Select ${entry.singular} to view" }
+    ctx.app_label = entry.app_label.clone()
+    let response = portal_layout(portal,ctx,req,route,html)?
+    AdminBrowsePage { page: response,ordering_columns: sort.indicators.clone(),rows,count }
+}
+
+/// Read-only authenticated change list. The request route must refer to the
+/// supplied queryset's registered model. Authentication uses the live session.
+pub fn AdminPortal.browse(portal: AdminPortal,req: WebRequest,mut db: bsqlite.Database,base: QuerySet,
+    spec: AdminBrowseSpec = AdminBrowseSpec {})
+    -> AdminBrowsePage needs { std.sys.Fs,std.sys.Clock } fails { AdminBrowseError,bsqlite.Error } {
+    if !local_location(portal.root) || !portal.root.ends_with("/") || portal.root.contains("?") ||
+        portal.root.contains("#") || base.max_rows.is_some() || base.skip_rows != 0 { fail bsqlite.Error.Usage }
+    let ctx = portal.each_context(req,mut db)?
+    if req.method != .Get && req.method != .Head { return browse_immediate(ctx,http.Response.wrong_method("GET, HEAD")) }
+    let path = req.path_info.clone() ?? req.path.clone()
+    let route = portal.resolve(path) ?? return browse_immediate(ctx,http.Response.status(404))
+    if route.view != .List { return browse_immediate(ctx,http.Response.status(404)) }
+    if !ctx.has_permission { return AdminBrowsePage { page: portal.read(req,mut db)? } }
+    let entry = route.entry ?? fail bsqlite.Error.Usage
+    if entry.model != base.model { return browse_immediate(ctx,http.Response.status(404)) }
+    if entry.model.table == user_model().table { return browse_immediate(ctx,http.Response.status(403)) }
+    let item = portal_item(ctx,entry.model) ?? return browse_immediate(ctx,http.Response.status(403))
+    if !item.perms.view { return browse_immediate(ctx,http.Response.status(403)) }
+    browse_rows_page(portal,req,mut db,base,spec,route,ctx,item) catch {
+        AdminFilterError.PermissionDenied => browse_immediate(ctx,http.Response.status(403)),
+        AdminFilterError.IncorrectLookupParameters => {
+            if req.query.contains("e") { return browse_immediate(ctx,http.Response.status(400)) }
+            browse_immediate(ctx,redirect_to("${item.admin_url}?e=1"))
+        },
+        AdminFilterError.NotImplemented(_) | AdminFilterError.ImproperlyConfigured(_) => fail bsqlite.Error.Usage,
+        error => fail error,
+    }
+}
+
+// Restrict the foreign-key menu itself rather than the result queryset.
+// A nonmatching relation can still be displayed on an existing row.
+priv fn browse_limit_choices(site: AdminSite,mut db: bsqlite.Database,actor: User,model: Model,params: QueryDict,
+    spec: AdminBrowseSpec,mut menus: Vec<AdminFilterMenu>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for (name,condition) in spec.limit_choices_to {
+        let field = model.field(name) ?? fail bsqlite.Error.Usage
+        let .Foreign(table) = field.kind else { fail bsqlite.Error.Usage }
+        let target = admin_lookup(site,table) ?? fail bsqlite.Error.Usage
+        if !admin_allowed(mut db,actor,target.model,.View)? { continue }
+        let query = admin_ordered_scope(target,actor,target.model.objects())?
+        query.where_q(condition)
+        if query.ordering.is_empty() { query.order_by("id",false) }
+        query.limit(201)
+        let label = if target.options.object_label.is_empty() { "__str__" } else { target.options.object_label.clone() }
+        let state = admin_menu_state(params,admin_filter_keys(field),"filter_$name")
+        for i in 0..menus.len() {
+            if menus[i].field != name || menus[i].empty_filter { continue }
+            let menu = AdminFilterMenu { field: name.clone(),title: menus[i].title.clone() }
+            menu.choices.push(admin_menu_choice(state,"All"))
+            for row in query.all(mut db)? {
+                if menu.lookup_choices.len() == 200 { menu.truncated = true; break }
+                let display = admin_value(target.model,row,label)
+                menu.lookup_choices.push((row[0].clone(),display.clone()))
+                menu.choices.push(admin_menu_choice(state,display,[("${name}__id__exact",row[0].clone())]))
+            }
+            if field.nullable { menu.choices.push(admin_menu_choice(state,"-",[("${name}__isnull","True")])) }
+            menus[i] = move menu
+        }
+    }
+}
