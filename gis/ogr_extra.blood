@@ -1,0 +1,207 @@
+namespace briar
+
+// Adapted from django/contrib/gis/gdal/geometries.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// All allocations in the GDAL bridge are scoped to a single call. Slices
+/// pass their pointer and actual length. No pointer outlives a Blood borrow.
+pub shareable extern service OgrApi {
+    priv fn describe(data: [u8],mut info: [i32],mut measures: [f64],mut name: [u8]) -> i32 = "briar_ogr_describe"
+    priv fn positions(data: [u8],mut ordinates: [f64]) -> i32 = "briar_ogr_positions"
+    priv fn bytes(data: [u8],other: [u8],op: i32,index: i32,format: i32,mut output: [u8]) -> i32 = "briar_ogr_bytes"
+    priv fn predicate(left: [u8],right: [u8],operation: i32) -> i32 = "briar_ogr_predicate"
+    priv fn transform(data: [u8],source: i32,target: i32,src_order: i32,dst_order: i32,mut out: [u8]) -> i32 = "briar_ogr_transform"
+}
+
+/// Owned OGR geometry. Input coordinates are retained at their original
+/// precision. SRID is a separate tag, never an implicit reprojection.
+pub struct OgrGeometry {
+    priv data: Vec<u8>,
+    priv points: u64,
+    pub geom_type: OgrGeomType,
+    pub geom_name: str,
+    pub coord_dim: i32,
+    pub is_3d: bool,
+    pub is_measured: bool,
+    pub empty: bool,
+    pub has_curve: bool,
+    pub geom_count: u64,
+    pub extent: (f64,f64,f64,f64),
+    pub area: f64,
+    pub srid: Option<i64> = .None,
+}
+
+priv fn ogr_error() -> OgrError { .GDALException("Invalid or unsupported OGR geometry.") }
+
+priv fn ogr_describe(data: [u8],srid: Option<i64>) -> OgrGeometry needs { OgrApi } fails { OgrError } {
+    let info: Vec<i32> = Vec.filled(8,0)
+    let values: Vec<f64> = Vec.filled(5,0.0)
+    let name: Vec<u8> = Vec.filled(64,0)
+    let n = OgrApi.describe(data,mut info.items.slice_mut(0,8),mut values.items.slice_mut(0,5),mut name.items.slice_mut(0,64))
+    if n < 1 || n > 64 || info[6] < 0 || info[7] < 0 { fail ogr_error() }
+    let kind = OgrGeomType.number(info[0].to_i64())?
+    let base = ogr_plain_type(kind.num)
+    if (base < 1 || base > 12) && base != 101 { fail OgrError.TypeError("Unsupported geometry type: ${kind.name}") }
+    OgrGeometry { data: data.to_vec(),srid,geom_type: kind,geom_name: std.text.from_utf8_lossy(name[0..n.to_u64()]),
+        coord_dim: info[1],is_3d: info[2] == 1,is_measured: info[3] == 1,empty: info[4] == 1,
+        has_curve: info[5] == 1,geom_count: info[6].to_u64(),points: info[7].to_u64(),
+        extent: (values[0],values[1],values[2],values[3]),area: values[4] }
+}
+
+// The common GEOS reader deliberately rejects some legal OGR inputs. Permit
+// curved types, unclosed or short rings, and variable-arity lines through a bounded
+// lexical gate. GDAL checks the grammar and must consume the entire input.
+priv fn ogr_extended(text: str) -> bool {
+    let depth = 0u64
+    let at = 0u64
+    let first = true
+    while at < text.len() {
+        let c = text.byte(at)
+        if wkt_space(c) { at += 1; continue }
+        if wkt_alpha(c) {
+            let start = at
+            while at < text.len() && wkt_alpha(text.byte(at)) { at += 1 }
+            if at-start > 24 { return false }
+            let word = std.text.upper(text[start..at])
+            if first {
+                match word {
+                    "COMPOUNDCURVE" | "CURVEPOLYGON" | "MULTICURVE" | "MULTISURFACE" | "POLYGON" |
+                    "MULTIPOLYGON" | "MULTILINESTRING" | "LINESTRING" | "LINEARRING" | "POLYHEDRALSURFACE" | "TIN" | "TRIANGLE" => {},
+                    _ => return false,
+                }
+                first = false
+            } else {
+                match word {
+                    "Z" | "M" | "ZM" | "EMPTY" | "CIRCULARSTRING" | "LINESTRING" | "POLYGON" |
+                    "COMPOUNDCURVE" | "CURVEPOLYGON" => {},
+                    _ => return false,
+                }
+            }
+        } else if first { return false }
+        else if c == '(' { depth += 1; if depth > 24 { return false }; at += 1 }
+        else if c == ')' { if depth == 0 { return false }; depth -= 1; at += 1 }
+        else if c == ',' { at += 1 }
+        else {
+            let start = at
+            while at < text.len() {
+                let b = text.byte(at)
+                if !(b >= '0' && b <= '9' || b == '.' || b == '-' || b == '+' || b == 'e' || b == 'E') { break }
+                at += 1
+            }
+            if at == start || at-start > 128 { return false }
+            let number = std.num.parse_f64(text[start..at]) ?? return false
+            if !number.is_finite() { return false }
+        }
+    }
+    !first && depth == 0
+}
+
+pub fn OgrGeometry.from_wkt(text: str,srid: Option<i64> = .None) -> OgrGeometry
+    needs { OgrApi } fails { OgrError } {
+    if text.len() >= 8388608 || text.contains("\0") { fail ogr_error() }
+    let value = text.trim().clone()
+    let id = srid
+    if std.text.upper(value).starts_with("SRID=") {
+        let index = value.find(";") ?? fail ogr_error()
+        let number = std.num.parse_i64(value[5..index]) ?? fail ogr_error()
+        id = .Some(number)
+        value = value[index+1..value.len()].trim().clone()
+    }
+    if id is .Some(code) && (code < -2147483648 || code > 2147483647) { fail OgrError.ValueError("Invalid SRID.") }
+    if !value.contains("(") && !value.contains(" ") {
+        let _ = OgrGeomType.parse(value)?
+        value.push(" EMPTY")
+    }
+    let reader = GeometryReader {}
+    if (try reader.read_wkt(value)) is .Err(_) && !ogr_extended(value) { fail ogr_error() }
+    let data = std.bytes.of_str(value)
+    data.push(0)
+    ogr_describe(data,id)?
+}
+
+pub fn OgrGeometry.from_wkb(data: [u8],srid: Option<i64> = .None) -> OgrGeometry
+    needs { OgrApi } fails { OgrError } {
+    if data.len > 8388608 { fail ogr_error() }
+    let reader = GeometryReader {}
+    let description = reader.read_wkb(data) ?? fail ogr_error()
+    let id = if srid.is_some() { srid } else { description.srid }
+    if id is .Some(code) && (code < -2147483648 || code > 2147483647) { fail OgrError.ValueError("Invalid SRID.") }
+    ogr_describe(data,id)?
+}
+
+pub fn OgrGeometry.from_hex(text: str) -> OgrGeometry needs { OgrApi } fails { OgrError } {
+    if text.len() > 16777216 { fail ogr_error() }
+    OgrGeometry.from_wkb(std.enc.hex_decode_vec(text) ?? fail ogr_error())?
+}
+
+pub fn OgrGeometry.srs(shape: OgrGeometry) -> Option<SpatialReference> needs { SrsApi } fails { GisError } {
+    let code = shape.srid ?? return .None
+    if code == 0 { return .None }
+    .Some(SpatialReference.epsg(code)?)
+}
+
+// All result sizes are measured before a second allocation. A short buffer
+// contains no partial output.
+priv fn ogr_write(shape: OgrGeometry,format: i32,op: i32 = 0,index: i32 = 0,other: [u8] = [])
+    -> Vec<u8> needs { OgrApi } fails { OgrError } {
+    let cap = 512u64
+    for _ in 0..2 {
+        let output: Vec<u8> = Vec.filled(cap,0)
+        let n = OgrApi.bytes(shape.data,other,op,index,format,mut output.items.slice_mut(0,cap))
+        if n <= 0 || n > 8388608 { fail OgrError.GDALException("Could not process OGR geometry.") }
+        if n.to_u64() <= cap { return output[0..n.to_u64()].to_vec() }
+        cap = n.to_u64()
+    }
+    fail ogr_error()
+}
+
+pub fn OgrGeometry.wkb(shape: OgrGeometry) -> Vec<u8> needs { OgrApi } fails { OgrError } { ogr_write(shape,2)? }
+pub fn OgrGeometry.hex(shape: OgrGeometry) -> str needs { OgrApi } fails { OgrError } {
+    std.enc.hex_str_in(shape.wkb()?,.Upper)
+}
+pub fn OgrGeometry.wkt(shape: OgrGeometry) -> str needs { OgrApi } fails { OgrError } {
+    std.text.from_utf8_lossy(ogr_write(shape,1)?)
+}
+pub fn OgrGeometry.ewkt(shape: OgrGeometry) -> str needs { OgrApi } fails { OgrError } {
+    let text = shape.wkt()?
+    if shape.srid is .Some(n) && n != 0 { return "SRID=$n;$text" }
+    text
+}
+pub fn OgrGeometry.gml(shape: OgrGeometry) -> str needs { OgrApi } fails { OgrError } {
+    std.text.from_utf8_lossy(ogr_write(shape,3)?)
+}
+pub fn OgrGeometry.json(shape: OgrGeometry) -> str needs { OgrApi } fails { OgrError } {
+    std.text.from_utf8_lossy(ogr_write(shape,4)?)
+}
+pub fn OgrGeometry.geojson(shape: OgrGeometry) -> str needs { OgrApi } fails { OgrError } { shape.json()? }
+
+pub fn OgrGeometry.from_json(text: str) -> OgrGeometry needs { OgrApi,OgrJsonApi,GeosCodecApi } fails { OgrError,GeoJsonError } {
+    let json = GeoJsonGeometry.from_json(text)?
+    let bytes = json.geometry.canonical.clone()
+    let id: Option<i64> = .None
+    if json.srid is .Some(code) { id = .Some(code.to_i64()) }
+    OgrGeometry.from_wkb(bytes,id)?
+}
+
+/// Boundary for dynamically typed geometry data. Text supports WKT, EWKT
+/// or hexadecimal WKB. Explicit from_json() applies the GeoJSON CRS policy.
+pub enum OgrValue { Geometry(OgrGeometry),Text(str),Buffer(Vec<u8>),Integer(i64),Null }
+
+pub fn OgrGeometry.new(input: OgrValue) -> OgrGeometry needs { OgrApi } fails { OgrError } {
+    match input {
+        .Geometry(shape) => shape.clone(),
+        .Text(text) => {
+            if text.len() > 16777216 { fail ogr_error() }
+            if maybe_hex(std.bytes.of_str(text)) { OgrGeometry.from_hex(text)? }
+            else { OgrGeometry.from_wkt(text)? }
+        },
+        .Buffer(data) => OgrGeometry.from_wkb(data)?,
+        .Integer(_) | .Null => fail OgrError.GDALException("Invalid input type for OGR Geometry construction."),
+    }
+}
+
+/// Nongeometry values never compare equal. Call new() for explicit parsing.
+pub fn OgrGeometry.same_value(shape: OgrGeometry,other: OgrValue) -> bool needs { OgrApi } fails { OgrError } {
+    if other is .Geometry(value) { return shape.equals(value)? }
+    false
+}

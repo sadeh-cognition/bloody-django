@@ -1,0 +1,226 @@
+namespace briar
+
+// Adapted from django/contrib/gis/forms/widgets.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(Copy,std.Eq)
+pub enum GeometryMapProvider { Base, OpenLayers, OpenStreetMap }
+
+@derive(std.Eq)
+pub struct GeometryMapAttrs {
+    pub geom_type: str = "GEOMETRY",
+    pub map_srid: i32 = 4326,
+    pub display_raw: bool = false,
+}
+
+pub struct GeometryMapOverrides {
+    pub geom_type: Option<str> = .None,
+    pub map_srid: Option<i32> = .None,
+    pub display_raw: Option<bool> = .None,
+}
+
+@derive(std.Eq)
+pub struct GeometrySubwidget {
+    pub name: str,
+    pub value: str,
+    pub template_name: str,
+    pub attrs: GeometryMapAttrs,
+    pub is_hidden: bool = false,
+    pub required: bool = false,
+}
+
+pub struct GeometryMapContext {
+    pub name: str,
+    pub id: str,
+    pub attrs: GeometryMapAttrs,
+    pub serialized: str,
+}
+
+pub struct GeometryWidgetLog {
+    pub logger: str = "django.contrib.gis",
+    pub level: str = "ERROR",
+    pub message: str,
+}
+
+/// Diagnostic records belong to one widget instance. Forward them only to a
+/// trusted log sink. Invalid input may include sensitive geographic data.
+pub struct GeometryMapWidget {
+    pub attrs: GeometryMapAttrs = GeometryMapAttrs { map_srid: 3857 },
+    pub provider: GeometryMapProvider = .OpenLayers,
+    pub default_lon: f64 = 5.0,
+    pub default_lat: f64 = 47.0,
+    pub default_zoom: i32 = 12,
+    pub max_geom_collections: u64 = MAX_GEOM_COLLECTIONS,
+    pub custom_codec: bool = false,
+    pub logs: Vec<GeometryWidgetLog> = [],
+    pub deserialize_count: u64 = 0,
+}
+
+pub fn GeometryMapWidget.base(attrs: GeometryMapAttrs = GeometryMapAttrs {}) -> GeometryMapWidget {
+    GeometryMapWidget { provider: .Base, attrs: attrs.clone() }
+}
+
+pub fn GeometryMapWidget.osm(default_lon: f64 = 5.0,default_lat: f64 = 47.0,default_zoom: i32 = 12)
+    -> GeometryMapWidget {
+    GeometryMapWidget { provider: .OpenStreetMap,default_lon,default_lat,default_zoom }
+}
+
+pub fn GeometryMapWidget.template_name(widget: GeometryMapWidget) -> str {
+    match widget.provider {
+        .Base => "",
+        .OpenLayers => "gis/openlayers.html",
+        .OpenStreetMap => "gis/openlayers-osm.html",
+    }
+}
+
+pub fn GeometryMapWidget.subwidgets(widget: GeometryMapWidget,name: str,value: str)
+    -> Vec<GeometrySubwidget> {
+    [GeometrySubwidget { name: name.clone(),value: value.clone(),template_name: widget.template_name(),
+        attrs: widget.attrs.clone() }]
+}
+
+priv fn geometry_log_escape(raw: str) -> str {
+    let count = std.text.char_count(raw)
+    let text = ""
+    let i = 0u64
+    for scalar in raw.chars() {
+        if i >= 4096 { break }
+        i += 1
+        let code = scalar.to_u64()
+        if code == 9 { text.push("\\t") }
+        else if code == 10 { text.push("\\n") }
+        else if code == 13 { text.push("\\r") }
+        else if code == 92 { text.push("\\\\") }
+        else if code >= 32 && code < 127 { text.push(std.text.from_scalar(scalar)) }
+        else {
+            let digits = "0123456789abcdef"
+            let size = if code < 256 { 2u64 } else if code <= 65535 { 4u64 } else { 8u64 }
+            text.push(if size == 2 { "\\x" } else if size == 4 { "\\u" } else { "\\U" })
+            for j in 0..size {
+                let v = (code >> ((size-j-1)*4)) & 15u64
+                text.push(digits[v..v+1])
+            }
+        }
+    }
+    if count > 4096 { text.push("… <trimmed ${count-4096} chars out of $count>") }
+    text
+}
+
+priv fn geometry_log_invalid(mut widget: GeometryMapWidget,raw: str,detail: str) {
+    let escaped = geometry_log_escape(raw)
+    widget.logs.push(GeometryWidgetLog {
+        message: "Error creating geometry from value '$escaped' ($detail)",
+    })
+}
+
+/// Deserialize WKT, EWKT, HEXEWKB or geometry-only GeoJSON. External CRS
+/// references propagate a Suspicious error instead of being logged as invalid.
+pub fn GeometryMapWidget.deserialize(mut widget: GeometryMapWidget,raw: str)
+    -> Option<GeosGeometry> needs { GeosCodecApi,OgrJsonApi,GeometryMapCodec } fails { GeometryFormError } {
+    widget.deserialize_count += 1
+    if raw.len() > 8388608 { fail geometry_field_invalid() }
+    if widget.custom_codec {
+        match GeometryMapCodec.deserialize(raw,widget.max_geom_collections) {
+            .Ok(geometry) => return .Some(geometry.clone()),
+            .Err(error) => fail error.clone(),
+        }
+    }
+    let text = raw.trim()
+    if text.starts_with("{") {
+        let item = GeoJsonGeometry.from_json(text,widget.max_geom_collections) catch {
+            GeoJsonError.Suspicious(message) => fail GeometryFormError.Suspicious(message.clone()),
+            GeoJsonError.Value(_) => {
+                geometry_log_invalid(mut widget,raw,"Invalid geometry value.")
+                return .None
+            },
+        }
+        let geometry = item.geometry.clone()
+        if widget.provider != .Base && widget.attrs.map_srid != 4326 { geometry.srid = widget.attrs.map_srid }
+        else if geometry.srid == 0 { geometry.srid = 4326 }
+        return .Some(move geometry)
+    }
+    let reader = GeometryReader { max_geom_collections: .Some(widget.max_geom_collections) }
+    if (try reader.read_text(text)).is_err() {
+        geometry_log_invalid(mut widget,raw,"String input unrecognized as WKT EWKT, and HEXEWKB.")
+        return .None
+    }
+    let value: Option<GeosGeometry> = if maybe_hex(std.bytes.of_str(text)) {
+        try GeosGeometry.from_hex(text)
+    } else { try GeosGeometry.from_wkt(text) }
+    if value.is_none() { geometry_log_invalid(mut widget,raw,"Invalid geometry value.") }
+    value
+}
+
+priv fn geometry_map_error() -> GeometryFormError {
+    .Validation("transform_error","An error occurred when transforming the geometry to the SRID of the geometry form field.")
+}
+
+priv fn map_label(kind: str) -> str {
+    match std.text.upper(kind) {
+        "GEOMETRY" | "UNKNOWN" => "Geometry",
+        "POINT" => "Point",
+        "LINESTRING" => "LineString",
+        "POLYGON" => "Polygon",
+        "MULTIPOINT" => "MultiPoint",
+        "MULTILINESTRING" => "MultiLineString",
+        "MULTIPOLYGON" => "MultiPolygon",
+        "GEOMETRYCOLLECTION" => "GeometryCollection",
+        _ => kind.clone(),
+    }
+}
+
+priv fn map_identifier(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+pub fn GeometryMapWidget.serialize(widget: GeometryMapWidget,value: GeosGeometry,map_srid: i32)
+    -> str needs { MapProjectionApi,GeosCodecApi,GeometryMapCodec } fails { GeometryFormError } {
+    if map_srid <= 0 { fail geometry_map_error() }
+    let project = value.srid != 0 && value.srid != map_srid
+    if !widget.custom_codec && widget.provider != .Base {
+        let target: Option<i32> = if project { .Some(map_srid) } else { .None }
+        return value.ogr_json(target) ?? fail geometry_map_error()
+    }
+    let geometry = if project { value.ogr_projected(map_srid) ?? fail geometry_map_error() } else { value.clone() }
+    if widget.custom_codec {
+        match GeometryMapCodec.serialize(geometry) {
+            .Ok(text) => return text.clone(),
+            .Err(error) => fail error.clone(),
+        }
+    }
+    geometry.wkt() ?? fail geometry_field_invalid()
+}
+
+pub fn GeometryMapWidget.get_context(mut widget: GeometryMapWidget,name: str,input: GeometryInput,
+    attrs: GeometryMapOverrides = GeometryMapOverrides {}) -> GeometryMapContext
+    needs { MapProjectionApi,GeosCodecApi,OgrJsonApi,GeometryMapCodec } fails { GeometryFormError } {
+    let kind = attrs.geom_type.clone() ?? map_label(widget.attrs.geom_type)
+    let map_srid = attrs.map_srid ?? widget.attrs.map_srid
+    if !map_identifier(name) || !map_identifier(kind) || map_srid <= 0 { fail geometry_field_invalid() }
+    let value: Option<GeosGeometry> = match input {
+        .Parsed(geometry) => .Some(geometry.clone()),
+        .Text(text) => if text.is_empty() { .None } else { widget.deserialize(text)? },
+        .Null | .Number(_) => .None,
+    }
+    let serialized = if value is .Some(shape) { widget.serialize(shape,map_srid)? } else { "" }
+    GeometryMapContext { name: name.clone(),id: "id_$name",serialized,
+        attrs: GeometryMapAttrs { map_srid,geom_type: kind,display_raw: attrs.display_raw ?? widget.attrs.display_raw } }
+}
+
+/// Supply a trusted serialization layer for widgets marked custom_codec.
+/// Use DefaultMapCodec on forms with only built-in widgets. A missing
+/// override fails closed if a form requests a custom serialization.
+pub service GeometryMapCodec {
+    fn deserialize(value: str,limit: u64) -> Result<GeosGeometry,GeometryFormError>
+    fn serialize(value: GeosGeometry) -> Result<str,GeometryFormError>
+}
+
+pub layer DefaultMapCodec: GeometryMapCodec {
+    fn deserialize(_value: str,_limit: u64) -> Result<GeosGeometry,GeometryFormError> { .Err(geometry_field_invalid()) }
+    fn serialize(_value: GeosGeometry) -> Result<str,GeometryFormError> { .Err(geometry_field_invalid()) }
+}

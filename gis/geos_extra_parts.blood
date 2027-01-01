@@ -1,0 +1,181 @@
+namespace briar
+
+// Canonical WKB is little-endian XY/XYZ with no embedded SRID.
+// Walk descendants iteratively. Only immediate children are copied.
+// This avoids one complete GEOS reparse for every child of a collection.
+priv fn extra_count(data: [u8],mut at: u64) -> u64 fails { GisError } {
+    wkb_uint(data,mut at,true) ?? fail extra_bad()
+}
+
+priv fn extra_span(data: [u8],mut at: u64) fails { GisError } {
+    let todo = 1u64
+    while todo > 0 {
+        if data.len-at < 5 || data[at] != 1 { fail extra_bad() }
+        at += 1
+        let code = extra_count(data,mut at)?
+        let stride = if (code & 0x80000000u64) != 0 { 24u64 } else { 16u64 }
+        let kind = code & 0x7fffffffu64
+        todo -= 1
+        if kind == 1 {
+            if data.len-at < stride { fail extra_bad() }
+            at += stride
+        } else if kind == 2 || kind == 3 {
+            let count = if kind == 3 { extra_count(data,mut at)? } else { 1u64 }
+            if count > (data.len-at)/4 { fail extra_bad() }
+            for _ in 0..count {
+                let n = extra_count(data,mut at)?
+                if n > (data.len-at)/stride { fail extra_bad() }
+                at += n*stride
+            }
+        } else if kind >= 4 && kind <= 7 {
+            todo += extra_count(data,mut at)?
+            if todo > (data.len-at)/5 { fail extra_bad() }
+        } else { fail extra_bad() }
+    }
+}
+
+pub fn Topology.num_geom(shape: Topology) -> u64 fails { GisError } {
+    if shape.geom_typeid() < 4 { return 1 }
+    let at = 5u64
+    if shape.encoded.len() < 9 { fail extra_bad() }
+    extra_count(shape.encoded,mut at)?
+}
+
+/// Polygons contain one exterior ring (empty on the empty polygon)
+/// followed by any holes. Points count ordinates and lines count vertices.
+pub fn Topology.element_count(shape: Topology) -> u64 fails { GisError } {
+    if shape.geom_type == "Point" { return shape.point_tuple()?.len() }
+    if shape.geom_typeid() <= 2 { return shape.num_coords }
+    if shape.geom_type != "Polygon" { return shape.num_geom()? }
+    let at = 5u64
+    if shape.encoded.len() < 9 { fail extra_bad() }
+    std.num.max(1u64,extra_count(shape.encoded,mut at)?)
+}
+
+pub fn Topology.num_interior_rings(shape: Topology) -> u64 fails { GisError } {
+    if shape.geom_type != "Polygon" { fail GisError.TypeError("Expected Polygon.") }
+    shape.element_count()?-1
+}
+
+/// Child geometries own their bytes. Changing the parent after extraction
+/// does not invalidate them. All members inherit the current parent SRID.
+pub fn Topology.components(shape: Topology) -> GeoList<Topology> fails { GisError } {
+    if shape.geom_typeid() < 3 { fail GisError.TypeError("Expected polygon or collection.") }
+    let data = shape.encoded.view_of()
+    if data.len < 9 { fail extra_bad() }
+    let at = 5u64
+    let size = extra_count(data,mut at)?
+    let rows: Vec<Topology> = []
+    if shape.geom_type == "Polygon" {
+        let stride = if shape.has_z() { 24u64 } else { 16u64 }
+        for _ in 0..std.num.max(1u64,size) {
+            let line: Vec<u8> = [1,2,0,0,data[4]]
+            if size == 0 { extra_u32(mut line,0) }
+            else {
+                let begin = at
+                let n = extra_count(data,mut at)?
+                if n > (data.len-at)/stride { fail extra_bad() }
+                at += stride*n
+                for b in data[begin..at] { line.push(b) }
+            }
+            let ring = geometry_result(line,shape.srid)?
+            ring.geom_type = "LinearRing"
+            rows.push(move ring)
+        }
+    } else {
+        for _ in 0..size {
+            let start = at
+            extra_span(data,mut at)?
+            rows.push(geometry_result(data[start..at],shape.srid)?)
+        }
+    }
+    if at != data.len { fail extra_bad() }
+    GeoList.new(rows)
+}
+
+pub fn Topology.shell(shape: Topology) -> Topology fails { GisError } {
+    if shape.geom_type != "Polygon" { fail GisError.TypeError("Expected Polygon.") }
+    shape.components()?.get(0) ?? fail extra_bad()
+}
+
+pub fn Topology.from_parts(kind: str,children: [Topology],srid: Option<i64> = .None)
+    -> Topology needs { TopologyApi } fails { GisError } {
+    let code: u8 = match kind {
+        "Polygon" => 3,"MultiPoint" => 4,"MultiLineString" => 5,"MultiPolygon" => 6,
+        "GeometryCollection" => 7,_ => fail GisError.TypeError("Expected polygon or collection."),
+    }
+    let data: Vec<u8> = [1,code,0,0,0]
+    if children.len > TOPOLOGY_MAX_BYTES/4 { fail extra_size() }
+    let count = children.len
+    if code == 3 && count == 1 && children[0].geom_type == "LinearRing" && children[0].num_coords == 0 {
+        count = 0
+    }
+    extra_u32(mut data,count)
+    for i in 0..count {
+        let part = children[i]
+        let accepted = match code {
+            3 => part.geom_type == "LinearRing",
+            4 => part.geom_type == "Point",
+            5 => part.geom_type == "LineString",
+            6 => part.geom_type == "Polygon",
+            _ => part.geom_type != "LinearRing",
+        }
+        if !accepted { fail GisError.TypeError("Cannot insert ${part.geom_type} in $kind.") }
+        if code == 3 && (part.has_z() != children[0].has_z() || part.num_coords == 0) {
+            fail GisError.ValueError("Invalid polygon ring dimensions or empty ring.")
+        }
+        if part.has_z() { data[4] = 128 }
+        let start = if code == 3 { 5u64 } else { 0u64 }
+        if part.encoded.len() < start || part.encoded.len()-start > TOPOLOGY_MAX_BYTES-data.len() { fail extra_size() }
+        for b in part.encoded[start..part.encoded.len()] { data.push(b) }
+    }
+    let result = Topology.from_wkb(data)?
+    result.srid = extra_srid(srid)?
+    move result
+}
+
+pub fn Topology.assign_parts(mut shape: Topology,parts: [Topology]) needs { TopologyApi } fails { GisError } {
+    let next = Topology.from_parts(shape.geom_type,parts,shape.srid)?
+    shape = move next
+}
+
+pub fn Topology.set_part(mut shape: Topology,index: i64,part: Topology) needs { TopologyApi }
+    fails { GeoListError } {
+    let items = shape.components() catch { error => fail extra_list_error(error) }
+    items.set(index,part)?
+    shape.assign_parts(items.values()) catch { error => fail extra_list_error(error) }
+}
+
+pub fn Topology.from_bbox(bounds: GeoBox) -> Topology needs { TopologyApi } fails { GisError } {
+    let rows: Vec<Vec<f64>> = [
+        [bounds.min_x,bounds.min_y],[bounds.min_x,bounds.max_y],
+        [bounds.max_x,bounds.max_y],[bounds.max_x,bounds.min_y],[bounds.min_x,bounds.min_y],
+    ]
+    Topology.from_parts("Polygon",[Topology.from_positions(rows,"LinearRing")?])?
+}
+
+priv fn extra_compare(a: [f64],b: [f64]) -> i64 {
+    for k in 0..std.num.min(a.len,b.len) {
+        if a[k] < b[k] { return -1 }
+        if a[k] > b[k] { return 1 }
+    }
+    a.len.to_i64()-b.len.to_i64()
+}
+
+/// Django's list ordering recursively compares the rings and coordinate
+/// tuples, independent of topological equality or the polygon's area.
+pub fn Topology.compare_polygon(shape: Topology,other: Topology) -> i64 fails { GisError } {
+    if shape.geom_type != "Polygon" || other.geom_type != "Polygon" { fail GisError.TypeError("Expected Polygon.") }
+    let left = shape.components()?.values()
+    let right = other.components()?.values()
+    for i in 0..std.num.min(left.len(),right.len()) {
+        let p = left[i].coord_seq()?.values()
+        let q = right[i].coord_seq()?.values()
+        for j in 0..std.num.min(p.len(),q.len()) {
+            let cmp = extra_compare(p[j],q[j])
+            if cmp != 0 { return cmp }
+        }
+        if p.len() != q.len() { return p.len().to_i64()-q.len().to_i64() }
+    }
+    left.len().to_i64()-right.len().to_i64()
+}
