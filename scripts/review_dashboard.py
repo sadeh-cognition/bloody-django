@@ -51,7 +51,7 @@ def render(out, revision, remaining, historical, repeated, named):
         rows.append([0, r["method"], r["status"], "framework/" + r["blood_file"], r["line"],
                      r["upstream"], r["django_sqlite"], r["django_postgres"], ""])
     for r in historical:
-        tab = {"placeholders": 1, "repetitions": 2, "literals": 5}[r["review"].split("-", 1)[0]]
+        tab = {"placeholders": 1, "repetitions": 2, "literals": 5, "fixtures": 6}[r["review"].split("-", 1)[0]]
         rows.append([tab, r["method"], r["status"], r["source"], r["line"], r["upstream"],
                      r["finding"], r["implementation"], r["previous_source"]])
     for r in repeated:
@@ -118,7 +118,7 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:10px 
 <p>COUNTS. A named adaptation links a passing Blood test to a Django method. It does not establish full behavior or production readiness.</p>
 <p>OPENDETAILS <b>STRICTSTATUS</b></p>
 <p><a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
-<nav aria-label="Report"><button>Open methods</button><button>Original placeholders</button><button>Repeated helpers</button><button>Current body review</button><button>Named adaptations</button><button>Literal checks</button></nav>
+<nav aria-label="Report"><button>Open methods</button><button>Original placeholders</button><button>Repeated helpers</button><button>Current body review</button><button>Named adaptations</button><button>Literal checks</button><button>Fixture checks</button></nav>
 <p id="info"></p>
 <div class="line"><input type="search" id="search" aria-label="Search methods" placeholder="Search a test name or Blood file">
 <select id="area" aria-label="Test area"></select><select id="state" aria-label="Filter results"></select><button id="reset">Reset</button></div>
@@ -138,7 +138,7 @@ function show(){
   q('prev').disabled=!page;q('next').disabled=end>=filtered.length;
   for(let r of filtered.slice(start,end)){
    const tr=q('results').insertRow(),a=tr.insertCell(),b=tr.insertCell(),c=tr.insertCell(),d=tr.insertCell();
-   a.append(link(r[1],r[5]));if(which===1||which===2||which===5)b.append(link(r[6],r[8]));else b.textContent=r[6];
+   a.append(link(r[1],r[5]));if(which===1||which===2||which===5||which===6)b.append(link(r[6],r[8]));else b.textContent=r[6];
    c.textContent=r[7]||(which?'Pending':'Unobserved');
    const target=link(which===3?'Inspect':r[2]==='ported'?'Adapted':r[2]==='partial'?'Partial':'Open','https://github.com/sadeh-cognition/bloody-django/blob/REV/'+r[3]+'#L'+r[4]);
    target.title=r[3]+' line '+r[4];target.className=r[2]==='ported'&&r[7]!=='Repeated body'?'good':'pending';d.append(target)

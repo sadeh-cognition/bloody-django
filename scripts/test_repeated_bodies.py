@@ -28,6 +28,18 @@ class BodyReview(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(ValueError):
                 review.inventory([("file", body)], {"a": "url"}, {"a"})
 
+    def test_rejects_return_of_reviewed_fixture_only_claims(self):
+        for body in ('let r = Reply { closed: true }\nassert r.closed',
+                     'let x: Option<str> = .None\nassert x.is_none()',
+                     'let f = FormField { name: "test()" }\nassert f.name == "test()"'):
+            source = [('source', 'test "django a" {\n' + body + '\n}\n')]
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "fixture-only"):
+                review.inventory(source, {"a": "url"}, {"a"}, {"a"})
+        # Default constructor and derived equality tests are legitimate where
+        # these are themselves the upstream assertion.
+        review.inventory(source, {"a": "url"}, {"a"}, {"other"})
+        self.assertFalse(review.fixture_only('let r = handler.serve(mut file)?\nassert r.closed'))
+
     def test_rejects_literal_only_claims(self):
         for body in ('assert true', 'assert "tmp.txt".ends_with(".txt")',
                      'let a = [1,2]\nassert a.len() == 2 // parse_files()',

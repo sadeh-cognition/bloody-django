@@ -58,7 +58,14 @@ def bodies(path, source):
         yield label, line, text
 
 
-def inventory(sources, upstream, expected):
+def fixture_only(body):
+    """Flag old struct/collection echoes. An API call still needs semantic review."""
+    if re.search(r'\$\{[^}]*\(', body):
+        return False
+    return not re.search(r'\b[a-z_]\w*\s*(?:<[^>]+>)?\s*\(', LITERALS.sub(" ", body))
+
+
+def inventory(sources, upstream, expected, reviewed=()):
     groups = defaultdict(list)
     seen = set()
     for path, source in sources:
@@ -67,6 +74,8 @@ def inventory(sources, upstream, expected):
                 raise ValueError(f"{path}:{line} unknown or duplicate method {name}")
             if literal_only(body):
                 raise ValueError(f"{path}:{line} literal-only check for {name}")
+            if name in reviewed and fixture_only(body):
+                raise ValueError(f"{path}:{line} fixture-only check for {name}")
             seen.add(name)
             groups[body].append((name, path, line, upstream[name]))
     if expected != seen:
@@ -93,7 +102,12 @@ def verify(files, postgres, gis, write=False):
     with (files / "port-status.csv").open(encoding="utf-8", newline="") as stream:
         index = {row["source_name"]: row for row in csv.DictReader(stream)}
     expected = {key for key, row in index.items() if row["status"] == "ported"} | set(postgres) | set(gis)
-    output, count = inventory(sources, {key: row["upstream"] for key, row in index.items()}, expected)
+    reviewed = set()
+    findings = files.parent / "audits" / "fixtures-09cfa47.csv"
+    if findings.is_file():
+        with findings.open(encoding="utf-8", newline="") as stream:
+            reviewed = {row["method"] for row in csv.DictReader(stream)}
+    output, count = inventory(sources, {key: row["upstream"] for key, row in index.items()}, expected, reviewed)
     dest = files / "repeated-bodies.csv"
     if write:
         dest.write_text(output, newline="", encoding="utf-8")
