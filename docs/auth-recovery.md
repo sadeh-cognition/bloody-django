@@ -7,7 +7,13 @@ Recovery uses Briar's SQLite account models, [account forms](auth-forms.md), [MI
 1. Add `recovery_model()` to an application migration after `auth_models()`. Its one-to-one contact table stores a verified address and a random revision per account. Multiple accounts may share an address.
 2. After independent identity and mailbox verification, call `set_verified_recovery_email(mut db,user_id,email)?` with the numeric ID. Never let a public reset request enroll or replace this address. Replacement rotates the revision even for the same address. Use `remove_recovery_email(mut db,user_id)?` to unenroll.
 3. Construct `PasswordResetTokens.new(key,3600)?` from at least 32 cryptographically random bytes kept in a secret store. The timeout is in seconds and defaults to Django's 259200 seconds. Include retiring keys as a third argument only for the rotation window. All issuance uses the current key. Provide `PasswordEngine` and `SignatureProvider`.
-4. Configure `RecoveryMail { domain: "accounts.example.org", sender: "support@example.org", html: true }` from trusted settings. The domain must be a DNS name in ASCII, without a scheme, port or path. The sender and contacts use the mail transport's supported mailbox syntax. Unicode domains are supported for contacts, Unicode local parts are unsupported. The default subject interpolates `{domain}`. A trusted `compose` callback may replace the whole message and controls recipients, so audit it for accidental forwarding.
+4. Configure `RecoveryMail { domain: "accounts.example.org", sender: "support@example.org", html: true }` from trusted settings. The domain must be a DNS name in ASCII, without a scheme, port or path. The sender and contacts use the mail transport's supported mailbox syntax. Contacts can use Unicode domains. The default enrollment and outbound transport require ASCII local parts. The default subject interpolates `{domain}`. A trusted `compose` callback may replace the whole message and controls recipients, so audit it for accidental forwarding.
+
+## International contacts in the local outbox
+
+An application with a separately verified mailbox can use `set_verified_international_email` and `PasswordResetForm.international()` to opt in to Unicode letters and numbers in the local part. The form looks up the verified address with SQLite's ASCII-only case comparison. It preserves non-ASCII characters, so `mike` and `mıke` select different addresses. The 64-byte local-part limit still applies. Replacing the verified address invalidates earlier links.
+
+`PasswordResetForm.save` uses `MailOutbox.send_international` in this mode. This is a local delivery record for bare addresses. The standard sender still rejects international local parts. For delivery outside the application, use `messages` with an independently configured transport that supports the intended mailbox and header syntax. The built-in web reset view continues to use the default form.
 
 ## Request and delivery
 
