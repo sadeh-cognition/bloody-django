@@ -1,0 +1,180 @@
+namespace briar
+
+priv fn be_strip_quotes(value: str) -> str {
+    let a = 0u64
+    let b = value.len()
+    while a < b && value.byte(a) == '"' { a += 1 }
+    while b > a && value.byte(b-1) == '"' { b -= 1 }
+    value[a..b].clone()
+}
+
+/// Identifiers only have a namespace when separated by the quoted delimiter.
+pub fn db_split_identifier(identifier: str) -> (str,str) {
+    let parts = identifier.split("\".\"")
+    if parts.len() != 2 { return ("",be_strip_quotes(identifier)) }
+    (be_strip_quotes(parts[0]),be_strip_quotes(parts[1]))
+}
+
+/// Keep a readable Unicode prefix and Django's deterministic hex suffix.
+/// This uses the same MD5 identifier convention as Django schema editors.
+pub fn db_truncate_identifier(identifier: str,limit: Option<u64> = .None,hash_length: u64 = 4) -> str {
+    let length = limit ?? return identifier.clone()
+    let (namespace_name,name) = db_split_identifier(identifier)
+    let digest_size = std.num.min<u64>(std.num.min<u64>(hash_length,length),32)
+    let prefix_size = length-digest_size
+    let bytes = 0u64
+    let count = 0u64
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 128 || c >= 192 {
+            if count == prefix_size { bytes = i }
+            count += 1
+        }
+    }
+    if count <= length { return identifier.clone() }
+    let qualifier = if namespace_name.is_empty() { "" } else { "${namespace_name}\".\"" }
+    let digest = db_hash_md5(name)
+    "$qualifier${name[0..bytes]}${digest[0..digest_size]}"
+}
+
+priv fn be_clock_component(text: str,upper: u64) -> bool {
+    if text.len() != 2 { return false }
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    (std.num.parse_u64(text) ?? upper) < upper
+}
+
+priv fn be_time_offset(value: str) -> bool {
+    if value.contains(":") {
+        let parts = value.split(":")
+        if parts.len() != 2 && parts.len() != 3 { return false }
+        if !be_clock_component(parts[0],24) || !be_clock_component(parts[1],60) { return false }
+        return parts.len() == 2 || be_clock_component(parts[2],60)
+    }
+    if value.len() != 2 && value.len() != 4 && value.len() != 6 { return false }
+    for i in 0..value.len() { if value.byte(i) < '0' || value.byte(i) > '9' { return false } }
+    if !be_clock_component(value[0..2],24) { return false }
+    if value.len() >= 4 && !be_clock_component(value[2..4],60) { return false }
+    value.len() < 6 || be_clock_component(value[4..6],60)
+}
+
+/// Recognize a trailing signed clock offset. A hyphen inside an IANA
+/// location is preserved. Extended fractional seconds are not accepted.
+pub fn db_split_tzname_delta(value: str) -> (str,Option<str>,Option<str>) {
+    for sign in ["+","-"] {
+        let i = value.len()
+        while i > 0 {
+            i -= 1
+            if value.byte(i) != sign.byte(0) { continue }
+            let tail = value[i+1..value.len()].clone()
+            if !be_time_offset(tail) { break }
+            let offset = if tail.contains(":") { tail.clone() } else { "$tail:00" }
+            return (value[0..i].clone(),.Some(sign.clone()),.Some(move offset))
+        }
+    }
+    (value.clone(),.None,.None)
+}
+
+pub struct BackendDbNames {
+    pub name: Option<str> = .None,
+    pub test_name: Option<str> = .None,
+    pub alias: str = "default",
+    pub host: str = "",
+    pub port: str = "",
+    pub engine: str = "django.db.backends.sqlite3",
+}
+
+pub fn BackendDbNames.signature(settings: BackendDbNames) -> (str,str,str,str) {
+    let original = settings.name.clone() ?? ""
+    let custom = settings.test_name.clone() ?? ""
+    let name = if custom.is_empty() { "test_$original" } else { move custom }
+    (settings.host.clone(),settings.port.clone(),settings.engine.clone(),move name)
+}
+
+/// Compute settings only. bsqlite connections do not share in-memory
+/// databases by URI, and this function does not copy an on-disk database.
+pub fn BackendDbNames.sqlite_test_name(settings: BackendDbNames) -> str {
+    let name = settings.test_name.clone() ?? ""
+    if name.is_empty() || name == ":memory:" {
+        return "file:memorydb_${settings.alias}?mode=memory&cache=shared"
+    }
+    name
+}
+
+priv fn be_memory(name: str) -> bool { name == ":memory:" || name.contains("mode=memory") }
+
+pub fn BackendDbNames.sqlite_signature(settings: BackendDbNames) -> (Option<str>,str) {
+    let test_name = settings.sqlite_test_name()
+    if be_memory(test_name) { return (settings.name.clone(),settings.alias.clone()) }
+    (settings.name.clone(),move test_name)
+}
+
+pub fn BackendDbNames.clone_settings(settings: BackendDbNames,suffix: str,method: str = "fork")
+    -> BackendDbNames fails { DatabaseBackendError } {
+    let result = settings.clone()
+    let source = settings.name.clone() ?? ""
+    if suffix.is_empty() || suffix.contains("/") || suffix.contains("\\") || suffix.contains("\0") {
+        fail DatabaseBackendError.Invalid("Invalid database clone suffix.")
+    }
+    if source.is_empty() || be_memory(source) {
+        if method == "fork" { return result }
+        if method != "spawn" { fail DatabaseBackendError.NotSupported("Cloning with start method '$method' is not supported.") }
+        result.name = .Some("${settings.alias}_$suffix.sqlite3")
+        return result
+    }
+    let last = source.len()
+    let stem = false
+    for i in 0..source.len() {
+        let b = source.byte(i)
+        if b == '/' || b == '\\' { last = source.len(); stem = false }
+        else if b == '.' { if stem { last = i } }
+        else { stem = true }
+    }
+    result.name = .Some("${source[0..last]}_$suffix${source[last..source.len()]}")
+    result
+}
+
+pub struct BackendTransaction {
+    priv begin_sql: str,
+}
+
+pub fn BackendTransaction.configure(mode: Option<str> = .None,alias: str = "default") -> BackendTransaction
+    fails { DatabaseBackendError } {
+    let sql = "BEGIN"
+    if mode is .Some(value) {
+        let upper = std.text.upper(value)
+        if upper != "DEFERRED" && upper != "IMMEDIATE" && upper != "EXCLUSIVE" {
+            fail DatabaseBackendError.Invalid("settings.DATABASES['$alias']['OPTIONS']['transaction_mode'] is improperly configured to '$value'. Use one of 'DEFERRED', 'EXCLUSIVE', 'IMMEDIATE', or None.")
+        }
+        sql = "BEGIN $upper"
+    }
+    BackendTransaction { begin_sql: move sql }
+}
+
+priv fn be_control(mut db: bsqlite.Database,mut cursor: BackendCursor,sql: str)
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    cursor_start(mut cursor)?
+    let start = std.sys.Clock.now()
+    let _ = db.exec(sql)?
+    cursor_record(mut cursor,sql,start,false)
+}
+
+pub fn BackendTransaction.begin(mode: BackendTransaction,mut db: bsqlite.Database,mut cursor: BackendCursor)
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    if db.is_in_transaction() || mode.begin_sql.is_empty() { fail bsqlite.Error.Usage }
+    be_control(mut db,mut cursor,mode.begin_sql)?
+}
+
+pub fn BackendCursor.commit(mut cursor: BackendCursor,mut db: bsqlite.Database)
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    be_control(mut db,mut cursor,"COMMIT")?
+}
+
+@inline
+pub fn BackendTransaction.atomic(mode: BackendTransaction,mut db: bsqlite.Database,mut cursor: BackendCursor,
+    body: |mut bsqlite.Database| from { body } fails E)
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,E } {
+    mode.begin(mut db,mut cursor)?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    body(mut db)?
+    cursor.commit(mut db)?
+}
