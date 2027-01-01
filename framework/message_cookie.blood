@@ -1,0 +1,251 @@
+namespace briar
+
+@derive(std.Json)
+priv struct LegacySessionMessage {
+    level: i64, text: str, extra_tags: str, translate: bool,
+}
+
+priv fn decode_session_messages(text: str) -> Vec<Message> fails { MessageError } {
+    if (try std.json.decode<Vec<Message>>(text)) is .Ok(messages) { return messages.clone() }
+    let old = std.json.decode<Vec<LegacySessionMessage>>(text) ?? fail MessageError.InvalidData
+    let entries: Vec<Message> = []
+    for item in old {
+        entries.push(Message { level: item.level,text: item.text.clone(),extra_tags: item.extra_tags.clone(),translate: item.translate })
+    }
+    entries
+}
+
+pub fn Message.with_tags(level: i64, text: str, tags: Option<str>) -> Message {
+    Message { level, text: text.clone(), extra_tags: tags.clone() ?? "", missing_tags: tags.is_none() }
+}
+
+pub fn Message.optional_tags(item: Message) -> Option<str> {
+    if item.missing_tags { .None } else { .Some(item.extra_tags.clone()) }
+}
+
+/// Only use for HTML written by the application.
+pub fn Message.trusted_html(level: i64, html: str) -> Message {
+    Message { level,text: html.clone(),safe_html: true }
+}
+pub fn Message.is_safe(item: Message) -> bool { item.safe_html }
+
+pub fn MessageStorage.enqueue(mut store: MessageStorage, item: Message) fails { MessageError } {
+    if !store.options.enabled { fail MessageError.MissingStorage }
+    if item.level < store.level() || item.text.is_empty() { return }
+    store.entries.push(item.clone())
+    store.added_new = true
+}
+
+pub enum MessageSetupError { MissingRequest(str), MissingMiddleware(str), MissingSession(str),InvalidSession }
+
+pub fn MessageStorage.add_for_request(mut store: MessageStorage, req: Option<WebRequest>, level: i64,
+    text: str, silent: bool = false) fails { MessageSetupError } {
+    if req.is_none() {
+        fail MessageSetupError.MissingRequest("add_message() argument must be an HttpRequest object, not 'NoneType'.")
+    }
+    store.add_at(level,text,"",silent) ?? fail MessageSetupError.MissingMiddleware("You cannot add messages without installing django.contrib.messages.middleware.MessageMiddleware")
+}
+
+pub fn MessageStorage.require_session(session: Option<Session>, options: MessageOptions = MessageOptions {})
+    -> MessageStorage fails { MessageSetupError } {
+    let source = session.clone() ?? fail MessageSetupError.MissingSession("The session-based temporary message storage requires session middleware to be installed, and come before the message middleware in the MIDDLEWARE list.")
+    MessageStorage.from_session(mut source,options) ?? fail MessageSetupError.InvalidSession
+}
+
+pub fn update_message_response(storage: Option<MessageStorage>, mut session: Session, move response: http.Response)
+    -> http.Response {
+    if storage is .Some(store) && response.status < 500 {
+        let pending = store.clone()
+        pending.update(mut session)
+    }
+    response
+}
+
+/// Resolve lazily on the first read after each settings change.
+pub struct MessageLevelTags {
+    priv snapshot: Option<MessageOptions> = .None,
+}
+
+pub fn MessageLevelTags.reset(mut tags: MessageLevelTags) { tags.snapshot = .None }
+
+pub fn MessageLevelTags.get(mut tags: MessageLevelTags, settings: MessageOptions, level: i64) -> str {
+    if tags.snapshot is .None { tags.snapshot = .Some(settings.clone()) }
+    if tags.snapshot is .Some(options) { return options.level_tag(level) }
+    ""
+}
+
+@derive(std.Json)
+priv struct MessagePacket { messages: Vec<Message>, more: bool }
+
+pub struct MessageCookieOptions {
+    pub name: str = "messages",
+    pub scope: CookieScope = CookieScope { same_site: "Lax" },
+    pub secure: bool = true,
+    pub http_only: bool = true,
+    pub max_bytes: u64 = 2048,
+    pub lifetime: i64 = 1209600,
+    pub fallback: bool = true,
+}
+
+pub struct MessageCookie {
+    priv signer: TimestampSigner,
+    priv options: MessageCookieOptions,
+}
+
+pub enum MessageCookieError { InvalidSettings, TooLarge, Signature, Cookie, Session }
+
+pub fn MessageCookie.new(key: [u8], options: MessageCookieOptions = MessageCookieOptions {})
+    -> MessageCookie needs { PasswordEngine,SignatureProvider } fails { MessageCookieError } {
+    if key.is_empty() || options.max_bytes < 128 || options.max_bytes > 4096 ||
+        options.lifetime <= 0 || !http_cookie_name(options.name) { fail MessageCookieError.InvalidSettings }
+    let signer = TimestampSigner.new(key,"briar.messages.${options.name}") ?? fail MessageCookieError.Signature
+    MessageCookie { signer: move signer,options: options.clone() }
+}
+
+pub struct CookieMessages {
+    pub storage: MessageStorage,
+    priv uses_session: bool = false,
+    priv discard_cookie: bool = false,
+}
+
+priv fn encode_message_range(codec: MessageCookie, entries: [Message], start: u64, end: u64, more: bool) -> str
+    needs { SignatureProvider,std.sys.Clock } fails { MessageCookieError } {
+    let part: Vec<Message> = []
+    for i in start..end { part.push(entries[i].clone()) }
+    let packet = MessagePacket { messages: move part,more }
+    codec.signer.dumps(packet,true) catch {
+        SigningError.TooLarge => fail MessageCookieError.TooLarge,
+        _ => fail MessageCookieError.Signature,
+    }
+}
+
+/// Read the session only when a verified continuation requests it.
+pub fn MessageCookie.load(codec: MessageCookie, token: Option<str>, mut session: Session,
+    settings: MessageOptions = MessageOptions {}) -> CookieMessages
+    needs { PasswordEngine,SignatureProvider,std.sys.Clock } fails { MessageCookieError } {
+    let state = CookieMessages { storage: MessageStorage.new(settings) }
+    let .Some(raw) = token else { return state }
+    if !settings.enabled || raw.is_empty() { return state }
+    if raw.len() > codec.options.max_bytes { state.discard_cookie = true; return state }
+    let packet: Option<MessagePacket> = try codec.signer.loads<MessagePacket>(raw,.Some(codec.options.lifetime))
+    let .Some(data) = packet else { state.discard_cookie = true; return state }
+    state.storage.entries = data.messages.clone()
+    if codec.options.fallback && data.more {
+        let tail = MessageStorage.from_session(mut session,settings) ?? fail MessageCookieError.Session
+        for item in tail.entries { state.storage.entries.push(item.clone()) }
+        state.uses_session = true
+    }
+    state
+}
+
+/// Retain the oldest prefix with session overflow, or the newest suffix
+/// without a fallback. Measure signed, compressed bytes including the marker.
+priv fn message_cookie_partition(codec: MessageCookie, entries: [Message]) -> (str,Vec<Message>)
+    needs { SignatureProvider,std.sys.Clock } fails { MessageCookieError } {
+    let limit = codec.options.max_bytes
+    let count = entries.len
+    if count == 0 { return ("",[]) }
+    let whole = encode_message_range(codec,entries,0,count,false)?
+    if whole.len() <= limit { return (whole,[]) }
+    let left = codec.options.fallback
+    let lo: u64 = 0
+    let hi = count
+    let best = encode_message_range(codec,entries,0,0,true)?
+    if best.len() > limit { fail MessageCookieError.TooLarge }
+    while lo+1 < hi {
+        let mid = lo+(hi-lo)/2
+        let first = if left { 0u64 } else { count-mid }
+        let candidate = encode_message_range(codec,entries,first,first+mid,true)?
+        if candidate.len() > limit { hi = mid }
+        else { lo = mid; best = move candidate }
+    }
+    let rest: Vec<Message> = []
+    let start = if left { lo } else { 0u64 }
+    for i in start..start+(count-lo) { rest.push(entries[i].clone()) }
+    (move best,move rest)
+}
+
+pub fn MessageCookie.save(codec: MessageCookie, mut state: CookieMessages, mut session: Session,
+    mut jar: ResponseCookies) -> Vec<Message> needs { SignatureProvider,std.sys.Clock } fails { MessageCookieError } {
+    if !state.storage.options.enabled { return [] }
+    if !state.storage.added_new && !state.storage.used && !state.discard_cookie { return [] }
+    message_prepare(mut state.storage)
+    let start = if state.storage.used { state.storage.consumed } else { 0u64 }
+    let next: Vec<Message> = []
+    for i in start..state.storage.len() { next.push(state.storage.entries[i].clone()) }
+    let (token,rest) = message_cookie_partition(codec,next)?
+    let opts = codec.options.clone()
+    if token.is_empty() {
+        jar.delete_cookie(opts.name,opts.scope) ?? fail MessageCookieError.Cookie
+    } else {
+        let item = ResponseCookie { name: opts.name.clone(),value: move token,path: opts.scope.path.clone(),
+            domain: opts.scope.domain.clone(),same_site: opts.scope.same_site.clone(),
+            secure: opts.secure,http_only: opts.http_only }
+        jar.set_cookie(move item) ?? fail MessageCookieError.Cookie
+    }
+    if !opts.fallback { return rest }
+    if !rest.is_empty() { session.set_json("_messages",rest) }
+    else if state.uses_session { let _ = session.pop("_messages",.Some(.Null)) ?? .Null }
+    state.uses_session = !rest.is_empty()
+    state.discard_cookie = false
+    []
+}
+
+pub enum MessageBackend { Cookie, Session, Fallback }
+
+pub fn MessageBackend.repr(backend: MessageBackend, request: WebRequest) -> str {
+    let name = match backend { .Cookie => "CookieStorage", .Session => "SessionStorage", .Fallback => "FallbackStorage" }
+    let kind = if request.path.is_empty() { "HttpRequest" } else { "HttpRequest: ${request.path}" }
+    "<$name: request=<$kind>>"
+}
+
+priv fn message_list_repr(messages: [Message]) -> str {
+    let items: Vec<str> = []
+    for item in messages { items.push(item.repr()) }
+    "[${std.text.join(items,", ")}]"
+}
+
+/// Compare actual and expected collections and describe the first mismatch.
+pub fn message_difference(actual: [Message], expected: [Message], ordered: bool = true) -> Option<str> {
+    if messages_match(actual,expected,ordered) { return .None }
+    let a = message_list_repr(actual)
+    let b = message_list_repr(expected)
+    let detail = "Lists differ: $a != $b\n\n"
+    let count = if actual.len < expected.len { actual.len } else { expected.len }
+    for i in 0..count {
+        if ordered && !actual[i].matches(expected[i]) {
+            detail.push("First differing element $i:\n${actual[i].repr()}\n${expected[i].repr()}\n\n")
+            break
+        }
+    }
+    if actual.len != expected.len {
+        let first = actual.len > expected.len
+        let which = if first { "First" } else { "Second" }
+        let n = if first { actual.len-count } else { expected.len-count }
+        let entry = if first { actual[count].repr() } else { expected[count].repr() }
+        detail.push("$which list contains $n additional elements.\nFirst extra element $count:\n$entry\n\n")
+    }
+    detail.push("- $a\n+ $b")
+    .Some(move detail)
+}
+
+/// Interpolate the application's success message from cleaned form data.
+/// Only the format string controls substitutions.
+pub fn MessageStorage.success(mut store: MessageStorage, format: str, values: QueryDict = QueryDict {})
+    fails { MessageError } {
+    let parts = format.split("%")
+    let text = parts[0].clone()
+    let skip = false
+    for i in 1..parts.len() {
+        let part = parts[i]
+        if skip { text.push(part.clone()); skip = false; continue }
+        if part.is_empty() && i+1 < parts.len() { text.push("%"); skip = true; continue }
+        let end = part.find(")s") ?? fail MessageError.InvalidData
+        if !part.starts_with("(") || end < 2 { fail MessageError.InvalidData }
+        let key = part[1..end].clone()
+        let field = values.get(key) ?? fail MessageError.InvalidData
+        text.push(field.clone())
+        text.push(part[end+2..part.len()].clone())
+    }
+    store.add(.Success,text)?
+}

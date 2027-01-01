@@ -1,6 +1,6 @@
 # Messages across requests
 
-Use [MessageStorage](../framework/messages.blood) to show a confirmation after a redirect or carry a warning through several requests. Messages live in the visitor's [server-side session](sessions.md) under the reserved key `_messages`. Install `briar.session_model()` in the application's migration history first. The authenticated user and the message queue have separate lifetimes.
+Use [MessageStorage](../framework/messages.blood) to show a confirmation after a redirect or carry a warning through several requests. By default, messages live in the visitor's [server-side session](sessions.md) under the reserved key `_messages`. Install `briar.session_model()` in the application's migration history first. The authenticated user and the message queue have separate lifetimes.
 
 ## Send and display a message
 
@@ -47,6 +47,24 @@ The minimum defaults to 20. Pass `briar.MessageOptions { minimum: 10, tags: [(40
 
 Loop variables expose `message`, `level`, `level_tag`, `extra_tags` and `tags`. Extra tags precede the level tag, separated by a space. An empty override suppresses the default tag. Templates escape text and tags by default. To defer translation until reading or saving, call `messages.localize(catalog, language)` and `messages.add_translated(.Info, id)?`.
 
-Disabling storage with `enabled: false` causes additions to fail with `MessageError.MissingStorage` unless the last argument to `add` is true. Invalid session data returns `MessageError.InvalidData`. This module supports session storage only. Signed message cookies, fallback storage and preservation of trusted HTML markers are outside its scope.
+Disabling storage with `enabled: false` causes additions to fail with `MessageError.MissingStorage` unless the last argument to `add` is true. Invalid session data returns `MessageError.InvalidData`.
 
-Run `blood test --frozen --engine native messages*_tests.blood` from `framework/`. The [request tests](../framework/messages_http_tests.blood) use a temporary SQLite database, real CSRF form submissions and the in-process HTTP client.
+## Signed cookies and overflow
+
+[MessageCookie](../framework/message_cookie.blood) uses the timestamp signer and a dedicated salt. Provide `PasswordEngine`, `SignatureProvider` and the system clock. Use an application secret and HTTPS. Cookies are signed, compressed where beneficial and readable by the recipient. Keep private data in the server-side session.
+
+~~~blood
+let codec = MessageCookie.new(key)?
+let inbox = codec.load(req.cookie("messages"),mut session)?
+inbox.storage.add(.Success,"Saved")?
+let jar = ResponseCookies.new()
+let rejected = codec.save(mut inbox,mut session,mut jar)?
+~~~
+
+Apply `jar` to the outgoing response and persist the session. Skip both storage updates on a failed response. Call `read()` or `context(mut context)` on the storage to consume the current prefix. Saving again after consumption clears the used backends and retains newer entries.
+
+The default byte budget for the signed token is 2,048. Fallback mode stores the oldest messages in the cookie and the rest in the session. Only a verified continuation triggers a session read. The cookie-only configuration keeps the newest entries and returns any dropped messages in `rejected`. Invalid or expired tokens are discarded on save. A disappearing cookie cannot identify overflow. This format is specific to Briar. Do not mix storage policies in a single message queue.
+
+Use `Message.trusted_html` only for application-controlled markup. `enqueue` preserves its trust marker in both storage types. Untrusted text and tags are escaped. `storage.success` accepts named `%(field)s` values from a cleaned field collection. `MessageLevelTags.reset` defers the next settings lookup until the first tag is read.
+
+Run `blood test --frozen --engine native message*_tests.blood` from `framework/`. The [request tests](../framework/messages_http_tests.blood) use a temporary SQLite database, real CSRF form submissions and the in-process HTTP client.
