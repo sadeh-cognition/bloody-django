@@ -4,6 +4,20 @@ Briar is an experimental web framework written in Blood. It comes with a local P
 
 **Briar 0.4.0 is for local test data only.** This is an early development release with selected Django behaviors. See [coverage and limitations](docs/coverage.md), [outstanding Django methods across both backends](compatibility/reports/combined-outstanding.csv) and [operating notes](docs/operations.md) · [Offline snapshots](docs/snapshots.md) before using it. Existing Python apps and extensions need to be rewritten or integrated separately.
 
+## Inspect the Django comparison
+
+The [open list](compatibility/reports/combined-outstanding.csv) and
+[review of credited tests](compatibility/reports/repeated-bodies.csv)
+cover separate sets of methods. The [verification guide](docs/verification-scope.md)
+explains the evidence and deployment limits.
+
+Run `python3 scripts/review_dashboard.py /tmp/briar-review` from a verified
+Git checkout with a new output directory. Open `index.html` there to filter
+by Django app, method, source file, adapter or review status. The report
+checks the core, PostgreSQL and GIS evidence before exporting. A generated
+report can show incomplete coverage. Use
+`python3 scripts/postgres_report.py --require-complete` for the strict check.
+
 ## Try Polls on this computer
 
 Use a Linux x86-64 shell or WSL from the project directory. A Git checkout requires the [build tools](#build-and-create-an-application) below. The launcher checks the build on every start in Git. The [Linux archive](#package-the-checked-build) includes the tested executable and requires the system libsodium runtime.

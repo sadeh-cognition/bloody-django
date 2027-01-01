@@ -1,0 +1,171 @@
+"""Build a standalone HTML and CSV review directory from verified reports."""
+import argparse
+import contextlib
+import csv
+import io
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+import postgres_report as reports
+
+ROOT = Path(__file__).resolve().parents[1]
+TABLES = ("combined-outstanding", "replacement-status", "repeated-bodies", "port-status")
+SUMMARIES = ("native", "gis-ports", "postgres-ports-16", "postgres-ports-17")
+
+
+def records(directory, name):
+    with (directory / (name + ".csv")).open(newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def named_rows(ports, postgres, gis, unresolved, reviews):
+    """Match each verified adapter case to its direct source location."""
+    index = {p["source_name"]: p for p in ports}
+    entries = {p["source_name"]: ("core", "framework/" + p["native_file"], p["line"])
+               for p in ports if p["status"] == "ported"}
+    for kind, methods in (("postgres", postgres), ("gis", gis)):
+        for name, (file, line) in methods.items():
+            if name in entries:
+                raise ValueError(f"Duplicate implementation for {name}")
+            entries[name] = (kind, f"{kind}/{file}", line)
+    missing = {p["method"] for p in unresolved}
+    flagged = {p["method"] for p in reviews}
+    names = set(entries)
+    if (len(ports) != len(index) or len(missing) != len(unresolved) or names & missing
+            or set(index) != (names | missing) or not flagged <= names):
+        raise ValueError("Method inventory does not reconcile with the open list and body review")
+    for name in sorted(entries):
+        kind, path, line = entries[name]
+        review = "Repeated body" if name in flagged else "No match"
+        yield (name, kind, path, str(line), index[name]["upstream"], review)
+
+
+def render(out, revision, remaining, historical, repeated, named):
+    if not re.fullmatch(r"[a-f0-9]{7,40}", revision):
+        raise ValueError("Use a hexadecimal Git revision")
+    rows = []
+    for r in remaining:
+        rows.append([0, r["method"], r["status"], "framework/" + r["blood_file"], r["line"],
+                     r["upstream"], r["django_sqlite"], r["django_postgres"], ""])
+    for r in historical:
+        tab = 1 if r["review"].startswith("placeholders") else 2
+        rows.append([tab, r["method"], r["status"], r["source"], r["line"], r["upstream"],
+                     r["finding"], r["implementation"], r["previous_source"]])
+    for r in repeated:
+        rows.append([3, r["method"], "inspect", r["source"], r["line"], r["upstream"],
+                     r["body_sha256"][:12], r["group_size"], ""])
+    for name, kind, path, line, upstream, review in named:
+        rows.append([4, name, "ported", path, line, upstream, kind, review, ""])
+    n = len(remaining) + len(named)
+    counts = f"{len(named):,} of {n:,} methods have named adaptations. {len(remaining):,} remain open"
+    observed = sum("passed" in (r["django_sqlite"], r["django_postgres"]) for r in remaining)
+    detail = (f"Of the open methods, {observed:,} passed on a reference database and "
+              f"{len(remaining)-observed:,} need further investigation. "
+              f"A separate review flags {len(repeated):,} credited methods with repeated test bodies.")
+    strict = "The strict gate fails." if remaining or repeated else "No open cases in the current inventory."
+    payload = json.dumps(rows, separators=(",", ":")).replace("<", r"\u003c")
+    html = (TEMPLATE.replace("REV", revision).replace("COUNTS", counts)
+            .replace("OPENDETAILS", detail).replace("STRICTSTATUS", strict).replace("DATA", payload))
+    (out / "index.html").write_text(html, encoding="utf-8")
+    with (out / "named-adaptations.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(("method", "implementation", "source", "line", "upstream", "review"))
+        writer.writerows(named)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("destination", type=Path, help="New directory for HTML, CSV and evidence")
+    parser.add_argument("--revision", help="Source commit for links when running outside a Git checkout")
+    args = parser.parse_args()
+    rev = args.revision or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    src = reports.ports.FILES
+    audit = io.StringIO()
+    with contextlib.redirect_stdout(audit):
+        unresolved = reports.verify()
+    remaining, historical, repeated, ports = [records(src, table) for table in TABLES]
+    names = list(named_rows(ports, reports.postgres_ports.audit(), reports.gis_ports.audit(), remaining, repeated))
+    out = args.destination
+    out.mkdir(parents=True, exist_ok=False)
+    render(out, rev, remaining, historical, repeated, names)
+    for name in [*(t + ".csv" for t in TABLES), *(s + ".json" for s in SUMMARIES)]:
+        shutil.copyfile(src / name, out / name)
+    status = "Incomplete Django coverage." if unresolved else "No open methods or repeated bodies."
+    (out / "strict.log").write_text(audit.getvalue() + status + "\n", encoding="utf-8")
+    print(audit.getvalue(), end="")
+    print(out / "index.html")
+
+
+TEMPLATE = r"""<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Django port review · Briar</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:30px 4vw 55px;max-width:1450px;background:#f8f8f5;color:#182b28;font:15px/1.5 system-ui,sans-serif}
+header,footer,.line,nav{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+h1{font-size:clamp(26px,4vw,48px);letter-spacing:-.05em;margin:.4em 0 .1em;line-height:1.15}p{margin:.5em 0 1em;color:#435652;max-width:84ch}a{color:#006458;text-underline-offset:3px}
+nav{justify-content:flex-start;gap:3px;border-bottom:1px solid #becac6;margin-top:22px}
+button,input,select{font:inherit;background:white;padding:8px 11px;border:1px solid #bbc9c1;border-radius:6px;color:inherit;max-width:100%}button{cursor:pointer}button:disabled{color:#718582;cursor:default}
+nav button{background:transparent;font-weight:600;border:0;border-bottom:3px solid transparent;border-radius:0}nav [aria-pressed=true]{color:#005a4c;border-color:#067365}
+.line{justify-content:flex-start;margin:16px 0;gap:8px}input{flex:1;min-width:190px}
+table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:10px 12px;text-align:left;border-bottom:1px solid #dfe5df;vertical-align:top;overflow-wrap:anywhere}td{background:#fff;font-size:14px}td:first-child{font-family:ui-monospace,monospace;font-size:13px}th{font-size:12px;background:#ebf0ec;color:#4a605b}th:first-child{width:47%}th:last-child{width:15%}footer{margin-top:16px}footer strong{margin-right:auto}.good{color:#006655}.pending{color:#8e4513}
+@media(max-width:670px){th,td{font-size:12px;padding:8px 4px}td:first-child{font-size:11px}th:first-child{width:38%}th:last-child{width:18%}nav button{font-size:13px;padding:8px 4px}}
+</style>
+<header><strong>BRIAR &nbsp; / &nbsp; DJANGO 5.2.20</strong><a href="https://github.com/sadeh-cognition/bloody-django/tree/REV">Revision REV</a></header>
+<h1>Remaining Django work</h1>
+<p>COUNTS. A named adaptation links a passing Blood test to a Django method. It does not establish full behavior or production readiness.</p>
+<p>OPENDETAILS <b>STRICTSTATUS</b></p>
+<p><a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
+<nav aria-label="Report"><button>Open methods</button><button>Original placeholders</button><button>Repeated helpers</button><button>Current body review</button><button>Named adaptations</button></nav>
+<p id="info"></p>
+<div class="line"><input type="search" id="search" aria-label="Search methods" placeholder="Search a test name or Blood file">
+<select id="area" aria-label="Test area"></select><select id="state" aria-label="Filter results"></select><button id="reset">Reset</button></div>
+<header><strong aria-live="polite" id="count"></strong><a id="download" href="combined-outstanding.csv" download>Download CSV</a></header>
+<table><thead><tr><th>Django method</th><th id="col1">SQLite</th><th id="col2">PostgreSQL</th><th>Blood</th></tr></thead><tbody id="results"></tbody></table>
+<footer><strong id="page"></strong><button id="prev">Previous</button><button id="next">Next</button></footer>
+<script>
+const data=DATA;
+const q=x=>document.getElementById(x), tabs=[...document.querySelectorAll('nav button')], per=35;
+const search=q('search'),area=q('area'),state=q('state');
+let which=0,page=0,source=[],filtered=[];
+function link(text,url){let a=document.createElement('a');a.textContent=text;if(url.startsWith('https://github.com/'))a.href=url;a.rel='noopener';a.target='_blank';return a}
+function show(){
+  q('results').replaceChildren();const start=page*per;const end=Math.min(start+per,filtered.length);
+  q('count').textContent=filtered.length.toLocaleString('en-US')+' methods';
+  q('page').textContent=filtered.length?(start+1)+'–'+end+' of '+filtered.length:'No matches';
+  q('prev').disabled=!page;q('next').disabled=end>=filtered.length;
+  for(let r of filtered.slice(start,end)){
+   const tr=q('results').insertRow(),a=tr.insertCell(),b=tr.insertCell(),c=tr.insertCell(),d=tr.insertCell();
+   a.append(link(r[1],r[5]));if(which===1||which===2)b.append(link(r[6],r[8]));else b.textContent=r[6];
+   c.textContent=r[7]||(which?'Pending':'Unobserved');
+   const target=link(which===3?'Inspect':r[2]==='ported'?'Adapted':r[2]==='partial'?'Partial':'Open','https://github.com/sadeh-cognition/bloody-django/blob/REV/'+r[3]+'#L'+r[4]);
+   target.title=r[3]+' line '+r[4];target.className=r[2]==='ported'&&r[7]!=='Repeated body'?'good':'pending';d.append(target)
+  }
+}
+function filter(){
+ page=0;let term=search.value.toLowerCase().trim();
+ filtered=source.filter(r=>(!term||[r[1],r[3],r[6]].join(' ').toLowerCase().includes(term))&&(!area.value||r[1].startsWith(area.value+'.'))&&
+ (!state.value||(which===4?(state.value==='inspect'?r[7]==='Repeated body':r[6]===state.value):which?(state.value==='adapted')===(r[2]==='ported'):(state.value==='observed')===(r[6]==='passed'||r[7]==='passed'))));show()
+}
+function choose(index){
+ which=index;tabs.forEach((b,i)=>b.setAttribute('aria-pressed',String(i===index)));source=data.filter(r=>r[0]===index);
+ search.value='';area.replaceChildren(new Option('All test areas',''));state.replaceChildren(new Option('All results',''));
+ for(let s of [...new Set(source.map(r=>r[1].split('.')[0]))].sort())area.add(new Option(s,s));
+ state.disabled=index===3; if(index===4){for(const option of ['core','postgres','gis','inspect'])state.add(new Option(option==='inspect'?'Needs review':option,option))} else if(index===3){} else if(index){state.add(new Option('Still open','open'));state.add(new Option('Adapted','adapted'))}
+ else{state.add(new Option('Passed in Django','observed'));state.add(new Option('No passing run','absent'))}
+ q('col1').textContent=index===4?'Implementation':index===3?'Body digest':index?'Previous check':'SQLite';q('col2').textContent=index===4?'Body review':index===3?'Uses':index?'Implementation':'PostgreSQL';
+ q('download').href=index===4?'named-adaptations.csv':index===3?'repeated-bodies.csv':index?'replacement-status.csv':'combined-outstanding.csv';
+ q('download').textContent=index===4?'Download named tests':index===3?'Download review CSV':index?'Download both audits':'Download open methods';
+ q('info').textContent=index===4?'Follow the Django method and Blood source links to compare individual assertions. The body review only detects repeated text.':index===3?'Credited cases that share a test body. Search for a digest to compare its uses. These methods are separate from the open list.':index?'Historical audit with current results. Follow a previous check to its original source. Both audits overlap the open list.':'The database columns show the original Django results. Each Blood link opens the current marker or test at the verified commit.';
+ filter()
+}
+tabs.forEach((b,i)=>b.onclick=()=>choose(i));q('reset').onclick=()=>choose(which);
+area.onchange=state.onchange=search.oninput=filter;
+q('prev').onclick=()=>{page--;show()};q('next').onclick=()=>{page++;show()};choose(0);
+</script></html>"""
+
+
+if __name__ == "__main__":
+    main()
