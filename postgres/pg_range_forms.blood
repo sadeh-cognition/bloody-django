@@ -1,0 +1,219 @@
+namespace briar
+
+/// A range form has two independently optional parts. A missing pair is
+/// allowed only for a non-required form. Neither part denotes an SQL NULL
+/// range when the other part is present.
+pub struct PgRangeForm {
+    pub kind: PgRangeType,
+    pub required: bool = true,
+    pub bounds: str = "[)",
+}
+
+pub fn PgRangeField.formfield(f: PgRangeField, required: bool = true) -> PgRangeForm {
+    let kind = if f.kind == .BigInteger { PgRangeType.Integer } else { f.kind }
+    PgRangeForm { kind, required, bounds: f.default_bounds() }
+}
+
+pub fn PgRangeForm.range_kwargs(f: PgRangeForm) -> Vec<(str,str)> {
+    if f.kind == .DateTime || f.kind == .Decimal { return [("bounds",f.bounds.clone())] }
+    []
+}
+
+@derive(std.Eq,std.Show)
+pub struct PgRangeValidationError { pub code: str, pub message: str }
+
+priv fn pg_range_invalid(message: str) -> PgRangeValidationError {
+    PgRangeValidationError { code: "invalid", message: message.clone() }
+}
+
+priv fn pg_range_pair_message(kind: PgRangeType) -> str {
+    match kind {
+        .Integer | .BigInteger => "Enter two whole numbers.",
+        .Decimal => "Enter two numbers.",
+        .Date => "Enter two valid dates.",
+        .DateTime => "Enter two valid date/times.",
+    }
+}
+
+priv fn pg_range_component_message(kind: PgRangeType) -> str {
+    match kind {
+        .Integer | .BigInteger => "Enter a whole number.",
+        .Decimal => "Enter a number.",
+        .Date => "Enter a valid date.",
+        .DateTime => "Enter a valid date/time.",
+    }
+}
+
+priv fn pg_range_date(raw: str) -> Option<str> {
+    let value = raw.clone()
+    if raw.len() == 10 && raw.byte(2) == '/' && raw.byte(5) == '/' {
+        value = "${raw[6..10]}-${raw[0..2]}-${raw[3..5]}"
+    }
+    let _ = std.time.parse_date(value) ?? return .None
+    .Some(value)
+}
+
+/// Normalized local calendar inputs retain wall time. Timezone conversion,
+/// when needed, belongs to the caller's PostgreSQL session configuration.
+priv fn pg_range_datetime(raw: str) -> Option<str> {
+    if !std.text.is_ascii(raw) || raw.len() < 10 { return .None }
+    let date = pg_range_date(raw[0..10].clone()) ?? return .None
+    if raw.len() == 10 { return .Some("$date 00:00:00") }
+    if raw.len() < 16 || (raw.byte(10) != ' ' && raw.byte(10) != 'T') { return .None }
+    let clock = raw[11..raw.len()].clone()
+    if clock.len() == 5 { clock.push(":00") }
+    if clock.len() != 8 && (clock.len() < 10 || clock.len() > 15 || clock.byte(8) != '.') { return .None }
+    for i in 0..clock.len() {
+        let c = clock.byte(i)
+        if i == 2 || i == 5 { if c != ':' { return .None } }
+        else if i != 8 && !std.text.is_ascii_digit(c) { return .None }
+    }
+    let hour = std.num.parse_u64(clock[0..2]) ?? return .None
+    let minute = std.num.parse_u64(clock[3..5]) ?? return .None
+    let second = std.num.parse_u64(clock[6..8]) ?? return .None
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    if clock.len() > 8 {
+        let end = clock.len()
+        while end > 9 && clock.byte(end-1) == '0' { end -= 1 }
+        if end == 9 { end = 8 }
+        clock = clock[0..end].clone()
+    }
+    .Some("$date $clock")
+}
+
+priv fn pg_range_integer(raw: str) -> Option<str> {
+    if !std.text.is_ascii(raw) { return .None }
+    let parts = raw.split(".")
+    if parts.len() > 2 || parts[0].is_empty() { return .None }
+    if parts.len() == 2 {
+        for c in parts[1].chars() { if c != '0' { return .None } }
+    }
+    let digits = parts[0].clone()
+    let number = ""
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if c == '_' {
+            if i == 0 || i + 1 == digits.len() || !std.text.is_ascii_digit(digits.byte(i-1)) ||
+                !std.text.is_ascii_digit(digits.byte(i+1)) { return .None }
+            continue
+        }
+        if i == 0 && c == '+' { continue }
+        if !std.text.is_ascii_digit(c) && !(i == 0 && c == '-') { return .None }
+        number.push(digits[i..i+1].clone())
+    }
+    let n = std.num.parse_i64(number) ?? return .None
+    .Some("$n")
+}
+
+priv fn pg_range_clean_endpoint(kind: PgRangeType, raw: str) -> Option<str> fails { PgRangeValidationError } {
+    let value = raw.trim()
+    if value.is_empty() { return .None }
+    let output: Option<str> = match kind {
+        .Integer | .BigInteger => pg_range_integer(value),
+        .Decimal => if (try DbDecimal.parse(value)) is .Ok(n) { .Some(n.text()) } else { .None },
+        .Date => pg_range_date(value),
+        .DateTime => pg_range_datetime(value),
+    }
+    if output.is_none() { fail pg_range_invalid(pg_range_component_message(kind)) }
+    output
+}
+
+priv fn pg_range_text_lt(a: str, b: str) -> bool {
+    for i in 0..a.len() {
+        if i >= b.len() { return false }
+        if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) }
+    }
+    a.len() < b.len()
+}
+
+// Compare using decimal digits, not floating-point conversion. This preserves
+// both long fractional inputs and integers outside exact f64 precision.
+priv fn pg_range_number_lt(a: str, b: str) -> bool fails { PgRangeValidationError } {
+    let x = DbDecimal.parse(a) ?? fail pg_range_invalid("Enter a number.")
+    let y = DbDecimal.parse(b) ?? fail pg_range_invalid("Enter a number.")
+    if x.equal_value(y) { return false }
+    if x.negative != y.negative { return x.negative }
+    let (left, fraction) = decimal_parts(x)
+    let (right, decimal) = decimal_parts(y)
+    let smaller = if left.len() != right.len() { left.len() < right.len() }
+        else if left != right { pg_range_text_lt(left, right) }
+        else { pg_range_text_lt(fraction, decimal) }
+    smaller != x.negative
+}
+
+pub enum PgRangeInputPart { Text(str), Integer(i64) }
+pub enum PgRangeInput { Scalar(str), Sequence(Vec<PgRangeInputPart>) }
+
+priv fn pg_input_text(item: PgRangeInputPart) -> str {
+    match item { .Text(s) => s.clone(), .Integer(n) => "$n" }
+}
+
+pub fn PgRangeForm.clean(form: PgRangeForm, input: PgRangeInput) -> Option<PgRangeValue> fails { PgRangeValidationError } {
+    let .Sequence(values) = input else { fail pg_range_invalid(pg_range_pair_message(form.kind)) }
+    let pair: Vec<str> = []
+    for item in values { pair.push(pg_input_text(item)) }
+    form.clean_pair(pair)?
+}
+
+pub fn PgRangeForm.clean_pair(form: PgRangeForm, values: [str]) -> Option<PgRangeValue> fails { PgRangeValidationError } {
+    if values.len > 2 { fail pg_range_invalid(pg_range_pair_message(form.kind)) }
+    let lower: Option<str> = if values.len > 0 { pg_range_clean_endpoint(form.kind, values[0])? } else { .None }
+    let upper: Option<str> = if values.len > 1 { pg_range_clean_endpoint(form.kind, values[1])? } else { .None }
+    if lower.is_none() && upper.is_none() {
+        if form.required { fail PgRangeValidationError { code: "required", message: "This field is required." } }
+        return .None
+    }
+    if lower is .Some(a) && upper is .Some(b) {
+        let reverse = if form.kind == .Date || form.kind == .DateTime { pg_range_text_lt(b,a) }
+                      else { pg_range_number_lt(b,a)? }
+        if reverse { fail PgRangeValidationError {
+            code: "bound_ordering", message: "The start of the range must not exceed the end of the range.",
+        } }
+    }
+    if !pg_valid_bounds(form.bounds) { fail pg_range_invalid("Invalid range bounds.") }
+    .Some(PgRangeValue { lower, upper, bounds: form.bounds.clone() })
+}
+
+pub fn PgRangeForm.has_changed(form: PgRangeForm, initial: [str], data: [str]) -> bool {
+    let optional = form.clone()
+    optional.required = false
+    let before = optional.clean_pair(initial) ?? return true
+    let after = optional.clean_pair(data) ?? return true
+    if form.kind == .Decimal && before is .Some(a) && after is .Some(b) {
+        for (lhs, rhs) in [(a.lower.clone(), b.lower.clone()), (a.upper.clone(), b.upper.clone())] {
+            if lhs is .Some(x) && rhs is .Some(y) {
+                let left = DbDecimal.parse(x) ?? return true
+                let right = DbDecimal.parse(y) ?? return true
+                if !left.equal_value(right) { return true }
+            } else if lhs != rhs { return true }
+        }
+        return false
+    }
+    before != after
+}
+
+pub fn PgRangeValue.validate_min(value: PgRangeValue, limit: str) fails { PgRangeValidationError } {
+    if value.lower is .Some(n) && !pg_range_number_lt(n,limit)? { return }
+    fail PgRangeValidationError {
+        code: "min_value", message: "Ensure that the lower bound of the range is not less than $limit.",
+    }
+}
+
+pub fn PgRangeValue.validate_max(value: PgRangeValue, limit: str) fails { PgRangeValidationError } {
+    if value.upper is .Some(n) && !pg_range_number_lt(limit,n)? { return }
+    fail PgRangeValidationError {
+        code: "max_value", message: "Ensure that the upper bound of the range is not greater than $limit.",
+    }
+}
+
+pub fn PgRangeForm.input_changed(form: PgRangeForm, initial: Option<PgRangeInput>, data: PgRangeInput) -> bool {
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    if initial is .Some(previous) {
+        let .Sequence(values) = previous else { return true }
+        for item in values { before.push(pg_input_text(item)) }
+    }
+    let .Sequence(current) = data else { return true }
+    for item in current { after.push(pg_input_text(item)) }
+    form.has_changed(before,after)
+}

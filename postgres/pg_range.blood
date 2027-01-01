@@ -1,0 +1,209 @@
+namespace briar
+
+@derive(Copy,std.Eq)
+pub enum PgRangeType { Integer, BigInteger, Decimal, Date, DateTime }
+
+priv fn pg_range_type_name(kind: PgRangeType) -> str {
+    match kind {
+        .Integer => "IntegerRangeField", .BigInteger => "BigIntegerRangeField",
+        .Decimal => "DecimalRangeField", .Date => "DateRangeField",
+        .DateTime => "DateTimeRangeField",
+    }
+}
+
+priv fn pg_range_sql_type(kind: PgRangeType) -> str {
+    match kind {
+        .Integer => "int4range", .BigInteger => "int8range", .Decimal => "numrange",
+        .Date => "daterange", .DateTime => "tstzrange",
+    }
+}
+
+priv fn pg_range_element(kind: PgRangeType) -> str {
+    match kind {
+        .Integer => "integer", .BigInteger => "bigint", .Decimal => "numeric",
+        .Date => "date", .DateTime => "timestamptz",
+    }
+}
+
+priv fn pg_range_ident(s: str) -> str fails { sql.Error } {
+    if s.len() > 63 { fail sql.Error.Usage }
+    db_name(s) ?? fail sql.Error.Usage
+}
+
+priv fn pg_valid_bounds(bounds: str) -> bool {
+    bounds == "[)" || bounds == "(]" || bounds == "()" || bounds == "[]"
+}
+
+/// A non-null range. Missing endpoints represent infinity. An empty range is
+/// distinct from both an unbounded interval and a SQL NULL column.
+@derive(std.Eq, std.Show)
+pub struct PgRangeValue {
+    pub lower: Option<str> = .None,
+    pub upper: Option<str> = .None,
+    pub bounds: str = "[)",
+    pub empty: bool = false,
+}
+
+pub fn PgRangeValue.between(lower: str, upper: str, bounds: str = "[)") -> PgRangeValue {
+    PgRangeValue { lower: .Some(lower.clone()), upper: .Some(upper.clone()), bounds: bounds.clone() }
+}
+
+pub fn PgRangeValue.numbers(lower: i64, upper: i64, bounds: str = "[)") -> PgRangeValue {
+    PgRangeValue.between("$lower", "$upper", bounds)
+}
+
+pub fn PgRangeValue.empty_range() -> PgRangeValue { PgRangeValue { empty: true } }
+
+@derive(std.Eq,std.Show)
+pub enum PgRangeConfigError { Type(str), Value(str) }
+
+pub struct PgRangeField {
+    pub name: str,
+    pub kind: PgRangeType,
+    pub choices: Vec<(PgRangeValue,str)> = [],
+    priv bounds: str = "[)",
+}
+
+pub fn PgRangeField.new(name: str, kind: PgRangeType) -> PgRangeField {
+    PgRangeField { name: name.clone(), kind }
+}
+
+pub fn PgRangeField.with_bounds(field: PgRangeField, bounds: Option<str>) -> PgRangeField fails { PgRangeConfigError } {
+    if field.kind != .Decimal && field.kind != .DateTime {
+        let cls = pg_range_type_name(field.kind)
+        fail PgRangeConfigError.Type("Cannot use 'default_bounds' with $cls.")
+    }
+    let raw = bounds ?? ""
+    if !pg_valid_bounds(raw) {
+        fail PgRangeConfigError.Value("default_bounds must be one of '[)', '(]', '()', or '[]'.")
+    }
+    let result = field.clone()
+    result.bounds = raw.clone()
+    result
+}
+
+pub fn PgRangeField.default_bounds(field: PgRangeField) -> str { field.bounds.clone() }
+
+pub fn PgRangeField.deconstruct(field: PgRangeField) -> Vec<(str,str)> {
+    if field.bounds == "[)" { return [] }
+    [("default_bounds", field.bounds.clone())]
+}
+
+pub fn PgRangeField.pair(field: PgRangeField, endpoints: (str,str)) -> PgRangeValue {
+    let (a,b) = endpoints
+    PgRangeValue.between(a,b,field.bounds)
+}
+
+pub fn PgRangeField.ddl(field: PgRangeField) -> str fails { sql.Error } {
+    let col = pg_range_ident(field.name)?
+    let kind = pg_range_sql_type(field.kind)
+    "$col $kind"
+}
+
+pub struct PgRangeQuery { pub table: str }
+
+priv fn pg_range_parameter(endpoint: Option<str>) -> sql.Val {
+    if endpoint is .Some(value) { return .Text(value.clone()) }
+    .Null
+}
+
+priv fn pg_range_sql_value(kind: PgRangeType, item: Option<PgRangeValue>, mut params: Vec<sql.Val>) -> str fails { sql.Error } {
+    let range = pg_range_sql_type(kind)
+    let scalar = pg_range_element(kind)
+    let .Some(value) = item else { return "NULL::$range" }
+    if value.empty { return "'empty'::$range" }
+    if !pg_valid_bounds(value.bounds) { fail sql.Error.Usage }
+    params.push(pg_range_parameter(value.lower))
+    params.push(pg_range_parameter(value.upper))
+    params.push(.Text(value.bounds.clone()))
+    "$range(?::text::$scalar, ?::text::$scalar, ?::text)"
+}
+
+pub fn PgRangeQuery.bulk_insert(q: PgRangeQuery, fields: [PgRangeField], rows: [Vec<Option<PgRangeValue>>]) -> Vec<i64>
+    needs { sql.Db } fails { sql.Error } {
+    let table = pg_range_ident(q.table)?
+    if fields.len == 0 { fail sql.Error.Usage }
+    if rows.len == 0 { return [] }
+    let names: Vec<str> = []
+    for field in fields { names.push(pg_range_ident(field.name)?) }
+    let columns = std.text.join(names, ", ")
+    let params: Vec<sql.Val> = []
+    let values: Vec<str> = []
+    for row in rows {
+        if row.len() != fields.len { fail sql.Error.Usage }
+        let fragments: Vec<str> = []
+        for i in 0..fields.len {
+            fragments.push(pg_range_sql_value(fields[i].kind, row[i], mut params)?)
+        }
+        let body = std.text.join(fragments, ", ")
+        values.push("($body)")
+    }
+    let tuples = std.text.join(values, ", ")
+    let result = pg_read(.Returning, "INSERT INTO $table ($columns) VALUES $tuples RETURNING id", params)?
+    let ids: Vec<i64> = []
+    for row in result.items {
+        let .Int(n) = row.vals[0] else { fail sql.Error.Decode }
+        ids.push(n)
+    }
+    ids
+}
+
+pub fn PgRangeQuery.insert(q: PgRangeQuery, fields: [(PgRangeField, Option<PgRangeValue>)]) -> i64
+    needs { sql.Db } fails { sql.Error } {
+    let columns: Vec<PgRangeField> = []
+    let values: Vec<Option<PgRangeValue>> = []
+    for (field, value) in fields {
+        columns.push(field.clone())
+        values.push(value.clone())
+    }
+    let rows: Vec<Vec<Option<PgRangeValue>>> = [values]
+    q.bulk_insert(columns, rows)?.get_cloned(0) ?? fail sql.Error.Decode
+}
+
+priv fn pg_range_read_endpoint(v: sql.Val, kind: PgRangeType) -> Option<str> fails { sql.Error } {
+    if v is .Null { return .None }
+    let .Text(s) = v else { fail sql.Error.Decode }
+    if kind == .DateTime {
+        let text = std.json.decode<str>(s) ?? fail sql.Error.Decode
+        let stamp = std.time.parse_rfc3339(text) ?? fail sql.Error.Decode
+        return .Some(std.time.format_rfc3339(stamp))
+    }
+    .Some(s.clone())
+}
+
+/// Read PostgreSQL's canonicalized representation, preserving open ends,
+/// empty ranges and nulls. UTC timestamps are returned in RFC 3339.
+pub fn PgRangeQuery.values(q: PgRangeQuery, field: PgRangeField) -> Vec<Option<PgRangeValue>>
+    needs { sql.Db } fails { sql.Error } {
+    let table = pg_range_ident(q.table)?
+    let col = pg_range_ident(field.name)?
+    let lower = if field.kind == .DateTime { "to_json(lower($col))::text" } else { "lower($col)::text" }
+    let upper = if field.kind == .DateTime { "to_json(upper($col))::text" } else { "upper($col)::text" }
+    let statement = "SELECT isempty($col), $lower, $upper, lower_inc($col), upper_inc($col) FROM $table ORDER BY id"
+    let rows = pg_read(.Query, statement, [])?
+    let output: Vec<Option<PgRangeValue>> = []
+    for row in rows.items {
+        if row.vals[0] is .Null { output.push(.None); continue }
+        if row.vals[0] is .Bool(true) { output.push(.Some(PgRangeValue.empty_range())); continue }
+        let left = if row.vals[3] is .Bool(true) { "[" } else { "(" }
+        let right = if row.vals[4] is .Bool(true) { "]" } else { ")" }
+        output.push(.Some(PgRangeValue {
+            lower: pg_range_read_endpoint(row.vals[1], field.kind)?,
+            upper: pg_range_read_endpoint(row.vals[2], field.kind)?,
+            bounds: "$left$right",
+        }))
+    }
+    output
+}
+
+pub fn PgRangeField.label(field: PgRangeField, value: PgRangeValue) -> Option<str> {
+    for (choice, label) in field.choices {
+        if choice == value { return .Some(label.clone()) }
+    }
+    .None
+}
+
+pub fn PgRangeField.integer_pair(field: PgRangeField, endpoints: (i64,i64)) -> PgRangeValue {
+    let (a,b) = endpoints
+    PgRangeValue.numbers(a,b,field.bounds)
+}
