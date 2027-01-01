@@ -1,0 +1,84 @@
+namespace briar
+
+priv fn keyed_submit(editor: AdminInlineEditor,entry: AdminRegistration,groups: [AdminKeyedInline],
+        mut db: bsqlite.Database,req: WebRequest,owner: i64)
+        needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error,AdminEditError } {
+    let name = admin_once(req.post,"name")?
+    let form = Form.for_fields(entry.model,["name"])
+    form.bind([("name",name.clone())])
+    if !form.is_valid() { fail AdminEditError.Invalid }
+    let uploads: Vec<str> = []
+    errdefer {
+        if editor.storage is .Some(store) {
+            for path in uploads.clone() { let _ = try store.delete(.Some(path.clone())) }
+        }
+    }
+    db_atomic(mut db,|mut tx: bsqlite.Database| {
+        let user = session_user(mut tx,req.cookie("sessionid") ?? "")? ?? fail AdminEditError.Denied
+        if !user.superuser || !user.staff { fail AdminEditError.Denied }
+        let operation: AdminWrite = if owner == 0 { .Add } else { .Change(owner) }
+        let parent = admin_mutate(mut tx,user,entry,operation,form.values())?
+        if parent == 0 { fail AdminEditError.Missing }
+        for group in groups { keyed_group_write(editor,group,req,mut tx,parent,mut uploads)? }
+    })?
+}
+
+/// Register the single-column parent on the site. Mount this handler behind
+/// the normal CSRF middleware for its add and change routes only. This
+/// specialized editor requires an active staff superuser for every action.
+pub fn AdminInlineEditor.view(editor: AdminInlineEditor,site: AdminSite,req: WebRequest,mut db: bsqlite.Database)
+        -> AdminInlinePage needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { bsqlite.Error } {
+    let groups = keyed_groups(editor)?
+    let has_file_field = for group in groups { if !group.file.is_empty() { break true } } else { false }
+    let result = keyed_dispatch(editor,site,req,mut db,groups,has_file_field)?
+    let response = result.with_header("Cache-Control","max-age=0, no-cache, no-store, must-revalidate, private")
+    AdminInlinePage { response,has_file_field }
+}
+
+priv fn keyed_dispatch(editor: AdminInlineEditor,site: AdminSite,req: WebRequest,mut db: bsqlite.Database,
+        groups: [AdminKeyedInline],multipart: bool)
+        -> http.Response needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { bsqlite.Error } {
+    let user = session_user(mut db,req.cookie("sessionid") ?? "")? ?? return redirect_to("/admin/login/")
+    if !user.staff || !user.superuser { return http.Response.status(403) }
+    if req.method != .Get && req.method != .Post { return http.Response.status(405) }
+    let model = editor.parent.clone()
+    let table = model.table.clone()
+    if req.match_info.args.get("model") != .Some(table.clone()) { return http.Response.status(404) }
+    let entry = admin_lookup(site,table) ?? return http.Response.status(404)
+    if entry.model != model || !site.check().is_empty() { fail bsqlite.Error.Usage }
+    let name = ""
+    let owner: i64 = 0
+    if req.match_info.name == "admin:change" {
+        owner = std.num.parse_i64(req.match_info.args.get("id") ?? "") ?? return http.Response.status(404)
+        if owner < 1 { return http.Response.status(404) }
+        let current = model.get(mut db,owner)? ?? return http.Response.status(404)
+        name = current[1].clone()
+    } else if req.match_info.name != "admin:add" { return http.Response.status(404) }
+    let errors = ""
+    if req.method == .Post {
+        keyed_submit(editor,entry,groups,mut db,req,owner) catch {
+            AdminEditError.Denied => return http.Response.status(403),
+            AdminEditError.Missing => return http.Response.status(404),
+            AdminEditError.Stale => return http.Response.status(409),
+            AdminEditError.Invalid => { errors = "Please correct the errors below." },
+            bsqlite.Error.Constraint => { errors = "These values conflict with an existing record." },
+            e => fail e,
+        }
+        if errors.is_empty() { return redirect_to("/admin/$table/") }
+        name = req.post.get("name") ?? ""
+    }
+    let enctype = if multipart { " enctype=\"multipart/form-data\"" } else { "" }
+    let html = "<form method=\"post\"$enctype>"
+    if !errors.is_empty() { html.push("<p class=\"errornote\">$errors</p>") }
+    html.push(keyed_input("hidden","csrfmiddlewaretoken",req.csrf_token))
+    html.push(keyed_input("text","name",name))
+    for group in groups {
+        let rows = keyed_rows(group,mut db,owner)?
+        let kwargs = if editor.get_formset_kwargs is .Some(resolve) {
+            resolve(req,owner,group,group.prefix).clone()
+        } else { InlineFormsetKwargs {} }
+        html.push(keyed_render(group,rows,owner,req.post,kwargs))
+    }
+    html.push("<button type=\"submit\">Save</button></form>")
+    admin_page(req,table,html)
+}
