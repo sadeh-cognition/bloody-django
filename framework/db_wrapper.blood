@@ -1,0 +1,160 @@
+namespace briar
+
+/// Parameterized operation presented once per call, before driver execution.
+/// A wrapper can modify text or bindings, or end the chain by returning false.
+/// Wrappers are trusted application code and can see unredacted input.
+pub struct QueryExecution {
+    pub sql: str,
+    pub batches: Vec<Vec<bsqlite.OwnedVal>>,
+    pub many: bool = false,
+    pub alias: str,
+}
+
+pub struct QueryLog {
+    pub sql: str,
+    pub alias: str,
+    pub has_bindings: bool,
+    pub nanos: u64,
+}
+
+pub fn QueryLog.debug_line(entry: QueryLog) -> str {
+    let ms = entry.nanos/1000000
+    let seconds = ms/1000
+    let fraction = duration_pad(ms%1000,3)
+    let args = if entry.has_bindings { "<redacted>" } else { "None" }
+    "DEBUG:django.db.backends:($seconds.$fraction) ${entry.sql}; args=$args; alias=${entry.alias}"
+}
+
+/// Create one of these per connection. The caller retains ownership of
+/// the database handle. Nested wrappers are scoped to this object only.
+pub struct DatabaseWrapper {
+    pub alias: str = "default",
+    pub vendor: str = "unknown",
+    pub display_name: str = "unknown",
+    pub debug: bool = false,
+    pub version: Option<fn() -> Vec<u64>> = .None,
+    pub minimum_database_version: Option<Vec<u64>> = .None,
+    pub log_limit: u64 = 9000,
+    pub queries_log: Vec<QueryLog> = [],
+    pub state: Record = Record.new(),
+    priv wrappers: Vec<fn(mut QueryExecution,mut Record) -> bool> = [],
+}
+
+pub fn DatabaseWrapper.sqlite(alias: str = "default",debug: bool = false) -> DatabaseWrapper {
+    DatabaseWrapper { alias: alias.clone(), vendor: "sqlite", display_name: "SQLite", debug }
+}
+
+pub fn DatabaseWrapper.repr(conn: DatabaseWrapper) -> str {
+    "<DatabaseWrapper vendor=${mapping_quote(conn.vendor)} alias=${mapping_quote(conn.alias)}>"
+}
+
+pub fn DatabaseWrapper.wrapper_count(conn: DatabaseWrapper) -> u64 { conn.wrappers.len() }
+
+pub fn DatabaseWrapper.execute_wrapper(mut conn: DatabaseWrapper,
+    wrapper: fn(mut QueryExecution,mut Record) -> bool,
+    body: |mut DatabaseWrapper| -> () from { body } fails E) fails { E } {
+    conn.wrappers.push(wrapper)
+    defer { let _ = try conn.wrappers.pop() }
+    body(mut conn)?
+}
+
+priv fn wrapper_record(mut conn: DatabaseWrapper,sql: str,start: u64,bindings: bool)
+    needs { std.sys.Clock } {
+    if !conn.debug || conn.log_limit == 0 { return }
+    let elapsed = std.sys.Clock.now()-start
+    if conn.queries_log.len() >= conn.log_limit {
+        let end = conn.queries_log.len()
+        conn.queries_log = conn.queries_log[end-conn.log_limit+1..end].to_vec()
+    }
+    conn.queries_log.push(QueryLog { sql: sql.clone(), alias: conn.alias.clone(), has_bindings: bindings, nanos: elapsed })
+}
+
+priv fn wrapper_dispatch(mut conn: DatabaseWrapper,mut db: bsqlite.Database,move event: QueryExecution,query: bool)
+    -> Vec<Vec<str>> needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    for wrapper in conn.wrappers {
+        if !wrapper(mut event,mut conn.state) { return [] }
+    }
+    let start = std.sys.Clock.now()
+    let bound = false
+    let rows: Vec<Vec<str>> = []
+    if !event.many && event.batches.len() > 1 { fail bsqlite.Error.Usage }
+    let count = if !event.many && event.batches.is_empty() { 1u64 } else { event.batches.len() }
+    for i in 0..count {
+        let params: Vec<bsqlite.OwnedVal> = if event.batches.is_empty() { [] } else { event.batches[i].clone() }
+        if !params.is_empty() { bound = true }
+        let markers: Vec<str> = []
+        for _ in params { markers.push("?") }
+        let sql = sqlite_substitute(event.sql,markers)?
+        if query {
+            rows = db_strings(db.query_params(sql,params)?)?
+        } else {
+            let _ = db.exec_params(sql,params)?
+        }
+    }
+    wrapper_record(mut conn,event.sql,start,bound)
+    rows
+}
+
+priv fn wrapper_event(conn: DatabaseWrapper,sql: str,params: [bsqlite.OwnedVal]) -> QueryExecution {
+    let batches: Vec<Vec<bsqlite.OwnedVal>> = []
+    if params.len != 0 { batches.push(params.to_vec()) }
+    QueryExecution { sql: sql.clone(), alias: conn.alias.clone(), batches: move batches }
+}
+
+pub fn DatabaseWrapper.query(mut conn: DatabaseWrapper,mut db: bsqlite.Database,sql: str,
+    params: [bsqlite.OwnedVal] = []) -> Vec<Vec<str>> needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let event = wrapper_event(conn,sql,params)
+    wrapper_dispatch(mut conn,mut db,move event,true)?
+}
+
+pub fn DatabaseWrapper.execute(mut conn: DatabaseWrapper,mut db: bsqlite.Database,sql: str,
+    params: [bsqlite.OwnedVal] = []) needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let event = wrapper_event(conn,sql,params)
+    let _ = wrapper_dispatch(mut conn,mut db,move event,false)?
+}
+
+pub fn DatabaseWrapper.executemany(mut conn: DatabaseWrapper,mut db: bsqlite.Database,sql: str,
+    batches: [Vec<bsqlite.OwnedVal>]) needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let event = QueryExecution { sql: sql.clone(), alias: conn.alias.clone(), many: true, batches: batches.to_vec() }
+    let _ = wrapper_dispatch(mut conn,mut db,move event,false)?
+}
+
+priv fn wrapper_control(mut conn: DatabaseWrapper,mut db: bsqlite.Database,sql: str)
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let start = std.sys.Clock.now()
+    let _ = db.exec(sql)?
+    wrapper_record(mut conn,sql,start,false)
+}
+
+pub fn DatabaseWrapper.atomic(mut conn: DatabaseWrapper,mut db: bsqlite.Database,
+    body: |mut DatabaseWrapper,mut bsqlite.Database| -> () from { body } fails E)
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,E } {
+    if db.is_in_transaction() {
+        db_atomic(mut db,|mut tx: bsqlite.Database| { body(mut conn,mut tx)? })?
+        return
+    }
+    wrapper_control(mut conn,mut db,"BEGIN")?
+    errdefer {
+        if db.is_in_transaction() { let _ = try wrapper_control(mut conn,mut db,"ROLLBACK") }
+    }
+    body(mut conn,mut db)?
+    wrapper_control(mut conn,mut db,"COMMIT")?
+}
+
+pub fn DatabaseWrapper.get_database_version(conn: DatabaseWrapper) -> Vec<u64> fails { DatabaseBackendError } {
+    let get_version = conn.version ?? fail DatabaseBackendError.NotImplemented(
+        "subclasses of BaseDatabaseWrapper may require a get_database_version() method.")
+    get_version().clone()
+}
+
+pub fn DatabaseWrapper.check_database_version_supported(conn: DatabaseWrapper) fails { DatabaseBackendError } {
+    let min_version = conn.minimum_database_version ?? return
+    let current = conn.get_database_version()?
+    for i in 0..min_version.len() {
+        let component = if i < current.len() { current[i] } else { 0u64 }
+        if component > min_version[i] { return }
+        if component < min_version[i] {
+            fail DatabaseBackendError.NotSupported("${conn.display_name} is below the minimum supported database version.")
+        }
+    }
+}
