@@ -1,0 +1,324 @@
+namespace briar
+
+// Ports of Django 5.2.20 tests/auth_tests. Copyright Django Software
+// Foundation and contributors. See compatibility/LICENSE.Django.
+priv fn identity_test_db(path: str = ":memory:") -> bsqlite.Database
+        needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let models = auth_models()
+    models.push(auth_user_profile_model())
+    models.push(session_model())
+    let db = open_database(path)?
+    errdefer bsqlite.Database.close(move db)
+    db_migrate(mut db,[Migration { version: 1, models }],1)?
+    db
+}
+
+priv fn identity_test_backend(table: IdentityTable = .Accounts,policy: IdentityPolicy = .ActiveOnly)
+        -> SessionIdentityBackend needs { SignatureProvider,PasswordEngine } fails { SigningError } {
+    SessionIdentityBackend.new(b"identity server original development secret",[],table,policy)?
+}
+
+priv fn identity_test_rotated(fallback: bool) -> SessionIdentityBackend
+        needs { SignatureProvider,PasswordEngine } fails { SigningError } {
+    let prior: Vec<Vec<u8>> = []
+    if fallback { prior.push(std.bytes.of_str("identity server original development secret")) }
+    SessionIdentityBackend.new(b"newsecret for server identity development",prior)?
+}
+
+priv fn identity_inactive(mut db: bsqlite.Database,name: str = "test",password: Option<str> = .Some("test"))
+        -> User needs { std.sys.Fs,std.sys.Random,PasswordEngine } fails { bsqlite.Error,UserManagerError } {
+    let created = fixture_manager().create_user(mut db,name,.Some("test@example.com"),password)?
+    let uid = std.num.parse_i64(created.user.id) ?? fail bsqlite.Error.Corrupt
+    let _ = set_user_active(mut db,uid,false)?
+    find_user(mut db,name)? ?? fail bsqlite.Error.Corrupt
+}
+
+test "django auth_tests.test_auth_backends.AllowAllUsersModelBackendTest.test_authenticate" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = identity_test_db()?
+        defer bsqlite.Database.close(move db)
+        let user = identity_inactive(mut db)?
+        assert !user.active
+        let backend = identity_test_backend(.Accounts,.AllowInactive)?
+        let found = backend.authenticate(mut db,"test","test")? ?? fail bsqlite.Error.NotFound
+        assert found.id == user.id && found.username == user.username && !found.active
+        assert identity_test_backend()?.authenticate(mut db,"test","test")?.is_none()
+    }
+}
+
+test "django auth_tests.test_auth_backends.AllowAllUsersModelBackendTest.test_get_user" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = identity_test_db()?
+        defer bsqlite.Database.close(move db)
+        let user = identity_inactive(mut db)?
+        let backend = identity_test_backend(.Accounts,.AllowInactive)?
+        let client = Session.new()
+        backend.bind_trusted(mut db,mut client,user)?
+        let req = Session.open(mut db,client.key())?
+        let found = backend.get_user(mut db,mut req)? ?? fail bsqlite.Error.NotFound
+        assert found.id == user.id && found.username == user.username && !found.active
+    }
+}
+
+test "django auth_tests.test_login.TestLogin.test_inactive_user" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = identity_test_db()?
+        defer bsqlite.Database.close(move db)
+        let user = identity_inactive(mut db,"testuser",.Some("password"))?
+        let s = Session.new()
+        let backend = identity_test_backend()?
+        backend.bind_trusted(mut db,mut s,user)?
+        assert s.get("_auth_user_id") == .Some(.Text(user.id.clone()))
+        assert backend.get_user(mut db,mut s)?.is_none()
+    }
+}
+
+test "django auth_tests.test_auth_backends.UUIDUserTests.test_login" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = identity_test_db()?
+        defer bsqlite.Database.close(move db)
+        install_uuid_users(mut db)?
+        let user = create_uuid_user(mut db,"uuid","test",4)?
+        let backend = identity_test_backend(.UuidAccounts)?
+        let s = Session.new()
+        assert backend.login(mut db,mut s,"uuid","test")?
+        let .Some(.Text(pk)) = s.get("_auth_user_id") else { fail bsqlite.Error.Corrupt }
+        let found = backend.by_id(mut db,pk)? ?? fail bsqlite.Error.NotFound
+        assert found.id == user.id && found.username == user.username && pk.len() == 36
+    }
+}
+
+priv fn identity_async_uuid_lookup(path: str,b: SessionIdentityBackend,key: Option<str>) -> User
+        needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let db = open_database(path)?
+    defer bsqlite.Database.close(move db)
+    let s = Session.open(mut db,key)?
+    let .Some(.Text(pk)) = s.get("_auth_user_id") else { fail bsqlite.Error.Corrupt }
+    b.by_id(mut db,pk)? ?? fail bsqlite.Error.NotFound
+}
+
+priv fn identity_async_create(path: str,uuid: bool) -> User needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+        fails { bsqlite.Error } {
+    let db = identity_test_db(path)?
+    defer bsqlite.Database.close(move db)
+    if uuid {
+        install_uuid_users(mut db)?
+        return create_uuid_user(mut db,"uuid","test",4)?
+    }
+    let record = fixture_manager().create_user(mut db,"testuser",.Some("test@example.com"),.Some("testpw")) ?? fail bsqlite.Error.Io
+    record.user.clone()
+}
+
+test "django auth_tests.test_auth_backends.UUIDUserTests.test_alogin" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("uuid.db")?
+        let created = scope {
+            let task = fork { try identity_async_create(path,true) }
+            task.join_ok()
+        }
+        let user = created?
+        let backend = identity_test_backend(.UuidAccounts)?
+        let key = backend.alogin(path,.None,"uuid","test")?
+        assert key.is_some()
+        let read = scope {
+            let task = fork { try identity_async_uuid_lookup(path,backend,key) }
+            task.join_ok()
+        }
+        let found = read?
+        assert found.id == user.id && found.username == user.username && found.id.len() == 36
+    }
+}
+
+test "django auth_tests.test_basic.TestGetUser.test_get_user_fallback_secret" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = identity_test_db()?
+        defer bsqlite.Database.close(move db)
+        let record = fixture_manager().create_user(mut db,"testuser",.Some("test@example.com"),.Some("testpw"))?
+        let client = Session.new()
+        assert identity_test_backend()?.login(mut db,mut client,"testuser","testpw")?
+        let s = Session.open(mut db,client.key())?
+        let prior = s.key()
+        let user = identity_test_rotated(true)?.get_user(mut db,mut s)? ?? fail bsqlite.Error.NotFound
+        assert user.username == record.user.username
+        assert s.key() != prior && s.key().is_some()
+        assert Session.open(mut db,prior)?.key().is_none()
+        let next = identity_test_rotated(false)?.get_user(mut db,mut s)? ?? fail bsqlite.Error.NotFound
+        assert next.username == record.user.username
+    }
+}
+
+test "django auth_tests.test_basic.TestGetUser.test_aget_user_fallback_secret" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("rotate.db")?
+        let created = scope {
+            let task = fork { try identity_async_create(path,false) }
+            task.join_ok()
+        }
+        let user = created?
+        let prior = identity_test_backend()?.alogin(path,.None,"testuser","testpw")?
+        assert prior.is_some()
+        let first = identity_test_rotated(true)?.aget_user(path,prior)?
+        let current = first.user ?? fail bsqlite.Error.NotFound
+        assert current.username == user.username
+        assert first.key != prior && first.key.is_some()
+        let second = identity_test_rotated(false)?.aget_user(path,first.key)?
+        let found = second.user ?? fail bsqlite.Error.NotFound
+        assert found.username == user.username
+    }
+}
+
+priv fn identity_remote_get() -> WebRequest {
+    let found = Resolution { name: "remote_user",args: QueryDict {},methods: [.Get,.Post] }
+    WebRequest { method: .Get,path: "/remote_user/",match_info: move found,
+        query: QueryDict {},post: QueryDict {},csrf_token: "",csrf_secret: "",
+        cookies: "",content_type: "",raw_headers: [],body: [],language: "en" }
+}
+
+test "django auth_tests.test_remote_user.AllowAllUsersRemoteUserBackendTest.test_inactive_user" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = identity_test_db()?
+        defer bsqlite.Database.close(move db)
+        let user = identity_inactive(mut db,"knownuser",.None)?
+        let backend = identity_test_backend(.Accounts,.AllowInactive)?
+        let assertion = TrustedRemote { username: .Some("knownuser") }
+        let middleware = RemoteUserMiddleware.new(.Some(remote_test_response))?
+        let s = Session.new()
+        let reply = backend.remote_request(mut db,mut s,middleware,identity_remote_get(),assertion,Settings {})?
+        assert reply.context.identity.user.username == user.username
+        assert !reply.context.identity.user.active && reply.context.identity.user.id == user.id
+        assert reply.context.login && reply.context.identity.session_key.is_some()
+    }
+}
+
+priv fn identity_remote_inactive(path: str) -> User needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+        fails { bsqlite.Error } {
+    let db = identity_test_db(path)?
+    defer bsqlite.Database.close(move db)
+    identity_inactive(mut db,"knownuser",.None) ?? fail bsqlite.Error.Io
+}
+
+test "django auth_tests.test_remote_user.AllowAllUsersRemoteUserBackendTest.test_inactive_user_async" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("identity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("remote.db")?
+        let created = scope {
+            let task = fork { try identity_remote_inactive(path) }
+            task.join_ok()
+        }
+        let user = created?
+        let backend = identity_test_backend(.Accounts,.AllowInactive)?
+        let assertion = TrustedRemote { username: .Some("knownuser") }
+        let middleware = RemoteUserMiddleware.new(.Some(remote_test_response))?
+        let reply = backend.aremote_request(path,.None,middleware,identity_remote_get(),assertion,Settings {})?
+        assert reply.context.identity.user.username == user.username
+        assert !reply.context.identity.user.active && reply.context.identity.user.id == user.id
+        assert reply.context.login && reply.context.identity.session_key.is_some()
+    }
+}
+
+priv fn identity_client_login(b: SessionIdentityBackend,mut db: bsqlite.Database,
+        previous: Option<str> = .None,password: str = "password") -> Session
+        needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider } fails { bsqlite.Error,ClientIssue,std.sys.IoError,TestClientError } {
+    let client = TestClient.new()?
+    if previous is .Some(key) { client.set_cookie("sessionid=$key; Path=/")? }
+    let req = av_request("/login/",true,client.cookie("sessionid") ?? "")
+    req.post = QueryDict.from_pairs([("username","testclient"),("password",password.clone())],true)
+    let reply = b.submit_login(mut db,req)?
+    assert reply.status == 302
+    identity_client_receive(mut client,reply)?
+    let s = Session.open(mut db,client.cookie("sessionid"))?
+    assert s.get("_auth_user_id").is_some()
+    s
+}
+
+test "django auth_tests.test_views.LoginTest.test_login_session_without_hash_session_key" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = identity_test_db()?
+        defer bsqlite.Database.close(move db)
+        let record = fixture_manager().create_user(mut db,"testclient",.None,.Some("password"))?
+        let session = Session.new()
+        session.set("_auth_user_id",.Integer(std.num.parse_i64(record.user.id) ?? fail bsqlite.Error.Corrupt))
+        session.save(mut db)?
+        let original = session.key()
+        let backend = identity_test_backend()?
+        let request = identity_client_login(backend,mut db,original)?
+        assert original != request.key() && request.key().is_some()
+        assert Session.open(mut db,original)?.key().is_none()
+    }
+}
+
+test "django auth_tests.test_views.LoginTest.test_session_key_flushed_on_login_after_password_change" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = identity_test_db()?
+        defer bsqlite.Database.close(move db)
+        let record = fixture_manager().create_user(mut db,"testclient",.None,.Some("password"))?
+        let backend = identity_test_backend()?
+        let first = identity_client_login(backend,mut db)?
+        let original = first.key()
+        let next = identity_client_login(backend,mut db,original)?
+        assert original == next.key()
+        let replacement = hash_password("foobar") ?? fail bsqlite.Error.Io
+        assert db_exec(mut db,"UPDATE auth_user SET password=? WHERE id=?",[move replacement,record.user.id.clone()])? == 1
+        let last = identity_client_login(backend,mut db,next.key(),"foobar")?
+        assert original != last.key() && last.key().is_some()
+        assert Session.open(mut db,original)?.key().is_none()
+    }
+}
+
+test "session identity denies stale credentials and a missing signing key" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = identity_test_db()?
+        defer bsqlite.Database.close(move db)
+        let record = fixture_manager().create_user(mut db,"client",.None,.Some("password"))?
+        let s = Session.new()
+        s.set("cart",.Integer(42))
+        let backend = identity_test_backend()?
+        assert backend.login(mut db,mut s,"client","password")?
+        assert s.get("cart") == .Some(.Integer(42))
+        let first = s.key()
+        assert identity_test_rotated(false)?.get_user(mut db,mut s)?.is_none()
+        assert s.key().is_none() && Session.open(mut db,first)?.key().is_none()
+        assert backend.login(mut db,mut s,"client","password")?
+        let replacement = hash_password("changed") ?? fail bsqlite.Error.Io
+        assert db_exec(mut db,"UPDATE auth_user SET password=? WHERE id=?",[move replacement,record.user.id.clone()])? == 1
+        assert backend.get_user(mut db,mut s)?.is_none()
+        assert s.key().is_none()
+    }
+}
+
+priv fn identity_client_receive(mut client: TestClient,reply: http.Response) needs { std.sys.Clock } fails { ClientIssue } {
+    for line in reply.headers.split("\r\n") {
+        if line.starts_with("Set-Cookie: ") { client.set_cookie(line[12..line.len()])? }
+    }
+}
+
+test "django auth_tests.test_views.LogoutTest.test_logout_preserve_language" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = av_db()?
+        defer bsqlite.Database.close(move db)
+        let client = TestClient.new()?
+        let views = AuthViews {}
+        let login = views.dispatch(av_request("/login/"),mut db)?
+        identity_client_receive(mut client,login.response)?
+        let key = client.cookie("sessionid") ?? fail bsqlite.Error.Corrupt
+        assert session_user(mut db,key)?.is_some()
+        let language = LanguageView { path: "/setlang/" }
+        let req = av_request("/setlang/",true,key)
+        req.match_info = resolve([language.route()],req.path) ?? fail bsqlite.Error.NotFound
+        req.post = QueryDict.from_pairs([("language","pl")],true)
+        identity_client_receive(mut client,language.respond(req)?)?
+        assert client.cookie("django_language") == .Some("pl")
+        let logout = av_request("/logout/",true,key)
+        let code = client.cookie("django_language") ?? fail bsqlite.Error.Corrupt
+        logout.cookies = "sessionid=$key; django_language=$code"
+        let result = views.dispatch(logout,mut db)?
+        identity_client_receive(mut client,result.response)?
+        assert session_user(mut db,key)?.is_none()
+        assert client.cookie("django_language") == .Some("pl")
+    }
+}

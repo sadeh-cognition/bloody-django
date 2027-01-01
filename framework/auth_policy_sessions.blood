@@ -1,0 +1,257 @@
+namespace briar
+
+/// Separate, opt-in authenticated server sessions. The default web_session
+/// backend and its middleware never accept these keys. Inactive users are
+/// rejected unless specifically allowed, with a separate signing purpose.
+@derive(Copy)
+pub enum IdentityPolicy { ActiveOnly, AllowInactive }
+@derive(Copy)
+pub enum IdentityTable { Accounts, UuidAccounts }
+pub struct SessionIdentityBackend {
+    priv current: Signer,
+    priv accepted: Signer,
+    priv table: IdentityTable,
+    priv policy: IdentityPolicy,
+}
+
+pub fn SessionIdentityBackend.new(key: [u8], fallbacks: [Vec<u8>] = [],
+        table: IdentityTable = .Accounts, policy: IdentityPolicy = .ActiveOnly)
+        -> SessionIdentityBackend needs { PasswordEngine, SignatureProvider } fails { SigningError } {
+    if key.len() < 32 { fail SigningError.InvalidKey }
+    for previous in fallbacks { if previous.len() < 32 { fail SigningError.InvalidKey } }
+    let kind = if table is .Accounts { "account" } else { "uuid" }
+    let access = if policy is .ActiveOnly { "active" } else { "all" }
+    let purpose = "briar.identity.v1.$kind.$access"
+    SessionIdentityBackend {
+        current: Signer.new(key,purpose)?,
+        accepted: Signer.new(key,purpose,":",fallbacks)?,
+        table,policy,
+    }
+}
+
+/// Optional custom user table. As with all account creation, validation
+/// and credential policy belong to the caller's signup flow.
+pub fn install_uuid_users(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db_exec(mut db,"CREATE TABLE auth_uuid_user (id TEXT PRIMARY KEY NOT NULL,username TEXT UNIQUE NOT NULL,password TEXT NOT NULL,is_staff INTEGER NOT NULL DEFAULT 0,is_superuser INTEGER NOT NULL DEFAULT 0,is_active INTEGER NOT NULL DEFAULT 1)",[])?
+}
+
+pub fn create_uuid_user(mut db: bsqlite.Database, username: str, password: str, minimum_bytes: u64 = 12)
+        -> User needs { std.sys.Fs, std.sys.Random, PasswordEngine } fails { bsqlite.Error } {
+    if username.trim().is_empty() || username.len() > 150 || password.len() < minimum_bytes { fail bsqlite.Error.Usage }
+    let id = inline_uuid4() ?? fail bsqlite.Error.Io
+    let encoded = hash_password(password) ?? fail bsqlite.Error.Io
+    let _ = db_exec(mut db,"INSERT INTO auth_uuid_user (id,username,password) VALUES (?,?,?)",[id.clone(),username.clone(),move encoded])?
+    User { id, username: username.clone(),staff: false,superuser: false,active: true }
+}
+
+priv fn identity_record(b: SessionIdentityBackend, mut db: bsqlite.Database, value: str, by_id: bool)
+        -> Option<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = if b.table is .Accounts { "auth_user" } else { "auth_uuid_user" }
+    let column = if by_id { "id" } else { "username" }
+    let rows = db_rows(mut db,"SELECT id,username,password,is_staff,is_superuser,is_active FROM $table WHERE $column=?",[value.clone()])?
+    if rows.is_empty() { return .None }
+    .Some(rows[0].clone())
+}
+
+priv fn identity_allowed(b: SessionIdentityBackend, u: User) -> bool {
+    u.active || b.policy is .AllowInactive
+}
+
+pub fn SessionIdentityBackend.by_id(b: SessionIdentityBackend,mut db: bsqlite.Database,id: str)
+        -> Option<User> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(row) = identity_record(b,mut db,id,true)? else { return .None }
+    let u = user_from_row(row)
+    if !identity_allowed(b,u) { return .None }
+    .Some(move u)
+}
+
+priv fn identity_auth(b: SessionIdentityBackend,mut db: bsqlite.Database,name: str,password: str)
+        -> Option<Vec<str>> needs { std.sys.Fs,PasswordEngine } fails { bsqlite.Error } {
+    let .Some(row) = identity_record(b,mut db,name,false)? else {
+        let _ = hash_password(password)
+        return .None
+    }
+    if !check_password(password,row[2]) || !identity_allowed(b,user_from_row(row)) { return .None }
+    .Some(move row)
+}
+
+pub fn SessionIdentityBackend.authenticate(b: SessionIdentityBackend,mut db: bsqlite.Database,name: str,password: str)
+        -> Option<User> needs { std.sys.Fs,PasswordEngine } fails { bsqlite.Error } {
+    let .Some(row) = identity_auth(b,mut db,name,password)? else { return .None }
+    .Some(user_from_row(row))
+}
+
+priv fn identity_valid(signer: Signer, payload: str, sig: str) -> bool
+        needs { PasswordEngine,SignatureProvider } fails { bsqlite.Error } {
+    if sig.is_empty() || sig.contains(":") { return false }
+    let result = signer.unsign("$payload:$sig") catch {
+        SigningError.BadSignature => return false,
+        _ => fail bsqlite.Error.Io,
+    }
+    result == payload
+}
+
+priv fn identity_bind(b: SessionIdentityBackend,mut db: bsqlite.Database,mut s: Session,row: [str])
+        needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider } fails { bsqlite.Error } {
+    let payload = "${row[0]}:${row[2]}"
+    if s.get("_auth_user_id") is .Some(previous) {
+        if previous == .Text(row[0].clone()) && s.get("_auth_user_hash") is .Some(.Text(sig)) {
+            if identity_valid(b.current,payload,sig)? { return }
+        }
+        s.clear()
+    }
+    let mac = b.current.signature(payload) ?? fail bsqlite.Error.Io
+    s.set("_auth_user_id",.Text(row[0].clone()))
+    s.set("_auth_user_hash",.Text(move mac))
+    s.cycle_key(mut db)?
+}
+
+/// Only for a principal already authenticated by a trusted server component.
+/// Retrieval still enforces the configured active-user policy.
+pub fn SessionIdentityBackend.bind_trusted(b: SessionIdentityBackend,mut db: bsqlite.Database,
+        mut s: Session,principal: User) needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider }
+        fails { bsqlite.Error } {
+    let row = identity_record(b,mut db,principal.id,true)? ?? fail bsqlite.Error.NotFound
+    if row[1] != principal.username { fail bsqlite.Error.NotFound }
+    identity_bind(b,mut db,mut s,row)?
+}
+
+pub fn SessionIdentityBackend.login(b: SessionIdentityBackend,mut db: bsqlite.Database,mut s: Session,
+        username: str,password: str) -> bool
+        needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider } fails { bsqlite.Error } {
+    let .Some(row) = identity_auth(b,mut db,username,password)? else { return false }
+    identity_bind(b,mut db,mut s,row)?
+    true
+}
+
+/// Resolve only durable state. Fallback acceptance upgrades the binding
+/// and session key together and preserves other application session data.
+pub fn SessionIdentityBackend.get_user(b: SessionIdentityBackend,mut db: bsqlite.Database,mut s: Session)
+        -> Option<User> needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider }
+        fails { bsqlite.Error } {
+    let live = Session.open(mut db,s.key())?
+    let .Some(.Text(id)) = live.get("_auth_user_id") else { return .None }
+    let .Some(.Text(sig)) = live.get("_auth_user_hash") else { return .None }
+    let .Some(row) = identity_record(b,mut db,id,true)? else { return .None }
+    let user = user_from_row(row)
+    if !identity_allowed(b,user) { return .None }
+    let payload = "${row[0]}:${row[2]}"
+    if !identity_valid(b.current,payload,sig)? {
+        if !identity_valid(b.accepted,payload,sig)? {
+            live.flush(mut db)?
+            s = move live
+            return .None
+        }
+        let mac = b.current.signature(payload) ?? fail bsqlite.Error.Io
+        live.set("_auth_user_hash",.Text(move mac))
+        live.cycle_key(mut db)?
+        s = move live
+    }
+    .Some(move user)
+}
+
+/// Scoped variants open a fresh connection per operation. The caller must
+/// propagate the returned key, including on fallback rotation.
+pub struct SessionIdentityLookup {
+    pub key: Option<str>,
+    pub user: Option<User>,
+}
+
+priv fn identity_read(b: SessionIdentityBackend,path: str,key: Option<str>) -> SessionIdentityLookup
+        needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider } fails { bsqlite.Error } {
+    let db = open_database(path)?
+    defer bsqlite.Database.close(move db)
+    let s = Session.open(mut db,key)?
+    let user = b.get_user(mut db,mut s)?
+    SessionIdentityLookup { key: s.key(),user }
+}
+
+pub fn SessionIdentityBackend.aget_user(b: SessionIdentityBackend,path: str,key: Option<str>) -> SessionIdentityLookup
+        needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider } fails { bsqlite.Error } {
+    let result = scope {
+        let task = fork { try identity_read(b,path,key) }
+        task.join_ok()
+    }
+    result?
+}
+
+priv fn identity_login(b: SessionIdentityBackend,path: str,key: Option<str>,username: str,password: str) -> Option<str>
+        needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider } fails { bsqlite.Error } {
+    let db = open_database(path)?
+    defer bsqlite.Database.close(move db)
+    let s = Session.open(mut db,key)?
+    if !b.login(mut db,mut s,username,password)? { return .None }
+    s.key()
+}
+
+pub fn SessionIdentityBackend.alogin(b: SessionIdentityBackend,path: str,key: Option<str>,username: str,password: str)
+        -> Option<str> needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider }
+        fails { bsqlite.Error } {
+    let result = scope {
+        let task = fork { try identity_login(b,path,key,username,password) }
+        task.join_ok()
+    }
+    result?
+}
+
+priv fn identity_remote(b: SessionIdentityBackend,mut db: bsqlite.Database,mut s: Session,assertion: TrustedRemote)
+        -> RemoteContext needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider }
+        fails { bsqlite.Error } {
+    let username = assertion.username ?? fail bsqlite.Error.NotFound
+    let row = identity_record(b,mut db,username,false)? ?? fail bsqlite.Error.NotFound
+    let user = user_from_row(row)
+    if !identity_allowed(b,user) { fail bsqlite.Error.NotFound }
+    let prior = s.key()
+    identity_bind(b,mut db,mut s,row)?
+    let context = RemoteContext { identity: RequestIdentity { user,session_key: s.key() }, login: prior != s.key() }
+    context
+}
+
+/// Explicit server assertion only, never populated from HTTP headers. This
+/// adapter only visits previously provisioned users. It doesn't create them.
+pub fn SessionIdentityBackend.remote_request(b: SessionIdentityBackend,mut db: bsqlite.Database,mut s: Session,
+        middleware: RemoteUserMiddleware,req: WebRequest,assertion: TrustedRemote,settings: Settings)
+        -> RemoteReply needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider }
+        fails { bsqlite.Error } {
+    if middleware.clean_username.is_some() || middleware.configure_user.is_some() { fail bsqlite.Error.Usage }
+    let context = identity_remote(b,mut db,mut s,assertion)?
+    remote_reply(middleware,req,context,settings)?
+}
+
+priv fn identity_remote_worker(b: SessionIdentityBackend,path: str,key: Option<str>,assertion: TrustedRemote) -> RemoteContext
+        needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider } fails { bsqlite.Error } {
+    let db = open_database(path)?
+    defer bsqlite.Database.close(move db)
+    let s = Session.open(mut db,key)?
+    identity_remote(b,mut db,mut s,assertion)?
+}
+
+pub fn SessionIdentityBackend.aremote_request(b: SessionIdentityBackend,path: str,key: Option<str>,
+        middleware: RemoteUserMiddleware,req: WebRequest,assertion: TrustedRemote,settings: Settings)
+        -> RemoteReply needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider }
+        fails { bsqlite.Error } {
+    if middleware.clean_username.is_some() || middleware.configure_user.is_some() { fail bsqlite.Error.Usage }
+    let result = scope {
+        let task = fork { try identity_remote_worker(b,path,key,assertion) }
+        task.join_ok()
+    }
+    let context = result?
+    remote_reply(middleware,req,context,settings)?
+}
+
+/// POST handler for a routed, CSRF-protected login endpoint. Use inside
+/// the site's normal CSRF middleware. Redirection is local only.
+pub fn SessionIdentityBackend.submit_login(b: SessionIdentityBackend,mut db: bsqlite.Database,req: WebRequest,
+        destination: str = "/") -> http.Response
+        needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider } fails { bsqlite.Error } {
+    if req.method != .Post { return http.Response.status(405).with_header("Allow","POST") }
+    if !local_location(destination) || !http.is_valid_header("Location",destination) { fail bsqlite.Error.Usage }
+    let s = Session.open(mut db,req.cookie("sessionid"))?
+    let username = req.post.get("username") ?? ""
+    let password = req.post.get("password") ?? ""
+    if !b.login(mut db,mut s,username,password)? { return http.Response.status(403) }
+    let csrf = random_token() ?? fail bsqlite.Error.Io
+    let key = s.key() ?? fail bsqlite.Error.Corrupt
+    let reply = http.Response.empty(302).with_header("Location",destination)
+    add_csrf_cookie(session_response(move reply,key,req.secure),csrf,req.secure)
+}
