@@ -1,0 +1,204 @@
+namespace briar
+
+/// PostgreSQL element types. Casts apply to the whole array so that PostgreSQL
+/// can type empty arrays and arrays of NULLs without driver-specific codecs.
+@derive(Copy, std.Eq)
+pub enum PgArrayType {
+    Integer, SmallInt, BigInt, Double, Varchar, Text, Date, Time, TimestampTz, Numeric, Inet,
+    Uuid, Boolean, Jsonb, IntRange, BigIntRange,
+}
+
+priv fn pg_element_sql(kind: PgArrayType) -> str {
+    match kind {
+        .Integer => "integer", .SmallInt => "smallint", .Double => "double precision", .BigInt => "bigint", .Varchar => "varchar",
+        .Text => "text", .Date => "date", .Time => "time",
+        .TimestampTz => "timestamptz", .Numeric => "numeric", .Inet => "inet",
+        .Uuid => "uuid", .Boolean => "boolean", .Jsonb => "jsonb",
+        .IntRange => "int4range", .BigIntRange => "int8range",
+    }
+}
+
+priv fn pg_array_name(name: str) -> str fails { sql.Error } {
+    if name.len() > 63 { fail sql.Error.Usage }
+    db_name(name) ?? fail sql.Error.Usage
+}
+
+pub struct PgArrayField {
+    pub name: str,
+    pub kind: PgArrayType,
+    pub nullable: bool = false,
+    pub dimensions: u64 = 1,
+    pub size: Option<u64> = .None,
+}
+
+pub fn PgArrayField.ddl(f: PgArrayField) -> str fails { sql.Error } {
+    if f.dimensions == 0 || f.dimensions > 6 { fail sql.Error.Usage }
+    let name = pg_array_name(f.name)?
+    let kind = pg_element_sql(f.kind)
+    let out = "$name $kind"
+    if f.size is .Some(n) {
+        if n == 0 || n > 2147483647 { fail sql.Error.Usage }
+        out.push("[$n]")
+    } else { out.push("[]") }
+    for _ in 1..f.dimensions { out.push("[]") }
+    if !f.nullable { out.push(" NOT NULL") }
+    out
+}
+
+/// Safe fragments carry their bind values through transformation and nesting.
+/// The only dynamic SQL identifiers are checked and quoted by pg_array_name.
+pub struct PgArrayExpr {
+    priv text: str,
+    priv params: Vec<sql.Val> = [],
+}
+
+priv fn pg_fragment(text: str) -> PgArrayExpr { PgArrayExpr { text: text.clone() } }
+
+priv fn pg_wrap(expr: PgArrayExpr, prefix: str, suffix: str) -> PgArrayExpr {
+    let sql_text = expr.text.clone()
+    PgArrayExpr { text: "$prefix$sql_text$suffix", params: expr.params.clone() }
+}
+
+priv fn pg_join_expr(exprs: [PgArrayExpr], separator: str) -> PgArrayExpr {
+    let parts: Vec<str> = []
+    let params: Vec<sql.Val> = []
+    for expr in exprs {
+        parts.push(expr.text.clone())
+        for arg in expr.params { params.push(arg.clone()) }
+    }
+    PgArrayExpr { text: std.text.join(parts, separator), params: move params }
+}
+
+pub fn PgArrayExpr.column(name: str, qualifier: str = "") -> PgArrayExpr fails { sql.Error } {
+    let col = pg_array_name(name)?
+    if qualifier.is_empty() { return pg_fragment(col) }
+    let alias = pg_array_name(qualifier)?
+    pg_fragment("$alias.$col")
+}
+
+pub fn PgArrayExpr.integer(n: i64) -> PgArrayExpr { PgArrayExpr { text: "?::bigint", params: [.Int(n)] } }
+pub fn PgArrayExpr.string(s: str) -> PgArrayExpr { PgArrayExpr { text: "?::text", params: [.Text(s.clone())] } }
+pub fn PgArrayExpr.null() -> PgArrayExpr { pg_fragment("NULL") }
+
+pub fn PgArrayExpr.array(kind: PgArrayType, items: [PgArrayExpr]) -> PgArrayExpr {
+    let scalar = pg_element_sql(kind)
+    pg_wrap(pg_join_expr(items, ", "), "ARRAY[", "]::$scalar[]")
+}
+
+pub fn PgArrayExpr.integers(values: [i64]) -> PgArrayExpr {
+    let parts: Vec<PgArrayExpr> = []
+    for n in values { parts.push(PgArrayExpr.integer(n)) }
+    PgArrayExpr.array(.Integer, parts)
+}
+
+pub fn PgArrayExpr.strings(values: [str], kind: PgArrayType = .Varchar) -> PgArrayExpr {
+    let parts: Vec<PgArrayExpr> = []
+    for v in values { parts.push(PgArrayExpr.string(v)) }
+    PgArrayExpr.array(kind, parts)
+}
+
+pub fn PgArrayExpr.cast(e: PgArrayExpr, kind: PgArrayType, array: bool = false) -> PgArrayExpr {
+    let target = pg_element_sql(kind)
+    let dims = if array { "[]" } else { "" }
+    pg_wrap(e, "(", ")::$target$dims")
+}
+
+pub fn PgArrayExpr.upper(e: PgArrayExpr) -> PgArrayExpr { pg_wrap(e, "UPPER(", ")") }
+
+pub fn PgArrayExpr.divide(e: PgArrayExpr, divisor: PgArrayExpr) -> PgArrayExpr {
+    pg_wrap(pg_join_expr([e.clone(), divisor.clone()], " / "), "(", ")")
+}
+
+pub fn PgArrayExpr.split(e: PgArrayExpr, separator: str) -> PgArrayExpr {
+    pg_wrap(pg_join_expr([e.clone(), PgArrayExpr.string(separator)], ", "), "string_to_array(", ")")
+}
+
+/// Django counts from zero, PostgreSQL from one. The end of a slice is exclusive.
+/// A single F-expression subscript retains the array type via take().
+pub fn PgArrayExpr.slice(e: PgArrayExpr, start: u64, stop: Option<u64> = .None) -> PgArrayExpr fails { sql.Error } {
+    if start >= 2147483647 { fail sql.Error.Usage }
+    let lower = start + 1
+    let upper = ""
+    if stop is .Some(end) {
+        if end < start || end > 2147483647 { fail sql.Error.Usage }
+        upper = "$end"
+    }
+    pg_wrap(e, "(", ")[$lower:$upper]")
+}
+
+pub fn PgArrayExpr.take(e: PgArrayExpr, index: u64) -> PgArrayExpr fails { sql.Error } {
+    if index >= 2147483647 { fail sql.Error.Usage }
+    e.slice(index, .Some(index + 1))?
+}
+
+/// Multiple subscripts must follow the same array expression. A parenthesized
+/// intermediate scalar would discard the remaining PostgreSQL dimensions.
+pub fn PgArrayExpr.at(e: PgArrayExpr, indices: [u64]) -> PgArrayExpr fails { sql.Error } {
+    if indices.len == 0 || indices.len > 6 { fail sql.Error.Usage }
+    let suffix = ")"
+    for i in indices {
+        if i >= 2147483647 { fail sql.Error.Usage }
+        let one = i + 1
+        suffix.push("[$one]")
+    }
+    pg_wrap(e, "(", suffix)
+}
+
+pub fn PgArrayExpr.length(e: PgArrayExpr) -> PgArrayExpr {
+    // PostgreSQL array_length is NULL for both empty arrays and SQL NULL.
+    let check = pg_wrap(e, "CASE WHEN ", " IS NULL THEN NULL")
+    let length = pg_wrap(e, "ELSE COALESCE(array_length(", ", 1), 0) END")
+    pg_join_expr([check, length], " ")
+}
+
+pub fn PgArrayExpr.transform(e: PgArrayExpr, path: str) -> PgArrayExpr fails { QueryLookupError } {
+    let msg = "Unsupported lookup '$path' for ArrayField or join on the field not permitted."
+    if path == "len" { return e.length() }
+    let indices: Vec<u64> = []
+    for part in path.split("__") {
+        let bounds = part.split("_")
+        if bounds.len() == 2 && indices.is_empty() && path == part {
+            let start = std.num.parse_u64(bounds[0]) ?? fail QueryLookupError.Unsupported(msg.clone())
+            let end = std.num.parse_u64(bounds[1]) ?? fail QueryLookupError.Unsupported(msg.clone())
+            return e.slice(start, .Some(end)) ?? fail QueryLookupError.Unsupported(msg.clone())
+        }
+        indices.push(std.num.parse_u64(part) ?? fail QueryLookupError.Unsupported(msg.clone()))
+    }
+    e.at(indices) ?? fail QueryLookupError.Unsupported(msg.clone())
+}
+
+@derive(Copy, std.Eq)
+pub enum PgArrayLookup { Eq, Ne, Gt, Gte, Lt, Lte, Contains, ContainedBy, Overlap }
+
+pub fn PgArrayExpr.compare(a: PgArrayExpr, op: PgArrayLookup, b: PgArrayExpr) -> PgArrayExpr {
+    let operator = match op {
+        .Eq => " = ", .Ne => " <> ", .Gt => " > ", .Gte => " >= ", .Lt => " < ",
+        .Lte => " <= ", .Contains => " @> ", .ContainedBy => " <@ ", .Overlap => " && ",
+    }
+    pg_wrap(pg_join_expr([a.clone(), b.clone()], operator), "(", ")")
+}
+
+pub fn PgArrayExpr.is_null(e: PgArrayExpr, yes: bool = true) -> PgArrayExpr {
+    pg_wrap(e, "(", if yes { " IS NULL)" } else { " IS NOT NULL)" })
+}
+
+pub fn PgArrayExpr.icontains(e: PgArrayExpr, needle: str) -> PgArrayExpr {
+    // strpos treats '%' and '_' literally, like an escaped Django LIKE pattern.
+    pg_wrap(pg_join_expr([e.clone(), PgArrayExpr.string(needle)], ")::text), LOWER("),
+        "(strpos(LOWER((", ")) > 0)")
+}
+
+pub fn PgArrayExpr.one_of(e: PgArrayExpr, options: [PgArrayExpr]) -> PgArrayExpr {
+    if options.len == 0 { return pg_fragment("FALSE") }
+    let items = pg_wrap(pg_join_expr(options, ", "), "(", ")")
+    pg_wrap(pg_join_expr([e.clone(), items], " IN "), "(", ")")
+}
+
+
+/// Give an application type the same preparation step for writes and lookups.
+/// The codec receives each element, including any Option<T> supplied by callers.
+pub fn PgArrayExpr.mapped<T: std.Storable>(kind: PgArrayType, items: [T], prepare: fn(T) -> PgArrayExpr) -> PgArrayExpr {
+    let parts: Vec<PgArrayExpr> = []
+    for value in items { parts.push(prepare(value)) }
+    PgArrayExpr.array(kind, parts)
+}

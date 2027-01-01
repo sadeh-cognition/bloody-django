@@ -1,0 +1,195 @@
+namespace briar
+
+/// Array projections, predicates and joins to nested queries. Columns refer
+/// to the current table or its explicit alias. Qualify an outer reference when
+/// building a correlated subquery.
+pub struct PgArrayQuery {
+    pub table: str,
+    pub alias: str = "",
+    pub predicate: Option<PgArrayExpr> = .None,
+    pub group_by: Vec<u64> = [],
+    pub having: Option<PgArrayExpr> = .None,
+    pub ordering: Vec<(PgArrayExpr, bool)> = [],
+    pub order_by_position: Option<u64> = .None,
+    pub limit: Option<u64> = .None,
+}
+
+pub fn PgArrayQuery.filter(q: PgArrayQuery, predicate: PgArrayExpr) -> PgArrayQuery {
+    let result = q.clone()
+    if q.predicate is .Some(before) {
+        result.predicate = .Some(pg_wrap(pg_join_expr([before.clone(), predicate.clone()], " AND "), "(", ")"))
+    } else { result.predicate = .Some(predicate.clone()) }
+    result
+}
+
+pub fn PgArrayQuery.ordered(q: PgArrayQuery, key: PgArrayExpr, descending: bool = false) -> PgArrayQuery {
+    let result = q.clone()
+    result.ordering.push((key.clone(), descending))
+    result
+}
+
+pub fn PgArrayExpr.aggregate(e: PgArrayExpr) -> PgArrayExpr { pg_wrap(e, "array_agg(", ")") }
+pub fn PgArrayExpr.maximum(e: PgArrayExpr) -> PgArrayExpr { pg_wrap(e, "MAX(", ")") }
+pub fn PgArrayExpr.count(e: PgArrayExpr) -> PgArrayExpr { pg_wrap(e, "COUNT(", ")") }
+
+pub fn PgArrayExpr.json_object(items: [(str,PgArrayExpr)]) -> PgArrayExpr {
+    let args: Vec<PgArrayExpr> = []
+    for (key, value) in items {
+        args.push(PgArrayExpr.string(key))
+        args.push(value.clone())
+    }
+    pg_wrap(pg_join_expr(args, ", "), "jsonb_build_object(", ")")
+}
+
+priv fn pg_array_target(q: PgArrayQuery) -> str fails { sql.Error } {
+    let name = pg_array_name(q.table)?
+    if q.alias.is_empty() { return name }
+    let alias = pg_array_name(q.alias)?
+    "$name AS $alias"
+}
+
+priv fn pg_array_select(q: PgArrayQuery, selected: [PgArrayExpr]) -> PgArrayExpr fails { sql.Error } {
+    if selected.len == 0 { fail sql.Error.Usage }
+    let target = pg_array_target(q)?
+    let parts: Vec<PgArrayExpr> = [pg_wrap(pg_join_expr(selected, ", "), "SELECT ", " FROM $target")]
+    if q.predicate is .Some(p) { parts.push(pg_wrap(p, "WHERE ", "")) }
+    if !q.group_by.is_empty() {
+        let group: Vec<str> = []
+        for pos in q.group_by {
+            if pos == 0 || pos > selected.len { fail sql.Error.Usage }
+            group.push("$pos")
+        }
+        let columns = std.text.join(group, ", ")
+        parts.push(pg_fragment("GROUP BY $columns"))
+    }
+    if q.having is .Some(p) { parts.push(pg_wrap(p, "HAVING ", "")) }
+    let ordering: Vec<PgArrayExpr> = []
+    if q.order_by_position is .Some(pos) {
+        if pos == 0 || pos > selected.len { fail sql.Error.Usage }
+        ordering.push(pg_fragment("$pos"))
+    }
+    for (key, desc) in q.ordering {
+        ordering.push(pg_wrap(key, "", if desc { " DESC" } else { " ASC" }))
+    }
+    if !ordering.is_empty() { parts.push(pg_wrap(pg_join_expr(ordering, ", "), "ORDER BY ", "")) }
+    if q.limit is .Some(n) {
+        if n > 9223372036854775807 { fail sql.Error.Usage }
+        parts.push(pg_fragment("LIMIT $n"))
+    }
+    pg_join_expr(parts, " ")
+}
+
+pub fn PgArrayQuery.subquery(q: PgArrayQuery, field: PgArrayExpr) -> PgArrayExpr fails { sql.Error } {
+    pg_wrap(pg_array_select(q, [field.clone()])?, "(", ")")
+}
+
+pub fn PgArrayQuery.array(q: PgArrayQuery, field: PgArrayExpr) -> PgArrayExpr fails { sql.Error } {
+    pg_wrap(q.subquery(field)?, "ARRAY", "")
+}
+
+pub fn PgArrayQuery.exists(q: PgArrayQuery) -> PgArrayExpr fails { sql.Error } {
+    pg_wrap(q.subquery(pg_fragment("1"))?, "EXISTS ", "")
+}
+
+pub fn PgArrayExpr.in_query(e: PgArrayExpr, q: PgArrayQuery, field: PgArrayExpr) -> PgArrayExpr fails { sql.Error } {
+    pg_wrap(pg_join_expr([e.clone(), q.subquery(field)?], " IN "), "(", ")")
+}
+
+/// Render the single statement executed by rows(). A derived table preserves
+/// native group/order types before JSON encoding for the driver's text codec.
+priv fn pg_array_projection(q: PgArrayQuery, fields: [PgArrayExpr]) -> PgArrayExpr fails { sql.Error } {
+    let query = pg_array_select(q, fields)?
+    let names: Vec<str> = []
+    let conversions: Vec<str> = []
+    for i in 0..fields.len {
+        names.push("v$i")
+        conversions.push("COALESCE(to_json(v$i)::text, 'null')")
+    }
+    let cols = std.text.join(names, ", ")
+    let exprs = std.text.join(conversions, ", ")
+    pg_wrap(query, "SELECT $exprs FROM (", ") AS values_row($cols)")
+}
+
+pub fn PgArrayQuery.sql_text(q: PgArrayQuery, fields: [PgArrayExpr]) -> str fails { sql.Error } {
+    pg_array_projection(q, fields)?.text.clone()
+}
+
+pub fn PgArrayQuery.rows(q: PgArrayQuery, fields: [PgArrayExpr]) -> Vec<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let statement = pg_array_projection(q, fields)?
+    pg_strings(pg_read(.Query, statement.text, statement.params)?)?
+}
+
+/// Decode one projected value per row. Use Option<T> for nullable fields,
+/// and Vec<Option<T>> for arrays containing nullable elements.
+pub fn PgArrayQuery.values<T: std.Json + std.Storable>(q: PgArrayQuery, field: PgArrayExpr) -> Vec<T>
+    needs { sql.Db } fails { sql.Error } {
+    let output: Vec<T> = []
+    for row in q.rows([field.clone()])? {
+        output.push(std.json.decode<T>(row[0]) ?? fail sql.Error.Decode)
+    }
+    output
+}
+
+pub fn PgArrayQuery.ids(q: PgArrayQuery) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    q.values<i64>(PgArrayExpr.column("id")?)?
+}
+
+priv fn pg_array_columns(names: [str]) -> str fails { sql.Error } {
+    let columns: Vec<str> = []
+    for name in names { columns.push(pg_array_name(name)?) }
+    std.text.join(columns, ", ")
+}
+
+pub fn PgArrayQuery.bulk_insert(q: PgArrayQuery, names: [str], rows: [Vec<PgArrayExpr>]) -> Vec<i64>
+    needs { sql.Db } fails { sql.Error } {
+    if q.predicate.is_some() || !q.group_by.is_empty() || q.having.is_some() ||
+       !q.ordering.is_empty() || q.order_by_position.is_some() || q.limit.is_some() { fail sql.Error.Usage }
+    let table = pg_array_target(q)?
+    let columns = pg_array_columns(names)?
+    if rows.len == 0 { return [] }
+    let parts: Vec<PgArrayExpr> = []
+    for row in rows {
+        if row.len() != names.len { fail sql.Error.Usage }
+        parts.push(pg_wrap(pg_join_expr(row, ", "), "(", ")"))
+    }
+    let statement = if names.len == 0 {
+        if rows.len != 1 { fail sql.Error.Usage }
+        pg_fragment("INSERT INTO $table DEFAULT VALUES RETURNING id")
+    } else {
+        pg_wrap(pg_join_expr(parts, ", "), "INSERT INTO $table ($columns) VALUES ", " RETURNING id")
+    }
+    let result = pg_read(.Returning, statement.text, statement.params)?
+    let ids: Vec<i64> = []
+    for row in result.items {
+        let .Int(n) = row.vals[0] else { fail sql.Error.Decode }
+        ids.push(n)
+    }
+    ids
+}
+
+pub fn PgArrayQuery.insert(q: PgArrayQuery, fields: [(str,PgArrayExpr)]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let names: Vec<str> = []
+    let items: Vec<PgArrayExpr> = []
+    for (name, value) in fields {
+        names.push(name.clone())
+        items.push(value.clone())
+    }
+    let rows: Vec<Vec<PgArrayExpr>> = [items]
+    q.bulk_insert(names, rows)?.get_cloned(0) ?? fail sql.Error.Decode
+}
+
+pub fn PgArrayQuery.update(q: PgArrayQuery, key: str, expr: PgArrayExpr) -> i64 needs { sql.Db } fails { sql.Error } {
+    if !q.group_by.is_empty() || q.having.is_some() || !q.ordering.is_empty() ||
+       q.order_by_position.is_some() || q.limit.is_some() { fail sql.Error.Usage }
+    let table = pg_array_target(q)?
+    let column = pg_array_name(key)?
+    let parts: Vec<PgArrayExpr> = [pg_wrap(expr, "UPDATE $table SET $column = ", "")]
+    if q.predicate is .Some(p) { parts.push(pg_wrap(p, "WHERE ", "")) }
+    let statement = pg_join_expr(parts, " ")
+    sql.exec(statement.text, statement.params)?
+}
+
+/// A one-column values() projection for overlap with a filtered queryset.
+pub fn PgArrayQuery.array_column(q: PgArrayQuery, name: str) -> PgArrayExpr fails { sql.Error } {
+    q.array(PgArrayExpr.column(name, q.alias)?)?
+}
