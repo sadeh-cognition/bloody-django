@@ -10,11 +10,11 @@ priv fn mail_hex(outside: u8) -> str {
     "${digits[high..high+1]}${digits[low..low+1]}"
 }
 
-priv fn mail_qword(value: str) -> str {
+priv fn mail_qword(value: [u8]) -> str {
     let out = ""
     for i in 0..value.len() {
-        let c = value.byte(i)
-        if std.text.is_ascii_alnum(c) || c == '-' || c == '!' || c == '*' || c == '+' || c == '/' { out.push(value[i..i+1]) }
+        let c = value[i]
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '!' || c == '*' || c == '+' || c == '/' { out.push(std.text.from_scalar(c.to_u32())) }
         else if c == ' ' { out.push("_") }
         else { out.push("=${mail_hex(c)}") }
     }
@@ -22,7 +22,7 @@ priv fn mail_qword(value: str) -> str {
 }
 
 /// RFC 2047 words are folded only between complete Unicode characters.
-priv fn mail_words(value: str) -> str fails { EmailError } {
+priv fn mail_words(value: str, charset: MailCharset = .Utf8) -> str fails { EmailError } {
     if !mail_header(value) { fail EmailError.Header("Header values can't contain newlines or control characters.") }
     if value.len() > 8192 { fail EmailError.TooLarge }
     if std.text.is_ascii(value) {
@@ -41,16 +41,25 @@ priv fn mail_words(value: str) -> str fails { EmailError } {
         folded.push(value[first..value.len()])
         return folded
     }
-    let use_q = mail_qword(value).len() <= ((value.len()+2)/3)*4
+    let bytes = charset.encode(value)?
+    let use_q = charset == .Latin1 || mail_qword(bytes).len() <= ((bytes.len()+2)/3)*4
+    let label = charset.label()
     let words: Vec<str> = []
     let i = 0u64
-    while i < value.len() {
-        let end = value.floor_char_boundary(std.num.min<u64>(i+45,value.len()))
+    while i < bytes.len() {
+        let overhead = if words.is_empty() { 7u64 } else { 8u64 }
+        let budget = 78 - label.len() - overhead
+        let capacity = if use_q { budget } else { (budget/4)*3 }
+        let end = std.num.min<u64>(i+capacity,bytes.len())
+        if charset == .Utf8 { end = value.floor_char_boundary(end) }
         if use_q {
-            while end > i && mail_qword(value[i..end]).len() > 63 { end = value.floor_char_boundary(end-1) }
-            words.push("=?utf-8?q?${mail_qword(value[i..end])}?=")
+            while end > i && mail_qword(bytes[i..end]).len() > budget {
+                end -= 1
+                if charset == .Utf8 { end = value.floor_char_boundary(end) }
+            }
+            words.push("=?$label?q?${mail_qword(bytes[i..end])}?=")
         } else {
-            words.push("=?utf-8?b?${std.enc.base64_str(value[i..end],.Standard)}?=")
+            words.push("=?$label?b?${std.enc.base64_str(bytes[i..end],.Standard)}?=")
         }
         i = end
     }
@@ -80,50 +89,92 @@ priv struct MailAddress {
     visible: str,
 }
 
-priv fn mail_address(raw: str) -> MailAddress fails { EmailError } {
+// Django renders certain legacy mailbox forms in visible headers. Keep
+// transport envelope validation in mail_scalar stricter: these spellings
+// do not opt a transport into SMTPUTF8 or alter its recipient parsing.
+priv fn mail_header_scalar(raw: str, charset: MailCharset, pair: bool = false) -> str fails { EmailError } {
+    let bad = EmailError.Address("Invalid address")
+    let at = raw.rfind("@") ?? raw.len()
+    if pair && at == raw.len() { fail bad.clone() }
+    if at == raw.len() { return mail_scalar(raw)? }
+    if raw.len() > 320 || at == 0 { fail bad.clone() }
+    let local = raw[0..at].clone()
+    let quoted = local.len() >= 2 && local.starts_with("\"") && local.ends_with("\"")
+    if !quoted && !pair && local.contains("@") { fail bad.clone() }
+    if !quoted && !local.contains("@") && std.text.is_ascii(local) { return mail_scalar(raw)? }
+    if quoted { local = local[1..local.len()-1].clone() }
+    if local.is_empty() || local.len() > 64 || local.starts_with("-") { fail bad.clone() }
+    for i in 0..local.len() {
+        let c = local.byte(i)
+        if c < 128 && !std.text.is_ascii_alnum(c) && !"!#$%&'*+-/=?^_~.|@".contains(local[i..i+1]) { fail bad.clone() }
+    }
+    let domain = mail_id_domain(raw[at+1..raw.len()].clone()) ?? fail bad.clone()
+    if !form_email("user@$domain") { fail bad.clone() }
+    if !std.text.is_ascii(local) { local = mail_words(local,charset)? }
+    if local.contains("@") { local = "\"$local\"" }
+    "$local@$domain"
+}
+
+priv fn mail_title(title: str, bare: str, charset: MailCharset) -> str fails { EmailError } {
+    if title.is_empty() { return bare.clone() }
+    if title.contains("<") || title.contains(">") || title.contains("\"") || title.contains("\\") {
+        fail EmailError.Address("Invalid address")
+    }
+    let display = mail_words(title,charset)?
+    if std.text.is_ascii(title) {
+        for mark in ["(",")","@",";",":",",","[","]","."] {
+            if title.contains(mark) { display = "\"$display\""; break }
+        }
+    }
+    "$display <$bare>"
+}
+
+priv fn mail_address(raw: str, charset: MailCharset = .Utf8, header: bool = false) -> MailAddress fails { EmailError } {
     if !mail_header(raw) { fail EmailError.Address("Invalid address; address parts cannot contain newlines.") }
     if raw.len() > 1024 { fail EmailError.TooLarge }
     let address = raw.trim()
     let open = address.find("<") ?? address.len()
     if open == address.len() {
-        let bare = mail_scalar(address)?
+        let bare = if header { mail_header_scalar(address,charset)? } else { mail_scalar(address)? }
         return MailAddress { bare: bare.clone(), visible: move bare }
     }
     if !address.ends_with(">") { fail EmailError.Address("Invalid address") }
-    let bare = mail_scalar(address[open+1..address.len()-1].trim())?
+    let spec = address[open+1..address.len()-1].trim()
+    let bare = if header { mail_header_scalar(spec,charset)? } else { mail_scalar(spec)? }
     let title = address[0..open].trim()
     let quoted = title.len() >= 2 && title.starts_with("\"") && title.ends_with("\"")
     if quoted { title = title[1..title.len()-1].clone() }
-    if title.contains("<") || title.contains(">") || title.contains("\"") || title.contains("\\") ||
-        (!quoted && (title.contains("@") || title.contains(",") || title.contains(":") || title.contains(";"))) {
+    if !quoted && (title.contains("@") || title.contains(",") || title.contains(":") || title.contains(";")) {
         fail EmailError.Address("Invalid address")
     }
-    if title.is_empty() { return MailAddress { bare: bare.clone(), visible: move bare } }
-    let display = mail_words(title)?
-    if std.text.is_ascii(title) && (quoted || title.contains("(") || title.contains(")")) { display = "\"$display\"" }
-    MailAddress { bare: bare.clone(), visible: "$display <$bare>" }
+    MailAddress { bare: bare.clone(), visible: mail_title(title,bare,charset)? }
 }
 
-pub fn sanitize_address(address: str) -> str fails { EmailError } {
-    mail_address(address)?.visible
+pub fn sanitize_address(address: str, charset: MailCharset = .Utf8) -> str fails { EmailError } {
+    mail_address(address,charset,true)?.visible
 }
 
-pub fn format_address(name: str, address: str) -> str fails { EmailError } {
+pub fn format_address(name: str, address: str, charset: MailCharset = .Utf8) -> str fails { EmailError } {
     if !mail_header(name) || !mail_header(address) {
         fail EmailError.Address("Invalid address; address parts cannot contain newlines.")
     }
-    let bare = mail_scalar(address)?
-    sanitize_address("\"$name\" <$bare>")?
+    let bare = mail_header_scalar(address,charset,true)?
+    mail_title(name,bare,charset)?
+}
+
+priv fn mail_visible_address(raw: str, charset: MailCharset) -> str fails { EmailError } {
+    if !mail_header(raw) { fail EmailError.Header("Header values can't contain newlines or control characters.") }
+    sanitize_address(raw,charset)?
 }
 
 // Fold only between sanitized mailboxes. A quoted name may contain a
 // comma, and a long encoded name may already contain continuation lines.
-priv fn mail_addresses(input: [str], key: str) -> str fails { EmailError } {
+priv fn mail_addresses(input: [str], key: str, charset: MailCharset) -> str fails { EmailError } {
     let output = ""
     let width = key.len()+2
     for item in input {
         if item.is_empty() { continue }
-        let address = sanitize_address(item)?
+        let address = mail_visible_address(item,charset)?
         let lines = address.split("\n")
         if !output.is_empty() {
             // Reserve a final comma in case another address follows.

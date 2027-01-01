@@ -1,0 +1,162 @@
+namespace briar
+
+/// Text codecs are local to an individual message or attachment. No global
+/// MIME defaults are modified when composing a message.
+@derive(Copy,std.Eq,std.Show,std.Json)
+pub enum MailCharset { Utf8, Latin1, Ascii }
+
+@derive(Copy,std.Eq,std.Show,std.Json)
+pub enum MailTransfer { Automatic, QuotedPrintable, Base64 }
+
+@derive(Copy,std.Eq,std.Show,std.Json)
+pub struct MailEncoding {
+    pub charset: MailCharset = .Utf8,
+    pub transfer: MailTransfer = .Automatic,
+}
+
+/// Standard MIME transfer policy for a particular character set. Both
+/// plain MIME and framework messages start here. Each gets its own copy.
+pub fn MailEncoding.standard(charset: MailCharset) -> MailEncoding {
+    let transfer = match charset {
+        .Utf8 => MailTransfer.Base64,
+        .Latin1 => MailTransfer.QuotedPrintable,
+        .Ascii => MailTransfer.Automatic,
+    }
+    MailEncoding { charset: charset, transfer: transfer }
+}
+
+pub fn MailEncoding.for_message(charset: MailCharset = .Utf8) -> MailEncoding {
+    let policy = MailEncoding.standard(charset)
+    if charset == .Utf8 { policy.transfer = .Automatic }
+    policy
+}
+
+pub fn MailCharset.label(charset: MailCharset) -> str {
+    match charset { .Utf8 => "utf-8", .Latin1 => "iso-8859-1", .Ascii => "us-ascii" }
+}
+
+pub fn MailCharset.encode(charset: MailCharset, text: str) -> Vec<u8> fails { EmailError } {
+    if text.len() > 10485760 { fail EmailError.TooLarge }
+    if charset == .Utf8 { return std.bytes.of_str(text) }
+    let bytes: Vec<u8> = []
+    for ch in text.chars() {
+        let c: u32 = ch
+        if c > 255 || (c > 127 && charset == .Ascii) { fail EmailError.InvalidContent }
+        bytes.push(c.to_u8())
+    }
+    bytes
+}
+
+/// The standard MIMEText default, for use independently of EmailMessage or
+/// directly as a text attachment. Explicit UTF-8 uses base64 even for ASCII.
+pub fn mime_text(text: str, subtype: str = "plain", charset: Option<MailCharset> = .None)
+    -> EmailAttachment fails { EmailError } {
+    let code = charset ?? (if std.text.is_ascii(text) { MailCharset.Ascii } else { MailCharset.Utf8 })
+    let encoding = MailEncoding.standard(code)
+    let _ = code.encode(text)?
+    EmailAttachment { filename: "", content: .Text(text.clone()), mimetype: mail_mime_type("text/$subtype")?,
+        encoding: .Some(encoding) }
+}
+
+pub fn EmailAttachment.mime_part(file: EmailAttachment) -> MimePart fails { EmailError } {
+    mail_leaf(checked_attachment(file)?)?
+}
+
+/// MIME library serialization uses LF by default, while the existing
+/// as_string() is the CRLF wire representation.
+pub fn MimePart.as_bytes(part: MimePart, crlf: bool = false) -> Vec<u8> {
+    let wire = part.as_string()
+    if crlf { std.bytes.of_str(wire) } else { std.bytes.of_str(wire.replace("\r\n","\n")) }
+}
+
+priv fn mail_hex_digit(c: u8) -> u8 fails { EmailError } {
+    if c >= '0' && c <= '9' { return c-'0' }
+    if c >= 'A' && c <= 'F' { return c-'A'+10 }
+    if c >= 'a' && c <= 'f' { return c-'a'+10 }
+    fail EmailError.InvalidContent
+}
+
+pub fn MimePart.decoded_payload(part: MimePart) -> Vec<u8> fails { EmailError } {
+    if !part.parts.is_empty() { fail EmailError.InvalidContent }
+    let coding = part.header("Content-Transfer-Encoding") ?? "7bit"
+    if coding == "base64" {
+        return std.enc.base64_decode_vec(part.payload.replace("\r","").replace("\n",""),.Standard) ?? fail EmailError.InvalidContent
+    }
+    if coding == "7bit" || coding == "8bit" { return std.bytes.of_str(part.payload) }
+    if coding != "quoted-printable" { fail EmailError.InvalidContent }
+    let bytes: Vec<u8> = []
+    let i = 0u64
+    while i < part.payload.len() {
+        let b = part.payload.byte(i)
+        i += 1
+        if b != '=' { bytes.push(b); continue }
+        if i < part.payload.len() && part.payload.byte(i) == 10 { i += 1; continue }
+        if i+2 > part.payload.len() { fail EmailError.InvalidContent }
+        let hi = part.payload.byte(i)
+        let lo = part.payload.byte(i+1)
+        if hi != 13 || lo != 10 { bytes.push(mail_hex_digit(hi)?*16 + mail_hex_digit(lo)?) }
+        i += 2
+    }
+    bytes
+}
+
+priv fn mail_long_lines(bytes: [u8]) -> bool {
+    let width = 0u64
+    for b in bytes {
+        if b == 10 || b == 13 { width = 0 }
+        else {
+            width += 1
+            if width > 998 || b == 0 { return true }
+        }
+    }
+    false
+}
+
+priv fn mail_qp_bytes(bytes: [u8]) -> str {
+    let out = ""
+    let width = 0u64
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 10 || b == 13 {
+            if b == 10 && i > 0 && bytes[i-1] == 13 { continue }
+            out.push("\r\n")
+            width = 0
+            continue
+        }
+        let last = i+1 == bytes.len() || bytes[i+1] == 13 || bytes[i+1] == 10
+        let plain = (b >= 33 && b <= 126 && b != '=') || ((b == 32 || b == 9) && !last)
+        let size: u64 = if plain { 1 } else { 3 }
+        if width + size > 75 && !(last && width + size == 76) {
+            out.push("=\r\n")
+            width = 0
+        }
+        if plain { out.push(std.text.from_scalar(b.to_u32())) }
+        else { out.push("=${mail_hex(b)}") }
+        width += size
+    }
+    out
+}
+
+priv fn mail_encode_text(mut part: MimePart, bytes: [u8], policy: MailEncoding) {
+    let encoding = if policy.transfer == .Automatic { MailEncoding.for_message(policy.charset) } else { policy }
+    let transfer = ""
+    if encoding.transfer == .Base64 {
+        transfer = "base64"
+        part.payload = mail_base64(bytes)
+    } else if encoding.transfer == .QuotedPrintable || mail_long_lines(bytes) {
+        transfer = "quoted-printable"
+        part.payload = mail_qp_bytes(bytes)
+    } else {
+        let text: Option<str> = try std.text.from_utf8_slice(bytes)
+        if text is .Some(value) {
+            transfer = if std.text.is_ascii(value) { "7bit" } else { "8bit" }
+            part.payload = value.clone()
+        } else {
+            // Escaped, undecodable bytes can be represented safely on a text wire.
+            transfer = "base64"
+            part.payload = mail_base64(bytes)
+        }
+    }
+    part.headers.push(("Content-Transfer-Encoding",move transfer))
+    part.headers.push(("MIME-Version","1.0"))
+}

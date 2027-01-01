@@ -59,43 +59,6 @@ priv fn mail_base64(bytes: [u8]) -> str {
     out
 }
 
-priv fn mail_needs_qp(text: str) -> bool {
-    let width = 0u64
-    for i in 0..text.len() {
-        let b = text.byte(i)
-        if b == 10 || b == 13 { width = 0 }
-        else {
-            width += 1
-            if width > 998 || b == 0 { return true }
-        }
-    }
-    false
-}
-
-priv fn mail_quoted_printable(text: str) -> str {
-    let out = ""
-    let width = 0u64
-    let normalized = text.replace("\r\n","\n").replace("\r","\n")
-    for i in 0..normalized.len() {
-        let b = normalized.byte(i)
-        if b == 10 {
-            out.push("\r\n")
-            width = 0
-            continue
-        }
-        let plain = b >= 33 && b <= 126 && b != '='
-        let size: u64 = if plain { 1 } else { 3 }
-        if width + size > 75 {
-            out.push("=\r\n")
-            width = 0
-        }
-        if plain { out.push(normalized[i..i+1]) }
-        else { out.push("=${mail_hex(b)}") }
-        width += size
-    }
-    out
-}
-
 priv fn mail_filename(name: str) -> str {
     if std.text.is_ascii(name) {
         let escaped = name.replace("\"","\\\"")
@@ -112,23 +75,19 @@ priv fn mail_filename(name: str) -> str {
 
 priv fn mail_leaf(file: EmailAttachment) -> MimePart fails { EmailError } {
     let kind = file.mimetype.clone()
-    let content_type = if kind.starts_with("text/") { "$kind; charset=\"utf-8\"" } else { kind.clone() }
+    let encoding = file.encoding ?? MailEncoding.for_message()
+    let content_type = if kind.starts_with("text/") { "$kind; charset=\"${encoding.charset.label()}\"" } else { kind.clone() }
     let part = MimePart { mimetype: kind.clone(), headers: [("Content-Type",move content_type)] }
     let transfer = ""
     match file.content {
         .Text(text) => {
-            if mail_needs_qp(text) {
-                transfer = "quoted-printable"
-                part.payload = mail_quoted_printable(text)
-            } else {
-                transfer = if std.text.is_ascii(text) { "7bit" } else { "8bit" }
-                part.payload = text.clone()
-            }
+            let bytes = encoding.charset.encode(text)?
+            mail_encode_text(mut part,bytes,encoding)
         }
         .Bytes(bytes) => {
             if kind == "message/rfc822" {
                 let text = std.text.from_utf8_slice(bytes) ?? fail EmailError.InvalidContent
-                if mail_needs_qp(text) { fail EmailError.InvalidContent }
+                if mail_long_lines(bytes) { fail EmailError.InvalidContent }
                 if !std.text.is_ascii(text) { transfer = "8bit" }
                 part.payload = text.clone()
             } else {
@@ -158,20 +117,24 @@ priv fn mail_container(kind: str, move parts: Vec<MimePart>) -> MimePart
         headers: [("Content-Type","$kind; boundary=\"$boundary\"")] }
 }
 
-priv fn mail_body(email: EmailMessage) -> MimePart needs { std.sys.Random } fails { EmailError } {
-    let size = email.body.len()
+priv fn mail_body(email: EmailMessage, raw: Option<Vec<u8>>, encoding: MailEncoding) -> MimePart needs { std.sys.Random } fails { EmailError } {
+    let size = match raw { .Some(data) => data.len(), .None => email.body.len() }
     if email.attachments.len()+email.alternatives.len() > 100 { fail EmailError.TooLarge }
     for file in email.attachments { size += mail_content_size(file.content) }
     for alt in email.alternatives { size += mail_content_size(alt.content) }
     if size > 10485760 { fail EmailError.TooLarge }
     let content: Vec<MimePart> = []
-    if !email.body.is_empty() || (email.alternatives.is_empty() && email.attachments.is_empty()) {
-        content.push(mail_leaf(EmailAttachment { filename: "", content: .Text(email.body.clone()), mimetype: "text/plain" })?)
+    if raw is .Some(bytes) {
+        let body = MimePart { mimetype: "text/plain", headers: [("Content-Type","text/plain; charset=\"utf-8\"")] }
+        mail_encode_text(mut body,bytes,encoding)
+        content.push(move body)
+    } else if !email.body.is_empty() || (email.alternatives.is_empty() && email.attachments.is_empty()) {
+        content.push(mail_leaf(EmailAttachment { filename: "", content: .Text(email.body.clone()), mimetype: "text/plain", encoding: .Some(email.encoding) })?)
     }
     if !email.alternatives.is_empty() {
         for part in email.alternatives {
             let item = checked_attachment(EmailAttachment {
-                filename: "", content: part.content.clone(), mimetype: mail_mime_type(part.mimetype)?,
+                filename: "", content: part.content.clone(), mimetype: mail_mime_type(part.mimetype)?, encoding: .Some(email.encoding),
             })?
             content.push(mail_leaf(item)?)
         }
@@ -199,16 +162,22 @@ priv fn mail_set_header(mut root: MimePart, key: str, value: str) fails { EmailE
 }
 
 pub fn EmailMessage.message(email: EmailMessage) -> MimePart needs { std.sys.Clock, std.sys.Random } fails { EmailError } {
+    mail_compose(email,.None,email.encoding)?
+}
+
+priv fn mail_compose(email: EmailMessage, raw: Option<Vec<u8>>, encoding: MailEncoding)
+    -> MimePart needs { std.sys.Clock, std.sys.Random } fails { EmailError } {
     if email.headers.len() > 64 || email.to.len()+email.cc.len()+email.bcc.len()+email.reply_to.len() > 500 {
         fail EmailError.TooLarge
     }
-    let root = mail_body(email)?
+    let root = mail_body(email,raw,encoding)?
+    let charset = email.encoding.charset
     mail_set_header(mut root,"MIME-Version","1.0")?
-    mail_set_header(mut root,"Subject",mail_words(email.subject)?)?
-    mail_set_header(mut root,"From",sanitize_address(email.from_email)?)?
-    let visible = mail_addresses(email.to,"To")?
-    let copies = mail_addresses(email.cc,"Cc")?
-    let reply = mail_addresses(email.reply_to,"Reply-To")?
+    mail_set_header(mut root,"Subject",mail_words(email.subject,charset)?)?
+    mail_set_header(mut root,"From",mail_visible_address(email.from_email,charset)?)?
+    let visible = mail_addresses(email.to,"To",charset)?
+    let copies = mail_addresses(email.cc,"Cc",charset)?
+    let reply = mail_addresses(email.reply_to,"Reply-To",charset)?
     if !visible.is_empty() { mail_set_header(mut root,"To",visible)? }
     if !copies.is_empty() { mail_set_header(mut root,"Cc",copies)? }
     if !reply.is_empty() { mail_set_header(mut root,"Reply-To",reply)? }
@@ -217,7 +186,8 @@ pub fn EmailMessage.message(email: EmailMessage) -> MimePart needs { std.sys.Clo
     }
     mail_set_header(mut root,"Date",mail_date()?)?
     let id = random_token() ?? fail EmailError.Random
-    mail_set_header(mut root,"Message-ID","<$id@localhost>")?
+    let domain = mail_id_domain(email.message_domain)?
+    mail_set_header(mut root,"Message-ID","<$id@$domain>")?
     for header in email.headers {
         let key = header.name.clone()
         let value = header.value.clone()
@@ -227,8 +197,8 @@ pub fn EmailMessage.message(email: EmailMessage) -> MimePart needs { std.sys.Clo
             fail EmailError.Header("Invalid or reserved header.")
         }
         let text = match name {
-            "to" | "cc" | "from" | "sender" | "reply-to" => sanitize_address(value)?,
-            _ => mail_words(value)?,
+            "to" | "cc" | "from" | "sender" | "reply-to" => mail_visible_address(value,charset)?,
+            _ => mail_words(value,charset)?,
         }
         mail_set_header(mut root,key,text)?
     }
