@@ -18,6 +18,7 @@ pub struct NamedMigration {
     /// The default wraps all SQL, callbacks and recording in one transaction.
     pub atomic: bool = true,
     pub hooks: Vec<MigrationHook> = [],
+    pub text_key: Option<MigrationTextKey> = .None,
 }
 
 /// The effective graph for a fresh database. Use the loader with the
@@ -52,6 +53,7 @@ priv fn named_definition(step: NamedMigration) -> str {
         parts.push(std.json.encode(step.atomic))
         for hook in step.hooks { parts.push(migration_hook_signature(hook)) }
     }
+    if step.text_key is .Some(change) { parts.push(std.json.encode(change)) }
     std.json.encode(parts)
 }
 
@@ -144,6 +146,7 @@ pub struct MigrationStep {
     pub faked: bool = false,
     pub atomic: bool = true,
     pub hooks: Vec<ScheduledHook> = [],
+    pub key_rebuild: Option<MigrationKeyRebuild> = .None,
 }
 
 @derive(Copy,std.Eq)
@@ -162,6 +165,8 @@ pub fn named_plan(mut db: bsqlite.Database, history: [NamedMigration], targets: 
     // series of split initial migrations. Check the combined destination,
     // never require an intermediate set of columns to exist on disk.
     let inspected = active.clone()
+    let keys = migration_key_overrides(history,active)?
+    let starting_keys = keys.clone()
     let applying: Vec<str> = []
     let result: Vec<MigrationStep> = []
     named_directions(actions) ?? fail bsqlite.Error.Usage
@@ -177,7 +182,7 @@ pub fn named_plan(mut db: bsqlite.Database, history: [NamedMigration], targets: 
         let next = named_state(history,active,action.key)?
         let item = history[named_index(history,action.key)?]
         let fake = mode == .Fake
-        if mode == .FakeInitial && !action.backwards && !applying.contains(action.key.app) && item.hooks.is_empty() {
+        if mode == .FakeInitial && !action.backwards && !applying.contains(action.key.app) && item.hooks.is_empty() && item.text_key.is_none() {
             fake = item.detect_soft_applied(mut db,history)?
             if fake { inspected.push(action.key.clone()) }
             else { applying.push(action.key.app.clone()) }
@@ -190,16 +195,32 @@ pub fn named_plan(mut db: bsqlite.Database, history: [NamedMigration], targets: 
         } else {
             named_sql(item,next,current,false)?
         }
+        let key_rebuild: Option<MigrationKeyRebuild> = .None
+        if mode != .Fake {
+            migration_key_unchanged(current,next,keys)?
+            if item.text_key is .Some(key) {
+                if action.backwards { fail bsqlite.Error.Unsupported }
+                for prior in keys {
+                    for model in current.models {
+                        if migration_key_table(model,prior) && migration_key_table(model,key) { fail bsqlite.Error.Unsupported }
+                    }
+                }
+                key_rebuild = .Some(migration_prepare_key(item,key,current,next,mut sql)?)
+                keys.push(key.clone())
+            }
+        }
         if fake { sql = [] }
         let hooks: Vec<ScheduledHook> = []
         if !fake { hooks = migration_hook_schedule(item.hooks,sql,action.backwards)? }
-        result.push(MigrationStep { action: action.clone(),sql,faked: fake,atomic: item.atomic,hooks })
+        result.push(MigrationStep { action: action.clone(),sql,faked: fake,atomic: item.atomic,hooks,key_rebuild })
     }
     if !actions.is_empty() && mode != .Fake {
         let start = named_state(history,inspected,migration_key("",""))?
         // Rebuild guards and sequence copying use exact catalog names. Do
         // not permit a case-folded match to authorize subsequent DDL.
-        if mode == .FakeInitial && inspected.len() == loaded.applied.len()+actions.len() {
+        if !starting_keys.is_empty() {
+            if !migration_key_matches(mut db,start,starting_keys)? { fail bsqlite.Error.Mismatch }
+        } else if mode == .FakeInitial && inspected.len() == loaded.applied.len()+actions.len() {
             if !named_matches(mut db,start)? { fail bsqlite.Error.Mismatch }
         } else if !start.matches_schema(mut db)? { fail bsqlite.Error.Mismatch }
     }
@@ -268,6 +289,7 @@ priv fn named_execute<T>(mut db: bsqlite.Database,history: [NamedMigration],targ
         let key = step.action.key.clone()
         if step.action.backwards { notify(mut state,.UnapplyStart(key.clone(),step.faked))? }
         else { notify(mut state,.ApplyStart(key.clone(),step.faked))? }
+        if step.key_rebuild is .Some(rebuild) { migration_key_preflight(mut db,rebuild)? }
         if !step.faked { migration_perform(mut db,step,handle)? }
         if loose {
             let _ = db.exec("BEGIN IMMEDIATE")?

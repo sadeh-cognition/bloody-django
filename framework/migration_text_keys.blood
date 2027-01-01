@@ -1,0 +1,185 @@
+namespace briar
+
+/// Convert the managed integer primary key and all declared references to
+/// a bounded text key. This is a one-way schema transition for SQLite.
+@derive(std.Eq,std.Show,std.Json)
+pub struct MigrationTextKey {
+    pub table: str,
+    pub max_length: u64,
+}
+
+pub struct MigrationKeyRebuild {
+    pub key: MigrationTextKey,
+    /// Exact pre-change CREATE definitions for the affected tables.
+    pub expected: Vec<(str,str)>,
+}
+
+priv fn migration_key_overrides(history: [NamedMigration],active: [MigrationKey])
+    -> Vec<MigrationTextKey> fails { bsqlite.Error } {
+    let keys: Vec<MigrationTextKey> = []
+    for key in active {
+        let step = history[named_index(history,key)?]
+        if step.text_key is .Some(change) {
+            for other in keys { if other.table == change.table { fail bsqlite.Error.Usage } }
+            keys.push(change.clone())
+        }
+    }
+    keys
+}
+
+/// The standard Model metadata always describes non-key columns. Inspect
+/// committed integer-to-text key changes separately from that metadata.
+pub fn named_text_keys(mut db: bsqlite.Database,history: [NamedMigration])
+    -> Vec<MigrationTextKey> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let loaded = named_effective(mut db,history,[])?
+    migration_key_overrides(history,loaded.applied)?
+}
+
+priv fn migration_key_table(model: Model,key: MigrationTextKey) -> bool {
+    if model.table == key.table { return true }
+    for field in model.fields {
+        if field.kind is .Foreign(parent) && parent == key.table { return true }
+    }
+    false
+}
+
+priv fn migration_key_ddl(model: Model,key: MigrationTextKey,destination: str)
+    -> str fails { bsqlite.Error } {
+    let columns: Vec<str> = []
+    if model.table == key.table {
+        columns.push("id TEXT NOT NULL PRIMARY KEY CHECK (length(id) <= ${key.max_length})")
+    } else { columns.push("id INTEGER PRIMARY KEY AUTOINCREMENT") }
+    for field in model.fields {
+        let sql = field.definition()?
+        if field.kind is .Foreign(parent) && parent == key.table {
+            if field.default_value.is_some() { fail bsqlite.Error.Unsupported }
+            let name = db_name(field.name)?
+            let prefix = "$name INTEGER"
+            if !sql.starts_with(prefix) { fail bsqlite.Error.Unsupported }
+            let suffix = sql[prefix.len()..sql.len()].clone()
+            sql = "$name TEXT$suffix"
+        }
+        columns.push(move sql)
+    }
+    let table = db_name(destination)?
+    let body = std.text.join(columns,", ")
+    "CREATE TABLE $table ($body)"
+}
+
+// Preserve the sequence for a referencing table with previously deleted
+// rows. Casting is forward-only. A later text id need not be numeric.
+priv fn migration_key_sql(model: Model,key: MigrationTextKey) -> Vec<str> fails { bsqlite.Error } {
+    let table = db_name(model.table)?
+    let temp = db_name(REBUILD_TABLE)?
+    let columns: Vec<str> = ["id"]
+    let sources: Vec<str> = []
+    if model.table == key.table { sources.push("CAST(id AS TEXT)") } else { sources.push("id") }
+    for field in model.fields {
+        let col = db_name(field.name)?
+        columns.push(col.clone())
+        if field.kind is .Foreign(parent) && parent == key.table { sources.push("CAST($col AS TEXT)") }
+        else { sources.push(col.clone()) }
+    }
+    let sql: Vec<str> = [migration_key_ddl(model,key,REBUILD_TABLE)?]
+    if model.table != key.table {
+        sql.push("INSERT INTO sqlite_sequence (name, seq) SELECT '$REBUILD_TABLE', seq FROM sqlite_sequence WHERE name = '${model.table}'")
+    }
+    let target = std.text.join(columns,", ")
+    let copy = std.text.join(sources,", ")
+    sql.push("INSERT INTO $temp ($target) SELECT $copy FROM $table")
+    sql.push("DROP TABLE $table")
+    sql.push("ALTER TABLE $temp RENAME TO $table")
+    sql
+}
+
+priv fn migration_prepare_key(item: NamedMigration,key: MigrationTextKey,before: Migration,after: Migration,
+    mut sql: Vec<str>) -> MigrationKeyRebuild fails { bsqlite.Error } {
+    if !item.atomic || !item.hooks.is_empty() || !sql.is_empty() || key.max_length == 0 ||
+        db_table_index(item.schema.models,key.table).is_none() || before.models.len() != after.models.len() {
+        fail bsqlite.Error.Usage
+    }
+    let expected: Vec<(str,str)> = []
+    for model in before.models {
+        let i = db_table_index(after.models,model.table) ?? fail bsqlite.Error.Usage
+        if after.models[i] != model { fail bsqlite.Error.Usage }
+        if !migration_key_table(model,key) { continue }
+        expected.push((model.table.clone(),model.create_sql()?))
+        for index in before.indexes {
+            if index.table == model.table {
+                let name = db_name(index.name)?
+                sql.push("DROP INDEX $name")
+            }
+        }
+        sql.append_move(migration_key_sql(model,key)?)
+        for index in before.indexes {
+            if index.table == model.table { sql.push(index.create_sql(before.models,.SQLite)?) }
+        }
+    }
+    MigrationKeyRebuild { key: key.clone(),expected }
+}
+
+priv fn migration_key_unchanged(before: Migration,after: Migration,keys: [MigrationTextKey])
+    fails { bsqlite.Error } {
+    for key in keys {
+        for model in before.models {
+            if !migration_key_table(model,key) { continue }
+            let i = db_table_index(after.models,model.table) ?? fail bsqlite.Error.Unsupported
+            if after.models[i] != model { fail bsqlite.Error.Unsupported }
+        }
+        for model in after.models {
+            if migration_key_table(model,key) && db_table_index(before.models,model.table).is_none() {
+                fail bsqlite.Error.Unsupported
+            }
+        }
+    }
+}
+
+// Verify the actual schema under the writer lock. In addition to ordinary
+// snapshot checks reject unowned references, even when their tables are
+// empty, and unmodelled CHECK clauses on tables we would have to rebuild.
+priv fn migration_key_preflight(mut db: bsqlite.Database,rebuild: MigrationKeyRebuild)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let managed: Vec<str> = []
+    for (table,expected) in rebuild.expected {
+        let rows = db_rows(mut db,"SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",[table.clone()])?
+        if rows != [[expected.clone()]] { fail bsqlite.Error.Mismatch }
+        managed.push(table.clone())
+    }
+    for table in table_names(mut db)? {
+        if table == REBUILD_TABLE { fail bsqlite.Error.Unsupported }
+        if managed.contains(table) { continue }
+        let quoted = table.replace("\"","\"\"")
+        for fk in db_rows(mut db,"PRAGMA foreign_key_list(\"$quoted\")",[])? {
+            if std.text.eq_ignore_ascii_case(fk[2],rebuild.key.table) || std.text.eq_ignore_ascii_case(fk[2],REBUILD_TABLE) {
+                fail bsqlite.Error.Unsupported
+            }
+        }
+    }
+}
+
+priv fn migration_key_matches(mut db: bsqlite.Database,schema: Migration,keys: [MigrationTextKey])
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ordinary = Migration { version: 0,models: [] }
+    for model in schema.models {
+        let changed = false
+        for key in keys {
+            if !migration_key_table(model,key) { continue }
+            if changed { return false }
+            changed = true
+            let expected = migration_key_ddl(model,key,model.table)?
+            let rows = db_rows(mut db,"SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",[model.table.clone()])?
+            if rows != [[expected]] { return false }
+        }
+        if !changed { ordinary.models.push(model.clone()) }
+        for index in schema.indexes {
+            if index.table != model.table { continue }
+            if !changed { ordinary.indexes.push(index.clone()); continue }
+            let info = describe_table(mut db,model.table)?
+            let found = for actual in info.indexes {
+                if catalog_matches_index(actual,index) { break true }
+            } else { false }
+            if !found { return false }
+        }
+    }
+    ordinary.matches_schema(mut db)?
+}

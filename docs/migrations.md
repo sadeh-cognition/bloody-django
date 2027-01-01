@@ -122,6 +122,25 @@ The ledger signs callback names, positions and transaction flags. The applicatio
 
 **The default transaction covers the entire plan, including callbacks.** Set `NamedMigration.atomic` to `false` only when earlier successful statements must survive a later error. Run that migration as a single step on a dedicated database with exclusive application access and foreign keys enabled. The non-atomic mode supports table and index creation, their reversal and data callbacks. It rejects table rebuilds, column alterations and mixed batches. Set `MigrationHook.atomic` to `true` for a single callback that must roll back on failure, in both directions. The recorder still commits separately after all work succeeds. After a non-atomic failure, inspect and repair partial changes before retrying.
 
+## One-way integer-to-text key changes
+
+A named SQLite migration can convert an existing table's integer `id` and the foreign key columns that reference it to text. Give the step an unchanged snapshot of the owning app. Include dependencies on its previous migration and on the migrations that create each referencing table.
+
+```blood
+let change = briar.NamedMigration {
+    key: briar.migration_key("author_app","0002_alter_id"),
+    dependencies: [authors.key.clone(),books.key.clone()],
+    schema: briar.Migration {
+        version: 2,models: authors.schema.models.clone(),indexes: authors.schema.indexes.clone()
+    },
+    text_key: .Some(briar.MigrationTextKey { table: "author_app_author",max_length: 10 })
+}
+```
+
+The executor rebuilds the parent and the referencing tables in a transaction, casts the old keys to text, recreates declared indexes and preserves autoincrement sequences on referencing tables. The plan fails if a key exceeds the length bound, an unmanaged table references the parent, an affected table has an unexpected definition, or the rebuild would discard external indexes or triggers. Keep foreign key columns free of defaults. This operation cannot be combined with hooks, routing projections, replacement groups or other schema changes in the same step. A later automatic schema change to the converted model or its referencing models is unsupported. Unrelated applications can still migrate.
+
+**Plan the application cutover first.** This is a one-way database operation for applications taking over key generation. Once the key is text, supply IDs explicitly and use parameterized SQL for the affected keys. Briars standard Model and QuerySet helpers still assume integer IDs. Read `named_text_keys(mut db,history)?` alongside the ordinary snapshot to inspect these physical overrides. A real rollback cannot infer integer IDs from arbitrary strings. Restore a backup or perform and verify the reverse conversion independently before changing ledger entries.
+
 ## Planning operations
 
 Use `SchemaChange` to review changes within one app before creating a snapshot. For example, an added field followed by a rename can be folded into the model creation.

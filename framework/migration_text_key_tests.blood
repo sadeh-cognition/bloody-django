@@ -1,0 +1,109 @@
+namespace briar
+
+priv fn mx_author_keys() -> Vec<NamedMigration> {
+    let a = NamedMigration { key: migration_key("author_app","0001_initial"),
+        schema: Migration { version: 1,models: [
+            Model { table: "author_app_author",fields: [Field { name: "name",kind: .Text,max_length: 50 }] },
+        ] } }
+    let b = NamedMigration { key: migration_key("book_app","0001_initial"),dependencies: [a.key.clone()],
+        schema: Migration { version: 1,models: [
+            Model { table: "book_app_book",fields: [
+                Field { name: "title",kind: .Text,max_length: 50 },
+                Field { name: "author_id",kind: .Foreign("author_app_author") },
+            ] },
+        ],indexes: [DbIndex { table: "book_app_book",name: "book_author_id",fields: ["author_id"] }] } }
+    let change = NamedMigration { key: migration_key("author_app","0002_alter_id"),
+        dependencies: [a.key.clone(),b.key.clone()],
+        schema: Migration { version: 2,models: a.schema.models.clone() },
+        text_key: .Some(MigrationTextKey { table: "author_app_author",max_length: 10 }) }
+    [a,b,change]
+}
+
+test "django migrations.test_executor.ExecutorTests.test_alter_id_type_with_fk" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let h = mx_author_keys()
+        assert !table_names(mut db)?.contains("author_app_author")
+        assert !table_names(mut db)?.contains("book_app_book")
+        let _ = migrate_named(mut db,h,[h[0].key.clone(),h[1].key.clone()])?
+        assert table_names(mut db)?.contains("author_app_author")
+        assert table_names(mut db)?.contains("book_app_book")
+        let _ = migrate_named(mut db,h,[h[2].key.clone()])?
+        assert describe_table(mut db,"author_app_author")?.columns[0].declared_type == "TEXT"
+        assert describe_table(mut db,"book_app_book")?.columns[2].declared_type == "TEXT"
+        assert named_text_keys(mut db,h)? == [MigrationTextKey { table: "author_app_author",max_length: 10 }]
+        let _ = db.exec("DROP TABLE book_app_book; DROP TABLE author_app_author")?
+        assert !table_names(mut db)?.contains("author_app_author")
+        assert !table_names(mut db)?.contains("book_app_book")
+        let _ = migrate_named(mut db,h,[migration_key("author_app","")],.Fake)?
+        assert MigrationRecorder.applied_migrations(mut db)?.is_empty()
+    }
+}
+
+test "key conversion preserves rows, indexes, child sequence and enforced foreign keys" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let h = mx_author_keys()
+        let _ = migrate_named(mut db,h,[h[1].key.clone()])?
+        let _ = db.exec("INSERT INTO author_app_author(id,name) VALUES (10,'Jane'); INSERT INTO book_app_book(id,title,author_id) VALUES (4,'First',10),(9,'Deleted',10); DELETE FROM book_app_book WHERE id=9")?
+        let _ = migrate_named(mut db,h,[h[2].key.clone()])?
+        assert db_rows(mut db,"SELECT typeof(id), id, name FROM author_app_author",[])? == [["text","10","Jane"]]
+        assert db_rows(mut db,"SELECT id,title,typeof(author_id),author_id FROM book_app_book",[])? == [["4","First","text","10"]]
+        assert db_rows(mut db,"SELECT name FROM sqlite_schema WHERE name='book_author_id'",[])? == [["book_author_id"]]
+        let _ = db.exec("INSERT INTO author_app_author(id,name) VALUES ('new','Eli'); INSERT INTO book_app_book(title,author_id) VALUES ('Later','new')")?
+        assert db_rows(mut db,"SELECT id FROM book_app_book WHERE author_id='new'",[])? == [["10"]]
+        assert (try db.exec("INSERT INTO book_app_book(title,author_id) VALUES ('Bad','unknown')")) is .Err(.Constraint)
+        assert (try db.exec("INSERT INTO author_app_author(id,name) VALUES ('too-long-key','Too long')")) is .Err(.Constraint)
+        assert (try migrate_named(mut db,h,[h[0].key.clone()])) is .Err(.Unsupported)
+        let other = NamedMigration { key: migration_key("other","0001_initial"),
+            schema: Migration { version: 1,models: [Model { table: "other_table",fields: [] }] } }
+        h.push(other.clone())
+        let _ = migrate_named(mut db,h,[other.key.clone()])?
+        assert table_names(mut db)?.contains("other_table")
+        assert db_rows(mut db,"PRAGMA foreign_key_check",[])?.is_empty()
+        assert MigrationRecorder.applied_migrations(mut db)?.len() == 4
+    }
+}
+
+test "an oversized key or unmanaged reference aborts the rebuild without changing the tables" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let h = mx_author_keys()
+        let _ = migrate_named(mut db,h,[h[1].key.clone()])?
+        let _ = db.exec("INSERT INTO author_app_author(id,name) VALUES (12345678901,'Jane'); CREATE TABLE unmanaged (author INTEGER REFERENCES author_app_author(id))")?
+        assert (try migrate_named(mut db,h,[h[2].key.clone()])) is .Err(.Unsupported)
+        let _ = db.exec("DROP TABLE unmanaged")?
+        assert (try migrate_named(mut db,h,[h[2].key.clone()])) is .Err(.Constraint)
+        assert db_rows(mut db,"SELECT typeof(id),id FROM author_app_author",[])? == [["integer","12345678901"]]
+        assert describe_table(mut db,"book_app_book")?.columns[2].declared_type == "INTEGER"
+        assert MigrationRecorder.applied_migrations(mut db)?.len() == 2
+        assert !table_names(mut db)?.contains("__briar_rebuild")
+        assert db_rows(mut db,"PRAGMA foreign_keys",[])? == [["1"]]
+    }
+}
+
+test "managed key rebuilds reject untracked triggers and incompatible follow-up snapshots" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let h = mx_author_keys()
+        let _ = migrate_named(mut db,h,[h[1].key.clone()])?
+        let _ = db.exec("CREATE TRIGGER book_watch AFTER INSERT ON book_app_book BEGIN SELECT 1; END")?
+        assert (try migrate_named(mut db,h,[h[2].key.clone()])) is .Err(.Unsupported)
+        assert describe_table(mut db,"author_app_author")?.columns[0].declared_type == "INTEGER"
+        let _ = db.exec("DROP TRIGGER book_watch")?
+        let _ = migrate_named(mut db,h,[h[2].key.clone()])?
+        let next = h[1].schema.clone()
+        next.version = 2
+        next.models[0].fields.push(Field { name: "extra",kind: .Text,nullable: true })
+        let edit = NamedMigration { key: migration_key("book_app","0002_add"),
+            dependencies: [h[1].key.clone(),h[2].key.clone()],schema: next }
+        h.push(edit.clone())
+        assert (try migrate_named(mut db,h,[edit.key.clone()])) is .Err(.Unsupported)
+        assert MigrationRecorder.applied_migrations(mut db)?.len() == 3
+        assert describe_table(mut db,"book_app_book")?.columns.len() == 3
+    }
+}
