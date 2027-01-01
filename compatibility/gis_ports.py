@@ -22,6 +22,7 @@ CORE = ports.FRAMEWORK / "gis_engine_ext.blood"
 EVIDENCE = ports.FILES / "gis-ports.json"
 LIST = "gis_tests.geos_tests.test_mutable_list.ListMixinTest."
 SCOPES = (
+    "gis_tests.gdal_tests.test_driver.DriverTest.",
     "gis_tests.gdal_tests.test_envelope.EnvelopeTest.",
     "gis_tests.test_measure.AreaTest.",
     "gis_tests.test_measure.DistanceTest.",
@@ -32,7 +33,7 @@ SCOPES = (
 
 def source_hash():
     digest = hashlib.sha256()
-    for path in [CORE, *sorted(GIS.glob("*.blood")), GIS / "package.lock", Path(__file__),
+    for path in [CORE, *sorted(GIS.glob("*.blood")), GIS / "drivers.c", GIS / "package.lock", Path(__file__),
                  ports.HOME / "port_status.py", ports.HOME / "uv.lock"]:
         digest.update(path.name.encode() + b"\0" + path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
     return digest.hexdigest()
@@ -122,12 +123,23 @@ def verify_native(directory, entries, manifest):
             raise ValueError(f"Incomplete GIS {mode} suite")
 
 
+def build_bridge(path, sanitize=False):
+    native = path / "native"
+    native.mkdir(exist_ok=True)
+    obj = native / "drivers.o"
+    flags = ["-fsanitize=address", "-fno-omit-frame-pointer"] if sanitize else []
+    subprocess.run([os.environ.get("BLOOD_CC", "clang-18"), "-Wall", "-Wextra", "-Werror",
+                    "-fPIC", *flags, "-c", GIS / "drivers.c", "-o", obj], check=True)
+    subprocess.run(["ar", "rcs", native / "libbriargis.a", obj], check=True)
+
+
 def prepare(path):
     path.mkdir(parents=True, exist_ok=False)
     for source in [CORE, *sorted(GIS.glob("*.blood")), GIS / "package.lock"]:
         if (path / source.name).exists():
             raise ValueError(f"Duplicate GIS source: {source.name}")
         shutil.copyfile(source, path / source.name)
+    build_bridge(path)
 
 
 def native(entries, manifest, reports, workspace):
@@ -137,6 +149,8 @@ def native(entries, manifest, reports, workspace):
         subprocess.run(["blood", *args], cwd=workspace, env=env, check=True)
     reports.mkdir(parents=True, exist_ok=True)
     for mode in ports.PRIMARY:
+        if mode == "asan":
+            build_bridge(workspace, sanitize=True)
         with (reports / f"{mode}.json").open("wb") as stream:
             subprocess.run(["blood", "test", "--frozen", "--engine", "native", "--" + mode, "--json"],
                            cwd=workspace, env=env, stdout=stream, check=True)

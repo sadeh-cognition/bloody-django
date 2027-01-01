@@ -4,7 +4,7 @@ Briar 0.4.0 targets the behavior of Django 5.2.20 LTS. It remains a development 
 
 ## Finding the remaining work
 
-Start with the [combined outstanding list](../compatibility/reports/combined-outstanding.csv). It removes a PostgreSQL-only method from the core list only after the pinned original and the corresponding Blood test pass on both supported database versions. The [adapter guide](postgres-ports.md) describes the separate reports and the exact checks. Verify those reports from the repository root.
+Start with the [combined outstanding list](../compatibility/reports/combined-outstanding.csv). It removes a PostgreSQL-only method from the core list only after the pinned original and the corresponding Blood test pass on both supported database versions. The [GIS suite](gis.md) checks its isolated Django originals and both native modes separately. The [adapter guide](postgres-ports.md) describes the separate reports and the exact checks. Verify those reports from the repository root.
 
 ~~~sh
 python3 scripts/postgres_report.py

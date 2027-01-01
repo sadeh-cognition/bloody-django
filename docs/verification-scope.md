@@ -7,6 +7,7 @@ This is a development build. Keep the release decision separate from the number 
 * The denominator is 16,802 distinct test method definitions in Django 5.2.20. A method inherited by several classes counts once. A named port maps one of these definitions to Blood source.
 * The SQLite reference suite includes successful Python executions even where the Blood method is pending. A passing Python test alone gives no Blood credit.
 * The PostgreSQL runner verifies additional methods on both supported major versions. Only the PostgreSQL-only names that pass the two native modes and their Python comparisons are deducted from the core backlog. The two database versions do not multiply the count.
+* The [GIS runner](gis.md) loads the pinned original modules with GDAL and GEOS present. Adapter credit requires the complete native workspace in both modes. Inherited methods exercise both storage strategies but contribute only one definition.
 * The [replacement audit](../compatibility/reports/replacement-status.csv) starts from two historical lists of weak tests. Those findings overlap the combined backlog. The audit cannot detect every weak assertion in other files. Review each new port against its upstream fixture, action, result and side effects.
 * The raw native count also includes internal regressions. Use the paired evidence to evaluate a port. A passing suite is insufficient evidence of total compatibility.
 
