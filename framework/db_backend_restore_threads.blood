@@ -1,0 +1,170 @@
+namespace briar
+
+/// Serialize access to a single SQLite session across native tasks. A grant
+/// permits use by a different thread, but never concurrent mutable access.
+pub linear struct ThreadConnection {
+    priv owner: u64,
+    priv path: str,
+    priv sharing: BackendSharing,
+    priv database: Option<bsqlite.Database>,
+}
+
+pub fn ThreadConnection.open(path: str) -> ThreadConnection
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let db = open_database(path)?
+    ThreadConnection { owner: std.perf.thread_id(),path: path.clone(),sharing: BackendSharing {},database: .Some(move db) }
+}
+
+pub fn ThreadConnection.grant(mut conn: ThreadConnection) fails { DatabaseBackendError } {
+    if conn.owner != std.perf.thread_id() { fail DatabaseBackendError.Invalid("Only the owning thread can grant access.") }
+    conn.sharing.grant()?
+}
+
+pub fn ThreadConnection.release(mut conn: ThreadConnection) fails { DatabaseBackendError } {
+    conn.sharing.release()?
+}
+
+pub fn ThreadConnection.validate(conn: ThreadConnection) fails { bsqlite.Error } {
+    if !conn.sharing.enabled() && conn.owner != std.perf.thread_id() { fail bsqlite.Error.Usage }
+}
+
+priv fn worker_close_db(move value: Option<bsqlite.Database>) needs { std.sys.Fs } {
+    let .Some(db) = move value else { return }
+    bsqlite.Database.close(move db)
+}
+
+pub fn ThreadConnection.close(mut conn: ThreadConnection) needs { std.sys.Fs } fails { bsqlite.Error } {
+    conn.validate()?
+    worker_close_db(std.mem.replace(mut conn.database,.None))
+}
+
+pub fn ThreadConnection.dispose(move conn: ThreadConnection) needs { std.sys.Fs } {
+    let ThreadConnection { database,.. } = move conn
+    worker_close_db(move database)
+}
+
+@inline
+pub fn ThreadConnection.use<T>(mut conn: ThreadConnection,body: |mut bsqlite.Database| -> T from { body } fails E)
+    -> T needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error,E } {
+    conn.validate()?
+    let old = std.mem.replace(mut conn.database,.None)
+    let db = match move old {
+        .Some(handle) => move handle,
+        .None => open_database(conn.path)?,
+    }
+    defer { worker_close_db(std.mem.replace(mut conn.database,.Some(move db))) }
+    body(mut db)?
+}
+
+/// A native worker-local collection. Share under a Mutex and dispose the
+/// whole registry when the owning worker group stops. Retiring a worker
+/// must remove its sessions before a new worker can reuse the same OS ID.
+pub linear struct ThreadDatabases {
+    priv aliases: Vec<(str,str)>,
+    priv names: Vec<str>,
+    priv handles: Vec<ThreadConnection>,
+}
+
+pub fn ThreadDatabases.new(aliases: [(str,str)]) -> ThreadDatabases fails { bsqlite.Error } {
+    let names: Vec<str> = []
+    for (name,path) in aliases {
+        if names.contains(name) || name.is_empty() || path.is_empty() { fail bsqlite.Error.Usage }
+        names.push(name.clone())
+    }
+    ThreadDatabases { aliases: aliases.to_vec(),names: [],handles: Vec.new_linear<ThreadConnection>() }
+}
+
+pub fn ThreadDatabases.connection(mut registry: ThreadDatabases,alias: str = "default") -> u64
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let tid = std.perf.thread_id()
+    for i in 0..registry.handles.len() {
+        if registry.names[i] == alias && registry.handles[i].owner == tid { return i }
+    }
+    for (name,path) in registry.aliases {
+        if name == alias {
+            let item = ThreadConnection.open(path)?
+            let i = registry.handles.len()
+            registry.handles.push_linear(move item)
+            registry.names.push(name.clone())
+            return i
+        }
+    }
+    fail bsqlite.Error.Usage
+}
+
+pub fn ThreadDatabases.all(mut registry: ThreadDatabases) -> Vec<u64>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let aliases = registry.aliases.clone()
+    let ids: Vec<u64> = []
+    for (name,_) in aliases { ids.push(registry.connection(name)?) }
+    ids
+}
+
+pub fn ThreadDatabases.dispose(move registry: ThreadDatabases) needs { std.sys.Fs } {
+    let ThreadDatabases { handles,.. } = move registry
+    Vec.drain_with(move handles,|move conn: ThreadConnection| { ThreadConnection.dispose(move conn) })
+}
+
+/// A slot is local to this registry. Foreign workers can use a slot only
+/// after its owner grants access, and cannot mint their own grants.
+priv fn worker_slot(registry: ThreadDatabases,slot: u64) fails { bsqlite.Error } {
+    if slot >= registry.handles.len() || registry.names[slot].is_empty() { fail bsqlite.Error.Usage }
+    registry.handles[slot].validate()?
+}
+
+pub fn ThreadDatabases.grant(mut registry: ThreadDatabases,slot: u64) fails { bsqlite.Error } {
+    worker_slot(registry,slot)?
+    if registry.handles[slot].owner != std.perf.thread_id() { fail bsqlite.Error.Usage }
+    registry.handles[slot].grant() ?? fail bsqlite.Error.Usage
+}
+
+pub fn ThreadDatabases.release(mut registry: ThreadDatabases,slot: u64) fails { bsqlite.Error } {
+    worker_slot(registry,slot)?
+    registry.handles[slot].release() ?? fail bsqlite.Error.Usage
+}
+
+pub fn ThreadDatabases.close(mut registry: ThreadDatabases,slot: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    worker_slot(registry,slot)?
+    registry.handles[slot].close()?
+}
+
+pub fn ThreadConnection.query(mut conn: ThreadConnection,sql: str,values: [str] = []) -> Vec<Vec<str>>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    conn.use(|mut db: bsqlite.Database| -> Vec<Vec<str>> { db_rows(mut db,sql,values)? })?
+}
+
+pub fn ThreadConnection.execute(mut conn: ThreadConnection,sql: str,values: [str] = [])
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    conn.use(|mut db: bsqlite.Database| {
+        let params: Vec<bsqlite.OwnedVal> = []
+        for value in values { params.push(bsqlite.OwnedVal.text(value)) }
+        let _ = db.exec_params(sql,params)?
+    })?
+}
+
+pub fn ThreadDatabases.query(mut registry: ThreadDatabases,slot: u64,sql: str,values: [str] = []) -> Vec<Vec<str>>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    worker_slot(registry,slot)?
+    registry.handles[slot].query(sql,values)?
+}
+
+pub fn ThreadDatabases.execute(mut registry: ThreadDatabases,slot: u64,sql: str,values: [str] = [])
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    worker_slot(registry,slot)?
+    registry.handles[slot].execute(sql,values)?
+}
+
+/// Drop this worker's handles before retiring the worker. Slot numbers
+/// are never reused, so a stale slot cannot access a new connection.
+pub fn ThreadDatabases.retire(mut registry: ThreadDatabases) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let owner = std.perf.thread_id()
+    for i in 0..registry.handles.len() {
+        if registry.handles[i].owner == owner && registry.handles[i].sharing.enabled() { fail bsqlite.Error.Usage }
+    }
+    for i in 0..registry.handles.len() {
+        if registry.handles[i].owner == owner {
+            registry.handles[i].close()?
+            registry.names[i] = ""
+        }
+    }
+}

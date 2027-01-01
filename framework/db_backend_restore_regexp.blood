@@ -1,0 +1,147 @@
+namespace briar
+
+priv fn cursor_skip_spaces(source: str,start: u64) -> u64 {
+    let i = start
+    while i < source.len() && std.text.is_ascii_space(source.byte(i)) { i += 1 }
+    i
+}
+
+/// Recognize a single parameter, identifier, or SQL string literal. Never
+/// interpret an operator inside a quoted operand or a comment as SQL syntax.
+priv fn cursor_regexp_operand(sql: str,at: u64) -> Option<u64> {
+    if at >= sql.len() { return .None }
+    let first = sql.byte(at)
+    if first == '?' { return .Some(at+1) }
+    if first == '\'' || first == '"' {
+        let i = at+1
+        while i < sql.len() {
+            if sql.byte(i) != first { i += 1; continue }
+            if i+1 < sql.len() && sql.byte(i+1) == first { i += 2; continue }
+            return .Some(i+1)
+        }
+        return .None
+    }
+    let i = at
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if !(std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_' || b == '.') { break }
+        i += 1
+    }
+    if i == at { return .None }
+    .Some(i)
+}
+
+priv fn cursor_word_at(sql: str,pos: u64,word: str) -> bool {
+    if pos+word.len() > sql.len() { return false }
+    for i in 0..word.len() {
+        let c = sql.byte(pos+i)
+        if c != word.byte(i) && c != word.byte(i)+32 { return false }
+    }
+    true
+}
+
+// Restrict table reads to operations on the original input rows. In
+// particular, ORDER BY 1 and UNION would operate on the rewritten pair
+// of source columns instead of the projected Boolean.
+priv fn cursor_regexp_input_rows(sql: str,at: u64) -> bool {
+    let i = at
+    while i < sql.len() {
+        let c = sql.byte(i)
+        if c == '\'' || c == '"' {
+            i = cursor_regexp_operand(sql,i) ?? return false
+            continue
+        }
+        if c == ';' { return cursor_skip_spaces(sql,i+1) == sql.len() }
+        if c == '-' || c == '/' || c == ',' { return false }
+        if !std.text.is_ascii_alpha(c) { i += 1; continue }
+        let start = i
+        while i < sql.len() && std.text.is_ascii_alpha(sql.byte(i)) { i += 1 }
+        let word = std.text.ascii_lower_str(sql[start..i].clone())
+        match word {
+            "union" | "intersect" | "except" | "select" | "group" | "having" | "window" => return false,
+            "by" => {
+                let key = cursor_skip_spaces(sql,i)
+                if key >= sql.len() || !std.text.is_ascii_alpha(sql.byte(key)) { return false }
+            },
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn cursor_regexp_projection(sql: str) -> Option<(str,str)> {
+    let start = cursor_skip_spaces(sql,0)
+    if start+6 >= sql.len() || !cursor_word_at(sql,start,"SELECT") { return .None }
+    let left = cursor_skip_spaces(sql,start+6)
+    if left == start+6 { return .None }
+    let end = cursor_regexp_operand(sql,left) ?? return .None
+    let op = cursor_skip_spaces(sql,end)
+    if op == end || op+6 >= sql.len() || !cursor_word_at(sql,op,"REGEXP") { return .None }
+    let right = cursor_skip_spaces(sql,op+6)
+    if right == op+6 { return .None }
+    let last = cursor_regexp_operand(sql,right) ?? return .None
+    let tail = cursor_skip_spaces(sql,last)
+    if tail < sql.len() {
+        if sql.byte(tail) == ';' {
+            if cursor_skip_spaces(sql,tail+1) != sql.len() { return .None }
+        } else if tail == last || tail+4 >= sql.len() || !cursor_word_at(sql,tail,"FROM") ||
+            !std.text.is_ascii_space(sql.byte(tail+4)) || !cursor_regexp_input_rows(sql,tail+4) { return .None }
+    }
+    .Some(("${sql[0..end]}, ${sql[right..sql.len()]}",sql[left..last].clone()))
+}
+
+/// bsqlite does not register extension functions. For scalar and column
+/// REGEXP projections, SQLite evaluates the operands (including binding,
+/// filtering and row order). Apply the text operator to the selected rows.
+/// More complex expressions go to bsqlite unchanged and may be unsupported.
+priv fn cursor_select(mut db: bsqlite.Database,plan: CursorSql) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some((query,name)) = cursor_regexp_projection(plan.executable) else {
+        return db.query_params(plan.executable,plan.bindings)?
+    }
+    let data = db.query_params(query,plan.bindings)?
+    if data.columns.len() != 2 { fail bsqlite.Error.Mismatch }
+    let column = data.columns[0].clone()
+    column.name = name.clone()
+    column.decl = ""
+    column.affinity = .Integer
+    column.coll = .Binary
+    column.has_coll = false
+    column.source = 0
+    data.columns = [move column]
+    let cached: Option<regex.Matcher> = .None
+    let previous = ""
+    for i in 0..data.rows.len() {
+        let a = data.rows[i].vals[0]
+        let b = data.rows[i].vals[1]
+        let result: bsqlite.OwnedVal = .Null
+        if !(a is .Null) && !(b is .Null) {
+            let .Text(input) = a else { fail bsqlite.Error.Mismatch }
+            let .Text(source) = b else { fail bsqlite.Error.Mismatch }
+            if source.len() > 8192 { fail bsqlite.Error.ResourceLimit }
+            let pattern = std.text.from_utf8_slice(source) ?? fail bsqlite.Error.Mismatch
+            let text = std.text.from_utf8_slice(input) ?? fail bsqlite.Error.Mismatch
+            if cached.is_none() || pattern != previous {
+                let compiled = regex.Matcher.compile(pattern,regex.CompileOptions { ucp: true }) ?? fail bsqlite.Error.Mismatch
+                cached = .Some(move compiled)
+                previous = move pattern
+            }
+            if cached is .Some(matcher) { result = bsqlite.OwnedVal.bool(regex.is_match(matcher,text)) }
+        }
+        data.rows[i].vals = [move result]
+        data.rows[i].col0_json = false
+    }
+    data
+}
+
+/// Preserve NULL and SQLite scalar types. Unlike query(), returns the
+/// complete typed result directly instead of filling the string fetch queue.
+pub fn BackendCursor.query_typed(mut cursor: BackendCursor,mut db: bsqlite.Database,source: str,params: CursorParams = .Raw)
+    -> bsqlite.RowSet needs { std.sys.Clock,std.sys.Fs } fails { bsqlite.Error } {
+    cursor_start(mut cursor)?
+    let compiled = cursor_compile(source,params)?
+    let start = std.sys.Clock.now()
+    let result = cursor_select(mut db,compiled)?
+    cursor_record(mut cursor,source,start,!compiled.bindings.is_empty())
+    result
+}

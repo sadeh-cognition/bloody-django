@@ -1,0 +1,169 @@
+namespace briar
+
+// Adapted from tests/backends/base/test_creation.py and tests/backends/models.py,
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+priv fn snapshot_object_pair(mut db: bsqlite.Database) -> DatabaseSnapshot
+    needs { std.sys.Fs } fails { bsqlite.Error,FixtureError } {
+    let _ = db.exec("CREATE TABLE object (id INTEGER PRIMARY KEY,obj_ref INTEGER NULL REFERENCES objectreference(id) ON DELETE CASCADE)")?
+    let _ = db.exec("CREATE TABLE objectreference (id INTEGER PRIMARY KEY,obj INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE related_objects (id INTEGER PRIMARY KEY,source INTEGER NOT NULL,target INTEGER NOT NULL)")?
+    let codec = FixtureCodec.new([
+        FixtureModel { label: "backends.object",table: "object",fields: [
+            FixtureField { name: "obj_ref",kind: .Foreign("backends.objectreference") },
+            FixtureField { name: "related_objects",kind: .Many(FixtureJoin {
+                table: "related_objects",source: "source",target: "target",related: "backends.object" }) },
+        ] },
+        FixtureModel { label: "backends.objectreference",table: "objectreference",fields: [
+            FixtureField { name: "obj",kind: .Foreign("backends.object") },
+        ] },
+    ])?
+    DatabaseSnapshot { codec,migrated_apps: ["backends"] }
+}
+
+test "django backends.base.test_creation.TestDeserializeDbFromString.test_circular_reference" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let config = snapshot_object_pair(mut db)?
+        let data = "[{\"model\":\"backends.object\",\"pk\":1,\"fields\":{\"obj_ref\":1,\"related_objects\":[]}},{\"model\":\"backends.objectreference\",\"pk\":1,\"fields\":{\"obj\":1}}]"
+        config.deserialize_db_from_string(mut db,data)?
+        let objects = config.codec.rows(mut db,"backends.object")?
+        let refs = config.codec.rows(mut db,"backends.objectreference")?
+        assert objects.len() == 1 && refs.len() == 1
+        let .Integer(obj) = objects[0].pk else { fail bsqlite.Error.Mismatch }
+        let .Integer(reference) = refs[0].pk else { fail bsqlite.Error.Mismatch }
+        assert LooseReference { source: "object",column: "obj_ref",target: "objectreference" }.resolve(mut db,obj)? == reference
+        assert LooseReference { source: "objectreference",column: "obj",target: "object" }.resolve(mut db,reference)? == obj
+    }
+}
+
+priv fn snapshot_keyed(mut db: bsqlite.Database,table: str,related: str,natural: bool) -> FixtureModel
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let owner = db_name(table)?
+    let target = db_name(related)?
+    let _ = db.exec("CREATE TABLE $owner (id INTEGER PRIMARY KEY,key VARCHAR(3) NOT NULL UNIQUE,obj INTEGER NULL REFERENCES $target(id) ON DELETE SET NULL)")?
+    FixtureModel { table: table.clone(),label: "backends.$table",natural_key: if natural { ["key"] } else { [] },
+        fields: [FixtureField { name: "key" },FixtureField { name: "obj",kind: .Foreign("backends.$related") }] }
+}
+
+test "django backends.base.test_creation.TestDeserializeDbFromString.test_self_reference" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let item = snapshot_keyed(mut db,"objectselfreference","objectselfreference",false)?
+        let config = DatabaseSnapshot { codec: FixtureCodec.new([item.clone()])?,migrated_apps: ["backends"] }
+        let _ = db.exec("INSERT INTO objectselfreference(key) VALUES ('X'); INSERT INTO objectselfreference(key,obj) VALUES ('Y',1); UPDATE objectselfreference SET obj=2 WHERE key='X'")?
+        let data = config.serialize_db_to_string(mut db)?
+        let _ = db.exec("DELETE FROM objectselfreference")?
+        assert config.codec.rows(mut db,item.label)?.is_empty()
+        config.deserialize_db_from_string(mut db,data)?
+        let sql = "SELECT linked.key FROM objectselfreference owner JOIN objectselfreference linked ON owner.obj=linked.id WHERE owner.key=?"
+        assert db_rows(mut db,sql,["X"])? == [["Y"]]
+        assert db_rows(mut db,sql,["Y"])? == [["X"]]
+    }
+}
+
+test "django backends.base.test_creation.TestDeserializeDbFromString.test_circular_reference_with_natural_key" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let a = snapshot_keyed(mut db,"circulara","circularb",true)?
+        let b = snapshot_keyed(mut db,"circularb","circulara",true)?
+        let config = DatabaseSnapshot { codec: FixtureCodec.new([a,b])?,migrated_apps: ["backends"] }
+        let _ = db.exec("INSERT INTO circulara(key) VALUES ('A'); INSERT INTO circularb(key,obj) VALUES ('B',1); UPDATE circulara SET obj=1 WHERE key='A'")?
+        let data = config.serialize_db_to_string(mut db)?
+        let _ = db.exec("DELETE FROM circulara; DELETE FROM circularb")?
+        assert db.query("SELECT * FROM circulara")?.is_empty() && db.query("SELECT * FROM circularb")?.is_empty()
+        config.deserialize_db_from_string(mut db,data)?
+        assert db_rows(mut db,"SELECT a.key,b.key FROM circulara a JOIN circularb b ON a.obj=b.id",[])? == [["A","B"]]
+        assert db_rows(mut db,"SELECT b.key,a.key FROM circularb b JOIN circulara a ON b.obj=a.id",[])? == [["B","A"]]
+    }
+}
+
+priv fn snapshot_school(mut db: bsqlite.Database,year: str) -> (DatabaseSnapshot,ManyToMany,i64)
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,FixtureError } {
+    let classes = Model { table: "schoolclass",fields: [
+        Field { name: "year",kind: .Integer },Field { name: "day",kind: .Text,default_value: .Some("") },
+        Field { name: "last_updated",kind: .Text },
+    ] }
+    let buses = Model { table: "schoolbus",fields: [Field { name: "number",kind: .Integer }] }
+    let link = ManyToMany.new(buses,classes,"bus_classes")?
+    classes.create(mut db)?
+    buses.create(mut db)?
+    link.through().create(mut db)?
+    let now = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns })
+    let key = classes.insert(mut db,[("year",year.clone()),("last_updated",now)])?
+    let school = FixtureModel.from_model(classes,"backends.schoolclass")
+    let bus = FixtureModel.from_model(buses,"backends.schoolbus")
+    bus.fields.push(FixtureField { name: "schoolclasses",kind: .Many(FixtureJoin {
+        table: "bus_classes",source: "source_id",target: "target_id",related: school.label.clone() }) })
+    let policies: Vec<SnapshotManager> = [
+        SnapshotManager { label: school.label.clone(),model: classes,default_scope: Q.compare("year",.Ne,"1000") },
+        SnapshotManager { label: bus.label.clone(),model: buses,prefetch: [DbRelation.many("schoolclasses",link)?] },
+    ]
+    let config = DatabaseSnapshot { codec: FixtureCodec.new([school,bus])?,migrated_apps: ["backends"],managers: policies }
+    (config,link,key)
+}
+
+test "django backends.base.test_creation.TestDeserializeDbFromString.test_serialize_db_to_string_base_manager" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let (config,_,_) = snapshot_school(mut db,"1000")?
+        assert config.managers[0].objects().count(mut db)? == 0
+        assert config.managers[0].base_objects().count(mut db)? == 1
+        let data = config.serialize_db_to_string(mut db)?
+        assert data.contains("\"model\": \"backends.schoolclass\"")
+        assert data.contains("\"year\": 1000")
+    }
+}
+
+test "django backends.base.test_creation.TestDeserializeDbFromString.test_serialize_db_to_string_base_manager_with_prefetch_related" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let (config,link,pk) = snapshot_school(mut db,"2000")?
+        let bus = config.managers[1].model.insert(mut db,[("number","1")])?
+        let _ = link.add(mut db,bus,[pk])?
+        let data = config.serialize_db_to_string(mut db)?
+        assert data.contains("\"model\": \"backends.schoolbus\"")
+        assert data.contains("\"model\": \"backends.schoolclass\"")
+        assert data.contains("\"schoolclasses\": [$pk]")
+    }
+}
+
+test "snapshot rejects broken references atomically and restores FK enforcement" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let config = snapshot_object_pair(mut db)?
+        let data = "[{\"model\":\"backends.object\",\"pk\":1,\"fields\":{\"obj_ref\":99,\"related_objects\":[]}}]"
+        let restored: Option<()> = try config.deserialize_db_from_string(mut db,data)
+        assert restored.is_none()
+        assert !db.is_in_transaction()
+        assert db.query("SELECT * FROM object")?.is_empty()
+        assert db_rows(mut db,"PRAGMA foreign_keys",[])? == [["1"]]
+        assert (try db.exec("INSERT INTO object VALUES(2,99)")) is .Err(.Constraint)
+    }
+}
+
+test "snapshot omits excluded or unmigrated apps and restores implicit join rows" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let (config,link,pk) = snapshot_school(mut db,"2000")?
+        let bus = config.managers[1].model.insert(mut db,[("number","7")])?
+        let _ = link.add(mut db,bus,[pk])?
+        let data = config.serialize_db_to_string(mut db)?
+        config.excluded_apps = ["backends"]
+        assert config.serialize_db_to_string(mut db)? == "[]"
+        config.excluded_apps = []
+        config.migrated_apps = []
+        assert config.serialize_db_to_string(mut db)? == "[]"
+        let _ = db.exec("DELETE FROM bus_classes; DELETE FROM schoolbus; DELETE FROM schoolclass")?
+        config.deserialize_db_from_string(mut db,data)?
+        assert db_rows(mut db,"SELECT source_id,target_id FROM bus_classes",[])? == [["$bus","$pk"]]
+    }
+}

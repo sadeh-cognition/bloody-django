@@ -1,0 +1,145 @@
+namespace briar
+
+/// Query policies for an integer-keyed model in a test database. Snapshot
+/// collection uses the base manager exclusively. Its many-to-many fields
+/// must have matching relation metadata for batched reads.
+pub struct SnapshotManager {
+    pub label: str,
+    pub model: Model,
+    pub default_scope: Q = Q.empty(),
+    pub base_scope: Q = Q.empty(),
+    pub prefetch: Vec<DbRelation> = [],
+}
+
+pub fn SnapshotManager.objects(manager: SnapshotManager) -> QuerySet {
+    let q = manager.model.objects()
+    q.where_q(manager.default_scope)
+    q
+}
+
+pub fn SnapshotManager.base_objects(manager: SnapshotManager) -> QuerySet {
+    let q = manager.model.objects()
+    q.where_q(manager.base_scope)
+    q
+}
+
+/// The codec defines the trusted schema for both directions. Export filters
+/// are app labels, independent of the model's natural-key declaration.
+pub struct DatabaseSnapshot {
+    pub codec: FixtureCodec,
+    pub migrated_apps: Vec<str>,
+    pub excluded_apps: Vec<str> = [],
+    pub managers: Vec<SnapshotManager> = [],
+    pub alias: str = "default",
+    pub allow_migrate: Option<fn(str,FixtureModel) -> bool> = .None,
+}
+
+priv fn snapshot_managed_rows(manager: SnapshotManager, codec: FixtureCodec, mut db: bsqlite.Database,
+    model: FixtureModel) -> Vec<FixtureRecord> needs { std.sys.Fs } fails { bsqlite.Error,FixtureError,PrefetchError } {
+    if model.table != manager.model.table || model.primary != "id" || model.text_pk {
+        fail FixtureError.Schema("Snapshot manager requires the corresponding integer ID model.")
+    }
+    let names: Vec<str> = []
+    for field in model.fields {
+        let .Many(join) = field.kind else { continue }
+        let target = codec.model(join.related)?
+        let found = false
+        for rel in manager.prefetch {
+            if rel.name != field.name { continue }
+            let .Through(link) = rel.edge else { fail FixtureError.Schema("Expected a join table relation.") }
+            if link.link.table != join.table || link.local != join.source || link.remote != join.target ||
+                link.target.table != target.table || link.owner != manager.model || target.primary != "id" || target.text_pk {
+                fail FixtureError.Schema("Manager and fixture join metadata disagree.")
+            }
+            found = true
+        }
+        if !found { fail FixtureError.Schema("Missing manager prefetch for a many-to-many field.") }
+        names.push(field.name.clone())
+    }
+    let query = manager.base_objects()
+    query.order_by("id",false)
+    query.limit(std.num.min<u64>(codec.max_objects,10000000)+1)
+    let plan = query.prefetch_paths(manager.prefetch,names)
+    plan.batch(2000)?
+    let loaded = plan.fetch(mut db)?
+    if loaded.rows.len() > codec.max_objects || loaded.rows.len() > 10000000 { fail FixtureError.Limit }
+    let records: Vec<FixtureRecord> = []
+    for owner in loaded.rows {
+        let row = FixtureRecord { model: model.label.clone(),pk: .Integer(owner.id) }
+        for field in model.fields {
+            if field.kind is .Many(_) {
+                row.fields.push((field.name.clone(),.Ids(loaded.ids(owner,field.name)?)))
+                continue
+            }
+            let column = field.storage()
+            let mapped = manager.model.field(column) ?? fail FixtureError.Schema("Missing manager field.")
+            let value: FixtureValue = .Null
+            if owner.get(column)? is .Some(text) {
+                value = fixture_value(db_bound(mapped.kind,text)?,field.kind)?
+            }
+            row.fields.push((field.name.clone(),move value))
+        }
+        records.push(move row)
+    }
+    records
+}
+
+priv fn snapshot_collect(config: DatabaseSnapshot,mut db: bsqlite.Database) -> str
+    needs { std.sys.Fs } fails { FixtureError,bsqlite.Error,PrefetchError } {
+    let seen: Vec<str> = []
+    for policy in config.managers {
+        let _ = config.codec.model(policy.label)?
+        if seen.contains(policy.label) { fail FixtureError.Schema("Duplicate database manager policy.") }
+        seen.push(policy.label.clone())
+    }
+    let records: Vec<FixtureRecord> = []
+    for model in config.codec.models {
+        let parts = model.label.split(".")
+        if parts.len() != 2 { fail FixtureError.Schema("Invalid model label.") }
+        if !config.migrated_apps.contains(parts[0]) || config.excluded_apps.contains(parts[0]) { continue }
+        if config.allow_migrate is .Some(allow) && !allow(config.alias,model) { continue }
+        let batch: Vec<FixtureRecord> = []
+        if seen.contains(model.label) {
+            for policy in config.managers {
+                if policy.label == model.label { batch = snapshot_managed_rows(policy,config.codec,mut db,model)? }
+            }
+        } else {
+            batch = config.codec.rows(mut db,model.label)?
+        }
+        if records.len()+batch.len() > config.codec.max_objects { fail FixtureError.Limit }
+        records.append_move(move batch)
+    }
+    config.codec.serialize(records)?
+}
+
+/// All model reads, including through tables, see one consistent snapshot.
+pub fn DatabaseSnapshot.serialize_db_to_string(config: DatabaseSnapshot,mut db: bsqlite.Database) -> str
+    needs { std.sys.Fs } fails { FixtureError,bsqlite.Error,PrefetchError } {
+    if db.is_in_transaction() { return snapshot_collect(config,mut db)? }
+    db.transaction(|mut tx: bsqlite.Database| -> str { snapshot_collect(config,mut tx)? })?
+}
+
+/// Import trusted test data by explicit PK, then restore joins and check all
+/// affected FK constraints before commit. Inside an existing transaction
+/// SQLite cannot change FK mode, so cycles there require deferred constraints.
+pub fn DatabaseSnapshot.deserialize_db_from_string(config: DatabaseSnapshot,mut db: bsqlite.Database,data: str)
+    needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    let reader = config.codec.deserialize(data)?
+    let rows = reader.remaining()?
+    if rows.is_empty() { return }
+    let tables: Vec<str> = []
+    for row in rows {
+        let model = config.codec.model(row.model)?
+        if tables.contains(model.table) { continue }
+        tables.push(model.table.clone())
+        for field in model.fields {
+            if field.kind is .Many(join) && !tables.contains(join.table) { tables.push(join.table.clone()) }
+        }
+    }
+    sqlite_with_checks_disabled(mut db,|mut raw: bsqlite.Database| {
+        db_atomic(mut raw,|mut tx: bsqlite.Database| {
+            let _ = config.codec.save(mut tx,rows)?
+            sqlite_check_constraints(mut tx,tables)?
+        })?
+    })?
+}

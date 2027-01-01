@@ -1,0 +1,195 @@
+namespace briar
+
+// Adapted from tests/backends/tests.py and tests/backends/sqlite/tests.py,
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+// Joining immediately may legally run a fork inline. Wait for the worker
+// to start before joining so the checks genuinely cross native threads.
+priv fn snapshot_remote_person(store: std.sync.Mutex<ThreadConnection>)
+    -> (u64,Result<Vec<Vec<str>>,bsqlite.Error>) needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    let ready = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ready)
+    scope {
+        let task = fork {
+            ready.notify_all()
+            let result = store.with(|mut conn: ThreadConnection| -> Result<Vec<Vec<str>>,bsqlite.Error> {
+                try conn.query("SELECT first_name,last_name FROM person WHERE first_name=? AND last_name=?",["John","Doe"])
+            })
+            (std.perf.thread_id(),move result)
+        }
+        let _ = ready.wait_timeout(5000000000)
+        task.join_ok()
+    }
+}
+
+test "django backends.tests.ThreadTests.test_pass_connection_between_threads" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move temp) }
+        let store = std.sync.Mutex.new<ThreadConnection>(ThreadConnection.open(temp.join("people.sqlite")?)?)
+        defer { ThreadConnection.dispose(std.sync.Mutex.into_inner(move store)) }
+        store.with(|mut conn: ThreadConnection| -> Result<(),bsqlite.Error> {
+            try conn.execute("CREATE TABLE person(id INTEGER PRIMARY KEY,first_name TEXT,last_name TEXT)")
+        })?
+        store.with(|mut conn: ThreadConnection| -> Result<(),bsqlite.Error> {
+            try conn.execute("INSERT INTO person(first_name,last_name) VALUES('John','Doe')")
+        })?
+        let (blocked,first) = snapshot_remote_person(store)
+        assert blocked != std.perf.thread_id()
+        assert first is .Err(.Usage)
+        store.with(|mut conn: ThreadConnection| -> Result<(),bsqlite.Error> { try conn.close() })?
+        store.with(|mut conn: ThreadConnection| -> Result<(),DatabaseBackendError> { try conn.grant() })?
+        let (allowed,second) = snapshot_remote_person(store)
+        store.with(|mut conn: ThreadConnection| -> Result<(),DatabaseBackendError> { try conn.release() })?
+        assert allowed != std.perf.thread_id()
+        assert second? == [["John","Doe"]]
+    }
+}
+
+priv fn snapshot_nested_close(shared: bool) -> (u64,u64,Result<(),bsqlite.Error>)
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let store = std.sync.Mutex.new<ThreadConnection>(ThreadConnection.open(":memory:")?)
+    defer { ThreadConnection.dispose(std.sync.Mutex.into_inner(move store)) }
+    if shared { if store.with(|mut conn: ThreadConnection| -> Result<(),DatabaseBackendError> { try conn.grant() }) is .Err(_) { fail bsqlite.Error.Usage } }
+    let ready = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ready)
+    let (other,outcome) = scope {
+        let task = fork {
+            ready.notify_all()
+            let result = store.with(|mut conn: ThreadConnection| -> Result<(),bsqlite.Error> { try conn.close() })
+            (std.perf.thread_id(),move result)
+        }
+        let _ = ready.wait_timeout(5000000000)
+        task.join_ok()
+    }
+    if shared {
+        if store.with(|mut conn: ThreadConnection| -> Result<(),DatabaseBackendError> { try conn.release() }) is .Err(_) { fail bsqlite.Error.Usage }
+    }
+    store.with(|mut conn: ThreadConnection| { assert conn.database.is_none() == shared })
+    (std.perf.thread_id(),other,move outcome)
+}
+
+test "django backends.tests.ThreadTests.test_closing_non_shared_connections" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        for shared in [false,true] {
+            let ready = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move ready)
+            let result = scope {
+                let outer = fork {
+                    ready.notify_all()
+                    try snapshot_nested_close(shared)
+                }
+                let _ = ready.wait_timeout(5000000000)
+                outer.join_ok()
+            }
+            let (owner,worker,closed) = result?
+            assert owner != std.perf.thread_id() && worker != owner
+            if shared { assert closed is .Ok(_) } else { assert closed is .Err(.Usage) }
+        }
+    }
+}
+
+priv fn snapshot_create_object(path: str) -> u64 needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let db = open_database(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("INSERT INTO object DEFAULT VALUES")?
+    std.perf.thread_id()
+}
+
+test "django backends.sqlite.tests.ThreadSharing.test_database_sharing_in_threads" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move temp) }
+        let file = temp.join("sharing.sqlite")?
+        let db = open_database(file)?
+        defer bsqlite.Database.close(move db)
+        let _ = snapshot_object_pair(mut db)?
+        let _ = db.exec("INSERT INTO object DEFAULT VALUES")?
+        let ready = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move ready)
+        let thread = scope {
+            let worker = fork {
+                ready.notify_all()
+                try snapshot_create_object(file)
+            }
+            let _ = ready.wait_timeout(5000000000)
+            worker.join_ok()
+        }
+        assert thread? != std.perf.thread_id()
+        assert db_rows(mut db,"SELECT COUNT(*) FROM object",[])? == [["2"]]
+    }
+}
+
+priv fn snapshot_worker_slots(mut store: ThreadDatabases,every: bool,shared: bool)
+    -> Vec<u64> needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let slots = if every { store.all()? } else { [store.connection()?] }
+    assert store.connection()? == slots[0]
+    for slot in slots {
+        if shared { store.grant(slot)? }
+        store.execute(slot,"CREATE TABLE marker(slot INTEGER NOT NULL)")?
+        store.execute(slot,"INSERT INTO marker VALUES(?)",["$slot"])?
+    }
+    slots
+}
+
+priv fn snapshot_running_worker(store: std.sync.Mutex<ThreadDatabases>,every: bool,
+    ready: std.sync.WaitFlag,release: std.sync.WaitFlag) -> Result<Vec<u64>,bsqlite.Error>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    let result = store.with(|mut registry: ThreadDatabases| -> Result<Vec<u64>,bsqlite.Error> {
+        try snapshot_worker_slots(mut registry,every,true)
+    })
+    ready.notify_all()
+    let _ = release.wait_timeout(12000000000)
+    result
+}
+
+priv fn snapshot_check_isolation(every: bool) needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.tasks.Tasks }
+    fails { bsqlite.Error } {
+    let store = std.sync.Mutex.new<ThreadDatabases>(ThreadDatabases.new([("default",":memory:"),("other",":memory:")])?)
+    defer { ThreadDatabases.dispose(std.sync.Mutex.into_inner(move store)) }
+    let main = store.with(|mut registry: ThreadDatabases| -> Result<Vec<u64>,bsqlite.Error> { try snapshot_worker_slots(mut registry,every,false) })?
+    let first = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move first)
+    let second = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move second)
+    let release = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move release)
+    let (a,b) = scope {
+        let one = fork { snapshot_running_worker(store,every,first,release) }
+        let two = fork { snapshot_running_worker(store,every,second,release) }
+        let _ = first.wait_timeout(5000000000)
+        let _ = second.wait_timeout(5000000000)
+        release.notify_all()
+        (one.join_ok(),two.join_ok())
+    }
+    let left = a?
+    let right = b?
+    assert main.len() == if every { 2 } else { 1 }
+    assert left.len() == main.len() && right.len() == main.len()
+    let unique: Vec<u64> = []
+    for group in [main.clone(),left.clone(),right.clone()] {
+        for slot in group {
+            assert !unique.contains(slot)
+            unique.push(slot)
+            let rows = store.with(|mut registry: ThreadDatabases| -> Result<Vec<Vec<str>>,bsqlite.Error> {
+                try registry.query(slot,"SELECT slot FROM marker")
+            })?
+            assert rows == [["$slot"]]
+            if !main.contains(slot) {
+                store.with(|mut registry: ThreadDatabases| -> Result<(),bsqlite.Error> { try registry.close(slot) })?
+                store.with(|mut registry: ThreadDatabases| -> Result<(),bsqlite.Error> { try registry.release(slot) })?
+            }
+        }
+    }
+    assert unique.len() == main.len()*3
+    store.with(|mut registry: ThreadDatabases| -> Result<(),bsqlite.Error> { try registry.retire() })?
+}
+
+test "django backends.tests.ThreadTests.test_default_connection_thread_local" {
+    provide { std.sys.Host,std.tasks.PoolTasks } { snapshot_check_isolation(false)? }
+}
+
+test "django backends.tests.ThreadTests.test_connections_thread_local" {
+    provide { std.sys.Host,std.tasks.PoolTasks } { snapshot_check_isolation(true)? }
+}
