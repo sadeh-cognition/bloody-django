@@ -1,5 +1,6 @@
 """Build a standalone HTML and CSV review directory from verified reports."""
 import argparse
+from collections import Counter, defaultdict
 import contextlib
 import csv
 import hashlib
@@ -66,6 +67,39 @@ def export_open(out, revision, remaining, historical, probes):
                              " | ".join(sorted(reviews.get(method, []))), row["upstream"], source))
 
 
+def export_areas(out):
+    """Count each definition once across all adapters and overlapping audits."""
+    areas = defaultdict(Counter)
+    seen = set()
+    for table in ("open-methods", "named-adaptations"):
+        for row in records(out, table):
+            name = row["method"]
+            if name in seen:
+                raise ValueError(f"Duplicate definition in area summary: {name}")
+            seen.add(name)
+            counts = areas[name.split(".", 1)[0]]
+            counts["definitions"] += 1
+            if table == "open-methods":
+                counts["open"] += 1
+                counts[row["reference_pass"]] += 1
+                counts["open_audit_findings"] += bool(row["audits"])
+                counts["open_placeholders"] += "placeholders-" in row["audits"]
+            else:
+                counts["named"] += 1
+                counts[row["implementation"]] += 1
+                counts["repeated_bodies"] += row["review"] == "Repeated body"
+    keys = ("definitions", "open", "original", "supplement", "unconfirmed", "open_audit_findings",
+            "open_placeholders", "named", "core", "postgres", "gis", "gettext", "repeated_bodies")
+    with (out / "area-summary.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(("area", *keys))
+        for area, counts in sorted(areas.items(), key=lambda item: (-item[1]["open"], item[0])):
+            if (counts["open"] != sum(counts[k] for k in ("original", "supplement", "unconfirmed"))
+                    or counts["named"] != sum(counts[k] for k in ("core", "postgres", "gis", "gettext"))):
+                raise ValueError(f"Unrecognized reference outcome or adapter in {area}")
+            writer.writerow((area, *(counts[k] for k in keys)))
+
+
 def render(out, revision, remaining, historical, repeated, named, probes=None):
     if not re.fullmatch(r"[a-f0-9]{7,40}", revision):
         raise ValueError("Use a hexadecimal Git revision")
@@ -101,6 +135,7 @@ def render(out, revision, remaining, historical, repeated, named, probes=None):
         writer = csv.writer(stream, lineterminator="\n")
         writer.writerow(("method", "implementation", "source", "line", "upstream", "review"))
         writer.writerows(named)
+    export_areas(out)
 
 
 def main():
@@ -168,7 +203,7 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:10px 
 <h1>Remaining Django work</h1>
 <p>COUNTS. A named adaptation links a passing Blood test to a Django method. It does not establish full behavior or production readiness.</p>
 <p>OPENDETAILS <b>STRICTSTATUS</b></p>
-<p><a href="open-methods.csv">Download open methods and evidence</a> · <a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="gettext-ports.json">GNU gettext</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="skips-42e6c3b.csv">Original skips</a> · <a href="expanded-42e6c3b.csv">Expanded replay</a> · <a href="selenium-42e6c3b.csv">Selenium</a> · <a href="py314-42e6c3b.csv">Python 3.14</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
+<p><a href="open-methods.csv">Download open methods and evidence</a> · <a href="area-summary.csv">Summary by area</a> · <a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="gettext-ports.json">GNU gettext</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="skips-42e6c3b.csv">Original skips</a> · <a href="expanded-42e6c3b.csv">Expanded replay</a> · <a href="selenium-42e6c3b.csv">Selenium</a> · <a href="py314-42e6c3b.csv">Python 3.14</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
 <nav aria-label="Report"><button>Open methods</button><button>Original placeholders</button><button>Repeated helpers</button><button>Current body review</button><button>Named adaptations</button><button>Literal checks</button><button>Fixture checks</button><button>Rechecked methods</button></nav>
 <p id="info"></p>
 <div class="line"><input type="search" id="search" aria-label="Search methods" placeholder="Search a test name or Blood file">

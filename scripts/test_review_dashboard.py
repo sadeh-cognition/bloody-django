@@ -21,6 +21,30 @@ class TestReview(unittest.TestCase):
             "framework/core_tests.blood", "gis/geo_tests.blood", "postgres/pg_tests.blood"])
         self.assertEqual(names[2][-1], "Repeated body")
 
+    def test_area_summary_handles_multiple_audits_and_extra_reference_runs(self):
+        item = dict(method="app.open", status="unreviewed", blood_file="f.blood", line="1", upstream="django",
+                    django_sqlite="skipped", django_postgres="skipped")
+        ports = [("app.compiled", "gettext", "gettext/t.blood", "4", "django", "No match"),
+                 ("area.flagged", "core", "framework/t.blood", "5", "django", "Repeated body")]
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            audits = [dict(method="app.open", review=k) for k in ("placeholders-a", "rechecks-b")]
+            dashboard.export_open(root, "1afcdef", [item], audits, {"app.open": ("passed", "", "")})
+            (root / "named-adaptations.csv").write_text(
+                "method,implementation,source,line,upstream,review\n" +
+                "".join(",".join(row) + "\n" for row in ports), encoding="utf-8")
+            dashboard.export_areas(root)
+            a, b = dashboard.records(root, "area-summary")
+            self.assertEqual(a["area"], "app")
+            self.assertEqual(a["definitions"], "2")
+            for key in ["open", "supplement", "open_audit_findings", "open_placeholders", "named", "gettext"]:
+                self.assertEqual(a[key], "1", key)
+            self.assertEqual(b["repeated_bodies"], "1")
+            with (root / "named-adaptations.csv").open("a") as stream:
+                stream.write("app.open,core,t.blood,2,django,No match\n")
+            with self.assertRaises(ValueError):
+                dashboard.export_areas(root)
+
     def test_literal_audit_has_own_tab_and_source(self):
         item = {"review": "literals-3faacd3", "method": "a.b", "status": "unreviewed",
                 "source": "framework/f.blood", "line": "15", "upstream": "django",
