@@ -1,0 +1,199 @@
+namespace briar
+
+// Adapted from tests/admin_views/{tests,models,admin}.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn related_family_name(row: AdminRelatedRow) -> Vec<(str,str)> {
+    let parts = std.text.split_whitespace(row.parent.get("name"))
+    let name = row.child.get("name")
+    if parts.len() != 2 || std.text.split_whitespace(name).len() >= 2 { return [] }
+    [("name","$name ${parts[1]}")]
+}
+
+priv fn related_fixture(mut db: bsqlite.Database) -> (AdminSite,AdminRelatedSave,str)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error,AdminError,AdminCheck } {
+    admin_route_schema(mut db)?
+    let login = admin_route_login(mut db,"super","secret")?
+    let parent = Model { table: "parent",fields: [Field { name: "name",kind: .Text,max_length: 128 }] }
+    let child = Model { table: "child",fields: [Field { name: "parent",kind: .Foreign("parent") },
+        Field { name: "name",kind: .Text,max_length: 30 }] }
+    parent.create(mut db)?
+    child.create(mut db)?
+    let site = AdminSite.new()
+    site.register(parent,ModelAdmin { save_as: true,list_display: ["id","name"],list_display_links: .Some(["id"]),
+        list_editable: ["name"],object_label: "name" })?
+    site.register(child,ModelAdmin { object_label: "name" })?
+    site.add_inline(parent,child,InlineAdmin { fields: .Only(["name"]),fk_name: "parent" })?
+    let hook = AdminRelatedSave { parent,child,apply: related_family_name }
+    (site,hook,login)
+}
+
+priv fn related_seed(hook: AdminRelatedSave,mut db: bsqlite.Database,name: str) -> (i64,i64,i64)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pk = hook.parent.insert(mut db,[("name",name.clone())])?
+    let paul = hook.child.insert(mut db,[("parent","$pk"),("name","Paul")])?
+    let catherine = hook.child.insert(mut db,[("parent","$pk"),("name","Catherine")])?
+    (pk,paul,catherine)
+}
+
+priv fn related_assert_names(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    assert db_rows(mut db,"SELECT name FROM parent ORDER BY id DESC LIMIT 1",[])? == [["Josh Stone"]]
+    assert db_rows(mut db,"SELECT name FROM child ORDER BY name",[])? == [["Catherine Stone"],["Paul Stone"]]
+}
+
+test "django admin_views.tests.AdminCustomSaveRelatedTests.test_should_be_able_to_edit_related_objects_on_add_view" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let (site,hook,login) = related_fixture(mut db)?
+        let data = "child_set-TOTAL_FORMS=3&child_set-INITIAL_FORMS=0&name=Josh+Stone&child_set-0-name=Paul&child_set-1-name=Catherine"
+        let req = admin_route_request(login,"/admin/parent/add/",.Post,data)
+        assert site.save_related(req,mut db,hook)?.status == 302
+        assert hook.parent.objects().count(mut db)? == 1
+        assert hook.child.objects().count(mut db)? == 2
+        related_assert_names(mut db)?
+    }
+}
+
+test "django admin_views.tests.AdminCustomSaveRelatedTests.test_should_be_able_to_edit_related_objects_on_change_view" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let (site,hook,login) = related_fixture(mut db)?
+        let (id,paul,catherine) = related_seed(hook,mut db,"Josh Stone")?
+        let path = "/admin/parent/$id/change/"
+        let edit = site.save_related(admin_route_request(login,path),mut db,hook)?
+        assert edit.status == 200
+        let html = std.text.from_utf8_lossy(edit.body.as_bytes())
+        let tail = html.split("name=\"child_set-SNAPSHOT\" value=\"").get_cloned(1) ?? fail bsqlite.Error.Corrupt
+        let token = tail.split("\"").get_cloned(0) ?? fail bsqlite.Error.Corrupt
+        let data = "child_set-TOTAL_FORMS=5&child_set-INITIAL_FORMS=2&name=Josh+Stone&child_set-SNAPSHOT=$token"
+        data.push("&child_set-0-name=Paul&child_set-0-id=$paul&child_set-1-name=Catherine&child_set-1-id=$catherine")
+        assert site.save_related(admin_route_request(login,path,.Post,data),mut db,hook)?.status == 302
+        related_assert_names(mut db)?
+    }
+}
+
+priv fn related_list_data(id: i64) -> str {
+    "form-TOTAL_FORMS=1&form-INITIAL_FORMS=1&form-MAX_NUM_FORMS=0&form-0-id=$id&form-0-name=Josh+Stone&_save=Save"
+}
+
+test "django admin_views.tests.AdminCustomSaveRelatedTests.test_should_be_able_to_edit_related_objects_on_changelist_view" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let (site,hook,login) = related_fixture(mut db)?
+        let (id,_,_) = related_seed(hook,mut db,"Josh Rock")?
+        let req = admin_route_request(login,"/admin/parent/",.Post,related_list_data(id))
+        assert site.save_related(req,mut db,hook)?.status == 302
+        related_assert_names(mut db)?
+    }
+}
+
+priv fn related_attempt_reparent(_row: AdminRelatedRow) -> Vec<(str,str)> { [("parent","2")] }
+
+test "save_related rolls parent and audit writes back if the hook attempts reparenting" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let (site,hook,login) = related_fixture(mut db)?
+        let (id,_,_) = related_seed(hook,mut db,"Josh Rock")?
+        let _ = hook.parent.insert(mut db,[("name","Bob Stone")])?
+        hook.apply = related_attempt_reparent
+        let req = admin_route_request(login,"/admin/parent/",.Post,related_list_data(id))
+        assert site.save_related(req,mut db,hook)?.status == 409
+        assert db_rows(mut db,"SELECT name FROM parent ORDER BY id",[])? == [["Josh Rock"],["Bob Stone"]]
+        assert db_rows(mut db,"SELECT parent,name FROM child ORDER BY id",[])? == [["1","Paul"],["1","Catherine"]]
+        assert admin_log_model().objects().count(mut db)? == 0
+    }
+}
+
+test "save_related needs child change and confines updates to the selected owner" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let (site,hook,_) = related_fixture(mut db)?
+        let (id,_,_) = related_seed(hook,mut db,"Josh Rock")?
+        let _ = related_seed(hook,mut db,"Sam Green")?
+        let key = auth_create_with_minimum(mut db,"operator","secret",.Staff,1)?
+        let _ = grant_user(mut db,key,"parent.change")?
+        let actor = find_user(mut db,"operator")? ?? fail bsqlite.Error.Corrupt
+        let login = start_session(mut db,actor,"")?
+        let req = admin_route_request(login,"/admin/parent/",.Post,related_list_data(id))
+        assert site.save_related(req,mut db,hook)?.status == 403
+        assert db_rows(mut db,"SELECT name FROM parent WHERE id=1",[])? == [["Josh Rock"]]
+        let _ = grant_user(mut db,key,"child.change")?
+        assert site.save_related(req,mut db,hook)?.status == 302
+        assert db_rows(mut db,"SELECT name FROM child ORDER BY id",[])? == [["Paul Stone"],["Catherine Stone"],["Paul"],["Catherine"]]
+    }
+}
+
+test "django admin_views.tests.TestInlineNotEditable.test_GET_parent_add" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let (site,hook,login) = related_fixture(mut db)?
+        let req = admin_route_request(login,"/admin/parent/add/")
+        let reply = site.save_related(req,mut db,hook)?
+        assert reply.status == 200
+        let html = std.text.from_utf8_lossy(reply.body.as_bytes())
+        let hidden = for field in html.split("<input") {
+            if field.contains("name=\"child_set-0-parent\"") { break field.contains("type=\"hidden\"") }
+        } else { false }
+        assert html.contains("child_set-0-name") && hidden
+    }
+}
+
+priv fn related_request(login: str,path: str,method: http.Method = .Get,data: str = "") -> WebRequest
+    fails { bsqlite.Error } {
+    let req = admin_route_request(login,path,method,data)
+    let routes: Vec<Route> = []
+    admin_patterns(mut routes)
+    req.match_info = resolve(routes,req.path) ?? fail bsqlite.Error.Corrupt
+    req
+}
+
+test "django admin_views.tests.AdminViewPermissionsTest.test_change_view_with_view_and_delete_inlines" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        admin_route_schema(mut db)?
+        let key = auth_create_with_minimum(mut db,"viewuser","secret",.Staff,1)?
+        let _ = grant_user(mut db,key,"article.view")?
+        let _ = grant_user(mut db,key,"section.change")?
+        let actor = find_user(mut db,"viewuser")? ?? fail bsqlite.Error.Corrupt
+        let login = start_session(mut db,actor,"")?
+        let section = Model { table: "section",fields: [Field { name: "name",kind: .Text,max_length: 100 }] }
+        let article = Model { table: "article",fields: [Field { name: "title",kind: .Text,max_length: 100,nullable: true },
+            Field { name: "content",kind: .Text },Field { name: "date",kind: .Text },
+            Field { name: "section",kind: .Foreign("section"),nullable: true },
+            Field { name: "another_section",kind: .Foreign("section"),nullable: true }] }
+        section.create(mut db)?
+        article.create(mut db)?
+        let id = section.insert(mut db,[("name","Test section")])?
+        let first = article.insert(mut db,[("content","<p>Middle content</p>"),("date","2008-03-18 11:54:58"),
+            ("section","$id"),("another_section","$id")])?
+        let _ = article.insert(mut db,[("content","<p>Oldest content</p>"),("date","2000-03-18 11:54:58"),("section","$id")])?
+        let _ = article.insert(mut db,[("content","<p>Newest content</p>"),("date","2009-03-18 11:54:58"),("section","$id")])?
+        let site = AdminSite.new()
+        site.register(section)?
+        site.register(article)?
+        site.add_inline(section,article,InlineAdmin { fk_name: "section",fields: .Only(["title","content","date"]) })?
+        let url = "/admin/section/$id/change/"
+        let dest = "/admin/section/"
+        let post = "name=Name+is+required.&article_set-TOTAL_FORMS=6&article_set-INITIAL_FORMS=3&article_set-0-id=$first&article_set-0-DELETE=on"
+        let ignored = site.view(related_request(login,url,.Post,post)?,mut db)?
+        assert ignored.status == 302 && ignored.header("Location") == .Some(dest.clone())
+        assert site.view(related_request(login,dest)?,mut db)?.status == 200
+        assert article.objects().count(mut db)? == 3
+        let _ = grant_user(mut db,key,"article.delete")?
+        let edit = site.view(related_request(login,url)?,mut db)?
+        let html = std.text.from_utf8_lossy(edit.body.as_bytes())
+        let tail = html.split("name=\"article_set-SNAPSHOT\" value=\"").get_cloned(1) ?? fail bsqlite.Error.Corrupt
+        let token = tail.split("\"").get_cloned(0) ?? fail bsqlite.Error.Corrupt
+        let saved = site.view(related_request(login,url,.Post,"$post&article_set-SNAPSHOT=$token")?,mut db)?
+        assert saved.status == 302 && saved.header("Location") == .Some(dest.clone())
+        assert site.view(related_request(login,dest)?,mut db)?.status == 200
+        assert article.objects().count(mut db)? == 2 && article.get(mut db,first)?.is_none()
+    }
+}

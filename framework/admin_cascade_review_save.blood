@@ -1,0 +1,129 @@
+namespace briar
+
+/// One freshly persisted parent and one related inline row, loaded after
+/// the normal form and formset writes. The callback runs for all children
+/// in the registered inline queryset, including unchanged rows.
+pub struct AdminRelatedRow {
+    pub actor: User,
+    pub parent: Record,
+    pub child: Record,
+    pub change: bool,
+    pub changelist: bool,
+}
+
+/// An application-defined post-save transform. Return field/value pairs
+/// for this child only, or an empty list to leave the row unchanged.
+/// Fields must be writable on the inline. Parent keys cannot be reassigned.
+pub struct AdminRelatedSave {
+    pub parent: Model,
+    pub child: Model,
+    pub apply: fn(AdminRelatedRow) -> Vec<(str,str)>,
+}
+
+priv fn admin_related_patch(mut db: bsqlite.Database, entry: AdminRegistration, group: InlineRegistration,
+    context: AdminRelatedRow, values: [(str,str)]) needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let names: Vec<str> = []
+    let changed = false
+    for (name,value) in values {
+        if name == "id" || name == group.factory.fk || names.contains(name) || !group.factory.template.writable.contains(name) {
+            fail bsqlite.Error.Constraint
+        }
+        names.push(name.clone())
+        if context.child.get(name) != value { changed = true }
+    }
+    if !changed { return }
+    let form = Form.for_fields(entry.model,names)
+    form.bind(values)
+    if !form.is_valid() || form.values().len() != names.len() { fail bsqlite.Error.Constraint }
+    let id = db_integer(context.child.get("id"))?
+    let saved = admin_mutate(mut db,context.actor,entry,.Change(id),form.values())?
+    if saved != id { fail bsqlite.Error.Constraint }
+}
+
+priv fn admin_related_after(hook: AdminRelatedSave, mut db: bsqlite.Database, actor: User,
+    entry: AdminRegistration, group: InlineRegistration, keys: [i64], change: bool, changelist: bool)
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let remaining: u64 = 1000
+    for key in keys {
+        let saved = hook.parent.get(mut db,key)? ?? fail bsqlite.Error.Constraint
+        let parent = inline_record(hook.parent,saved)
+        let children = group.query.clone()
+        children.filter(group.factory.fk,.Eq,"$key")
+        children.limit(remaining+1)
+        let rows = children.all(mut db)?
+        if rows.len() > remaining { fail bsqlite.Error.Constraint }
+        remaining -= rows.len()
+        for row in rows {
+            let item = AdminRelatedRow { actor: actor.clone(),parent: parent.clone(),child: inline_record(entry.model,row),
+                change,changelist }
+            let callback = hook.apply
+            let updates = callback(item)
+            admin_related_patch(mut db,entry,group,item,updates)?
+        }
+    }
+}
+
+priv fn admin_related_commit(site: AdminSite, hook: AdminRelatedSave, req: WebRequest, mut db: bsqlite.Database)
+    -> http.Response needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    let actor = session_user(mut db,req.cookie("sessionid") ?? "")? ?? return http.Response.status(403)
+    let parent = admin_lookup(site,hook.parent.table) ?? fail bsqlite.Error.Usage
+    let child = admin_lookup(site,hook.child.table) ?? fail bsqlite.Error.Usage
+    if parent.model != hook.parent || child.model != hook.child { fail bsqlite.Error.Usage }
+    let group = for inline in site.inlines {
+        if inline.parent == hook.parent.table && inline.child == hook.child.table { break inline.clone() }
+    } else { fail bsqlite.Error.Usage }
+    if !actor.staff || !actor.active || !admin_allowed(mut db,actor,child.model,.Change)? {
+        return http.Response.status(403)
+    }
+    let observer = AdminLogObserver {}
+    if req.match_info.name == "admin:view" {
+        if !req.post.contains("_save") { return http.Response.status(400) }
+        if !admin_check_to_field(site,mut db,parent,req,mut observer)? { return http.Response.status(400) }
+        // save_list returns the authorized changed IDs. Never trust raw
+        // form IDs to decide which parents receive the hook.
+        let keys = site.save_list(mut db,actor,parent.model.objects(),req.post) catch {
+            AdminEditError.Denied => return http.Response.status(403),
+            AdminEditError.Missing => return http.Response.status(404),
+            AdminEditError.Stale => return http.Response.status(409),
+            AdminEditError.Invalid => return http.Response.status(400),
+            other => fail other,
+        }
+        admin_related_after(hook,mut db,actor,child,group,keys,true,true)?
+        return redirect_to("/admin/${parent.model.table}/")
+    }
+    let result = site.view_observed(req,mut db,mut observer)?
+    if result.status == 302 {
+        let event = observer.latest ?? fail bsqlite.Error.Constraint
+        if event.content_type != parent.model.table || event.user_id != db_integer(actor.id)? ||
+            (event.action_flag != ADMIN_ADDITION && event.action_flag != ADMIN_CHANGE) { fail bsqlite.Error.Constraint }
+        let key = db_integer(event.object_id)?
+        admin_related_after(hook,mut db,actor,child,group,[key],event.action_flag == ADMIN_CHANGE,false)?
+    }
+    result
+}
+
+/// Handle one registered parent's standard add, change and list-edit routes.
+/// Use the same handler for GET and POST. The normal parent editor or list
+/// writer, child transform and audit entries share one SQLite transaction.
+/// The transform is capped at 1,000 child rows per request.
+pub fn AdminSite.save_related(site: AdminSite, req: WebRequest, mut db: bsqlite.Database, hook: AdminRelatedSave)
+    -> http.Response needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    let routes: Vec<Route> = []
+    admin_patterns(mut routes)
+    let route = resolve(routes,req.path) ?? return http.Response.status(404)
+    if (route.args.get("model") ?? "") != hook.parent.table ||
+        (route.name != "admin:view" && route.name != "admin:add" && route.name != "admin:change") {
+        return http.Response.status(404)
+    }
+    let request = req.clone()
+    request.match_info = move route
+    if req.method == .Get { return site.view(request,mut db)? }
+    if req.method != .Post { return http.Response.status(405) }
+    if !(csrf_verify(req.csrf_secret,req.post.get("csrfmiddlewaretoken") ?? "") ?? false) {
+        return http.Response.status(403)
+    }
+    let result = db_atomic(mut db,|mut tx: bsqlite.Database| -> http.Response {
+        admin_related_commit(site,hook,request,mut tx)?
+    }) catch { bsqlite.Error.Constraint => return http.Response.status(409), e => fail e }
+    result.with_header("Cache-Control","private, no-store")
+}
