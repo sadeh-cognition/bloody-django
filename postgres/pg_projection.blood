@@ -1,0 +1,177 @@
+namespace briar
+
+pub struct PgBulkRows {
+    pub records: Map<str,Vec<str>> = Map.new(),
+    pub queries: u64 = 0,
+}
+
+pub fn PgDistinct.verify_bulk_key(q: PgDistinct,field: str) fails { PgDistinctIssue } {
+    let .Some(column) = q.base.model.field(field) else { fail PgDistinctIssue.InvalidField(field.clone()) }
+    if field != "id" && !column.unique && !(q.enabled && q.keys.len() == 1 && q.keys[0] == field) {
+        fail PgDistinctIssue.TypeError("in_bulk()'s field_name must be a unique field but '$field' isn't.")
+    }
+    if q.base.max_rows.is_some() || q.base.skip_rows > 0 {
+        fail PgDistinctIssue.TypeError("Cannot use 'limit' or 'offset' with in_bulk().")
+    }
+}
+
+/// Keep DISTINCT ON ordering on every batch and reserve room for the
+/// existing filter's bound parameters. Missing identifiers are omitted.
+pub fn PgDistinct.in_bulk(q: PgDistinct,field: str,ids: [str],max_params: u64 = 65535)
+    -> PgBulkRows needs { sql.Db } fails { sql.Error,PgDistinctIssue } {
+    q.verify_bulk_key(field)?
+    let result = PgBulkRows {}
+    if ids.len == 0 { return result }
+    let used = q.compile()?.params.len()
+    if used >= max_params || max_params > 65535 { fail sql.Error.Usage }
+    let fields: Vec<str> = ["id"]
+    let index: u64 = 0
+    for column in q.base.model.fields {
+        if column.name == field { index = fields.len() }
+        fields.push(column.name.clone())
+    }
+    let seen: Set<str> = Set.new()
+    let keys: Vec<str> = []
+    for key in ids {
+        if seen.contains(key) { continue }
+        let _ = seen.insert(key.clone())
+        keys.push(key.clone())
+    }
+    let start: u64 = 0
+    while start < keys.len() {
+        let end = std.num.min<u64>(keys.len(),start+(max_params-used))
+        let batch = q.clone()
+        batch.base.where_q(Q.one_of(field,keys[start..end]))
+        let rows = batch.values(fields)?
+        result.queries += 1
+        for row in rows {
+            if row.len() != fields.len() { fail sql.Error.Decode }
+            result.records.insert(row[index].clone(),row.clone())
+        }
+        start = end
+    }
+    result
+}
+
+@derive(Copy,std.Eq)
+pub enum PgDateComparison { Equal, Less, LessOrEqual }
+
+pub enum PgDateOperand { Year(i64), Field(str) }
+
+pub struct PgDateCondition {
+    priv sql_text: str,
+    priv args: Vec<sql.Val>,
+}
+
+pub fn Model.pg_in_month(model: Model,column: str,date: str) -> PgDateCondition fails { sql.Error } {
+    let col = model.column(column) ?? fail sql.Error.Usage
+    let month = "date_trunc('month', ?::text::date)"
+    PgDateCondition { sql_text: "$col >= $month AND $col < $month + interval '1 month'",
+        args: [.Text(date.clone()),.Text(date.clone())] }
+}
+
+pub fn Model.pg_year_compare(model: Model,column: str,op: PgDateComparison,right: PgDateOperand)
+    -> PgDateCondition fails { sql.Error } {
+    let col = model.column(column) ?? fail sql.Error.Usage
+    let cmp = match op { .Equal => "=", .Less => "<", .LessOrEqual => "<=" }
+    match right {
+        .Year(year) => {
+            if op == .LessOrEqual && year > 0 && year < 9999 {
+                return PgDateCondition { sql_text: "$col < make_date(?::bigint::integer,1,1)",args: [.Int(year+1)] }
+            }
+            PgDateCondition { sql_text: "EXTRACT(YEAR FROM $col) $cmp ?::bigint",args: [.Int(year)] }
+        },
+        .Field(other) => {
+            let value = model.column(other) ?? fail sql.Error.Usage
+            PgDateCondition { sql_text: "EXTRACT(YEAR FROM $col) $cmp $value",args: [] }
+        },
+    }
+}
+
+pub fn Model.pg_date_values(model: Model,projection: str,condition: PgDateCondition)
+    -> Vec<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let table = db_name(model.table) ?? fail sql.Error.Usage
+    let field = model.column(projection) ?? fail sql.Error.Usage
+    let statement = "SELECT $field FROM $table WHERE ${condition.sql_text} ORDER BY $field"
+    pg_strings(pg_read(.Query,statement,condition.args)?)?
+}
+
+/// A projected expression is visible to DISTINCT ON. A non-selected alias
+/// remains usable for filters but cannot become a result column.
+pub enum PgComputedKey { Lower(str), Length(str), Column(str), Subtract(str,i64) }
+
+pub struct PgComputed {
+    pub name: str,
+    pub expression: PgComputedKey,
+    pub selected: bool = true,
+}
+
+pub fn PgDistinct.project_key(q: PgDistinct,annotation: PgComputed,columns: [str] = [])
+    -> PgDistinctPlan fails { PgDistinctIssue } {
+    let name = annotation.name.clone()
+    if !annotation.selected { fail PgDistinctIssue.InvalidField("Cannot resolve keyword '$name' into field.") }
+    let alias = db_name(name) ?? fail PgDistinctIssue.InvalidField(name.clone())
+    let used: Set<str> = Set.new()
+    let expr = match annotation.expression {
+        .Lower(field) => "LOWER(${pg_distinct_column(q,field,mut used)?})",
+        .Length(field) => "LENGTH(${pg_distinct_column(q,field,mut used)?})",
+        .Column(field) => pg_distinct_column(q,field,mut used)?,
+        .Subtract(field,n) => "(${pg_distinct_column(q,field,mut used)?} - ($n))",
+    }
+    let selected: Vec<str> = []
+    for field in columns { selected.push(pg_distinct_column(q,field,mut used)?) }
+    selected.push("$expr AS $alias")
+    let joins = pg_distinct_joins(q,mut used)?
+    let base = q.base.pg_distinct().compile()?
+    let text = "SELECT DISTINCT ON ($expr) ${std.text.join(selected,", ")} FROM (${base.statement}) AS \"root\"$joins ORDER BY $expr, \"root\".\"id\""
+    PgDistinctPlan { statement: move text,params: move base.params }
+}
+
+pub struct PgExpandedRows {
+    priv statement: str,
+    priv params: Vec<sql.Val>,
+}
+
+/// Count must wrap the set-returning projection, since one input may
+/// contribute zero, one or several output rows.
+pub fn QuerySet.pg_expand_json(q: QuerySet,column: str,path: str) -> PgExpandedRows fails { sql.Error } {
+    let field = q.model.column(column) ?? fail sql.Error.Usage
+    let (inner,params) = db_select_sql(q,[column.clone()],.PostgreSQL) ?? fail sql.Error.Usage
+    let text = "SELECT jsonb_path_query($field::jsonb,?::text::jsonpath)::text FROM ($inner) AS source"
+    let args: Vec<sql.Val> = [.Text(path.clone())]
+    for arg in pg_args(params)? { args.push(arg.clone()) }
+    PgExpandedRows { statement: move text,params: move args }
+}
+
+pub fn PgExpandedRows.values(plan: PgExpandedRows) -> Vec<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    pg_strings(pg_read(.Query,plan.statement,plan.params)?)?
+}
+
+pub fn PgExpandedRows.count(plan: PgExpandedRows) -> i64 needs { sql.Db } fails { sql.Error } {
+    let output = pg_read(.Query,"SELECT COUNT(*) FROM (${plan.statement}) AS expanded",plan.params)?
+    let .Int(n) = output.items[0].vals[0] else { fail sql.Error.Decode }
+    n
+}
+
+pub fn pg_value_range(first: Option<i64>,last: Option<i64>) -> str fails { PgDistinctIssue } {
+    if (first.is_some() && first != .Some(0)) || (last.is_some() && last != .Some(0)) {
+        fail PgDistinctIssue.Unsupported("PostgreSQL only supports UNBOUNDED together with PRECEDING and FOLLOWING.")
+    }
+    let left = if first.is_none() { "UNBOUNDED PRECEDING" } else { "CURRENT ROW" }
+    let right = if last.is_none() { "UNBOUNDED FOLLOWING" } else { "CURRENT ROW" }
+    "RANGE BETWEEN $left AND $right"
+}
+
+/// Window values must be filtered outside the SELECT that computes them.
+pub fn Model.pg_distinct_year_sums(model: Model,date_field: str,value_field: str,minimum: i64,
+    first: Option<i64> = .None,last: Option<i64> = .Some(0)) -> Vec<Vec<str>>
+    needs { sql.Db } fails { sql.Error,PgDistinctIssue } {
+    let table = db_name(model.table) ?? fail sql.Error.Usage
+    let value = model.column(value_field) ?? fail sql.Error.Usage
+    let date = model.column(date_field) ?? fail sql.Error.Usage
+    let year = "EXTRACT(YEAR FROM $date)::integer"
+    let frame = pg_value_range(first,last)?
+    let inner = "SELECT $year AS yr,SUM($value) OVER (PARTITION BY $year ORDER BY $year $frame)::bigint AS total FROM $table"
+    let query = "SELECT DISTINCT ON (yr) yr,total FROM ($inner) AS summary WHERE total >= ? ORDER BY yr"
+    pg_strings(pg_read(.Query,query,[.Int(minimum)])?)?
+}
