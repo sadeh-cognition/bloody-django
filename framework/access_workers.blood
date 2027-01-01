@@ -1,0 +1,198 @@
+namespace briar
+
+/// Task-safe settings for the auth database. Workers open their own connection.
+/// The path and backend callbacks must come from trusted application settings.
+pub struct AccessWorkers {
+    pub path: str,
+    pub backends: Vec<AuthBackend> = access_model_backend(),
+    /// Optional model permission catalog for enumerating all registered grants.
+    pub catalog: Option<PermissionCatalog> = .None,
+}
+
+pub enum AccessFailure {
+    Store(bsqlite.Error),
+    Backend(BackendError),
+    Catalog(AuthCatalogError),
+    ValueError(str),
+}
+
+priv enum AccessQuery {
+    List(PermissionScope),
+    Check(str),
+    Module(str),
+    Every(Vec<str>),
+    Dynamic(DataValue),
+}
+
+priv struct AccessAnswer {
+    priv allowed: bool = false,
+    priv permissions: Vec<str> = [],
+}
+
+/// Validate dynamically supplied permission lists before consulting a backend.
+/// A string is one permission name and never an iterable of permissions.
+pub fn permission_names_from_value(input: DataValue) -> Vec<str> fails { AccessFailure } {
+    let bad = "perm_list must be an iterable of permissions."
+    let items = match input {
+        .List(values) => values.clone(),
+        .Set(values) => values.clone(),
+        .Tuple(values) => values.clone(),
+        .Frozen(values) => values.clone(),
+        _ => fail AccessFailure.ValueError(bad),
+    }
+    let names: Vec<str> = []
+    for item in items {
+        let .Text(value) = item else { fail AccessFailure.ValueError("Each permission must be a string.") }
+        names.push(value.clone())
+    }
+    names
+}
+
+pub fn AuthBackends.has_perms_value(chain: AuthBackends,mut db: bsqlite.Database,user: User,
+    permissions: DataValue,object_id: Option<str> = .None) -> bool needs { std.sys.Fs } fails { AccessFailure } {
+    let names = permission_names_from_value(permissions)?
+    chain.has_perms(mut db,user,names,object_id) catch { e => fail AccessFailure.Store(e) }
+}
+
+priv fn access_worker_chain(worker: AccessWorkers) -> AuthBackends fails { AccessFailure } {
+    AuthBackends.new(worker.backends) catch { e => fail AccessFailure.Backend(e) }
+}
+
+priv fn access_worker_open(path: str) -> bsqlite.Database
+    needs { std.sys.Random,std.sys.Clock,std.sys.Fs } fails { AccessFailure } {
+    if path == ":memory:" || path.is_empty() || path.contains("\0") { fail AccessFailure.ValueError("Workers require a file-backed database.") }
+    open_database(path) catch { e => fail AccessFailure.Store(e) }
+}
+
+priv fn access_model_backend() -> Vec<AuthBackend> { [AuthBackend.database()] }
+
+priv struct AccessSnapshot {
+    priv request: Option<PermissionRequest> = .None,
+    priv granted: Vec<str> = [],
+}
+
+/// Callback functions cannot cross the task boundary. Move only declarative
+/// model settings to the worker, then evaluate callbacks in configured order
+/// on the caller, against the same freshly loaded principal.
+priv fn access_snapshot(path: str,user: User,kind: PermissionScope,obj: Option<str>,catalog: Option<PermissionCatalog>,
+    use_model: bool,enumerate: bool) -> AccessSnapshot
+    needs { std.sys.Random,std.sys.Clock,std.sys.Fs } fails { AccessFailure } {
+    let db = access_worker_open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN") catch { e => fail AccessFailure.Store(e) }
+    let request = permission_request(mut db,user,obj,kind) catch { e => fail AccessFailure.Store(e) }
+    let names: Vec<str> = []
+    if use_model && request is .Some(current) {
+        if enumerate && catalog is .Some(installed) {
+            names = installed.permissions(mut db,current.user,kind,obj) catch {
+                AuthCatalogError.Configuration(text) => fail AccessFailure.Catalog(.Configuration(text.clone())),
+                AuthCatalogError.Missing(text) => fail AccessFailure.Catalog(.Missing(text.clone())),
+                AuthCatalogError.Ambiguous(text) => fail AccessFailure.Catalog(.Ambiguous(text.clone())),
+                AuthCatalogError.Conflict(text) => fail AccessFailure.Catalog(.Conflict(text.clone())),
+                AuthCatalogError.Stale => fail AccessFailure.Catalog(.Stale),
+                e => fail AccessFailure.Store(e),
+            }
+        } else {
+            names = current.user.permissions(mut db,kind,obj) catch { e => fail AccessFailure.Store(e) }
+        }
+    }
+    let _ = db.exec("COMMIT") catch { e => fail AccessFailure.Store(e) }
+    AccessSnapshot { request: move request,granted: move names }
+}
+
+priv fn access_decide(chain: AuthBackends,current: PermissionRequest,grants: Vec<str>,name: str,module: bool) -> bool {
+    if current.user.active && current.user.superuser { return true }
+    for entry in chain.entries {
+        if entry.model {
+            if module {
+                for grant in grants { if grant.starts_with("$name.") { return true } }
+            } else if grants.contains(name) { return true }
+            continue
+        }
+        let callback = if module { entry.module } else { entry.check }
+        if callback is .Some(check) {
+            let answer = check(current,name)
+            if answer == .Deny { return false }
+            if answer == .Allow { return true }
+        } else if !module && backend_grants(entry,current).contains(name) { return true }
+    }
+    false
+}
+
+priv fn access_query(worker: AccessWorkers,user: User,query: AccessQuery,obj: Option<str>)
+    -> AccessAnswer needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs } fails { AccessFailure } {
+    let chain = access_worker_chain(worker)?
+    let use_model = false
+    for entry in chain.entries { if entry.model { use_model = true } }
+    let kind = PermissionScope.All
+    let enumerate = false
+    let names: Vec<str> = []
+    let module = false
+    match query {
+        .List(scope_kind) => { kind = scope_kind
+            enumerate = true },
+        .Check(name) => { names.push(name.clone()) },
+        .Module(app) => { module = true
+            names.push(app.clone()) },
+        .Every(values) => { names = values.clone() },
+        .Dynamic(input) => { names = permission_names_from_value(input)? },
+    }
+    let path = worker.path.clone()
+    let catalog = worker.catalog.clone()
+    let result = scope {
+        let task = fork { try access_snapshot(path,user,kind,obj,catalog,use_model,enumerate) }
+        task.join_ok()
+    }
+    let snapshot = result?
+    let .Some(current) = snapshot.request else { return AccessAnswer {} }
+    if enumerate {
+        let grants: Vec<str> = []
+        for backend in chain.entries {
+            if backend.model {
+                for item in snapshot.granted { if !grants.contains(item) { grants.push(item.clone()) } }
+            } else {
+                for item in backend_grants(backend,current) { if !grants.contains(item) { grants.push(item.clone()) } }
+            }
+        }
+        return AccessAnswer { permissions: move grants }
+    }
+    for name in names {
+        if !access_decide(chain,current,snapshot.granted,name,module) { return AccessAnswer {} }
+    }
+    AccessAnswer { allowed: true }
+}
+
+pub fn AccessWorkers.aget_all_permissions(worker: AccessWorkers,user: User,object_id: Option<str> = .None)
+    -> Vec<str> needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs } fails { AccessFailure } {
+    access_query(worker,user,.List(.All),object_id)?.permissions
+}
+
+pub fn AccessWorkers.aget_user_permissions(worker: AccessWorkers,user: User,object_id: Option<str> = .None)
+    -> Vec<str> needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs } fails { AccessFailure } {
+    access_query(worker,user,.List(.Direct),object_id)?.permissions
+}
+
+pub fn AccessWorkers.aget_group_permissions(worker: AccessWorkers,user: User,object_id: Option<str> = .None)
+    -> Vec<str> needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs } fails { AccessFailure } {
+    access_query(worker,user,.List(.Groups),object_id)?.permissions
+}
+
+pub fn AccessWorkers.ahas_perm(worker: AccessWorkers,user: User,name: str,object_id: Option<str> = .None)
+    -> bool needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs } fails { AccessFailure } {
+    access_query(worker,user,.Check(name.clone()),object_id)?.allowed
+}
+
+pub fn AccessWorkers.ahas_perms(worker: AccessWorkers,user: User,names: [str],object_id: Option<str> = .None)
+    -> bool needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs } fails { AccessFailure } {
+    access_query(worker,user,.Every(names.to_vec()),object_id)?.allowed
+}
+
+pub fn AccessWorkers.ahas_perms_value(worker: AccessWorkers,user: User,names: DataValue,object_id: Option<str> = .None)
+    -> bool needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs } fails { AccessFailure } {
+    access_query(worker,user,.Dynamic(names.clone()),object_id)?.allowed
+}
+
+pub fn AccessWorkers.ahas_module_perms(worker: AccessWorkers,user: User,app: str)
+    -> bool needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs } fails { AccessFailure } {
+    access_query(worker,user,.Module(app.clone()),.None)?.allowed
+}

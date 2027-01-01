@@ -1,0 +1,163 @@
+namespace briar
+
+/// Permission proxies deliberately provide lookup, not iteration. A backend
+/// can allow a name without supporting enumeration.
+pub struct PermWrapper {
+    pub chain: AuthBackends,
+    pub user: User,
+    pub representation: Option<str> = .None,
+}
+
+pub struct PermLookupDict {
+    priv wrapper: PermWrapper,
+    priv app: str,
+}
+
+pub fn PermWrapper.repr(perms: PermWrapper) -> str {
+    let name = perms.representation ?? perms.user.repr()
+    "PermWrapper($name)"
+}
+
+pub fn PermWrapper.lookup(perms: PermWrapper,app: str) -> PermLookupDict {
+    PermLookupDict { wrapper: perms.clone(),app: app.clone() }
+}
+
+pub fn PermLookupDict.enabled(view: PermLookupDict,mut db: bsqlite.Database) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    view.wrapper.chain.has_module_perms(mut db,view.wrapper.user,view.app)?
+}
+
+pub fn PermLookupDict.get(view: PermLookupDict,mut db: bsqlite.Database,name: str) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let app = view.app.clone()
+    view.wrapper.chain.has_perm(mut db,view.wrapper.user,"$app.$name")?
+}
+
+pub fn PermWrapper.contains(perms: PermWrapper,mut db: bsqlite.Database,key: str) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if key.is_empty() || key.starts_with(".") || key.ends_with(".") { return false }
+    if (try key.find(".")) is .Ok(i) {
+        return perms.lookup(key[0..i].clone()).get(mut db,key[i+1..key.len()].clone())?
+    }
+    perms.lookup(key).enabled(mut db)?
+}
+
+pub enum AccessTypeError { TypeError(str) }
+
+pub fn PermWrapper.iter(_perms: PermWrapper) -> Vec<str> fails { AccessTypeError } {
+    fail AccessTypeError.TypeError("PermWrapper is not iterable.")
+}
+
+pub fn PermLookupDict.iter(_view: PermLookupDict) -> Vec<str> fails { AccessTypeError } {
+    fail AccessTypeError.TypeError("PermLookupDict is not iterable.")
+}
+
+/// A dynamic membership probe must never fall back to probing integer keys.
+pub fn PermLookupDict.contains(view: PermLookupDict,input: DataValue) -> bool fails { AccessTypeError } {
+    let keys = view.iter()?
+    if input is .Text(key) { return keys.contains(key) }
+    false
+}
+
+pub struct AuthContext {
+    priv chain: AuthBackends,
+    priv session_key: str,
+    priv cached: Option<User> = .None,
+}
+
+pub fn AuthContext.new(chain: AuthBackends,session_key: str = "") -> AuthContext {
+    AuthContext { chain: chain.clone(),session_key: session_key.clone() }
+}
+
+pub fn AuthContext.from_request(chain: AuthBackends,request: WebRequest) -> AuthContext {
+    AuthContext.new(chain,request.cookie("sessionid") ?? "")
+}
+
+pub fn AuthContext.accessed(context: AuthContext) -> bool { context.cached.is_some() }
+
+pub fn AuthContext.user(mut context: AuthContext,mut db: bsqlite.Database) -> User
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    if context.cached is .Some(account) { return account.clone() }
+    let principal = context.chain.current_user(mut db,context.session_key)?
+    context.cached = .Some(principal.clone())
+    principal
+}
+
+priv struct AccessReferences {
+    priv user: bool = false,
+    priv perms: bool = false,
+    priv names: Vec<str> = [],
+}
+
+/// Discover references in template expressions only. Plain text, quoted
+/// strings, template comments and verbatim text do not trigger session reads.
+priv fn access_references(source: str,ctx: Context) -> AccessReferences fails { TemplateError } {
+    let found = AccessReferences {}
+    let commenting = false
+    for token in template_lex(source) {
+        if token.kind != .Variable && token.kind != .Block { continue }
+        let words = token.split_contents()?
+        if words.is_empty() { continue }
+        if token.kind == .Block && words[0] == "endcomment" { commenting = false; continue }
+        if token.kind == .Block && words[0] == "comment" { commenting = true; continue }
+        if commenting { continue }
+        for i in 0..words.len() {
+            let parts = template_split(words[i],'|')?
+            if parts.is_empty() { continue }
+            let atom = parts[0].clone()
+            if atom == "user" || atom.starts_with("user.") { found.user = true }
+            let name = ""
+            if atom.starts_with("perms.") {
+                found.perms = true
+                name = atom[6..atom.len()].clone()
+            } else if atom == "perms" {
+                found.perms = true
+                if i >= 2 && words[i-1] == "in" {
+                    let pos = if i >= 3 && words[i-2] == "not" { i-3 } else { i-2 }
+                    let subject = template_atom(words[pos],ctx,[])?
+                    if !subject.missing { name = subject.text.clone() }
+                }
+            }
+            if !name.is_empty() && !found.names.contains(name) {
+                if found.names.len() >= 256 { fail TemplateError.Limit }
+                found.names.push(move name)
+            }
+        }
+    }
+    found
+}
+
+pub fn AuthContext.bind(mut context: AuthContext,mut db: bsqlite.Database,source: str,mut ctx: Context)
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,TemplateError } {
+    let seen = access_references(source,ctx)?
+    if !seen.user && !seen.perms { return }
+    let user = context.user(mut db)?
+    if seen.user {
+        ctx.set("user",user.display_name())
+        ctx.set("user.username",user.username)
+        ctx.set("user.id",user.id)
+        ctx.set("user.pk",user.id)
+        ctx.set_bool("user.is_authenticated",user.is_authenticated())
+        ctx.set_bool("user.is_anonymous",user.is_anonymous())
+        ctx.set_bool("user.is_active",user.active)
+        ctx.set_bool("user.is_staff",user.staff)
+        ctx.set_bool("user.is_superuser",user.superuser)
+    }
+    if seen.perms {
+        let proxy = PermWrapper { chain: context.chain.clone(),user: user.clone() }
+        let items: Vec<TemplateItem> = []
+        for name in seen.names {
+            let allowed = proxy.contains(mut db,name)?
+            ctx.set_bool("perms.$name",allowed)
+            if allowed { items.push(TemplateItem { text: name.clone() }) }
+        }
+        ctx.set_sequence("perms",items)
+    }
+}
+
+pub fn AuthContext.render(mut context: AuthContext,mut db: bsqlite.Database,source: str,extra: Context = Context.new())
+    -> str needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,TemplateError } {
+    let ctx = extra.clone()
+    context.bind(mut db,source,mut ctx)?
+    render_template(source,ctx)?
+}

@@ -1,0 +1,160 @@
+namespace briar
+
+/// Optional replacement for user_model() at migration time. Existing databases
+/// need an explicit migration for this nullable, seconds-since-epoch column.
+pub fn login_tracking_model() -> Model {
+    let model = user_model()
+    model.fields.push(Field { name: "last_login",kind: .Integer,nullable: true })
+    model
+}
+
+/// Retain only safe request metadata. A signal must never copy the raw headers,
+/// body, cookies or POST dictionary into application audit state.
+pub struct AccessRequest {
+    pub method: http.Method,
+    pub path: str,
+}
+
+pub fn AccessRequest.from_request(req: WebRequest) -> AccessRequest {
+    AccessRequest { method: req.method,path: req.path.clone() }
+}
+
+pub struct AccessEvent {
+    pub request: Option<AccessRequest> = .None,
+    pub user: Option<User> = .None,
+    pub credentials: Option<LoginFailure> = .None,
+}
+
+pub struct AccessNotes {
+    pub values: Vec<(str,str)> = [],
+    pub events: Vec<AccessEvent> = [],
+    priv track_last_login: bool = false,
+}
+
+pub struct AccessSignals {
+    pub logged_in: Signal<AccessEvent,AccessNotes>,
+    pub logged_out: Signal<AccessEvent,AccessNotes>,
+    pub login_failed: Signal<AccessEvent,AccessNotes>,
+}
+
+priv fn access_track_login(mut state: AccessNotes,_sender: str,event: AccessEvent) -> Result<str,str> {
+    state.track_last_login = event.user.is_some()
+    .Ok("")
+}
+
+pub fn AccessSignals.new(model: Model = user_model()) -> AccessSignals {
+    let hooks = AccessSignals {
+        logged_in: Signal.new<AccessEvent,AccessNotes>(),
+        logged_out: Signal.new<AccessEvent,AccessNotes>(),
+        login_failed: Signal.new<AccessEvent,AccessNotes>(),
+    }
+    if model.table == "auth_user" && model.field("last_login") is .Some(field) && field.kind == .Integer {
+        let _ = hooks.logged_in.connect("update_last_login",access_track_login)
+    }
+    hooks
+}
+
+pub fn AccessSignals.send_login(hooks: AccessSignals,mut db: bsqlite.Database,mut state: AccessNotes,
+    user: User,request: Option<AccessRequest> = .None)
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    state.track_last_login = false
+    let event = AccessEvent { user: .Some(user.clone()),request: request.clone() }
+    let _ = hooks.logged_in.send_robust("auth.User",event,mut state)
+    if state.track_last_login {
+        let now = now_seconds()
+        if db_exec(mut db,"UPDATE auth_user SET last_login=? WHERE id=?",["$now",user.id.clone()])? != 1 {
+            fail bsqlite.Error.NotFound
+        }
+    }
+}
+
+priv fn access_default_signals() -> AccessSignals { AccessSignals.new() }
+
+pub enum AccessLoginError { Attribute(str), InvalidUser }
+
+/// Per-request lifecycle. Key rotation and active-user checks are delegated to
+/// the configured AuthBackends. Only pass trusted identities to attach().
+pub struct AccessSession {
+    pub chain: AuthBackends,
+    pub signals: AccessSignals = access_default_signals(),
+    pub notes: AccessNotes = AccessNotes {},
+    pub key: Option<str> = .None,
+    pub warning: Option<str> = .None,
+}
+
+pub fn AccessSession.authenticate(mut session: AccessSession,mut db: bsqlite.Database,
+    username: str,password: str,request: Option<AccessRequest> = .None)
+    -> Option<AuthIdentity> needs { std.sys.Fs,PasswordEngine } fails { bsqlite.Error } {
+    let result = session.chain.identify(mut db,username,password)?
+    if result is .Ok(account) { return .Some(account.clone()) }
+    if result is .Err(redacted) {
+        let event = AccessEvent { request: request.clone(),credentials: .Some(redacted.clone()) }
+        let _ = session.signals.login_failed.send_robust("briar.auth",event,mut session.notes)
+    }
+    .None
+}
+
+pub fn AccessSession.attach(mut session: AccessSession,mut db: bsqlite.Database,candidate: Option<User>,
+    fallback: AuthFallback = .Missing,backend: Option<str> = .None,request: Option<AccessRequest> = .None)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { bsqlite.Error,BackendError,AccessLoginError } {
+    session.warning = .None
+    let user = candidate.clone()
+    if user.is_none() {
+        session.warning = .Some("Fallback to request.user when user is None will be removed.")
+        match fallback {
+            .Missing => fail AccessLoginError.Attribute("'HttpRequest' object has no attribute 'user'"),
+            .Anonymous => fail AccessLoginError.Attribute("'AnonymousUser' object has no attribute '_meta'"),
+            .Authenticated(person) => { user = .Some(person.clone()) },
+        }
+    }
+    let identity = user ?? fail AccessLoginError.InvalidUser
+    let fresh = find_user(mut db,identity.username)? ?? fail AccessLoginError.InvalidUser
+    if !identity.active || !fresh.active || !fresh.same_account(identity) { fail AccessLoginError.InvalidUser }
+    let key = session.chain.start(mut db,fresh,session.key ?? "",backend)?
+    session.signals.send_login(mut db,mut session.notes,fresh,request) catch {
+        error => {
+            end_session(mut db,key)?
+            session.key = .None
+            fail error
+        }
+    }
+    session.key = .Some(move key)
+}
+
+pub fn AccessSession.login(mut session: AccessSession,mut db: bsqlite.Database,username: str,
+    password: str,request: Option<AccessRequest> = .None) -> bool
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,PasswordEngine } fails { bsqlite.Error,BackendError,AccessLoginError } {
+    let identity = session.authenticate(mut db,username,password,request)? ?? return false
+    session.attach(mut db,.Some(identity.user.clone()),.Missing,.Some(identity.backend.clone()),request)?
+    true
+}
+
+pub fn AccessSession.user(session: AccessSession,mut db: bsqlite.Database) -> User
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    session.chain.current_user(mut db,session.key ?? "")?
+}
+
+/// Resolve the configured model before reading a session, including for guests.
+pub fn AccessSession.configured_user(session: AccessSession,mut db: bsqlite.Database,registry: AuthUserRegistry)
+    -> User needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,AuthCatalogError } {
+    let selected = registry.get_user_model()?
+    if selected.schema.model.table != "auth_user" {
+        fail AuthCatalogError.Configuration("Session users must use the auth_user store.")
+    }
+    session.user(mut db)?
+}
+
+pub fn AccessSession.logout(mut session: AccessSession,mut db: bsqlite.Database,
+    request: Option<AccessRequest> = .None) needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let user = session.user(mut db)?
+    let event = AccessEvent { request: request.clone() }
+    if !user.is_anonymous() { event.user = .Some(move user) }
+    if session.key is .Some(key) { end_session(mut db,key)? }
+    session.key = .None
+    let _ = session.signals.logged_out.send_robust("auth.User",event,mut session.notes)
+}
+
+pub fn AuthTaskSession.acurrent_user(mut session: AuthTaskSession) -> User
+    needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AuthTaskError } {
+    session.aget_user()? ?? anonymous_user()
+}

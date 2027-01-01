@@ -75,7 +75,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 
 ### Areas with native adaptations
 
-**3,695 unresolved** across 208 areas. The inventory includes 13,107 named ports, 28 partial, 3,667 unreviewed and 0 known gaps. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
+**3,648 unresolved** across 208 areas. The inventory includes 13,154 named ports, 28 partial, 3,620 unreviewed and 0 known gaps. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
 
 | Django area | Named ports | Partial | Remaining | Source definitions |
 | --- | ---: | ---: | ---: | ---: |
@@ -101,7 +101,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `apps` | 50 | 0 | 3 | 53 |
 | `asgi` | 24 | 0 | 11 | 35 |
 | `async` | 66 | 0 | 3 | 69 |
-| `auth_tests` | 461 | 0 | 226 | 687 |
+| `auth_tests` | 508 | 0 | 179 | 687 |
 | `backends` | 117 | 0 | 198 | 315 |
 | `bash_completion` | 7 | 0 | 0 | 7 |
 | `basic` | 79 | 0 | 3 | 82 |

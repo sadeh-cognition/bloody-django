@@ -1,0 +1,198 @@
+namespace briar
+
+// Adapted from tests/auth_tests/test_signals.py, test_login.py, test_basic.py
+// and test_auth_backends.py, Django 5.2.20. See compatibility/LICENSE.Django.
+
+priv fn access_journal_db() -> bsqlite.Database
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    let db = open_database(":memory:")?
+    errdefer bsqlite.Database.close(move db)
+    let models = auth_models()
+    models[0] = login_tracking_model()
+    for model in models { model.create(mut db)? }
+    backend_session_model().create(mut db)?
+    let _ = backend_principal(mut db,"testclient","password")?
+    db
+}
+
+priv fn access_collect_login(mut state: AccessNotes,_sender: str,event: AccessEvent) -> Result<str,str> {
+    state.values.push(("event","login"))
+    state.events.push(event.clone())
+    .Ok("")
+}
+
+priv fn access_collect_logout(mut state: AccessNotes,_sender: str,event: AccessEvent) -> Result<str,str> {
+    state.values.push(("event","logout"))
+    state.events.push(event.clone())
+    .Ok("")
+}
+
+priv fn access_collect_failed(mut state: AccessNotes,_sender: str,event: AccessEvent) -> Result<str,str> {
+    state.values.push(("event","failed"))
+    state.events.push(event.clone())
+    .Ok("")
+}
+
+priv fn access_test_journal() -> AccessSession fails { BackendError } {
+    let hooks = AccessSignals.new(login_tracking_model())
+    assert hooks.logged_in.connect("record",access_collect_login)
+    assert hooks.logged_out.connect("record",access_collect_logout)
+    assert hooks.login_failed.connect("record",access_collect_failed)
+    AccessSession { chain: AuthBackends.new([AuthBackend.database()])?,signals: move hooks }
+}
+
+test "django auth_tests.test_signals.SignalTestCase.test_login" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = access_journal_db()?
+        defer bsqlite.Database.close(move db)
+        let session = access_test_journal()?
+        let request = AccessRequest { method: .Post,path: "/login/" }
+        assert !session.login(mut db,"testclient","bad",.Some(request.clone()))?
+        assert session.notes.events.len() == 1
+        assert session.notes.values == [("event","failed")]
+        let failure = session.notes.events[0].credentials ?? fail AccessLoginError.InvalidUser
+        assert failure.username == "testclient" && failure.password.contains("***")
+        assert session.notes.events[0].request is .Some(snapshot) && snapshot.path == request.path
+        assert session.login(mut db,"testclient","password",.Some(request.clone()))?
+        assert session.notes.values == [("event","failed"),("event","login")]
+        assert session.notes.events.len() == 2
+        assert session.notes.events[1].user is .Some(user) && user.username == "testclient"
+    }
+}
+
+test "django auth_tests.test_signals.SignalTestCase.test_logout_anonymous" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = access_journal_db()?
+        defer bsqlite.Database.close(move db)
+        let session = access_test_journal()?
+        let request = AccessRequest { method: .Post,path: "/logout/next_page/" }
+        session.logout(mut db,.Some(request))?
+        assert session.notes.values == [("event","logout")]
+        assert session.notes.events.len() == 1 && session.notes.events[0].user.is_none()
+    }
+}
+
+test "django auth_tests.test_signals.SignalTestCase.test_logout" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = access_journal_db()?
+        defer bsqlite.Database.close(move db)
+        let session = access_test_journal()?
+        assert session.login(mut db,"testclient","password")?
+        let key = session.key.clone() ?? fail bsqlite.Error.NotFound
+        let request = AccessRequest { method: .Post,path: "/logout/next_page/" }
+        session.logout(mut db,.Some(request))?
+        assert session.notes.values == [("event","login"),("event","logout")]
+        assert session.notes.events[1].user is .Some(user) && user.username == "testclient"
+        assert session_user(mut db,key)?.is_none()
+    }
+}
+
+test "django auth_tests.test_signals.SignalTestCase.test_update_last_login" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = access_journal_db()?
+        defer bsqlite.Database.close(move db)
+        let session = access_test_journal()?
+        let user = backend_principal(mut db,"staff","password")?
+        let sql = "SELECT username,coalesce(last_login,0) FROM auth_user WHERE id=?"
+        let before = db_rows(mut db,sql,[user.id.clone()])?
+        user.username = "This username shouldn't get saved"
+        let request = AccessRequest { method: .Get,path: "/login" }
+        session.signals.send_login(mut db,mut session.notes,user,.Some(request))?
+        let after = db_rows(mut db,sql,[user.id.clone()])?
+        assert after[0][0] == "staff"
+        assert after[0][1] != before[0][1]
+    }
+}
+
+test "django auth_tests.test_signals.SignalTestCase.test_failed_login_without_request" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = access_journal_db()?
+        defer bsqlite.Database.close(move db)
+        let session = access_test_journal()?
+        assert session.authenticate(mut db,"testclient","bad")?.is_none()
+        assert session.notes.values == [("event","failed")]
+        assert session.notes.events[0].request.is_none()
+    }
+}
+
+test "django auth_tests.test_login.TestLogin.test_without_user_no_request_user" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = access_journal_db()?
+        defer bsqlite.Database.close(move db)
+        let session = access_test_journal()?
+        let rejected = false
+        session.attach(mut db,.None,.Missing) catch {
+            AccessLoginError.Attribute(message) => {
+                assert message == "'HttpRequest' object has no attribute 'user'"
+                rejected = true
+            },
+            e => fail e
+        }
+        assert rejected && session.key.is_none()
+        assert session.warning == .Some("Fallback to request.user when user is None will be removed.")
+    }
+}
+
+test "django auth_tests.test_login.TestLogin.test_without_user_anonymous_request" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = access_journal_db()?
+        defer bsqlite.Database.close(move db)
+        let session = access_test_journal()?
+        let rejected = false
+        session.attach(mut db,.None,.Anonymous) catch {
+            AccessLoginError.Attribute(message) => {
+                assert message == "'AnonymousUser' object has no attribute '_meta'"
+                rejected = true
+            },
+            e => fail e
+        }
+        assert rejected && session.key.is_none()
+        assert session.warning == .Some("Fallback to request.user when user is None will be removed.")
+    }
+}
+
+test "django auth_tests.test_login.TestLogin.test_without_user_authenticated_request" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = access_journal_db()?
+        defer bsqlite.Database.close(move db)
+        let session = access_test_journal()?
+        let user = backend_principal(mut db,"testuser","password")?
+        assert session.key.is_none()
+        session.attach(mut db,.None,.Authenticated(user.clone()))?
+        let key = session.key ?? fail bsqlite.Error.NotFound
+        let rows = db_rows(mut db,"SELECT user_id FROM web_session WHERE session_key=?",[key])?
+        assert rows == [[user.id.clone()]]
+        assert session.warning == .Some("Fallback to request.user when user is None will be removed.")
+    }
+}
+
+test "django auth_tests.test_auth_backends.ImproperlyConfiguredUserModelTest.test_does_not_shadow_exception" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = access_journal_db()?
+        defer bsqlite.Database.close(move db)
+        let session = access_test_journal()?
+        let registry = AuthUserRegistry { installed: [AuthUserSchema.standard()],selected: "thismodel.doesntexist" }
+        let failed = false
+        let _ = session.configured_user(mut db,registry) catch {
+            AuthCatalogError.Configuration(message) => {
+                assert message == "AUTH_USER_MODEL refers to model 'thismodel.doesntexist' that has not been installed"
+                failed = true
+                anonymous_user()
+            },
+            e => fail e
+        }
+        assert failed
+    }
+}
+
+test "django auth_tests.test_basic.TestGetUser.test_aget_user_anonymous" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("access")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("auth.db")?
+        let (database,_) = task_auth_setup(path)?
+        let session = AuthTaskSession { database }
+        let current = session.acurrent_user()?
+        assert current.is_anonymous() && !current.is_authenticated()
+    }
+}

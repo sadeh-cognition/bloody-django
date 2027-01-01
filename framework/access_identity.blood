@@ -1,0 +1,93 @@
+namespace briar
+
+priv fn access_identify_user(path: str,name: str,password: str,model: bool) -> Option<User>
+    needs { std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AccessFailure } {
+    let db = access_worker_open(path)?
+    defer bsqlite.Database.close(move db)
+    if model { return authenticate(mut db,name,password) catch { e => fail AccessFailure.Store(e) } }
+    let found = find_user(mut db,name) catch { e => fail AccessFailure.Store(e) }
+    if found is .Some(user) && user.active { return found.clone() }
+    .None
+}
+
+priv fn access_identify_job(path: str,name: str,password: str,model: bool) -> Option<User>
+    needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AccessFailure } {
+    let result = scope {
+        let task = fork { try access_identify_user(path,name,password,model) }
+        task.join_ok()
+    }
+    result?
+}
+
+pub fn AccessWorkers.aidentify(worker: AccessWorkers,username: str,password: str)
+    -> Result<AuthIdentity,LoginFailure> needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine }
+    fails { AccessFailure } {
+    let chain = access_worker_chain(worker)?
+    for entry in chain.entries {
+        if entry.model {
+            if access_identify_job(worker.path,username,password,true)? is .Some(person) {
+                return .Ok(AuthIdentity { user: person.clone(),backend: entry.name.clone() })
+            }
+            continue
+        }
+        let .Some(verify) = entry.verify else { continue }
+        let decision = verify(username,password)
+        if decision is .Reject { break }
+        if decision is .Accept(name) {
+            if access_identify_job(worker.path,name.clone(),"",false)? is .Some(person) {
+                return .Ok(AuthIdentity { user: person.clone(),backend: entry.name.clone() })
+            }
+            break
+        }
+    }
+    .Err(LoginFailure { username: username.clone() })
+}
+
+pub fn AccessWorkers.aauthenticate(worker: AccessWorkers,username: str,password: str)
+    -> Option<AuthIdentity> needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine }
+    fails { AccessFailure } {
+    let result = worker.aidentify(username,password)?
+    if result is .Ok(identity) { return .Some(identity.clone()) }
+    .None
+}
+
+pub fn AccessWorkers.aauthenticate_with_signal<State: std.Storable>(worker: AccessWorkers,
+    username: str,password: str,failed: Signal<LoginFailure,State>,mut state: State)
+    -> Option<AuthIdentity> needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine }
+    fails { AccessFailure } {
+    let result = worker.aidentify(username,password)?
+    if result is .Ok(identity) { return .Some(identity.clone()) }
+    if result is .Err(event) { let _ = failed.send_robust("briar.auth",event,mut state) }
+    .None
+}
+
+priv fn access_identity_lookup(path: str,spec: AuthUserSchema,credentials: [(str,str)])
+    -> (Option<CatalogIdentity>,u64,u64) needs { std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine }
+    fails { AccessFailure } {
+    let db = access_worker_open(path)?
+    defer bsqlite.Database.close(move db)
+    let lookup = IdentityLookup { model: spec.clone() }
+    let result = lookup.authenticate(mut db,credentials) catch {
+                AuthCatalogError.Configuration(text) => fail AccessFailure.Catalog(.Configuration(text.clone())),
+                AuthCatalogError.Missing(text) => fail AccessFailure.Catalog(.Missing(text.clone())),
+                AuthCatalogError.Ambiguous(text) => fail AccessFailure.Catalog(.Ambiguous(text.clone())),
+                AuthCatalogError.Conflict(text) => fail AccessFailure.Catalog(.Conflict(text.clone())),
+                AuthCatalogError.Stale => fail AccessFailure.Catalog(.Stale),
+                e => fail AccessFailure.Store(e),
+    }
+    (move result,lookup.queries,lookup.password_checks)
+}
+
+pub fn IdentityLookup.aauthenticate(mut lookup: IdentityLookup,path: str,credentials: [(str,str)])
+    -> Option<CatalogIdentity> needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine }
+    fails { AccessFailure } {
+    let spec = lookup.model.clone()
+    let result = scope {
+        let task = fork { try access_identity_lookup(path,spec,credentials) }
+        task.join_ok()
+    }
+    let (found,queries,checks) = result?
+    lookup.queries += queries
+    lookup.password_checks += checks
+    found
+}
