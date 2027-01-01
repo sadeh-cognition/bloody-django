@@ -1,0 +1,189 @@
+namespace briar
+
+// Adapted from django/utils/translation/{reloader,trans_real}.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// An application's import name and filesystem root. The root is a directory
+/// containing locale/, not the message directory itself.
+pub struct TranslationApp {
+    pub module: str,
+    pub directory: str,
+}
+
+pub struct TranslationSettings {
+    pub enabled: bool = true,
+    pub default_language: str = "en",
+    pub applications: Vec<TranslationApp> = [],
+    pub locale_paths: Vec<str> = [],
+    pub framework_locales: Vec<str> = [],
+    pub domain: str = "django",
+}
+
+/// Return subscriptions for the same event loop that watches template files.
+/// Include non-existent directories, since new translations can appear later.
+pub fn TranslationSettings.watch_for_translation_changes(settings: TranslationSettings) -> Vec<(str,str)> {
+    if !settings.enabled { return [] }
+    let watch: Vec<(str,str)> = [("locale","**/*.mo")]
+    for app in settings.applications {
+        if app.module == "django" || app.module.starts_with("django.") { continue }
+        watch.push((std.path.join(app.directory,"locale"),"**/*.mo"))
+    }
+    for path in settings.locale_paths { watch.push((path.clone(),"**/*.mo")) }
+    watch
+}
+
+pub fn TranslationSettings.locale_directories(settings: TranslationSettings) -> LocalePaths {
+    let roots = LocalePaths { base: settings.framework_locales.clone(),paths: settings.locale_paths.clone(),
+        domain: settings.domain.clone() }
+    for app in settings.applications { roots.apps.push(std.path.join(app.directory,"locale")) }
+    roots
+}
+
+/// One catalog cache per loader. Pass the resulting immutable Translator to
+/// a request instead of sharing the current selection across users.
+pub struct TemplateLocaleCache {
+    priv settings: TranslationSettings,
+    priv files: Map<str,TranslationLayer> = Map.new(),
+    priv languages: Map<str,Catalog> = Map.new(),
+    priv fallback: Option<Catalog> = .None,
+    priv current: Option<Translator> = .None,
+    priv epoch: u64 = 0,
+}
+
+pub fn TemplateLocaleCache.new(settings: TranslationSettings) -> TemplateLocaleCache {
+    TemplateLocaleCache { settings: settings.clone() }
+}
+
+pub fn TemplateLocaleCache.generation(cache: TemplateLocaleCache) -> u64 { cache.epoch }
+pub fn TemplateLocaleCache.file_count(cache: TemplateLocaleCache) -> u64 { cache.files.len() }
+pub fn TemplateLocaleCache.language_count(cache: TemplateLocaleCache) -> u64 { cache.languages.len() }
+pub fn TemplateLocaleCache.active(cache: TemplateLocaleCache) -> Option<Translator> { cache.current.clone() }
+
+pub fn TemplateLocaleCache.translation_file_changed(mut cache: TemplateLocaleCache,path: str) -> Option<bool> {
+    let parts = path.split("/")
+    if parts.is_empty() { return .None }
+    let file = parts[parts.len()-1].clone()
+    if !file.ends_with(".mo") || file.len() <= 3 { return .None }
+    let epoch = cache.epoch+1
+    cache = TemplateLocaleCache.new(cache.settings)
+    cache.epoch = epoch
+    .Some(true)
+}
+
+priv fn template_load_language(mut cache: TemplateLocaleCache,code: str)
+    -> Catalog needs { std.sys.Fs } fails { CatalogError,std.sys.IoError } {
+    if cache.languages.lookup(code) is .Some(data) { return data }
+    let paths = cache.settings.locale_directories()
+    if !valid_domain(paths.domain) || !language_range(code,true) { fail CatalogError.InvalidLocale }
+    let roots = paths.paths.clone()
+    roots.append_cloned(paths.apps)
+    roots.append_cloned(paths.base)
+    let catalog = Catalog.new()
+    for locale in mo_locales(code) {
+        let n = roots.len()
+        while n > 0 {
+            n -= 1
+            let path = mo_path(roots[n],locale,paths.domain)
+            if cache.files.lookup(path) is .Some(layer) {
+                catalog.install(locale,move layer)
+            } else if std.sys.Fs.exists(path)? {
+                let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,16777216)?
+                let decoded = TranslationLayer.from_mo(bytes)?
+                cache.files.insert(path.clone(),decoded.clone())
+                catalog.install(locale,move decoded)
+            }
+        }
+    }
+    if catalog.layers.is_empty() && code == language_tag(cache.settings.default_language) && paths.domain == "django" {
+        fail CatalogError.MissingLanguage("No translation files found for default language $code.")
+    }
+    cache.languages.insert(code.clone(),catalog.clone())
+    catalog
+}
+
+/// A failed load never replaces the previously active translator. The
+/// default catalog is also a fallback for non-English target languages.
+pub fn TemplateLocaleCache.activate(mut cache: TemplateLocaleCache,language: str)
+    -> Translator needs { std.sys.Fs } fails { CatalogError,std.sys.IoError } {
+    let base = language_tag(cache.settings.default_language)
+    let code = language_tag(language)
+    if !cache.settings.enabled {
+        let off = Translator.new(Catalog.new(),base)
+        cache.current = .Some(off.clone())
+        return off
+    }
+    let catalog = template_load_language(mut cache,code)?
+    if code == base { cache.fallback = .Some(catalog.clone()) }
+    else if language_primary(code) != "en" {
+        if cache.fallback.is_none() {
+            let default_data = template_load_language(mut cache,base)?
+            cache.fallback = .Some(move default_data)
+        }
+        if cache.fallback is .Some(data) {
+            let combined = data.clone()
+            combined.layers.append_cloned(catalog.layers)
+            catalog = move combined
+        }
+    }
+    let selected = Translator.new(catalog,base)
+    selected.activate(code)
+    cache.current = .Some(selected.clone())
+    selected
+}
+
+/// Language negotiation caches no cookies or request objects. Replace the
+/// policy through configure() to invalidate the header decisions atomically.
+pub struct TemplateNegotiation {
+    priv policy: LanguagePolicy,
+    priv headers: Map<str,str> = Map.new(),
+}
+
+pub fn TemplateNegotiation.new(policy: LanguagePolicy) -> TemplateNegotiation {
+    TemplateNegotiation { policy: policy.clone() }
+}
+
+pub fn TemplateNegotiation.configure(mut state: TemplateNegotiation,policy: LanguagePolicy) {
+    state = TemplateNegotiation.new(policy)
+}
+
+pub fn TemplateNegotiation.from_request(mut state: TemplateNegotiation,request: WebRequest) -> str {
+    let header = request.header("Accept-Language") ?? ""
+    if header.len() > 500 || request.cookie(state.policy.cookie_name).is_some() {
+        return state.policy.from_request(.Some(request.clone()))
+    }
+    if state.headers.lookup(header) is .Some(code) { return code }
+    let selected = state.policy.from_request(.Some(request.clone()))
+    if state.headers.len() >= 256 { state.headers = Map.new() }
+    state.headers.insert(header,selected.clone())
+    selected
+}
+
+/// Deferred override. Capture a language at construction and the parent
+/// translator at call time. Disabling translation uses None.
+pub struct TranslationOverride {
+    pub language: Option<str>,
+}
+
+pub fn TranslationOverride.call(scope: TranslationOverride,parent: Translator,action: fn(Translator) -> str) -> str {
+    parent.with_language(scope.language,action)
+}
+
+pub fn ContentType.localized_display(item: ContentType,tr: Translator) -> str {
+    let .Some(model) = item.definition else { return item.model.clone() }
+    let app = if model.app_verbose_name.is_empty() { catalog_title(item.app_label) } else { model.app_verbose_name.clone() }
+    "${tr.gettext(app)} | ${tr.gettext(item.name())}"
+}
+
+pub struct TranslatableFile {
+    pub dirpath: str,
+    pub file_name: str,
+    pub locale_dir: Option<str> = .None,
+}
+
+pub fn TranslatableFile.path(file: TranslatableFile) -> str {
+    if file.file_name.starts_with("/") { return file.file_name.clone() }
+    std.path.join(file.dirpath,file.file_name)
+}
+
+pub fn TranslatableFile.equals(file: TranslatableFile,other: TranslatableFile) -> bool { file.path() == other.path() }
+pub fn TranslatableFile.repr(file: TranslatableFile) -> str { "<TranslatableFile: ${file.dirpath}/${file.file_name}>" }
