@@ -1,0 +1,342 @@
+namespace briar
+
+// Adapted from django/contrib/gis/geos/mutable_list.py, Django 5.2.20.
+// Copyright (c) 2008-2009 Aryeh Leib Taurog, all rights reserved.
+// Copyright Django Software Foundation and contributors.
+// Released under the New BSD license. See ../compatibility/LICENSE.Django.
+
+/// ListMixin supports both immutable backing stores and stores that can update
+/// a single vertex directly. Neither mode exposes mutable storage to callers.
+@derive(Copy,std.Eq,std.Show)
+pub enum GeoListStorage { Rebuild, Single }
+
+@derive(std.Eq,std.Show)
+pub enum GeoListError { IndexError(i64), ValueError(str), TypeError(str) }
+
+/// An omitted step denotes simple assignment. Even an explicit 1 denotes
+/// extended assignment, which must preserve the number of selected vertices.
+@derive(Copy)
+pub struct GeoSlice {
+    pub start: Option<i64> = .None,
+    pub stop: Option<i64> = .None,
+    pub step: Option<i64> = .None,
+}
+
+/// Boundary for callers that parse dynamically typed input. A scalar is never
+/// a valid slice replacement, including when exactly one element is selected.
+pub enum GeoAssignment<T> { Items(Vec<T>), Scalar(T) }
+
+/// A mutable sequence for vertex tuples, ordinates or other coordinate types.
+/// Store a single dimension per sequence by setting 'allowed' to a predicate.
+/// Empty sequences remain legal even when minimum is greater than zero.
+pub struct GeoList<T> {
+    priv items: Vec<T>,
+    priv backing: GeoListStorage,
+    pub minimum: u64 = 0,
+    pub maximum: Option<u64> = .None,
+    pub allowed: Option<fn(T) -> bool> = .None,
+}
+
+pub fn GeoList.new<T: std.Clone>(items: [T],storage: GeoListStorage = .Rebuild) -> GeoList<T> {
+    GeoList { items: items.to_vec(),backing: storage }
+}
+
+pub fn GeoList.storage<T>(list: GeoList<T>) -> GeoListStorage { list.backing }
+pub fn GeoList.len<T>(list: GeoList<T>) -> u64 { list.items.len() }
+pub fn GeoList.values<T: std.Clone>(list: GeoList<T>) -> Vec<T> { list.items.clone() }
+
+pub fn GeoList.check_index<T>(list: GeoList<T>,index: i64) -> u64 fails { GeoListError } {
+    let n = list.len().to_i64()
+    if index < -n || index >= n { fail GeoListError.IndexError(index) }
+    if index < 0 { (n+index).to_u64() } else { index.to_u64() }
+}
+
+pub fn GeoList.get<T: std.Clone>(list: GeoList<T>,index: i64) -> T fails { GeoListError } {
+    let i = list.check_index(index)?
+    list.items[i].clone()
+}
+
+// Represent a normalized range by first index, unsigned stride, direction and
+// cardinality. A stride of i64.MIN must not overflow during negation. Empty
+// slices retain their starting position because it is the insertion point.
+@derive(Copy)
+priv struct GeoSpan {
+    start: u64,
+    stride: u64,
+    backwards: bool,
+    size: u64,
+}
+
+priv fn geo_bound(bound: Option<i64>,length: i64,fallback: i64,backwards: bool) -> i64 {
+    let .Some(raw) = bound else { return fallback }
+    let pos = if raw < 0 { raw+length } else { raw }
+    if backwards { std.num.clamp(pos,-1,length-1) } else { std.num.clamp(pos,0,length) }
+}
+
+priv fn geo_span(slice: GeoSlice,length: u64) -> GeoSpan fails { GeoListError } {
+    let n = length.to_i64()
+    let step = slice.step ?? 1
+    if step == 0 { fail GeoListError.ValueError("slice step cannot be zero") }
+    let backwards = step < 0
+    let start = geo_bound(slice.start,n,if backwards { n-1 } else { 0 },backwards)
+    let stop = geo_bound(slice.stop,n,if backwards { -1 } else { n },backwards)
+    let distance = if backwards { start-stop } else { stop-start }
+    let stride = if backwards { (-(step+1)).to_u64()+1 } else { step.to_u64() }
+    let size: u64 = if distance > 0 { 1+(distance-1).to_u64()/stride } else { 0 }
+    GeoSpan { start: std.num.max(start,0).to_u64(),stride,backwards,size }
+}
+
+priv fn geo_at(span: GeoSpan,index: u64) -> u64 {
+    let delta = span.stride*index
+    if span.backwards { span.start-delta } else { span.start+delta }
+}
+
+// Membership and replacement position in O(1), even for descending steps.
+priv fn geo_position(span: GeoSpan,at: u64) -> Option<u64> {
+    if span.size == 0 { return .None }
+    let delta = if span.backwards {
+        if at > span.start { return .None }
+        span.start-at
+    } else {
+        if at < span.start { return .None }
+        at-span.start
+    }
+    let index = delta/span.stride
+    if delta%span.stride != 0 || index >= span.size { .None } else { .Some(index) }
+}
+
+pub fn GeoList.slice<T: std.Clone>(list: GeoList<T>,slice: GeoSlice) -> Vec<T> fails { GeoListError } {
+    let span = geo_span(slice,list.len())?
+    let result: Vec<T> = []
+    for i in 0..span.size { result.push(list.items[geo_at(span,i)].clone()) }
+    result
+}
+
+priv fn geo_check_length<T>(list: GeoList<T>,size: u64) fails { GeoListError } {
+    if size != 0 && size < list.minimum {
+        fail GeoListError.ValueError("Must have at least ${list.minimum} items")
+    }
+    if list.maximum is .Some(limit) && size > limit {
+        fail GeoListError.ValueError("Cannot have more than $limit items")
+    }
+}
+
+priv fn geo_check_value<T: std.Clone>(list: GeoList<T>,value: T) fails { GeoListError } {
+    if list.allowed is .Some(accept) && !accept(value.clone()) {
+        fail GeoListError.TypeError("Invalid type encountered in the arguments.")
+    }
+}
+
+priv fn geo_replace<T>(mut list: GeoList<T>,expected: u64,move data: Vec<T>) {
+    // Preserve the length and item count contract for tuple-like backends.
+    assert expected == data.len()
+    list.items = move data
+}
+
+pub fn GeoList.set<T: std.Clone>(mut list: GeoList<T>,index: i64,value: T) fails { GeoListError } {
+    let at = list.check_index(index)?
+    geo_check_value(list,value)?
+    if list.backing == .Single {
+        list.items[at] = value.clone()
+    } else {
+        geo_check_length(list,list.len())?
+        let data = list.values()
+        data[at] = value.clone()
+        geo_replace(mut list,data.len(),move data)
+    }
+}
+
+pub fn GeoList.assign<T: std.Clone>(mut list: GeoList<T>,slice: GeoSlice,input: GeoAssignment<T>) fails { GeoListError } {
+    match input {
+        .Scalar(_) => fail GeoListError.TypeError("can only assign an iterable to a slice"),
+        .Items(values) => list.set_slice(slice,values)?,
+    }
+}
+
+pub fn GeoList.set_slice<T: std.Clone>(mut list: GeoList<T>,slice: GeoSlice,values: [T]) fails { GeoListError } {
+    for value in values { geo_check_value(list,value)? }
+    let n = list.len()
+    let span = geo_span(slice,n)?
+    if slice.step.is_none() {
+        let size = n-span.size+values.len
+        geo_check_length(list,size)?
+        let result = list.items[0..span.start].to_vec()
+        for value in values { result.push(value.clone()) }
+        for i in (span.start+span.size)..n { result.push(list.items[i].clone()) }
+        geo_replace(mut list,size,move result)
+        return
+    }
+    if values.len != span.size {
+        fail GeoListError.ValueError("attempt to assign sequence of size ${values.len} to extended slice of size ${span.size}")
+    }
+    if list.backing == .Single {
+        for i in 0..span.size { list.items[geo_at(span,i)] = values[i].clone() }
+        return
+    }
+    geo_check_length(list,n)?
+    let result: Vec<T> = []
+    for i in 0..n {
+        if geo_position(span,i) is .Some(j) { result.push(values[j].clone()) }
+        else { result.push(list.items[i].clone()) }
+    }
+    geo_replace(mut list,n,move result)
+}
+
+pub fn GeoList.delete_slice<T: std.Clone>(mut list: GeoList<T>,slice: GeoSlice) fails { GeoListError } {
+    let n = list.len()
+    let span = geo_span(slice,n)?
+    let size = n-span.size
+    geo_check_length(list,size)?
+    let result: Vec<T> = []
+    for i in 0..n {
+        if geo_position(span,i).is_none() { result.push(list.items[i].clone()) }
+    }
+    geo_replace(mut list,size,move result)
+}
+
+pub fn GeoList.delete<T: std.Clone>(mut list: GeoList<T>,index: i64) fails { GeoListError } {
+    let at = list.check_index(index)?.to_i64()
+    list.delete_slice(GeoSlice { start: .Some(at),stop: .Some(at+1) })?
+}
+
+pub fn GeoList.pop<T: std.Clone>(mut list: GeoList<T>,index: i64 = -1) -> T fails { GeoListError } {
+    let value = list.get(index)?
+    list.delete(index)?
+    value
+}
+
+pub fn GeoList.extend<T: std.Clone>(mut list: GeoList<T>,values: [T]) fails { GeoListError } {
+    let end = list.len().to_i64()
+    list.set_slice(GeoSlice { start: .Some(end) },values)?
+}
+
+pub fn GeoList.append<T: std.Clone>(mut list: GeoList<T>,value: T) fails { GeoListError } {
+    list.extend([value.clone()])?
+}
+
+pub fn GeoList.insert<T: std.Clone>(mut list: GeoList<T>,index: i64,value: T) fails { GeoListError } {
+    list.set_slice(GeoSlice { start: .Some(index),stop: .Some(index) },[value.clone()])?
+}
+
+pub fn GeoList.index<T: std.Eq>(list: GeoList<T>,value: T) -> u64 fails { GeoListError } {
+    for i in 0..list.len() { if list.items[i] == value { return i } }
+    fail GeoListError.ValueError("Item not found in object")
+}
+
+pub fn GeoList.count<T: std.Eq>(list: GeoList<T>,value: T) -> u64 {
+    let result: u64 = 0
+    for item in list.items { if item == value { result += 1 } }
+    result
+}
+
+pub fn GeoList.remove<T: std.Eq + std.Clone>(mut list: GeoList<T>,value: T) fails { GeoListError } {
+    let at = list.index(value)?
+    list.delete(at.to_i64())?
+}
+
+pub fn GeoList.reverse<T: std.Clone>(mut list: GeoList<T>) fails { GeoListError } {
+    let values = list.slice(GeoSlice { step: .Some(-1) })?
+    list.set_slice(GeoSlice {},values)?
+}
+
+/// Sort a copy before replacing the list, retaining the original order of ties.
+pub fn GeoList.sort<T: std.Clone + std.Ord>(mut list: GeoList<T>,reverse: bool = false) fails { GeoListError } {
+    let output = list.values()
+    if reverse { output.sort_by { a,b => b.cmp(a) } }
+    else { output.sort() }
+    list.set_slice(GeoSlice {},output)?
+}
+
+/// Evaluate the key once per item in source order, even for one element.
+/// Reversing the comparison preserves source order for equal keys.
+pub fn GeoList.sort_by_key<T: std.Clone,K: std.Ord>(mut list: GeoList<T>,
+    key: |T| -> K from { key } fails E,reverse: bool = false) fails { GeoListError,E } {
+    let pairs: Vec<(K,u64)> = []
+    for i in 0..list.len() { pairs.push((key(list.items[i])?,i)) }
+    if reverse { pairs.sort_by { a,b => b.0.cmp(a.0) } }
+    else { pairs.sort_by { a,b => a.0.cmp(b.0) } }
+    let output: Vec<T> = []
+    for (_,i) in pairs { output.push(list.items[i].clone()) }
+    list.set_slice(GeoSlice {},output)?
+}
+
+pub fn GeoList.plus<T: std.Clone>(list: GeoList<T>,right: [T]) -> GeoList<T> {
+    let data = list.values()
+    for item in right { data.push(item.clone()) }
+    GeoList { items: move data,backing: list.backing }
+}
+
+pub fn GeoList.rplus<T: std.Clone>(list: GeoList<T>,left: [T]) -> Vec<T> {
+    let data = left.to_vec()
+    data.append_cloned(list.items)
+    data
+}
+
+pub fn GeoList.add_in_place<T: std.Clone>(mut list: GeoList<T>,right: [T]) fails { GeoListError } {
+    list.extend(right)?
+}
+
+priv fn geo_repeats(size: u64,times: i64) -> u64 fails { GeoListError } {
+    if times <= 0 || size == 0 { return 0 }
+    let count = times.to_u64()
+    if count > std.i64.MAX.to_u64()/size { fail GeoListError.ValueError("Repeated sequence is too long") }
+    count
+}
+
+pub fn GeoList.times<T: std.Clone>(list: GeoList<T>,times: i64) -> GeoList<T> fails { GeoListError } {
+    let count = geo_repeats(list.len(),times)?
+    let data: Vec<T> = []
+    for _ in 0..count { data.append_cloned(list.items) }
+    GeoList { items: move data,backing: list.backing }
+}
+
+pub fn GeoList.rtimes<T: std.Clone>(list: GeoList<T>,times: i64) -> GeoList<T> fails { GeoListError } {
+    list.times(times)?
+}
+
+pub fn GeoList.multiply_in_place<T: std.Clone>(mut list: GeoList<T>,times: i64) fails { GeoListError } {
+    if times <= 0 { list.delete_slice(GeoSlice {})?; return }
+    let count = geo_repeats(list.len(),times)?
+    if count < 2 { return }
+    // Django extends one repetition at a time. If a length limit is hit, the
+    // earlier complete repetitions are retained.
+    let cache = list.values()
+    for _ in 1..count { list.extend(cache)? }
+}
+
+pub fn GeoList.equals<T: std.Eq>(list: GeoList<T>,other: [T]) -> bool {
+    if list.len() != other.len { return false }
+    for i in 0..other.len { if list.items[i] != other[i] { return false } }
+    true
+}
+
+pub fn GeoList.compare<T: std.Ord>(list: GeoList<T>,other: [T]) -> Ordering {
+    for i in 0..std.num.min(list.len(),other.len) {
+        let cmp = list.items[i].cmp(other[i])
+        if !(cmp is .Equal) { return cmp }
+    }
+    list.len().cmp(other.len)
+}
+
+pub fn GeoList.compare_left<T: std.Ord>(list: GeoList<T>,left: [T]) -> Ordering {
+    match list.compare(left) { .Less => .Greater, .Equal => .Equal, .Greater => .Less }
+}
+
+priv fn geo_xy(position: Vec<f64>) -> bool { position.len() == 2 }
+priv fn geo_xyz(position: Vec<f64>) -> bool { position.len() == 3 }
+
+/// Construct a homogeneous coordinate sequence, permitting empty geometries.
+/// This checks ordinate count, not the topology of a containing geometry.
+/// Configure minimum for the target type, e.g. 2 for a line string. As in
+/// ListMixin, use the in-place operations to retain instance restrictions.
+pub fn GeoList.coordinates(points: [Vec<f64>],dimensions: u64,minimum: u64 = 0,
+    storage: GeoListStorage = .Single) -> GeoList<Vec<f64>> fails { GeoListError } {
+    let list = GeoList.new(points,storage)
+    list.minimum = minimum
+    if dimensions == 2 { list.allowed = .Some(geo_xy) }
+    else if dimensions == 3 { list.allowed = .Some(geo_xyz) }
+    else { fail GeoListError.ValueError("Expected 2 or 3 ordinates per coordinate") }
+    for point in points { geo_check_value(list,point)? }
+    geo_check_length(list,list.len())?
+    list
+}

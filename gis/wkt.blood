@@ -1,0 +1,263 @@
+namespace briar
+
+// WKT collection-depth rules adapted from Django 5.2.20 geos/prototypes/io.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn invalid_wkt() -> GeometryError { GeometryError.Invalid("Invalid WKT input.") }
+
+priv fn wkt_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn wkt_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+@derive(Copy)
+priv struct WktScan {
+    at: u64 = 0,
+    coordinates: u64 = 0,
+}
+
+priv fn WktScan.spaces(mut scan: WktScan,input: [u8]) {
+    while scan.at < input.len && wkt_space(input[scan.at]) { scan.at += 1 }
+}
+
+priv fn WktScan.consume(mut scan: WktScan,input: [u8],ch: u8) -> bool {
+    scan.spaces(input)
+    if scan.at >= input.len || input[scan.at] != ch { return false }
+    scan.at += 1
+    true
+}
+
+priv fn WktScan.require(mut scan: WktScan,input: [u8],ch: u8) fails { GeometryError } {
+    if !scan.consume(input,ch) { fail invalid_wkt() }
+}
+
+priv fn WktScan.word(mut scan: WktScan,input: [u8]) -> str fails { GeometryError } {
+    scan.spaces(input)
+    let start = scan.at
+    while scan.at < input.len && wkt_alpha(input[scan.at]) { scan.at += 1 }
+    if scan.at-start > 24 { fail invalid_wkt() }
+    std.text.upper(std.text.from_utf8_lossy(input[start..scan.at]))
+}
+
+priv fn wkt_kind(text: str) -> u64 fails { GeometryError } {
+    match text {
+        "POINT" => 1,
+        "LINESTRING" => 2,
+        "POLYGON" => 3,
+        "MULTIPOINT" => 4,
+        "MULTILINESTRING" => 5,
+        "MULTIPOLYGON" => 6,
+        "GEOMETRYCOLLECTION" => 7,
+        "CIRCULARSTRING" => 8,
+        "LINEARRING" => 13,
+        _ => fail invalid_wkt(),
+    }
+}
+
+priv fn wkt_dimensions(marker: str) -> u64 {
+    match marker {
+        "ZM" => 4,
+        "Z" | "M" => 3,
+        _ => 0,
+    }
+}
+
+priv fn WktScan.header(mut scan: WktScan,input: [u8],inherited: u64) -> (u64,u64,bool)
+    fails { GeometryError } {
+    let name = scan.word(input)?
+    let dims = 0u64
+    for marker in ["ZM","M","Z"] {
+        if name.ends_with(marker) {
+            dims = wkt_dimensions(marker)
+            name = name[0..name.len()-marker.len()].clone()
+            break
+        }
+    }
+    let next = scan.word(input)?
+    if dims == 0 && wkt_dimensions(next) != 0 {
+        dims = wkt_dimensions(next)
+        next = scan.word(input)?
+    }
+    if dims == 0 { dims = inherited }
+    if inherited != 0 && inherited != dims { fail invalid_wkt() }
+    if !next.is_empty() && next != "EMPTY" { fail invalid_wkt() }
+    (wkt_kind(name)?,dims,next == "EMPTY")
+}
+
+priv fn WktScan.digits(mut scan: WktScan,input: [u8]) -> u64 {
+    let start = scan.at
+    while scan.at < input.len && input[scan.at] >= '0' && input[scan.at] <= '9' { scan.at += 1 }
+    scan.at-start
+}
+
+priv fn WktScan.number(mut scan: WktScan,input: [u8]) -> f64 fails { GeometryError } {
+    let start = scan.at
+    if scan.at < input.len && (input[scan.at] == '-' || input[scan.at] == '+') { scan.at += 1 }
+    let digits = scan.digits(input)
+    if scan.at < input.len && input[scan.at] == '.' {
+        scan.at += 1
+        digits += scan.digits(input)
+    }
+    if digits == 0 { fail invalid_wkt() }
+    if scan.at < input.len && (input[scan.at] == 'e' || input[scan.at] == 'E') {
+        scan.at += 1
+        if scan.at < input.len && (input[scan.at] == '-' || input[scan.at] == '+') { scan.at += 1 }
+        if scan.digits(input) == 0 { fail invalid_wkt() }
+    }
+    std.num.parse_f64(std.text.from_utf8_lossy(input[start..scan.at])) ?? fail invalid_wkt()
+}
+
+/// Coordinate tuples have two to four ordinates. Once a dimension has
+/// been declared or inferred, use it for all tuples in the same primitive.
+priv fn WktScan.position(mut scan: WktScan,input: [u8],mut dims: u64) -> (f64,f64)
+    fails { GeometryError } {
+    scan.spaces(input)
+    let x = scan.number(input)?
+    if scan.at == input.len || !wkt_space(input[scan.at]) { fail invalid_wkt() }
+    scan.spaces(input)
+    let y = scan.number(input)?
+    let count = 2u64
+    while scan.at < input.len && wkt_space(input[scan.at]) {
+        scan.spaces(input)
+        if scan.at == input.len || input[scan.at] == ',' || input[scan.at] == ')' { break }
+        if count == 4 { fail invalid_wkt() }
+        let _ = scan.number(input)?
+        count += 1
+    }
+    if dims == 0 { dims = count }
+    if dims != count { fail invalid_wkt() }
+    scan.coordinates += 1
+    (x,y)
+}
+
+priv fn WktScan.line_body(mut scan: WktScan,input: [u8],mut dims: u64,kind: u64)
+    fails { GeometryError } {
+    let first = scan.position(input,mut dims)?
+    let last = first
+    let count = 1u64
+    while scan.consume(input,',') {
+        last = scan.position(input,mut dims)?
+        count += 1
+    }
+    scan.require(input,')')?
+    if count < 2 { fail invalid_wkt() }
+    if kind == 8 && count%2 == 0 { fail invalid_wkt() }
+    if kind == 13 && (count < 4 || first.0 != last.0 || first.1 != last.1) { fail invalid_wkt() }
+}
+
+priv fn WktScan.polygon_body(mut scan: WktScan,input: [u8],mut dims: u64) fails { GeometryError } {
+    while true {
+        scan.require(input,'(')?
+        scan.line_body(input,mut dims,13)?
+        if !scan.consume(input,',') { break }
+    }
+    scan.require(input,')')?
+}
+
+priv fn WktScan.multi_body(mut scan: WktScan,input: [u8],mut dims: u64,kind: u64)
+    fails { GeometryError } {
+    while true {
+        let marker = scan.word(input)?
+        if marker.is_empty() {
+            let nested = scan.consume(input,'(')
+            if kind == 4 {
+                let _ = scan.position(input,mut dims)?
+                if nested { scan.require(input,')')? }
+            } else {
+                if !nested { fail invalid_wkt() }
+                if kind == 5 { scan.line_body(input,mut dims,2)? }
+                else { scan.polygon_body(input,mut dims)? }
+            }
+        } else if marker != "EMPTY" { fail invalid_wkt() }
+        if !scan.consume(input,',') { break }
+    }
+    scan.require(input,')')?
+}
+
+/// Read classic Simple Features WKT, LinearRing, and CircularString. This
+/// low-level reader accepts leading and inner ASCII whitespace. Unbounded
+/// collection nesting uses an explicit stack, never the machine call stack.
+pub fn GeometryReader.read_wkt_bytes(reader: GeometryReader,input: [u8])
+    -> GeometryDescription fails { GeometryError } {
+    let scan = WktScan {}
+    let result = GeometryDescription { geom_type: "" }
+    let stack: Vec<u64> = []
+    while true {
+        let root = stack.is_empty()
+        let inherited = if root { 0u64 } else { stack[stack.len()-1] }
+        let (kind,dims,empty) = scan.header(input,inherited)?
+        if root {
+            result.geom_type = geometry_label(kind)
+            if dims != 0 { result.ordinates = .Some(dims) }
+        }
+        if !empty {
+            scan.require(input,'(')?
+            if kind == 7 {
+                let depth = stack.len()+1
+                geometry_check_depth(reader,depth,"WKT")?
+                if depth > result.collection_depth { result.collection_depth = depth }
+                stack.push(dims)
+                continue
+            }
+            if kind == 1 {
+                let _ = scan.position(input,mut dims)?
+                scan.require(input,')')?
+            } else if kind == 2 || kind == 8 || kind == 13 {
+                scan.line_body(input,mut dims,kind)?
+            } else if kind == 3 {
+                scan.polygon_body(input,mut dims)?
+            } else {
+                scan.multi_body(input,mut dims,kind)?
+            }
+            if root && dims != 0 { result.ordinates = .Some(dims) }
+        }
+
+        // A comma starts a sibling with the same collection depth. Multiple
+        // close parentheses may end several collections at once.
+        while !stack.is_empty() {
+            if scan.consume(input,',') { break }
+            scan.require(input,')')?
+            let _ = stack.pop() ?? fail invalid_wkt()
+        }
+        if stack.is_empty() { break }
+    }
+    scan.spaces(input)
+    if scan.at != input.len { fail invalid_wkt() }
+    result.coordinates = scan.coordinates
+    result
+}
+
+pub fn GeometryReader.read_wkt(reader: GeometryReader,input: str)
+    -> GeometryDescription fails { GeometryError } {
+    reader.read_wkt_bytes(std.bytes.of_str(input))?
+}
+
+pub fn GeometryReader.from_ewkt_bytes(reader: GeometryReader,input: [u8])
+    -> GeometryDescription fails { GeometryError } {
+    let offset = 0u64
+    let srid: Option<i64> = .None
+    for i in 0..input.len {
+        if input[i] != ';' { continue }
+        if i < 6 || std.text.upper(std.text.from_utf8_lossy(input[0..5])) != "SRID=" {
+            fail GeometryError.Value("EWKT has invalid SRID part.")
+        }
+        for j in 5..i {
+            if j == 5 && input[j] == '-' { continue }
+            if input[j] < '0' || input[j] > '9' { fail GeometryError.Value("EWKT has invalid SRID part.") }
+        }
+        let code = std.num.parse_i64(std.text.from_utf8_lossy(input[5..i])) ?? fail GeometryError.Value("EWKT has invalid SRID part.")
+        srid = .Some(code)
+        offset = i+1
+        break
+    }
+    if offset == input.len { fail GeometryError.Value("Expected WKT but got an empty string.") }
+    let geometry = reader.read_wkt_bytes(input[offset..input.len])?
+    geometry.srid = srid
+    geometry
+}
+
+pub fn GeometryReader.from_ewkt(reader: GeometryReader,input: str)
+    -> GeometryDescription fails { GeometryError } {
+    reader.from_ewkt_bytes(std.bytes.of_str(input))?
+}
