@@ -1,0 +1,197 @@
+namespace briar
+
+/// A direct callable or a name resolved on the admin and then the model.
+pub enum AdminReadonlyValue {
+    Name(str),
+    Callable(fn(Record) -> str),
+}
+
+pub struct AdminSystemModel {
+    pub review: AdminModelReview,
+    pub get_form: Option<fn(Model) -> Option<ModelForm>> = .None,
+    pub inlines: Vec<AdminSystemInline> = [],
+    pub get_inlines: Option<fn(Model) -> Vec<AdminSystemInline>> = .None,
+    pub readonly: Vec<AdminReadonlyValue> = [],
+    pub model_methods: Vec<(str,fn(Record) -> str)> = [],
+    pub get_attribute: Option<fn(str) -> Option<fn(Record) -> str>> = .None,
+    pub custom_check: Option<fn(AdminSite, AdminModelReview) -> Vec<CheckMessage>> = .None,
+}
+
+pub fn AdminSystemModel.new(model: Model, options: ModelAdmin = ModelAdmin {}) -> AdminSystemModel {
+    AdminSystemModel { review: AdminModelReview.new(model, options) }
+}
+
+priv fn admin_readonly_items(decl: AdminSystemModel) -> Vec<AdminReadonlyValue> {
+    if !decl.readonly.is_empty() { return decl.readonly.clone() }
+    let items: Vec<AdminReadonlyValue> = []
+    for field in decl.review.options.readonly_fields { items.push(.Name(field.clone())) }
+    items
+}
+
+priv fn admin_system_method(decl: AdminSystemModel, name: str) -> Option<fn(Record) -> str> {
+    for (key, render) in decl.review.display_methods { if key == name { return .Some(render) } }
+    if admin_review_component(decl.review,name) is .Some(.Display(render)) { return .Some(render) }
+    if decl.get_attribute is .Some(resolve) {
+        if resolve(name) is .Some(render) { return .Some(render) }
+    }
+    for (key, render) in decl.model_methods { if key == name { return .Some(render) } }
+    .None
+}
+
+/// Resolve values on the caller's already authorized record. Checking a
+/// readonly declaration resolves callback names without running renderers.
+pub fn AdminSystemModel.readonly_value(decl: AdminSystemModel, index: u64, obj: Record) -> Option<str> {
+    let entries = admin_readonly_items(decl)
+    if index >= entries.len() { return .None }
+    match entries[index] {
+        .Callable(render) => .Some(render(obj).clone()),
+        .Name(name) => {
+            if admin_system_method(decl, name) is .Some(render) { return .Some(render(obj).clone()) }
+            decl.review.display_value(name, obj)
+        }
+    }
+}
+
+priv fn admin_system_readonly(decl: AdminSystemModel, app: str, mut issues: Vec<AdminCheck>) -> Vec<str> {
+    let entries = admin_readonly_items(decl)
+    let names: Vec<str> = []
+    let model = decl.review.model.clone()
+    let owner = decl.review.options.name.clone()
+    for i in 0..entries.len() {
+        let .Name(key) = entries[i] else { continue }
+        if model.field(key).is_some() { names.push(key.clone()) }
+        else if model_declared(decl.review.spec, key).is_none() && admin_system_method(decl, key).is_none() {
+            issues.push(admin_issue(owner, "E035", "The value of 'readonly_fields[$i]' refers to '$key', which is not a callable, an attribute of '$owner', or an attribute of '$app.${model.table}'."))
+        }
+    }
+    names
+}
+
+priv fn admin_system_layout(review: AdminModelReview, mut issues: Vec<AdminCheck>) {
+    if review.options.fieldsets.is_empty() && !repeated_admin_names(review.options.fields) {
+        admin_system_through(review, review.options.fields, "fields", mut issues)
+    }
+    let seen: Vec<str> = []
+    for i in 0..review.options.fieldsets.len() {
+        let (_, fields) = review.options.fieldsets[i]
+        seen.append_cloned(fields)
+        if !repeated_admin_names(seen) {
+            admin_system_through(review, fields, "fieldsets[$i][1][\"fields\"]", mut issues)
+        }
+    }
+}
+
+pub fn AdminSite.check_declaration(site: AdminSite, decl: AdminSystemModel) -> Vec<AdminCheck> {
+    let review = decl.review.clone()
+    let owner = review.options.name.clone()
+    let issues: Vec<AdminCheck> = []
+    if decl.get_form is .Some(build) {
+        let form = build(review.model) ?? return [admin_issue(owner,"E016","The value of 'form' must inherit from 'BaseModelForm'.")]
+        review.form = .Some(form.clone())
+    }
+    if review.form is .Some(form) && form.model.table != review.model.table {
+        return [admin_issue(owner,"E016","The value of 'form' must inherit from 'BaseModelForm'.")]
+    }
+    // A component catalog is usable while the site is still being populated.
+    // Reverse paths must not depend on completed admin registrations.
+    for (_, component) in review.components {
+        if component is .Model(model) && model_lookup(review.spec,review.catalog,model.table).is_none() {
+            let spec = model.specification()
+            // Storage-only foreign keys hide reverse names by default. A
+            // declared intermediary implies a reverse query path. Keep
+            // explicit catalog overrides (including a hidden name) intact.
+            for (_, link) in review.through {
+                if link.through_table != model.table || link.source_model != review.model.table { continue }
+                for field in mut spec.fields {
+                    if field.column == link.from_col && field.target == review.model.table { field.related_name = .None }
+                }
+            }
+            review.catalog.push(move spec)
+        }
+    }
+    for entry in site.registrations {
+        if model_lookup(review.spec,review.catalog,entry.model.table).is_none() {
+            review.catalog.push(entry.model.specification())
+        }
+    }
+    admin_system_layout(review, mut issues)
+    review.options.readonly_fields = admin_system_readonly(decl, site.app, mut issues)
+    let filters = std.mem.take(mut review.options.list_filter)
+    for issue in site.review_admin(review) {
+        // Django reserves unknown layout names for extra form fields. Keep
+        // Briar's stricter B001 on explicitly supplied forms only.
+        if issue.id == "admin.B001" && review.form.is_none() { continue }
+        issues.push(issue.clone())
+    }
+    for i in 0..filters.len() {
+        let key = filters[i].clone()
+        if admin_review_path(review,key).is_none() {
+            issues.push(admin_issue(owner,"E116","The value of 'list_filter[$i]' refers to '$key', which does not refer to a Field."))
+        }
+    }
+    let children = if decl.get_inlines is .Some(build) { build(review.model).clone() } else { decl.inlines.clone() }
+    for child in children { issues.append_move(site.check_inline(review.model,child)) }
+    issues
+}
+
+pub fn AdminSite.check_declaration_json(site: AdminSite, model: Model, owner: str, source: str) -> Vec<AdminCheck> {
+    let options = match try ModelAdmin.from_layout_json(source, owner) {
+        .Ok(parsed) => parsed.clone(), .Err(error) => return [error.clone()],
+    }
+    site.check_declaration(AdminSystemModel.new(model,options))
+}
+
+/// Keep check callbacks with the registrations that own them. Checks are
+/// deferred until run(), so they can rely on later registrations.
+pub struct AdminCheckSite {
+    pub site: AdminSite,
+    pub enable_nav_sidebar: bool = true,
+    priv declarations: Vec<AdminSystemModel> = [],
+}
+
+pub fn AdminCheckSite.register(mut target: AdminCheckSite, decl: AdminSystemModel) fails { AdminError } {
+    target.site.register(decl.review.model,decl.review.options)?
+    target.declarations.push(decl.clone())
+}
+
+pub fn AdminCheckSite.unregister(mut target: AdminCheckSite, model: Model) fails { AdminError } {
+    target.site.unregister(model)?
+    let kept: Vec<AdminSystemModel> = []
+    for decl in target.declarations {
+        if decl.review.model.table != model.table { kept.push(decl.clone()) }
+    }
+    target.declarations = move kept
+}
+
+pub fn AdminCheckSite.run(target: AdminCheckSite, scope: CheckScope = CheckScope {}) -> Vec<CheckMessage> {
+    let issues: Vec<CheckMessage> = []
+    if !scope.apps.is_empty() && !scope.apps.contains(target.site.app) { return [] }
+    for entry in target.site.registrations {
+        let active = AdminSystemModel.new(entry.model,entry.options)
+        for decl in target.declarations {
+            if decl.review.model == entry.model && decl.review.options == entry.options {
+                active = decl.clone()
+                break
+            }
+        }
+        if active.custom_check is .Some(check) {
+            issues.append_move(check(target.site,active.review).clone())
+        } else {
+            for issue in target.site.check_declaration(active) { issues.push(issue.message()) }
+        }
+    }
+    issues
+}
+
+/// Snapshot the selected sites into a standard tagged CheckRegistry entry.
+pub fn CheckRegistry.register_admin(mut registry: CheckRegistry, sites: [AdminCheckSite],
+    dependencies: AdminDependencies = AdminDependencies {}, scope: CheckScope = CheckScope {}) fails { CommandError } {
+    let sidebar = false
+    let issues: Vec<CheckMessage> = []
+    for target in sites {
+        if target.enable_nav_sidebar { sidebar = true }
+        issues.append_move(target.run(scope))
+    }
+    issues.append_move(dependencies.check(sidebar))
+    registry.register(SystemCheck { name: "admin", tags: ["admin"], issues: move issues })?
+}
