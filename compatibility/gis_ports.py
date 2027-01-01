@@ -22,6 +22,7 @@ CORE = ports.FRAMEWORK / "gis_engine_ext.blood"
 EVIDENCE = ports.FILES / "gis-ports.json"
 LIST = "gis_tests.geos_tests.test_mutable_list.ListMixinTest."
 SCOPES = (
+    "gis_tests.geos_tests.test_geos_mutation.GEOSMutationTest.",
     "gis_tests.gdal_tests.test_driver.DriverTest.",
     "gis_tests.geos_tests.test_io.GEOSIOTest.",
     "gis_tests.geos_tests.test_geos.GEOSTest.",

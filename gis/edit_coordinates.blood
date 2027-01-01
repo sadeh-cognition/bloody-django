@@ -1,0 +1,163 @@
+namespace briar
+
+// Coordinate replacement is transactional. Validate a new WKB value and
+// read it through GEOS before replacing the original owned geometry.
+pub fn Topology.from_ordinates(values: [f64]) -> Topology needs { TopologyApi } fails { GisError } {
+    if values.len != 2 && values.len != 3 { fail GisError.TypeError("A point requires two or three ordinates.") }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(1)
+    bytes.push_u32_le(if values.len == 3 { 0x80000001u32 } else { 1u32 })
+    for v in values {
+        if !v.is_finite() { fail GisError.ValueError("Point ordinates must be finite.") }
+        bytes.push_u64_le(v.to_bits())
+    }
+    Topology.from_wkb(bytes.view_of())?
+}
+
+pub fn Topology.point_values(shape: Topology) -> Vec<f64> fails { GisError } {
+    let data = shape.encoded.view_of()
+    if data.len < 5 || data[0] != 1 || data[1] != 1 || (data.len != 21 && data.len != 29) {
+        fail GisError.TypeError("Expected a point.")
+    }
+    let coords: Vec<f64> = []
+    for i in 0..((data.len-5)/8) {
+        let v = topo_little_f64(data,5+8*i)
+        if !v.is_finite() { fail GisError.ValueError("Expected a non-empty point.") }
+        coords.push(v)
+    }
+    move coords
+}
+
+pub fn Topology.ordinate(shape: Topology,index: i64) -> f64 fails { GisError,GeoListError } {
+    let values = shape.point_values()?
+    GeoList.new(values.view_of()).get(index)?
+}
+
+pub fn Topology.replace_point(mut shape: Topology,values: [f64]) needs { TopologyApi } fails { GisError } {
+    if shape.encoded.len() < 5 || shape.encoded[1] != 1 { fail GisError.TypeError("Expected a point.") }
+    let next = Topology.from_ordinates(values)?
+    next.srid = shape.srid
+    shape = move next
+}
+
+pub fn Topology.set_ordinate(mut shape: Topology,index: i64,value: f64)
+    needs { TopologyApi } fails { GisError,GeoListError } {
+    let values = shape.point_values()?
+    let i = GeoList.new(values.view_of()).check_index(index)?
+    values[i] = value
+    shape.replace_point(values.view_of())?
+}
+
+pub fn Topology.replace_xy(mut shape: Topology,x: f64,y: f64) needs { TopologyApi } fails { GisError } {
+    let values = shape.point_values()?
+    values[0] = x
+    values[1] = y
+    shape.replace_point(values.view_of())?
+}
+
+priv fn write_edit_xy(mut buffer: std.bytes.Bytes,points: [(f64,f64)],multi: bool) fails { GisError } {
+    let stride = if multi { 21u64 } else { 16u64 }
+    if buffer.view_of().len > TOPOLOGY_MAX_BYTES-4 || points.len > (TOPOLOGY_MAX_BYTES-4-buffer.view_of().len)/stride {
+        fail GisError.ValueError("Geometry input is too large.")
+    }
+    buffer.push_u32_le(points.len.to_u32())
+    for pair in points {
+        if !pair.0.is_finite() || !pair.1.is_finite() { fail GisError.ValueError("Expected finite coordinates.") }
+        if multi { buffer.push_byte(1)
+            buffer.push_u32_le(1) }
+        buffer.push_u64_le(pair.0.to_bits())
+        buffer.push_u64_le(pair.1.to_bits())
+    }
+}
+
+pub fn Topology.xy_line(points: [(f64,f64)]) -> Topology needs { TopologyApi } fails { GisError } {
+    if points.len == 1 { fail GisError.ValueError("A nonempty line requires at least two points.") }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(1)
+    bytes.push_u32_le(2)
+    write_edit_xy(mut bytes,points,false)?
+    Topology.from_wkb(bytes.view_of())?
+}
+
+pub fn Topology.xy_collection(points: [(f64,f64)]) -> Topology needs { TopologyApi } fails { GisError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(1)
+    bytes.push_u32_le(4)
+    write_edit_xy(mut bytes,points,true)?
+    Topology.from_wkb(bytes.view_of())?
+}
+
+pub fn Topology.xy_polygon(rings: [Vec<(f64,f64)>]) -> Topology needs { TopologyApi } fails { GisError } {
+    if rings.len > TOPOLOGY_MAX_BYTES/68 { fail GisError.ValueError("Too many rings.") }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(1)
+    bytes.push_u32_le(3)
+    bytes.push_u32_le(rings.len.to_u32())
+    for ring in rings {
+        if ring.len() < 4 || ring[0] != ring[ring.len()-1] { fail GisError.ValueError("Expected closed rings.") }
+        write_edit_xy(mut bytes,ring.view_of(),false)?
+    }
+    Topology.from_wkb(bytes.view_of())?
+}
+
+pub fn Topology.read_xy(shape: Topology) -> Vec<(f64,f64)> fails { GisError } {
+    let source = shape.encoded.view_of()
+    let err = "Expected an XY line or multipoint with non-empty points."
+    if source.len < 9 || source[0] != 1 || (source[1] != 2 && source[1] != 4) || shape.has_z() {
+        fail GisError.TypeError(err)
+    }
+    let multi = source[1] == 4
+    let at = 5u64
+    let count = wkb_uint(source,mut at,true) ?? fail GisError.TypeError(err)
+    let step = if multi { 21u64 } else { 16u64 }
+    if count*step != source.len-9 { fail GisError.TypeError(err) }
+    let result: Vec<(f64,f64)> = []
+    for _ in 0..count {
+        if multi {
+            if source[at] != 1 || source[at+1] != 1 || source[at+4] != 0 { fail GisError.TypeError(err) }
+            at += 5
+        }
+        let x = topo_little_f64(source,at)
+        let y = topo_little_f64(source,at+8)
+        if !x.is_finite() || !y.is_finite() { fail GisError.ValueError(err) }
+        result.push((x,y))
+        at += 16
+    }
+    move result
+}
+
+pub fn Topology.set_vertex(mut shape: Topology,index: i64,pair: (f64,f64))
+    needs { TopologyApi } fails { GisError,GeoListError } {
+    let points = shape.read_xy()?
+    let i = GeoList.new(points.view_of()).check_index(index)?
+    points[i] = pair
+    if shape.encoded[1] == 4 { shape.replace_points(points.view_of())? }
+    else { shape.replace_line(points.view_of())? }
+}
+
+pub fn Topology.replace_line(mut shape: Topology,items: [(f64,f64)]) needs { TopologyApi } fails { GisError } {
+    if shape.encoded.len() < 5 || shape.encoded[1] != 2 || shape.has_z() {
+        fail GisError.TypeError("Expected an XY line.")
+    }
+    let next = Topology.xy_line(items)?
+    next.srid = shape.srid
+    shape = move next
+}
+
+pub fn Topology.replace_rings(mut shape: Topology,items: [Vec<(f64,f64)>]) needs { TopologyApi } fails { GisError } {
+    if shape.encoded.len() < 5 || shape.encoded[1] != 3 || shape.has_z() {
+        fail GisError.TypeError("Expected an XY polygon.")
+    }
+    let next = Topology.xy_polygon(items)?
+    next.srid = shape.srid
+    shape = move next
+}
+
+pub fn Topology.replace_points(mut shape: Topology,items: [(f64,f64)]) needs { TopologyApi } fails { GisError } {
+    if shape.encoded.len() < 5 || shape.encoded[1] != 4 || shape.has_z() {
+        fail GisError.TypeError("Expected an XY multipoint.")
+    }
+    let next = Topology.xy_collection(items)?
+    next.srid = shape.srid
+    shape = move next
+}

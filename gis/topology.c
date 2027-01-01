@@ -73,6 +73,10 @@ int32_t briar_topology_apply(int32_t operation,
         break;
     case 11: result = GEOSInterpolate_r(ctx, a, number); break;
     case 12: result = GEOSInterpolateNormalized_r(ctx, a, number); break;
+    case 14: result = GEOSGetCentroid_r(ctx, a); break;
+    case 15: result = GEOSBoundary_r(ctx, a); break;
+    case 16: result = GEOSConvexHull_r(ctx, a); break;
+    case 17: result = GEOSEnvelope_r(ctx, a); break;
     case 20: data = (unsigned char *)GEOSRelate_r(ctx, a, b); break;
     case 21: data = (unsigned char *)GEOSisValidReason_r(ctx, a); break;
     case 22: {
@@ -156,6 +160,10 @@ double briar_topology_measure(int32_t operation,
     case 21: truth = GEOSisClosed_r(ctx, a); break;
     case 22: if (!GEOSLength_r(ctx, a, &value)) value = -1.0; break;
     case 23: if (!GEOSArea_r(ctx, a, &value)) value = -1.0; break;
+    case 24: truth = GEOSisSimple_r(ctx, a); break;
+    case 25: truth = GEOSisRing_r(ctx, a); break;
+    case 26: truth = GEOSisEmpty_r(ctx, a); break;
+    case 27: value = GEOSGeomTypeId_r(ctx, a); break;
     default: break;
     }
     if (truth == 0 || truth == 1) value = truth;
