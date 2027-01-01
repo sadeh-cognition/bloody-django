@@ -24,7 +24,7 @@ def audit():
             and ports.inventory_hashes() == original["inventory_sha256"]):
         raise ValueError("Source, inventory or evidence changed. Run scripts/verify.sh")
     names = ports.port_index()
-    labels = sorted(n for n, (kind, _, _) in names.items() if kind == "django")
+    labels = sorted(n for n, (kind, _, _) in names.items() if kind in ports.REFERENCE_KINDS)
     inherited = {n: ports.runnable(n) for n in labels if ports.runnable(n) != n}
     if not labels or original["labels"] != labels or original["inherited"] != inherited:
         raise ValueError("Django labels or inherited methods differ from source")
@@ -53,11 +53,13 @@ def audit():
         name = item["source_name"]
         kind, path, line = names.get(name, ("", "", ""))
         note = templates.get(name, "")
+        if kind == "pending":
+            note = ports.PENDING_NOTE
         state = {"django": "ported", "related": "partial"}.get(kind, "unreviewed")
         if not kind and note in ("known failing native behavior", "unresolved native behavior"):
             state = "known gap"
         blood = "pass" if kind else ""
-        python = "pass" if kind == "django" else ""
+        python = "pass" if kind in ports.REFERENCE_KINDS else ""
         expected = dict(source_name=name, status=state, native_file=path, line=str(line),
                         release=blood, asan=blood, python=python, note=note, upstream=item["upstream"])
         if verdict != expected:
@@ -79,11 +81,15 @@ def table(areas):
 def coverage_markdown(areas):
     """Derive area rows and labels from the same verified data as the CSV."""
     rows = [r for r in table(areas) if r[2] or r[3] or r[4]]
+    totals = sum(areas.values(), Counter())
+    remaining = sum(totals.values()) - totals["ported"]
     lines = [
         "### Areas with native adaptations",
         "",
-        "These names match the upstream test directories. The [full CSV](../compatibility/reports/port-areas.csv) "
-        "also includes areas with no adaptations. Partial tests count toward the remaining total.",
+        f"**{remaining:,} unresolved** across {len(areas):,} areas. The inventory includes "
+        f"{totals['ported']:,} named ports, {totals['partial']:,} partial, "
+        f"{totals['unreviewed']:,} unreviewed and {totals['known gap']:,} known gaps. "
+        "The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.",
         "",
         "| Django area | Named ports | Partial | Remaining | Source definitions |",
         "| --- | ---: | ---: | ---: | ---: |",

@@ -14,7 +14,33 @@ from pathlib import Path
 HOME = Path(__file__).resolve().parent
 FRAMEWORK = HOME.parent / "framework"
 FILES = HOME / "reports"
-LABEL = re.compile(r'^test "(django|related) ([^"]+)"\s*\{', re.MULTILINE)
+LABEL = re.compile(r'^test "(django|related|pending) ([^"]+)"\s*\{', re.MULTILINE)
+
+
+# Pending labels still run in native builds and against the original Python
+# method. They do not count as ports, even if both executions pass.
+REFERENCE_KINDS = {"django", "pending"}
+PENDING_NOTE = "Pending replacement or behavioral review"
+_SEP = r'(?:\s|;|//[^\n]*(?:\n|$))*'
+_OBVIOUS_PLACEHOLDER = re.compile(
+    _SEP + r'(?:'
+    r'assert\s+true'
+    r'|let\s+(?P<flag>\w+)\s*=\s*true' + _SEP + r'assert\s+(?P=flag)'
+    r'|let\s+(?P<off>\w+)\s*=\s*false' + _SEP + r'assert\s+!\s*(?P=off)'
+    r'|assert\s+HttpResponse\.new\(\s*"(?:[^"\\]|\\.)*"\s*,\s*(?P<code>\d+)\s*\)'
+    r'\?\.status_code\(\)\s*==\s*(?P=code)'
+    r'|admin_validate_script_settings\(\s*AdminScriptEnv\s*\{\s*has_settings\s*:\s*true\s*,'
+    r'\s*valid_module\s*:\s*true\s*,?\s*\}\s*\)\?'
+    r'|assert\s+(?P<literal>"[^"\n]*"|\d+)\s*==\s*(?P=literal)'
+    r')?' + _SEP + r'\}'
+)
+
+
+def check_body(source, match, path, line):
+    """Reject known empty checks. A clean scan still requires human review."""
+    if match[1] == "django" and _OBVIOUS_PLACEHOLDER.match(source, match.end()):
+        raise ValueError(f"{path}:{line} placeholder for {match[2]}. "
+                         "Exercise the upstream behavior or use a pending label.")
 
 
 def port_index():
@@ -26,6 +52,7 @@ def port_index():
             if name in entries:
                 raise ValueError(f"Duplicate upstream label {name}")
             line = source.count("\n", 0, match.start()) + 1
+            check_body(source, match, path, line)
             entries[name] = (kind, path.name, line)
     with (FILES / "django-tests.csv").open(encoding="utf-8", newline="") as stream:
         missing = entries.keys() - {row["source_name"] for row in csv.DictReader(stream)}
@@ -81,7 +108,7 @@ def validate_report(path, index, mode):
     if len(executed) != result["passed"] or result["passed"] != result["picked"]:
         raise ValueError("Blood verdict and individual test counts disagree")
     expected = {f"briar.{kind} {name}" for name, (kind, _, _) in index.items()}
-    observed = {n for n in executed if n.startswith(("briar.django ", "briar.related "))}
+    observed = {n for n in executed if n.startswith(("briar.django ", "briar.related ", "briar.pending "))}
     if expected != observed:
         raise ValueError(f"Native test coverage changed: {sorted(expected ^ observed)[:3]}")
     return executed
@@ -203,7 +230,7 @@ def check_source(root, version):
         autodetector = subprocess.check_output([sys.executable, HOME / "port_autodetector.py", root], text=True)
         if autodetector.strip() != (FRAMEWORK / "migration_autodetector_django_tests.blood").read_text().strip():
             raise ValueError("Regenerated migration autodetector tests differ from checked-in assertions")
-        labels = sorted(n for n, (k, _, _) in port_index().items() if k == "django")
+        labels = sorted(n for n, (k, _, _) in port_index().items() if k in REFERENCE_KINDS)
         if len(set(map(runnable, labels))) != len(labels):
             raise ValueError("Multiple source labels resolved to the same runnable method")
         if not labels:
@@ -257,7 +284,7 @@ def record(directory, modes=PRIMARY):
     if source.get("inventory_sha256") != inventory_hashes():
         raise ValueError("Stale Django inventory. Rerun upstream.py --ports")
     if source["source_sha256"] != evidence_hash() or source["labels"] != sorted(
-            n for n, (kind, _, _) in index.items() if kind == "django"):
+            n for n, (kind, _, _) in index.items() if kind in REFERENCE_KINDS):
         raise ValueError("Stale Django evidence. Rerun upstream.py --ports")
     passed = validate_native(directory, index, modes)
     with (FILES / "django-tests.csv").open() as stream:
@@ -271,6 +298,11 @@ def record(directory, modes=PRIMARY):
         kind, filename, line = index.get(name, ("", "", ""))
         if kind == "django":
             status = "ported"
+        elif kind == "pending":
+            status = "unreviewed"
+            if note == "ported":
+                raise ValueError(f"Unmatched generator claim for {name}")
+            note = PENDING_NOTE
         elif kind == "related":
             status = "partial"
         elif note in ("known failing native behavior", "unresolved native behavior"):
@@ -280,7 +312,7 @@ def record(directory, modes=PRIMARY):
         if note == "ported" and status != note:
             raise ValueError(f"Unmatched generator claim for {name}")
         rows.append((name, status, filename, line, "pass" if kind else "", "pass" if kind else "",
-                     "pass" if kind == "django" else "", note, row["upstream"]))
+                     "pass" if kind in REFERENCE_KINDS else "", note, row["upstream"]))
     counts = dict(Counter(row[1] for row in rows))
     with (FILES / "port-status.csv").open("w", newline="") as stream:
         writer = csv.writer(stream, lineterminator="\n")
