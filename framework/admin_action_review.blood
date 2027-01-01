@@ -1,0 +1,220 @@
+namespace briar
+
+/// Local action effects. Mail is prepared for the caller-owned outbox.
+pub enum AdminActionOutput { Mail(EmailMessage), Download(StreamingHttpResponse), Response(http.Response), Done }
+
+pub struct AdminReviewAction {
+    pub name: str,
+    pub description: str = "",
+    pub permissions: Vec<str> = [],
+    pub run: fn(AdminSelection) -> AdminActionOutput,
+}
+
+pub struct AdminActionForm { pub media: FormMedia = FormMedia {} }
+pub enum AdminDeleteDecision { Allow(str), Deny }
+
+pub struct AdminActionOptions {
+    pub actions: Vec<AdminReviewAction> = [],
+    pub form: AdminActionForm = AdminActionForm {},
+    pub change_url: bool = true,
+    pub get_deleted_objects: Option<fn(DeletionPlan) -> Vec<str>> = .None,
+    pub delete_queryset: Option<fn(AdminSelection) -> AdminDeleteDecision> = .None,
+}
+
+pub struct AdminActionPage {
+    pub response: http.Response,
+    pub stream: Option<StreamingHttpResponse> = .None,
+    pub action_form: Option<AdminActionForm> = .None,
+    pub media: FormMedia = FormMedia {},
+    pub template: Option<TemplateResponse> = .None,
+    pub log_batch_size: i64 = 0,
+    pub template_used: str = "",
+    priv mail: Option<EmailMessage> = .None,
+}
+
+pub struct AdminActionReview {
+    priv site: AdminSite,
+    priv options: Vec<(str,AdminActionOptions)> = [],
+    pub media: FormMedia = FormMedia {},
+    pub numbers: NumberFormat = NumberFormat {},
+    pub templates: TemplateEngines = TemplateEngines.new(),
+}
+
+pub fn AdminActionReview.new(site: AdminSite) -> AdminActionReview {
+    let review = AdminActionReview { site: site.clone() }
+    review.site.enable_actions()
+    review
+}
+
+priv fn review_callback_required(_selection: AdminSelection) -> AdminEffect { .Respond(http.Response.status(403)) }
+
+/// Retain the registry's permission filtering and ordering. The underlying
+/// admin refuses extended actions unless dispatched by this controller.
+pub fn AdminActionReview.configure(mut review: AdminActionReview, model: Model, options: AdminActionOptions)
+    fails { AdminError } {
+    let entry = admin_lookup(review.site,model.table) ?? fail AdminError.NotRegistered(model.table.clone())
+    if entry.model != model { fail AdminError.Configuration("Admin model mismatch.") }
+    for (name,_) in review.options {
+        if name == model.table { fail AdminError.AlreadyRegistered(name.clone()) }
+    }
+    let actions: Vec<AdminAction> = []
+    for (key,items) in review.site.local_actions {
+        if key == model.table { actions.append_cloned(items) }
+    }
+    if !options.actions.is_empty() {
+        for a in options.actions {
+            if a.name == "delete_selected" { fail AdminError.Configuration("Reserved deletion action.") }
+            actions.push(AdminAction { name: a.name.clone(), description: a.description.clone(),
+                permissions: a.permissions.clone(), run: review_callback_required })
+        }
+        review.site.set_actions(model,.Some(move actions))?
+    }
+    if !options.change_url {
+        for i in 0..review.site.registrations.len() {
+            if review.site.registrations[i].model.table == model.table {
+                review.site.registrations[i].options.list_display_links = .None
+            }
+        }
+    }
+    review.options.push((model.table.clone(),options.clone()))
+}
+
+priv fn review_options(review: AdminActionReview, key: str) -> AdminActionOptions {
+    for (name,options) in review.options { if key == name { return options.clone() } }
+    AdminActionOptions {}
+}
+
+priv fn review_response(move reply: http.Response) -> AdminActionPage { AdminActionPage { response: move reply } }
+priv fn review_status(code: u16) -> AdminActionPage { review_response(http.Response.status(code)) }
+
+priv fn review_warning(mut db: bsqlite.Database, req: WebRequest, entry: AdminRegistration, text: str)
+    -> AdminActionPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let session = Session.from_request(req,mut db)?
+    let messages = MessageStorage.from_session(mut session) ?? fail bsqlite.Error.Corrupt
+    messages.add(.Warning,text) ?? fail bsqlite.Error.Usage
+    let response = redirect_to(admin_action_path(req,entry))
+    review_response(messages.finish(mut session,mut db,move response)?)
+}
+
+priv fn review_list(review: AdminActionReview, mut db: bsqlite.Database, req: WebRequest,
+    actor: User, entry: AdminRegistration) -> AdminActionPage
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let response = admin_changelist(req,mut db,actor,review.site,entry)?
+    if response.status != 200 { return review_response(move response) }
+    let body = std.text.from_utf8_lossy(response.body.as_bytes())
+    let options = review_options(review,entry.model.table)
+    let form: Option<AdminActionForm> = .None
+    let media = review.media.clone()
+    if body.contains("id=\"admin-actions\"") {
+        form = .Some(options.form.clone())
+        media = media.plus(options.form.media)
+        let plural = entry.model.table.replace("_"," ")
+        let raw = entry.model.table.clone()
+        body = body.replace("Delete selected ${raw}s</option>","Delete selected ${plural}s</option>")
+    }
+    let scripts = media.render()
+    body = body.replace("</head>","$scripts</head>")
+    let session = Session.from_request(req,mut db)?
+    let messages = MessageStorage.from_session(mut session) ?? fail bsqlite.Error.Corrupt
+    if !messages.is_empty() {
+        let html = "<ul class=\"messagelist\">"
+        for msg in messages.read() { html.push("<li>${html_escape(msg.text)}</li>") }
+        body = body.replace("<main>","<main>$html</ul>")
+    }
+    response.body = page(200,move body).body
+    AdminActionPage { response: messages.finish(mut session,mut db,move response)?, action_form: move form, media: move media }
+}
+
+priv fn review_post(review: AdminActionReview, mut db: bsqlite.Database, req: WebRequest,
+    actor: User, entry: AdminRegistration) -> AdminActionPage
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let names = req.post.getlist("action")
+    let index = req.post.get("index") ?? "0"
+    let pos = std.num.parse_u64(index) ?? return review_status(400)
+    if req.post.getlist("index").len() > 1 || "$pos" != index || names.len() > 2 || pos >= names.len() ||
+        (names.len() > 1 && !req.post.contains("index")) { return review_status(400) }
+    let name = names[pos].clone()
+    let actions = review.site.get_actions(mut db,actor,entry.model,req.query.contains("_popup"))?
+    let chosen: Option<AdminAction> = for candidate in actions {
+        if candidate.name == name { break .Some(candidate.clone()) }
+    } else { .None }
+    let .Some(action) = chosen else { return review_warning(mut db,req,entry,"No action selected.")? }
+    let model = entry.model.clone()
+    let across = req.post.get("select_across") ?? "0"
+    if req.post.getlist("select_across").len() > 1 || (across != "0" && across != "1") {
+        return review_status(400)
+    }
+    let ids = req.post.getlist("_selected_action")
+    if ids.len() > 500 { return review_status(413) }
+    if ids.is_empty() && across != "1" {
+        return review_warning(mut db,req,entry,"Items must be selected in order to perform actions on them. No items have been changed.")?
+    }
+    let keys: Vec<i64> = []
+    for value in ids {
+        let n = std.num.parse_i64(value) ?? return review_status(400)
+        if n <= 0 || "$n" != value || keys.contains(n) { return review_status(400) }
+        keys.push(n)
+    }
+    let options = review_options(review,model.table)
+    let query = model.objects()
+    let term = req.query.get("q") ?? ""
+    if term.contains("\0") { return review_status(400) }
+    admin_apply_search(review.site,entry,mut db,actor,mut query,term)?
+    let _ = admin_apply_filters(mut query,entry.options.list_filter,req.query)?
+    if across == "0" { query.where_q(Q.one_of("id",ids)) }
+    query.order_by("id",false)
+    query.limit(501)
+    let rows = query.all(mut db)?
+    if rows.len() > 500 { return review_status(413) }
+    let selection = AdminSelection { model: model.clone(), rows: rows.clone(), actor: actor.clone(), params: req.query.clone() }
+    if name == "delete_selected" {
+        let run = action.run
+        if run(selection) is .Delete { return review_delete(review,mut db,req,entry,selection)? }
+    }
+    if rows.is_empty() || (across == "0" && rows.len() != keys.len()) { return review_status(409) }
+    for item in options.actions {
+        if item.name != name { continue }
+        let run = item.run
+        let output = run(selection)
+        let back = admin_action_path(req,entry)
+        match output {
+            .Mail(email) => return AdminActionPage { response: redirect_to(back), mail: .Some(email.clone()) },
+            .Response(reply) => return review_response(reply.clone()),
+            .Download(stream) => return AdminActionPage { response: http.Response.status(stream.head.status_code()), stream: .Some(stream.clone()) },
+            .Done => return review_response(redirect_to(back)),
+        }
+    }
+    review_response(admin_execute_action(review.site,req,mut db,actor,entry,action)?)
+}
+
+/// Run after normal routing and CSRF middleware. Resolve the current account
+/// and authorizations inside the same transaction as the selection.
+pub fn AdminActionReview.view(review: AdminActionReview, req: WebRequest, mut db: bsqlite.Database, mut outbox: MailOutbox)
+    -> AdminActionPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine } fails { bsqlite.Error, EmailError } {
+    if !review.site.check().is_empty() { fail bsqlite.Error.Usage }
+    let result = db_atomic(mut db,|mut tx: bsqlite.Database| -> AdminActionPage {
+        if req.match_info.name != "admin:view" {
+            return review_editor(review,mut tx,req)?
+        }
+        let key = req.cookie("sessionid") ?? ""
+        let actor = session_user(mut tx,key)? ?? return review_response(redirect_to("/admin/login/"))
+        if !actor.staff { return review_status(403) }
+        let table = req.match_info.args.get("model") ?? ""
+        let entry = admin_lookup(review.site,table) ?? return review_status(404)
+        if !admin_allowed(mut tx,actor,entry.model,.View)? { return review_status(403) }
+        if req.method == .Post && req.post.contains("action") && !req.post.contains("_save") {
+            return review_post(review,mut tx,req,actor,entry)?
+        }
+        review_list(review,mut tx,req,actor,entry)?
+    }) catch {
+        bsqlite.Error.Constraint => return review_status(409),
+        bsqlite.Error.Mismatch | bsqlite.Error.ResourceLimit => return review_status(400),
+        other => fail other,
+    }
+    if result.mail is .Some(message) {
+        let _ = outbox.send(message)?
+        result.mail = .None
+    }
+    result.response = result.response.with_header("Cache-Control","max-age=0, no-cache, no-store, must-revalidate, private")
+    result
+}

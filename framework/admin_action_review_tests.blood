@@ -1,0 +1,547 @@
+namespace briar
+
+// Adapted from tests/admin_views/test_actions.py and admin.py in Django
+// 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+priv fn review_fixture_db() -> bsqlite.Database needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_database(":memory:")?
+    errdefer bsqlite.Database.close(move db)
+    db_migrate(mut db,[Migration { version: 1, models: auth_models() }],1)?
+    session_model().create(mut db)?
+    install_admin_log(mut db)?
+    let _ = db.exec("CREATE TABLE subscriber(id INTEGER PRIMARY KEY,name TEXT,email TEXT); CREATE TABLE external_subscriber(id INTEGER PRIMARY KEY REFERENCES subscriber(id) ON DELETE CASCADE,name TEXT,email TEXT); CREATE TABLE old_subscriber(id INTEGER PRIMARY KEY,name TEXT,email TEXT)")?
+    let _ = db.exec("INSERT INTO subscriber VALUES (1,'John Doe','john@example.org'),(2,'Max Mustermann','max@example.org'); INSERT INTO external_subscriber SELECT * FROM subscriber WHERE id=1; INSERT INTO old_subscriber SELECT * FROM subscriber")?
+    move db
+}
+
+@derive(Copy)
+priv struct ReviewSubscriberAdmin {}
+
+priv fn ReviewSubscriberAdmin.mail_admin(_selected: AdminSelection) -> AdminActionOutput {
+    .Mail(EmailMessage.new("Greetings from a ModelAdmin action",.Some("This is the test email from an admin action"),
+        "from@example.com",["to@example.com"]))
+}
+
+priv fn review_external_mail(_input: AdminSelection) -> AdminActionOutput {
+    .Mail(EmailMessage.new("Greetings from a function action",.Some("This is the test email from a function action"),
+        "from@example.com",["to@example.com"]))
+}
+
+priv fn review_redirect_action(_input: AdminSelection) -> AdminActionOutput { .Response(redirect_to("/some-where-else/")) }
+priv fn review_forbidden_action(_input: AdminSelection) -> AdminActionOutput { .Response(http.Response.text(403,"No permission to perform this action")) }
+
+priv fn review_download(_input: AdminSelection) -> AdminActionOutput {
+    let stream = StreamingHttpResponse.new(["This is the content ","of the file"],"application/octet-stream") ??
+        return .Response(http.Response.status(500))
+    .Download(move stream)
+}
+
+priv fn review_delete_hook(selected: AdminSelection) -> AdminDeleteDecision {
+    if selected.rows.is_empty() { return .Deny }
+    .Allow("SubscriberAdmin.delete_queryset")
+}
+
+priv fn review_book_objects(plan: DeletionPlan) -> Vec<str> {
+    let labels: Vec<str> = []
+    for _ in plan.items { labels.push("a deletable object") }
+    labels
+}
+
+priv fn review_subscriber(table: str) -> Model {
+    Model { table: table.clone(), fields: [Field { name: "name", kind: .Text },Field { name: "email", kind: .Text }] }
+}
+
+priv fn review_named(table: str) -> Model {
+    Model { table: table.clone(), fields: [Field { name: "name", kind: .Text }] }
+}
+
+priv fn review_fixture() -> AdminActionReview fails { AdminError } {
+    let site = AdminSite.new("admin_views")
+    let config = ModelAdmin { list_display: ["name","email"], object_label: "name" }
+    for table in ["subscriber","external_subscriber","old_subscriber"] { site.register(review_subscriber(table),config)? }
+    site.set_actions(review_subscriber("old_subscriber"),.None)?
+    for table in ["question","answer","book","unchangeable_object"] {
+        site.register(review_named(table),ModelAdmin { object_label: "name" })?
+    }
+    site.register(Model { table: "actor", fields: [Field { name: "name", kind: .Text },Field { name: "age", kind: .Integer }] },
+        ModelAdmin { object_label: "name" })?
+    let review = AdminActionReview.new(site)
+    review.media = FormMedia.new([],["admin/js/vendor/jquery/jquery.min.js"])
+    review.configure(review_subscriber("subscriber"),AdminActionOptions {
+        form: AdminActionForm { media: FormMedia.new([],["path/to/media.js"]) },
+        delete_queryset: .Some(review_delete_hook),
+        actions: [AdminReviewAction { name: "mail_admin",run: ReviewSubscriberAdmin.mail_admin }],
+    })?
+    review.configure(review_subscriber("external_subscriber"),AdminActionOptions { actions: [
+        AdminReviewAction { name: "redirect_to",description: "Redirect to (Awesome action)",run: review_redirect_action },
+        AdminReviewAction { name: "external_mail",description: "External mail (Another awesome action)",run: review_external_mail },
+        AdminReviewAction { name: "download",description: "Download subscription",run: review_download },
+        AdminReviewAction { name: "no_perm",description: "No permission to run",run: review_forbidden_action },
+    ] })?
+    review.configure(review_named("book"),AdminActionOptions { get_deleted_objects: .Some(review_book_objects) })?
+    review.configure(review_named("unchangeable_object"),AdminActionOptions { change_url: false })?
+    review
+}
+
+priv fn review_login(mut db: bsqlite.Database, root: bool = true) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let privileged = if root { "1" } else { "0" }
+    let id = user_model().insert(mut db,[("username","staff"),("password","!"),("is_staff","1"),("is_superuser",privileged)])?
+    if !root { let _ = grant_user(mut db,id,"subscriber.change")? }
+    let actor = find_user(mut db,"staff")? ?? fail bsqlite.Error.Corrupt
+    start_session(mut db,actor,"")?
+}
+
+priv fn review_req(key: str, table: str, body: str = "", query: str = "", suffix: str = "") -> WebRequest {
+    let path = "/admin/$table/$suffix"
+    let routes: Vec<Route> = []
+    admin_patterns(mut routes)
+    let route = resolve(routes,path) ?? Resolution { name: "", args: QueryDict {}, methods: [.Get] }
+    WebRequest { method: if body.is_empty() { .Get } else { .Post }, path: path.clone(), match_info: move route,
+        query: QueryDict.parse(query), post: QueryDict.parse(body,true), csrf_secret: "", csrf_token: "",
+        cookies: "sessionid=$key", content_type: "application/x-www-form-urlencoded", body: std.bytes.of_str(body), language: "en" }
+}
+
+priv fn review_html(result: AdminActionPage) -> str { std.text.from_utf8_lossy(result.response.body.as_bytes()) }
+
+test "django admin_views.test_actions.AdminActionsTest.test_model_admin_custom_action" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let result = review.view(review_req(key,"subscriber","_selected_action=1&action=mail_admin&index=0","",""),mut db,mut outbox)?
+        assert result.response.status == 302
+        assert outbox.messages.len() == 1
+        assert outbox.messages[0].original.subject == "Greetings from a ModelAdmin action"
+        assert db_rows(mut db,"SELECT COUNT(*) FROM subscriber",[])? == [["2"]]
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_custom_function_mail_action" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let result = review.view(review_req(key,"external_subscriber","_selected_action=1&action=external_mail&index=0","",""),mut db,mut outbox)?
+        assert result.response.status == 302
+        assert outbox.messages.len() == 1
+        assert outbox.messages[0].original.subject == "Greetings from a function action"
+        assert db_rows(mut db,"SELECT COUNT(*) FROM subscriber",[])? == [["2"]]
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_multiple_actions_form" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let result = review.view(review_req(key,"external_subscriber","_selected_action=1&action=external_mail&action=delete_selected&index=0","",""),mut db,mut outbox)?
+        assert result.response.status == 302
+        assert outbox.messages.len() == 1
+        assert outbox.messages[0].original.subject == "Greetings from a function action"
+        assert db_rows(mut db,"SELECT COUNT(*) FROM subscriber",[])? == [["2"]]
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_default_redirect" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let result = review.view(review_req(key,"external_subscriber","_selected_action=1&action=external_mail&index=0","o=1",""),mut db,mut outbox)?
+        assert result.response.status == 302
+        assert result.response.header("Location") == .Some("/admin/external_subscriber/?o=1")
+        let follow = review.view(review_req(key,"external_subscriber","","o=1"),mut db,mut outbox)?
+        assert follow.response.status == 200
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_custom_function_action_streaming_response" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let result = review.view(review_req(key,"external_subscriber","_selected_action=1&action=download&index=0","",""),mut db,mut outbox)?
+        let stream = result.stream ?? fail bsqlite.Error.Corrupt
+        let chunks: Vec<u8> = []
+        while stream.next() is .Some(chunk) { chunks.append_cloned(chunk) }
+        assert chunks == std.bytes.of_str("This is the content of the file")
+        assert result.response.status == 200
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_actions_ordering" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let result = review.view(review_req(key,"external_subscriber","","",""),mut db,mut outbox)?
+        assert result.response.status == 200
+        let expected = r#"<label>Action: <select name="action" required><option value="" selected>---------</option><option value="delete_selected">Delete selected external subscribers</option><option value="redirect_to">Redirect to (Awesome action)</option><option value="external_mail">External mail (Another awesome action)</option><option value="download">Download subscription</option><option value="no_perm">No permission to run</option></select>"#
+        assert review_html(result).contains(expected)
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_media_from_actions_form" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let result = review.view(review_req(key,"subscriber","","",""),mut db,mut outbox)?
+        let form = result.action_form ?? fail bsqlite.Error.Corrupt
+        let path = form.media.resolve().js[0].source.clone()
+        assert path == "path/to/media.js"
+        assert result.media.resolve().js[1].source == path
+        assert review_html(result).contains(path)
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_model_without_action_still_has_jquery" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let result = review.view(review_req(key,"old_subscriber","","",""),mut db,mut outbox)?
+        assert result.action_form.is_none()
+        assert review_html(result).contains("jquery.min.js")
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_user_message_on_none_selected" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let result = review.view(review_req(key,"subscriber","action=delete_selected&index=0","",""),mut db,mut outbox)?
+        assert result.response.status == 302
+        assert result.response.header("Location") == .Some("/admin/subscriber/")
+        let cookie = result.response.header("Set-Cookie") ?? fail bsqlite.Error.Corrupt
+        let session = cookie.split(";")[0].clone()
+        let next = review_req(key,"subscriber")
+        next.cookies.push("; $session")
+        let follow = review.view(next,mut db,mut outbox)?
+        assert follow.response.status == 200 && review_html(follow).contains("Items must be selected in order to perform actions on them. No items have been changed.")
+        assert db_rows(mut db,"SELECT COUNT(*) FROM subscriber",[])? == [["2"]]
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_user_message_on_no_action" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let result = review.view(review_req(key,"subscriber","_selected_action=1&_selected_action=2&action=&index=0","",""),mut db,mut outbox)?
+        assert result.response.status == 302
+        assert result.response.header("Location") == .Some("/admin/subscriber/")
+        let cookie = result.response.header("Set-Cookie") ?? fail bsqlite.Error.Corrupt
+        let session = cookie.split(";")[0].clone()
+        let next = review_req(key,"subscriber")
+        next.cookies.push("; $session")
+        let follow = review.view(next,mut db,mut outbox)?
+        assert follow.response.status == 200 && review_html(follow).contains("No action selected.")
+        assert db_rows(mut db,"SELECT COUNT(*) FROM subscriber",[])? == [["2"]]
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsPermissionTests.test_model_admin_no_delete_permission" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db,false)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let result = review.view(review_req(key,"subscriber","_selected_action=1&action=delete_selected","",""),mut db,mut outbox)?
+        assert result.response.status == 302
+        assert result.response.header("Location") == .Some("/admin/subscriber/")
+        let cookie = result.response.header("Set-Cookie") ?? fail bsqlite.Error.Corrupt
+        let session = cookie.split(";")[0].clone()
+        let next = review_req(key,"subscriber")
+        next.cookies.push("; $session")
+        let follow = review.view(next,mut db,mut outbox)?
+        assert follow.response.status == 200 && review_html(follow).contains("No action selected.")
+        assert db_rows(mut db,"SELECT COUNT(*) FROM subscriber",[])? == [["2"]]
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsPermissionTests.test_model_admin_no_delete_permission_externalsubscriber" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db,false)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let _ = grant_user(mut db,1,"subscriber.delete")?
+        let result = review.view(review_req(key,"subscriber","_selected_action=1&_selected_action=2&action=delete_selected&post=yes","",""),mut db,mut outbox)?
+        assert result.response.status == 403
+        assert db_rows(mut db,"SELECT COUNT(*) FROM subscriber",[])? == [["2"]]
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_model_admin_default_delete_action" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let result = review.view(review_req(key,"subscriber","_selected_action=1&_selected_action=2&action=delete_selected&index=0","",""),mut db,mut outbox)?
+        assert result.response.status == 200
+        let template = result.template ?? fail bsqlite.Error.Corrupt
+        assert template.is_rendered()
+        let html = review_html(result)
+        assert html.contains("Are you sure you want to delete the selected subscribers?")
+        assert html.contains("<h1>Delete multiple objects</h1>")
+        assert html.contains("<h2>Summary</h2>")
+        assert html.contains("<li>Subscribers: 2</li>")
+        assert html.contains("<li>External subscribers: 1</li>")
+        assert html.split("_selected_action").len() == 3
+        let marker = "name=\"_deletion_stamp\" value=\""
+        let stamp = review_html(result).split(marker)[1].split("\"")[0].clone()
+        let confirmed = review_req(key,"subscriber","_selected_action=1&_selected_action=2&action=delete_selected&post=yes&_deletion_stamp=$stamp")
+        let before = db.total_changes()
+        let removed = review.view(confirmed,mut db,mut outbox)?
+        assert removed.response.status == 302
+        // SQLite's changes() immediately after the log INSERT must account for
+        // both rows in a single statement. The total includes the cascading child.
+        assert removed.log_batch_size == 2
+        assert db.total_changes()-before == 5
+        assert db_rows(mut db,"SELECT object_id FROM briar_admin_log ORDER BY id",[])? == [["1"],["2"]]
+        assert db_rows(mut db,"SELECT COUNT(*) FROM subscriber",[])? == [["0"]]
+        assert db_rows(mut db,"SELECT COUNT(*) FROM external_subscriber",[])? == [["0"]]
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_delete_queryset_hook" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let result = review.view(review_req(key,"subscriber","_selected_action=1&_selected_action=2&action=delete_selected&index=0","",""),mut db,mut outbox)?
+        let marker = "name=\"_deletion_stamp\" value=\""
+        let stamp = review_html(result).split(marker)[1].split("\"")[0].clone()
+        let confirmed = review_req(key,"subscriber","_selected_action=1&_selected_action=2&action=delete_selected&post=yes&_deletion_stamp=$stamp")
+        confirmed.post.set("index","0")?
+        assert review.view(confirmed,mut db,mut outbox)?.response.status == 302
+        assert db_rows(mut db,"SELECT DISTINCT change_message FROM briar_admin_log",[])? == [["SubscriberAdmin.delete_queryset"]]
+        assert db_rows(mut db,"SELECT COUNT(*) FROM subscriber",[])? == [["0"]]
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_default_delete_action_nonexistent_pk" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        assert db_rows(mut db,"SELECT id FROM subscriber WHERE id=9998",[])?.is_empty()
+        let result = review.view(review_req(key,"subscriber","_selected_action=9998&action=delete_selected&index=0","",""),mut db,mut outbox)?
+        assert result.response.status == 200
+        assert review_html(result).contains("Are you sure you want to delete the selected subscribers?")
+        assert review_html(result).contains("<ul></ul>")
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_non_localized_pk" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        review.numbers = NumberFormat { grouping: 3, thousand_sep: ",", use_thousand_separator: true }
+        assert format_number(.Integer(9999),review.numbers)? == "9,999"
+        let _ = db.exec("INSERT INTO subscriber VALUES (9999,'',''); INSERT INTO external_subscriber VALUES (9999,'','')")?
+        let result = review.view(review_req(key,"subscriber","_selected_action=9999&_selected_action=2&action=delete_selected&index=0","",""),mut db,mut outbox)?
+        assert result.template_used == "admin/delete_selected_confirmation.html"
+        assert review_html(result).contains("value=\"9999\"")
+        assert review_html(result).contains("value=\"2\"")
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_model_admin_default_delete_action_protected" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let _ = db.exec("CREATE TABLE question (id INTEGER PRIMARY KEY,name TEXT); CREATE TABLE answer (id INTEGER PRIMARY KEY, name TEXT, question_id INTEGER REFERENCES question(id) ON DELETE NO ACTION)")?
+        let _ = db.exec("INSERT INTO question VALUES (1,'Why?'),(2,'Wherefore?'); INSERT INTO answer VALUES (1,'Because.',1),(2,'Yes.',1)")?
+        let result = review.view(review_req(key,"question","_selected_action=1&_selected_action=2&action=delete_selected&index=0","",""),mut db,mut outbox)?
+        assert result.response.status == 200
+        let html = review_html(result)
+        assert html.contains("would require deleting the following protected related objects")
+        assert html.contains("<li>Answer: <a href=\"/admin/answer/1/change/\">Because.</a></li>")
+        assert html.contains("<li>Answer: <a href=\"/admin/answer/2/change/\">Yes.</a></li>")
+        let post = review_req(key,"question","_selected_action=1&_selected_action=2&action=delete_selected&index=0&post=yes")
+        let second = review.view(post,mut db,mut outbox)?
+        assert second.response.status == 200 && review_html(second).contains("would require deleting the following protected related objects")
+        assert db_rows(mut db,"SELECT COUNT(*) FROM question",[])? == [["2"]]
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_model_admin_default_delete_action_no_change_url" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        review_named("unchangeable_object").create(mut db)?
+        let _ = review_named("unchangeable_object").insert(mut db,[("name","Unchangeable object (1)")])?
+        let result = review.view(review_req(key,"unchangeable_object","_selected_action=1&action=delete_selected&index=0","",""),mut db,mut outbox)?
+        assert result.response.status == 200
+        assert review_html(result).split("<li>Unchangeable object: Unchangeable object (1)</li>").len() == 2
+        assert review.view(review_req(key,"unchangeable_object","","","1/change/"),mut db,mut outbox)?.response.status == 404
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_delete_selected_uses_get_deleted_objects" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        review_named("book").create(mut db)?
+        let _ = review_named("book").insert(mut db,[("name","Test Book")])?
+        let result = review.view(review_req(key,"book","_selected_action=1&action=delete_selected&index=0","",""),mut db,mut outbox)?
+        assert result.response.status == 200 && review_html(result).contains("a deletable object")
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_popup_template_response_on_add" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let _ = db.exec("CREATE TABLE actor(id INTEGER PRIMARY KEY,name TEXT,age INTEGER)")?
+        let result = review.view(review_req(key,"actor","name=Troy+McClure&age=55&_popup=1","_popup=1","add/"),mut db,mut outbox)?
+        assert result.response.status == 200
+        let template = result.template ?? fail bsqlite.Error.Corrupt
+        let .Candidates(names) = template.template_name else { fail bsqlite.Error.Corrupt }
+        assert names == ["admin/admin_views/actor/popup_response.html","admin/admin_views/popup_response.html","admin/popup_response.html"]
+        assert result.template_used == "admin/popup_response.html" && template.is_rendered()
+        assert db_rows(mut db,"SELECT name,age FROM actor",[])? == [["Troy McClure","55"]]
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_popup_template_response_on_change" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let _ = db.exec("CREATE TABLE actor(id INTEGER PRIMARY KEY,name TEXT,age INTEGER); INSERT INTO actor VALUES (1,'David Tennant',45)")?
+        let result = review.view(review_req(key,"actor","name=David+Tennant&age=46&_popup=1","_popup=1","1/change/"),mut db,mut outbox)?
+        assert result.response.status == 200
+        let template = result.template ?? fail bsqlite.Error.Corrupt
+        let .Candidates(names) = template.template_name else { fail bsqlite.Error.Corrupt }
+        assert names == ["admin/admin_views/actor/popup_response.html","admin/admin_views/popup_response.html","admin/popup_response.html"]
+        assert result.template_used == "admin/popup_response.html" && template.is_rendered()
+        assert db_rows(mut db,"SELECT name,age FROM actor",[])? == [["David Tennant","46"]]
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_popup_template_response_on_delete" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let _ = db.exec("CREATE TABLE actor(id INTEGER PRIMARY KEY,name TEXT,age INTEGER); INSERT INTO actor VALUES (1,'David Tennant',45)")?
+        let result = review.view(review_req(key,"actor","_popup=1","_popup=1","1/delete/"),mut db,mut outbox)?
+        assert result.response.status == 200
+        let template = result.template ?? fail bsqlite.Error.Corrupt
+        let .Candidates(names) = template.template_name else { fail bsqlite.Error.Corrupt }
+        assert names == ["admin/admin_views/actor/popup_response.html","admin/admin_views/popup_response.html","admin/popup_response.html"]
+        assert result.template_used == "admin/popup_response.html" && template.is_rendered()
+        assert db_rows(mut db,"SELECT name,age FROM actor",[])? == []
+    }
+}
+
+test "django admin_views.test_actions.AdminActionsTest.test_popup_template_escaping" {
+    let review = review_fixture()?
+    let req = review_req("","subscriber")
+    let data = r#"{"new_value":"new_value\\","obj":"obj\\","value":"value\\"}"#
+    let rendered = review.popup_response(req,review_subscriber("subscriber"),data)?
+    assert rendered.template_used == "admin/popup_response.html"
+    let output = review_html(rendered)
+    assert output.contains(r#"&quot;value\\&quot;"#)
+    assert output.contains(r#"&quot;new_value\\&quot;"#)
+    assert output.contains(r#"&quot;obj\\&quot;"#)
+}
+
+test "review rejects stale cascade previews and rolls back history on failed deletion" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let req = review_req(key,"subscriber","_selected_action=1&action=delete_selected&index=0")
+        let confirmation = review_html(review.view(req,mut db,mut outbox)?)
+        let stamp = confirmation.split("name=\"_deletion_stamp\" value=\"")[1].split("\"")[0].clone()
+        req.post.set("post","yes")?
+        assert review.view(req,mut db,mut outbox)?.response.status == 409
+        req.post.set("_deletion_stamp",stamp)?
+        let _ = db.exec("UPDATE external_subscriber SET name='Different' WHERE id=1")?
+        assert review.view(req,mut db,mut outbox)?.response.status == 409
+        let _ = db.exec("UPDATE external_subscriber SET name='John Doe' WHERE id=1")?
+        let _ = db.exec("CREATE TRIGGER reject_review BEFORE DELETE ON subscriber BEGIN SELECT RAISE(ABORT,'no'); END")?
+        assert review.view(req,mut db,mut outbox)?.response.status == 409
+        assert db_rows(mut db,"SELECT COUNT(*) FROM subscriber",[])? == [["2"]]
+        assert db_rows(mut db,"SELECT COUNT(*) FROM external_subscriber",[])? == [["1"]]
+        assert db_rows(mut db,"SELECT COUNT(*) FROM briar_admin_log",[])? == [["0"]]
+    }
+}
+
+test "review actions require staff session, valid index and scoped selection" {
+    provide { std.sys.Host, PasswordEngine } {
+        let db = review_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = review_login(mut db)?
+        let review = review_fixture()?
+        let outbox = MailOutbox {}
+        let req = review_req(key,"subscriber","action=mail_admin&index=1&_selected_action=1")
+        assert review.view(req,mut db,mut outbox)?.response.status == 400
+        req.post.set("index","0")?
+        req.post.set("_selected_action","9998")?
+        assert review.view(req,mut db,mut outbox)?.response.status == 409
+        req.post.set("_selected_action","2")?
+        let _ = db.exec("UPDATE auth_user SET is_staff=0")?
+        assert review.view(req,mut db,mut outbox)?.response.status == 403
+        end_session(mut db,key)?
+        let login = review.view(req,mut db,mut outbox)?
+        assert login.response.header("Location") == .Some("/admin/login/")
+        assert outbox.messages.is_empty()
+    }
+}
