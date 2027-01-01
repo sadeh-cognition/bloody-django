@@ -1,0 +1,189 @@
+namespace briar
+
+// Adapted from django/core/management/commands/shell.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Export values are registered by the embedding application. The shell
+/// cannot discover or load arbitrary modules from the filesystem.
+pub enum ShellSymbol {
+    Model(Model),
+    Module(str),
+    Connection(DatabaseEntry),
+    Reverse(fn([Route],str,[(str,str)],[str]) -> Option<str>),
+    Resolve(fn([Route],str) -> Option<Resolution>),
+    Function(fn(str) -> str),
+}
+
+pub struct ShellNamespace {
+    pub symbols: Map<str,ShellSymbol> = Map.new(),
+    pub stdout: str = "",
+}
+
+pub enum ShellImports { Installed, Extend(Vec<str>), Only(Vec<str>), Disabled }
+
+pub struct ManagementShell {
+    pub apps: AppRegistryState = AppRegistryState {},
+    pub imports: ShellImports = .Installed,
+    pub formatter: Option<fn(str) -> str> = .None,
+    pub settings_module: Option<str> = .None,
+    priv exports: Map<str,ShellSymbol> = Map.new(),
+    priv models: Vec<(str,str)> = [],
+}
+
+pub fn ManagementShell.expose(mut shell: ManagementShell,path: str,object: ShellSymbol) {
+    let _ = shell.exports.insert(path.clone(),object.clone())
+}
+
+pub fn ManagementShell.install(mut shell: ManagementShell,app: AppConfigEntry)
+    fails { Batch14Error } {
+    shell.apps.register_config(app)?
+    shell.expose(app.name,.Module(app.name.clone()))
+}
+
+pub fn ManagementShell.register_model(mut shell: ManagementShell,app: str,name: str,model: Model)
+    fails { Batch14Error } {
+    for config in shell.apps.configs {
+        if config.label != app { continue }
+        let path = "${config.name}.models.$name"
+        shell.apps.register_model(app,name)?
+        shell.models.push((app.clone(),path.clone()))
+        shell.expose(path,.Model(model.clone()))
+        return
+    }
+    fail Batch14Error.LookupError("No installed app with label '$app'.")
+}
+
+pub fn ManagementShell.configure(mut shell: ManagementShell,database: DatabaseEntry) {
+    shell.expose("django",.Module("django"))
+    shell.expose("django.db.connection",.Connection(database.clone()))
+    shell.expose("django.urls.reverse",.Reverse(reverse))
+    shell.expose("django.urls.resolve",.Resolve(resolve))
+    shell.apps.models_ready = true
+    shell.apps.ready = true
+}
+
+pub fn ManagementShell.get_auto_imports(shell: ManagementShell) -> Option<Vec<str>> {
+    if shell.imports is .Disabled { return .None }
+    if shell.imports is .Only(paths) { return .Some(paths.clone()) }
+    let names: Vec<str> = []
+    let i = shell.apps.configs.len()
+    while i > 0 {
+        i -= 1
+        let j = shell.models.len()
+        while j > 0 {
+            j -= 1
+            if shell.models[j].0 == shell.apps.configs[i].label { names.push(shell.models[j].1.clone()) }
+        }
+    }
+    if shell.imports is .Extend(extra) {
+        for name in extra { names.push(name.clone()) }
+    }
+    .Some(move names)
+}
+
+priv struct ShellGroup {
+    module: str,
+    names: Vec<str> = [],
+}
+
+priv fn shell_objects(count: u64) -> str {
+    if count == 1 { "1 object" } else { "$count objects" }
+}
+
+/// Group imports by their module in first-seen order and deduplicate within a
+/// module before resolving names. Earlier apps win by reverse registration.
+pub fn ManagementShell.get_namespace(shell: ManagementShell,verbosity: u64 = 0,no_imports: bool = false)
+    -> ShellNamespace {
+    let ns = ShellNamespace {}
+    if no_imports { return ns }
+    if !shell.apps.models_ready {
+        if verbosity > 0 {
+            let name = if shell.settings_module is .Some(setting) { "'$setting'" } else { "None" }
+            ns.stdout = "Automatic imports are disabled since settings are not configured.\nDJANGO_SETTINGS_MODULE value is $name.\nHINT: Ensure that the settings module is configured and set.\n\n"
+        }
+        return ns
+    }
+    let .Some(paths) = shell.get_auto_imports() else { return ns }
+    let groups: Vec<ShellGroup> = []
+    let missing: Vec<str> = []
+    let seen: Map<str,bool> = Map.new()
+    for path in paths {
+        if !shell.exports.contains(path) { missing.push("  $path"); continue }
+        if seen.contains(path) { continue }
+        let _ = seen.insert(path.clone(),true)
+        let parts = path.split(".")
+        let name = parts[parts.len()-1].clone()
+        let module = if parts.len() > 1 { path[0..path.len()-name.len()-1].clone() } else { "" }
+        let slot = 0u64
+        while slot < groups.len() && groups[slot].module != module { slot += 1 }
+        if slot == groups.len() { groups.push(ShellGroup { module: move module }) }
+        groups[slot].names.push(move name)
+    }
+    let imports: Vec<str> = []
+    let objects: Vec<str> = []
+    for group in groups {
+        for name in group.names {
+            let path = if group.module.is_empty() { name.clone() } else { "${group.module}.$name" }
+            let .Some(value) = shell.exports.get_cloned(path) else { continue }
+            let _ = ns.symbols.insert(name.clone(),move value)
+            if group.module.is_empty() { imports.push("  import $name") }
+        }
+        if !group.module.is_empty() {
+            let names = std.text.join(group.names,", ")
+            objects.push("  from ${group.module} import $names")
+        }
+    }
+    if verbosity == 0 { return ns }
+    if !missing.is_empty() {
+        let header = shell_objects(missing.len())
+        let failures = std.text.join(missing,"\n")
+        ns.stdout.push("$header could not be automatically imported:\n\n$failures\n\n")
+    }
+    let count = ns.symbols.len()
+    ns.stdout.push("${shell_objects(count)} imported automatically")
+    if verbosity < 2 {
+        if count > 0 { ns.stdout.push(" (use -v 2 for details)") }
+        ns.stdout.push(".\n\n")
+        return ns
+    }
+    for line in objects { imports.push(line.clone()) }
+    let lines = std.text.join(imports,"\n")
+    let listing = if shell.formatter is .Some(format) { format(lines).clone() } else { lines.clone() }
+    if listing.is_empty() { ns.stdout.push(".\n\n") }
+    else { ns.stdout.push(":\n\n$listing\n\n") }
+    ns
+}
+
+pub enum ShellInvocation {
+    IPython(Vec<str>,ShellNamespace),
+    BPython(ShellNamespace),
+    Python(ShellNamespace,bool),
+}
+
+@derive(std.Eq)
+pub enum ShellInterfaceError { Unavailable(str) }
+
+/// The host supplies the interactive console. No script is evaluated by the
+/// HTTP server. A console reports false when the selected module is unavailable.
+pub service ShellConsole {
+    fn launch(invocation: ShellInvocation) -> bool
+}
+
+@derive(Copy)
+pub struct ShellOptions {
+    pub verbosity: u64 = 0,
+    pub no_imports: bool = false,
+    pub no_startup: bool = false,
+}
+
+pub fn ManagementShell.interact(shell: ManagementShell,interface: str,options: ShellOptions = ShellOptions {})
+    needs { ShellConsole } fails { ShellInterfaceError } {
+    let ns = shell.get_namespace(options.verbosity,options.no_imports)
+    let available = match interface {
+        "ipython" => ShellConsole.launch(.IPython([],move ns)),
+        "bpython" => ShellConsole.launch(.BPython(move ns)),
+        "python" => ShellConsole.launch(.Python(move ns,options.no_startup)),
+        _ => false,
+    }
+    if !available { fail ShellInterfaceError.Unavailable("Couldn't import $interface interface.") }
+}
