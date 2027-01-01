@@ -4,7 +4,7 @@ Briar 0.4.0 targets the behavior of Django 5.2.20 LTS. It remains a development 
 
 ## Finding the remaining work
 
-Start with the [combined outstanding list](../compatibility/reports/combined-outstanding.csv). It removes a PostgreSQL-only method from the core list only after the pinned original and the corresponding Blood test pass on both supported database versions. The [GIS suite](gis.md) checks its isolated Django originals and both native modes separately. The [gettext workspace](gettext.md) replays the original translation cases using GNU tools and both native modes. The [adapter guide](postgres-ports.md) describes the separate reports and the exact checks. Verify those reports from the repository root.
+Start with the [combined outstanding list](../compatibility/reports/combined-outstanding.csv). It removes a PostgreSQL-only method from the core list only after the pinned original and the corresponding Blood test pass on both supported database versions. The [GIS suite](gis.md) checks its isolated Django originals and both native modes separately. The [gettext workspace](gettext.md) replays the original translation cases using GNU tools and both native modes. The [admin documentation replay](admin-docs.md) pairs selected core tests with originals that require Docutils. The [adapter guide](postgres-ports.md) describes the separate reports and the exact checks. Verify those reports from the repository root.
 
 ~~~sh
 python3 scripts/postgres_report.py
@@ -31,7 +31,7 @@ The table below counts named adaptations separately from partial and unreviewed 
 | Label | Report status | How to interpret the result |
 | --- | --- | --- |
 | `django` | Ported | A claimed adaptation. The reference method and the Blood case must pass. Review the assertions before relying on coverage. |
-| `related` | Partial | A related native check with incomplete inputs, outputs, provider behavior or diagnostics. |
+| `related` | Partial | The core run cannot establish the pair. A separate verified replay can supply the missing reference result for reviewed tests. Other cases still have incomplete inputs, outputs, provider behavior or diagnostics. |
 | `// pending "method"` | Unreviewed | Django reruns the original in Python. The Blood file and line locate a comment. Both native verdict cells stay blank. |
 | `// pending-related "method"` | Unreviewed | The SQLite baseline has no passing original. The review marker has no executable test and all three verdict cells stay blank. |
 
@@ -75,7 +75,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 
 ### Areas with native adaptations
 
-**2,556 unresolved in the core suite** across 208 areas. The core inventory includes 14,246 named ports, 28 partial and 2,528 unreviewed methods. See the [combined list](../compatibility/reports/combined-outstanding.csv) after adapter checks. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
+**2,556 unresolved in the core suite** across 208 areas. The core inventory includes 14,246 named ports, 77 partial and 2,479 unreviewed methods. See the [combined list](../compatibility/reports/combined-outstanding.csv) after adapter checks. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
 
 | Django area | Named ports | Partial | Remaining | Source definitions |
 | --- | ---: | ---: | ---: | ---: |
@@ -85,7 +85,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `admin_checks` | 58 | 0 | 0 | 58 |
 | `admin_custom_urls` | 7 | 0 | 0 | 7 |
 | `admin_default_site` | 4 | 0 | 0 | 4 |
-| `admin_docs` | 9 | 0 | 49 | 58 |
+| `admin_docs` | 9 | 49 | 49 | 58 |
 | `admin_filters` | 55 | 0 | 0 | 55 |
 | `admin_inlines` | 68 | 0 | 20 | 88 |
 | `admin_ordering` | 10 | 0 | 0 | 10 |

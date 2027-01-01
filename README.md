@@ -80,7 +80,7 @@ Visit [Notebook](http://127.0.0.1:8000/). The generator requires a new directory
 | Sitemaps, RSS and Atom | [Publishing](docs/publishing.md) · [Sites and feeds](docs/publication.md) · [Site directory](docs/sites.md) |
 | In-process requests and redirects | [Native test client](docs/testing.md) · [Client sessions and uploads](docs/client-services.md) |
 | GNU gettext | [Catalog compilation and translation verification](docs/gettext.md) |
-| Admin views | [Keyed inlines](docs/admin-keyed-inlines.md) · [Query tracing and routing](docs/admin-query-views.md) · [Autocomplete](docs/admin-inline-choices.md#autocomplete) |
+| Admin views | [Documentation and staff access](docs/admin-docs.md) · [Keyed inlines](docs/admin-keyed-inlines.md) · [Query tracing and routing](docs/admin-query-views.md) · [Autocomplete](docs/admin-inline-choices.md#autocomplete) |
 | Optional GIS utilities | [Measurements, envelopes, coordinate lists, geometry validation and GDAL driver lookup](docs/gis.md) |
 | PostgreSQL adapter and verification | [Feature guides, known limits and replay instructions](docs/postgres-ports.md) |
 | Native Django test ports | [Test mapping and remaining work](docs/porting.md) · [Source-by-source results](compatibility/reports/port-status.csv) · [SQLite executions by area](compatibility/reports/runtime-areas.csv) · [Replacement audit](docs/placeholder-audit.md) |
