@@ -36,7 +36,7 @@ PATTERNS = (
     "compatibility/reports/django-runtime.csv", "compatibility/reports/postgres-changes.csv", "compatibility/reports/runtime-areas.csv",
     "compatibility/reports/replacement-status.csv", "compatibility/reports/repeated-bodies.csv",
     "compatibility/reports/combined-outstanding.csv", "compatibility/reports/postgres-ports-*.json",
-    "compatibility/reports/outstanding.csv", "compatibility/audits/*.csv",
+    "compatibility/reports/outstanding.csv", "compatibility/audits/*.csv", "compatibility/audits/expanded-42e6c3b.txt",
     "compatibility/reports/port-areas.csv", "compatibility/reports/port-status.csv", "compatibility/reports/template-audit.csv",
     "compatibility/reports/native.json", "compatibility/reports/load.json", "compatibility/reports/recovery.json",
     "compatibility/reports/comparison.querydict.json", "compatibility/reports/comparison.admin.json",

@@ -9,6 +9,7 @@ python3 scripts/test_postgres_ports.py
 python3 scripts/test_gis_ports.py
 python3 scripts/test_repeated_bodies.py
 python3 scripts/test_review_dashboard.py
+python3 scripts/test_replay_skips.py
 python3 scripts/test_review_matches.py
 python3 compatibility/port_status.py --check-index
 python3 scripts/outstanding.py

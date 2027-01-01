@@ -2,6 +2,7 @@
 import argparse
 import contextlib
 import csv
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 
 import postgres_report as reports
+import replay_skips
 
 ROOT = Path(__file__).resolve().parents[1]
 TABLES = ("combined-outstanding", "replacement-status", "repeated-bodies", "port-status")
@@ -43,13 +45,14 @@ def named_rows(ports, postgres, gis, unresolved, reviews):
         yield (name, kind, path, str(line), index[name]["upstream"], review)
 
 
-def render(out, revision, remaining, historical, repeated, named):
+def render(out, revision, remaining, historical, repeated, named, probes=None):
     if not re.fullmatch(r"[a-f0-9]{7,40}", revision):
         raise ValueError("Use a hexadecimal Git revision")
+    probes = probes or {}
     rows = []
     for r in remaining:
         rows.append([0, r["method"], r["status"], "framework/" + r["blood_file"], r["line"],
-                     r["upstream"], r["django_sqlite"], r["django_postgres"], ""])
+                     r["upstream"], r["django_sqlite"], r["django_postgres"], *probes.get(r["method"], ("", "", ""))])
     for r in historical:
         tab = {"placeholders": 1, "repetitions": 2, "literals": 5, "fixtures": 6, "rechecks": 7}[r["review"].split("-", 1)[0]]
         rows.append([tab, r["method"], r["status"], r["source"], r["line"], r["upstream"],
@@ -62,8 +65,10 @@ def render(out, revision, remaining, historical, repeated, named):
     n = len(remaining) + len(named)
     counts = f"{len(named):,} of {n:,} methods have named adaptations. {len(remaining):,} remain open"
     observed = sum("passed" in (r["django_sqlite"], r["django_postgres"]) for r in remaining)
-    detail = (f"Of the open methods, {observed:,} passed on a reference database and "
-              f"{len(remaining)-observed:,} need further investigation. "
+    extra = sum(result[0] == "passed" for result in probes.values())
+    detail = (f"{observed:,} open methods passed in the original database runs. "
+              f"Another {extra:,} passed with additional dependencies. "
+              f"{len(remaining)-observed-extra:,} have no passing reference run. "
               f"A separate review flags {len(repeated):,} credited methods with repeated test bodies.")
     strict = "The strict gate fails." if remaining or repeated else "No open cases in the current inventory."
     payload = json.dumps(rows, separators=(",", ":")).replace("<", r"\u003c")
@@ -90,7 +95,20 @@ def main():
     names = list(named_rows(ports, reports.postgres_ports.audit(), reports.gis_ports.audit(), remaining, repeated))
     out = args.destination
     out.mkdir(parents=True, exist_ok=False)
-    render(out, rev, remaining, historical, repeated, names)
+    baseline, extended = ("skips-42e6c3b", "expanded-42e6c3b")
+    audits = src.parent / "audits"
+    for name, digest in (
+        (baseline, "0c34916986f8433d39aea3bf1462f46b6503461595ccbfef2b275918df44dd34"),
+        (extended, "a353cf27bfa071b2deb645b6a3313c029dc9464e1e3cccd5d93bdfb3c22dea33"),
+    ):
+        data = (audits / (name + ".csv")).read_bytes().replace(b"\r\n", b"\n")
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"Historical Django skip data changed for {name}")
+    probes = replay_skips.review(records(audits, baseline), records(audits, extended),
+                                 records(src, "django-runtime"), remaining)
+    render(out, rev, remaining, historical, repeated, names, probes)
+    for name in (baseline, extended):
+        shutil.copyfile(audits / (name + ".csv"), out / (name + ".csv"))
     for name in [*(t + ".csv" for t in TABLES), *(s + ".json" for s in SUMMARIES)]:
         shutil.copyfile(src / name, out / name)
     status = "Incomplete Django coverage." if unresolved else "No open methods or repeated bodies."
@@ -117,7 +135,7 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:10px 
 <h1>Remaining Django work</h1>
 <p>COUNTS. A named adaptation links a passing Blood test to a Django method. It does not establish full behavior or production readiness.</p>
 <p>OPENDETAILS <b>STRICTSTATUS</b></p>
-<p><a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
+<p><a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="skips-42e6c3b.csv">Original skips</a> · <a href="expanded-42e6c3b.csv">Expanded replay</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
 <nav aria-label="Report"><button>Open methods</button><button>Original placeholders</button><button>Repeated helpers</button><button>Current body review</button><button>Named adaptations</button><button>Literal checks</button><button>Fixture checks</button><button>Rechecked methods</button></nav>
 <p id="info"></p>
 <div class="line"><input type="search" id="search" aria-label="Search methods" placeholder="Search a test name or Blood file">
@@ -139,6 +157,13 @@ function show(){
   for(let r of filtered.slice(start,end)){
    const tr=q('results').insertRow(),a=tr.insertCell(),b=tr.insertCell(),c=tr.insertCell(),d=tr.insertCell();
    a.append(link(r[1],r[5]));if(which===1||which===2||which===5||which===6||which===7)b.append(link(r[6],r[8]));else b.textContent=r[6];
+   if(!which && r[8]){
+     const reason=document.createElement('p');
+     reason.textContent='Original skip · '+r[9];
+     const result=document.createElement('p');
+     result.textContent='Expanded SQLite · '+r[8]+(r[10]?' ('+r[10]+')':'');
+     a.append(reason,result);
+   }
    c.textContent=r[7]||(which?'Pending':'Unobserved');
    const target=link(which===3?'Inspect':r[2]==='ported'?'Adapted':r[2]==='partial'?'Partial':'Open','https://github.com/sadeh-cognition/bloody-django/blob/REV/'+r[3]+'#L'+r[4]);
    target.title=r[3]+' line '+r[4];target.className=r[2]==='ported'&&r[7]!=='Repeated body'?'good':'pending';d.append(target)
@@ -146,19 +171,19 @@ function show(){
 }
 function filter(){
  page=0;let term=search.value.toLowerCase().trim();
- filtered=source.filter(r=>(!term||[r[1],r[3],r[6]].join(' ').toLowerCase().includes(term))&&(!area.value||r[1].startsWith(area.value+'.'))&&
- (!state.value||(which===4?(state.value==='inspect'?r[7]==='Repeated body':r[6]===state.value):which?(state.value==='adapted')===(r[2]==='ported'):(state.value==='observed')===(r[6]==='passed'||r[7]==='passed'))));show()
+ filtered=source.filter(r=>(!term||[r[1],r[3],r[6],r[9],r[10]].join(' ').toLowerCase().includes(term))&&(!area.value||r[1].startsWith(area.value+'.'))&&
+ (!state.value||(which===4?(state.value==='inspect'?r[7]==='Repeated body':r[6]===state.value):which?(state.value==='adapted')===(r[2]==='ported'):state.value==='expanded'?r[8]==='passed':state.value==='original'?(r[6]==='passed'||r[7]==='passed'):(state.value==='observed')===(r[6]==='passed'||r[7]==='passed'||r[8]==='passed'))));show()
 }
 function choose(index){
  which=index;tabs.forEach((b,i)=>b.setAttribute('aria-pressed',String(i===index)));source=data.filter(r=>r[0]===index);
  search.value='';area.replaceChildren(new Option('All test areas',''));state.replaceChildren(new Option('All results',''));
  for(let s of [...new Set(source.map(r=>r[1].split('.')[0]))].sort())area.add(new Option(s,s));
  state.disabled=index===3; if(index===4){for(const option of ['core','postgres','gis','inspect'])state.add(new Option(option==='inspect'?'Needs review':option,option))} else if(index===3){} else if(index){state.add(new Option('Still open','open'));state.add(new Option('Adapted','adapted'))}
- else{state.add(new Option('Passed in Django','observed'));state.add(new Option('No passing run','absent'))}
+ else{state.add(new Option('Passed in Django','observed'));state.add(new Option('Original database passes','original'));state.add(new Option('Passed with extra dependencies','expanded'));state.add(new Option('No passing run','absent'))}
  q('col1').textContent=index===4?'Implementation':index===3?'Body digest':index?'Previous check':'SQLite';q('col2').textContent=index===4?'Body review':index===3?'Uses':index?'Implementation':'PostgreSQL';
  q('download').href=index===4?'named-adaptations.csv':index===3?'repeated-bodies.csv':index?'replacement-status.csv':'combined-outstanding.csv';
  q('download').textContent=index===4?'Download named tests':index===3?'Download review CSV':index?'Download audits':'Download open methods';
- q('info').textContent=index===4?'Follow the Django method and Blood source links to compare individual assertions. The body review only detects repeated text.':index===3?'Credited cases that share a test body. Search for a digest to compare its uses. These methods are separate from the open list.':index?'Historical audit with current results. Follow a previous check to its original source. Audit findings can overlap each other and the open list.':'The database columns show the original Django results. Each Blood link opens the current marker or test at the verified commit.';
+ q('info').textContent=index===4?'Follow the Django method and Blood source links to compare individual assertions. The body review only detects repeated text.':index===3?'Credited cases that share a test body. Search for a digest to compare its uses. These methods are separate from the open list.':index?'Historical audit with current results. Follow a previous check to its original source. Audit findings can overlap each other and the open list.':'The database columns show the original Django results. Search a method, source file or skip reason. The expanded SQLite replay adds dependencies and gives no Blood credit.';
  filter()
 }
 tabs.forEach((b,i)=>b.onclick=()=>choose(i));q('reset').onclick=()=>choose(which);
