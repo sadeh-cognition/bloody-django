@@ -1,0 +1,165 @@
+namespace briar
+
+// Adapted from django/views/generic/base.py and django/utils/asyncio.py,
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// Only data and server-selected handler names travel to worker tasks.
+pub struct TaskViewRequest {
+    pub method: http.Method,
+    pub path: str = "/",
+    pub headers: Vec<(str,str)> = [],
+    pub body: Vec<u8> = [],
+}
+
+/// Created by the dispatcher for each actual invocation. The environment
+/// setting is read at the task boundary, not when the view is registered.
+@derive(Copy)
+pub struct TaskViewContext {
+    priv scheduled: bool,
+    priv allow_unsafe: bool,
+}
+
+pub fn TaskViewContext.is_async(ctx: TaskViewContext) -> bool { ctx.scheduled }
+
+/// Fail before evaluating the callback if a sync-only operation would run
+/// inside a task handler. Inline callbacks do not require a bypass.
+pub fn TaskViewContext.sync_only<T>(ctx: TaskViewContext, body: () -> T from { body } fails E) -> T
+    fails { Batch15Error, E } {
+    check_async_unsafe(AsyncUnsafeCtx { in_async_loop: ctx.scheduled, allow_async_unsafe: ctx.allow_unsafe })?
+    body()?
+}
+
+/// A guarded synchronous queryset evaluation for use in handlers. In a
+/// scheduled handler use the task shortcuts instead of blocking the handler.
+pub fn TaskViewContext.list_sync(ctx: TaskViewContext, store: AsyncShortcutStore, query: QuerySet) -> Vec<Vec<str>>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Batch15Error } {
+    ctx.sync_only(|| -> Vec<Vec<str>> {
+        let db = async_shortcut_open(store) catch { _ => fail Batch15Error.RuntimeError("Unable to open database.") }
+        defer bsqlite.Database.close(move db)
+        query.all(mut db) catch { _ => fail Batch15Error.RuntimeError("Database query failed.") }
+    })?
+}
+
+pub shareable service TaskViewHandlers {
+    fn invoke(name: str, req: TaskViewRequest, ctx: TaskViewContext) -> Result<http.Response,Batch15Error>
+}
+
+pub enum TaskViewMethod { Inline(str), Scheduled(str) }
+
+pub struct TaskView {
+    pub name: str = "View",
+    pub handlers: Vec<(http.Method,TaskViewMethod)> = [],
+}
+
+pub struct TaskViewCallback {
+    priv handlers: Vec<(http.Method,TaskViewMethod)>,
+    priv scheduled: bool,
+    priv allow: str,
+}
+
+priv fn task_view_method_name(method: http.Method) -> str {
+    match method {
+        .Get => "GET", .Head => "HEAD", .Post => "POST", .Put => "PUT", .Patch => "PATCH",
+        .Delete => "DELETE", .Options => "OPTIONS", .Trace => "TRACE", _ => "",
+    }
+}
+
+/// Like Django, exclude OPTIONS from classification. A view with no
+/// non-OPTIONS handlers is synchronous.
+pub fn TaskView.view_is_async(view: TaskView) -> bool fails { Batch15Error } {
+    let mode: Option<bool> = .None
+    for (method,handler) in view.handlers {
+        if method == .Options { continue }
+        let scheduled = handler is .Scheduled(_)
+        if mode is .Some(prior) && prior != scheduled {
+            fail Batch15Error.ImproperlyConfigured("${view.name} HTTP handlers must either be all sync or all async.")
+        }
+        mode = .Some(scheduled)
+    }
+    mode ?? false
+}
+
+pub fn TaskView.as_view(view: TaskView) -> TaskViewCallback fails { Batch15Error } {
+    let scheduled = view.view_is_async()?
+    let names: Vec<str> = []
+    for (method,handler) in view.handlers {
+        let name = task_view_method_name(method)
+        let endpoint = match handler { .Inline(key) | .Scheduled(key) => key.clone() }
+        if name.is_empty() || names.contains(name) || endpoint.is_empty() {
+            fail Batch15Error.ImproperlyConfigured("${view.name} has an invalid or duplicate HTTP handler.")
+        }
+        names.push(name.clone())
+    }
+    if names.contains("GET") && !names.contains("HEAD") { names.push("HEAD") }
+    let ordered: Vec<str> = []
+    for name in ["GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS","TRACE"] {
+        if name == "OPTIONS" || names.contains(name) { ordered.push(name.clone()) }
+    }
+    TaskViewCallback { handlers: view.handlers.clone(), scheduled, allow: std.text.join(ordered,", ") }
+}
+
+pub fn TaskViewCallback.is_async(cb: TaskViewCallback) -> bool { cb.scheduled }
+
+priv enum TaskViewWork {
+    Invoke(str,TaskViewRequest),
+    Options(str),
+    MethodNotAllowed(str),
+}
+
+pub struct TaskViewJob { priv work: TaskViewWork }
+
+/// Immediate replies have already run their synchronous handlers. Pending
+/// replies carry owned inputs and run in a scoped task on resolve().
+pub enum TaskViewReply { Immediate(http.Response), Pending(TaskViewJob) }
+
+pub fn TaskViewReply.is_pending(reply: TaskViewReply) -> bool { reply is .Pending(_) }
+
+priv fn task_view_run(work: TaskViewWork, ctx: TaskViewContext) -> Result<http.Response,Batch15Error>
+    needs { TaskViewHandlers } {
+    match work {
+        .Invoke(name,req) => TaskViewHandlers.invoke(name,req,ctx),
+        .Options(allow) => .Ok(http.Response.empty(200).with_header("Allow",allow).with_header("Content-Length","0")),
+        .MethodNotAllowed(allow) => .Ok(http.Response.wrong_method(allow)),
+    }
+}
+
+priv fn task_view_prepare(work: TaskViewWork, scheduled: bool) -> TaskViewReply
+    needs { TaskViewHandlers } fails { Batch15Error } {
+    if scheduled { return .Pending(TaskViewJob { work: work.clone() }) }
+    let ctx = TaskViewContext { scheduled: false, allow_unsafe: false }
+    let response = task_view_run(work,ctx)?
+    .Immediate(move response)
+}
+
+pub fn TaskViewCallback.call(cb: TaskViewCallback, req: TaskViewRequest) -> TaskViewReply
+    needs { TaskViewHandlers } fails { Batch15Error } {
+    let fallback: Option<TaskViewMethod> = .None
+    for (method,handler) in cb.handlers {
+        if method == req.method { fallback = .Some(handler.clone()); break }
+        if method == .Get && req.method == .Head { fallback = .Some(handler.clone()) }
+    }
+    if fallback is .Some(handler) {
+        let name = match handler { .Inline(key) | .Scheduled(key) => key.clone() }
+        return task_view_prepare(.Invoke(move name,req.clone()),handler is .Scheduled(_))?
+    }
+    if req.method == .Options { return task_view_prepare(.Options(cb.allow.clone()),cb.scheduled)? }
+    task_view_prepare(.MethodNotAllowed(cb.allow.clone()),cb.scheduled)?
+}
+
+pub fn TaskViewReply.resolve(move reply: TaskViewReply) -> http.Response
+    needs { TaskViewHandlers, std.tasks.Tasks, std.sys.Env } fails { Batch15Error } {
+    match reply {
+        .Immediate(response) => response.clone(),
+        .Pending(job) => {
+            let allow_unsafe = !(std.sys.Env.var("DJANGO_ALLOW_ASYNC_UNSAFE") ?? "").is_empty()
+            let ctx = TaskViewContext { scheduled: true, allow_unsafe }
+            let work = job.work.clone()
+            let result = scope {
+                let child = fork { task_view_run(work,ctx) }
+                child.join_ok()
+            }
+            result?
+        },
+    }
+}

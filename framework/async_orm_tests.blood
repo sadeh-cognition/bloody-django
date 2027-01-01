@@ -1,0 +1,510 @@
+namespace briar
+
+// Adapted from tests/async/{models,test_async_model_methods,test_async_queryset}.py,
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django. The fixture closes its only connection
+// before returning. All operations under test use a separate task connection.
+priv struct AsyncOrmFixture {
+    store: AsyncDatabase,
+    simple: Model,
+    related: Model,
+    rows: Vec<DbInstance> = [],
+    links: Vec<i64> = [],
+}
+
+priv fn async_orm_setup(path: str, single: bool = false) -> AsyncOrmFixture
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, InstanceError } {
+    let store = AsyncDatabase.new(path)?
+    let db = open_database(path)?
+    defer bsqlite.Database.close(move db)
+    let simple = Model { table: "async_simplemodel", fields: [
+        Field { name: "field", kind: .Integer },
+        Field { name: "created", kind: .Text, default_value: .Some("2022-01-01 00:00:00") },
+    ] }
+    let related = Model { table: "async_relatedmodel", fields: [
+        Field { name: "simple_id", kind: .Foreign("async_simplemodel"), nullable: true },
+    ] }
+    db_migrate(mut db,[Migration { version: 1, models: [simple.clone(),related.clone()] }],1)?
+    let fixture = AsyncOrmFixture { store, simple: simple.clone(), related: related.clone() }
+    let count = if single { 1u64 } else { 3u64 }
+    for i in 0..count {
+        let field = if single { 0u64 } else { i+1 }
+        let row = simple.instance([("field","$field"),("created","2022-01-01 00:00:0$i")])?
+        row.save(mut db)?
+        let pk = row.pk() ?? fail bsqlite.Error.Corrupt
+        if !single { fixture.links.push(related.insert(mut db,[("simple_id","$pk")])?) }
+        fixture.rows.push(move row)
+    }
+    fixture
+}
+
+priv fn async_orm_key(row: DbInstance) -> i64 fails { bsqlite.Error } {
+    row.pk() ?? fail bsqlite.Error.Corrupt
+}
+
+priv fn async_orm_field(row: DbInstance) -> i64 fails { bsqlite.Error } {
+    let text = row.local_field("field")? ?? fail bsqlite.Error.Mismatch
+    std.num.parse_i64(text) ?? fail bsqlite.Error.Mismatch
+}
+
+priv fn async_orm_check_bulk(items: Map<i64,DbInstance>, expected: [DbInstance]) fails { bsqlite.Error } {
+    assert items.len() == expected.len
+    for row in expected {
+        let id = async_orm_key(row)?
+        let item = items.get_cloned(id) ?? fail bsqlite.Error.NotFound
+        assert item.same_record(row)
+    }
+}
+
+test "django async.test_async_model_methods.AsyncModelOperationTest.test_asave" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?,true)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let row = fixture.rows[0].clone()
+        row.assign("field","10")?
+        row.asave(fixture.store)?
+        let refetched = q.aget()?
+        assert refetched.same_record(row)
+        assert async_orm_field(refetched)? == 10
+    }
+}
+
+test "django async.test_async_model_methods.AsyncModelOperationTest.test_adelete" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?,true)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let row = fixture.rows[0].clone()
+        row.adelete(fixture.store)?
+        assert row.pk().is_none()
+        assert q.acount()? == 0
+    }
+}
+
+test "django async.test_async_model_methods.AsyncModelOperationTest.test_arefresh_from_db" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?,true)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let row = fixture.rows[0].clone()
+        let id = async_orm_key(row)?
+        let target = q.filter("pk",.Eq,"$id")
+        assert target.aupdate([("field",.Some("20"))])? == 1
+        assert async_orm_field(row)? == 0
+        row.arefresh_from_db(fixture.store)?
+        assert async_orm_field(row)? == 20
+    }
+}
+
+test "django async.test_async_model_methods.AsyncModelOperationTest.test_arefresh_from_db_from_queryset" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?,true)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let row = fixture.rows[0].clone()
+        let id = async_orm_key(row)?
+        let target = q.filter("pk",.Eq,"$id")
+        assert target.aupdate([("field",.Some("20"))])? == 1
+        let excluded = fixture.simple.objects()
+        excluded.filter("field",.Eq,"0")
+        assert (try row.arefresh_from_db(fixture.store,.Some(excluded.clone()))) is .Err(.Missing)
+        assert async_orm_field(row)? == 0
+        let included = fixture.simple.objects()
+        included.filter("field",.Gt,"0")
+        row.arefresh_from_db(fixture.store,.Some(included.clone()))?
+        assert async_orm_field(row)? == 20
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_async_iteration" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let ordered = q.order_by(["pk"])?
+        let results = ordered.alist()?
+        assert results.len() == 3
+        for i in 0..3 {
+            assert results[i].same_record(fixture.rows[i])
+        }
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_aiterator" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let it = q.aiterator()
+        let ids: Vec<i64> = []
+        while it.anext()? is .Some(row) { ids.push(row.id) }
+        ids.sort()
+        assert ids.len() == 3
+        for i in 0..3 { assert ids[i] == async_orm_key(fixture.rows[i])? }
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_aiterator_prefetch_related" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let reverse = DbRelation.reverse(fixture.simple,"relatedmodel_set",fixture.related,"simple_id")?
+        let lookup = Prefetch { path: "relatedmodel_set", to_attr: "prefetched_relatedmodel" }
+        let it = q.aiterator(2000,[reverse.clone()],[move lookup])
+        let ids: Vec<i64> = []
+        while it.anext()? is .Some(row) {
+            let links = it.related("prefetched_relatedmodel")?
+            assert links.len() == 1
+            let pk = row.id
+            assert links[0].value("simple_id")? == "$pk"
+            ids.push(links[0].id)
+        }
+        ids.sort()
+        assert ids == fixture.links
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_aiterator_invalid_chunk_size" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        for size in [0i64,-1i64] {
+            let it = q.aiterator(size)
+            let .Err(error) = try it.anext() else { assert false; return }
+            assert error is .InvalidChunkSize
+            assert error.message() == "Chunk size must be strictly positive."
+        }
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_acount" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        assert q.acount()? == 3
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_acount_cached_result" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let rows = q.alist()?
+        assert rows.len() == 3
+        assert q.acount()? == 3
+        let writer = fixture.simple.async_objects(fixture.store)
+        let _ = writer.acreate([("field","4"),("created","2022-01-01 00:00:00")])?
+        assert writer.acount()? == 4
+        assert q.acount()? == 3
+        assert q.all().acount()? == 4
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_aget" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let instance = q.filter("field",.Eq,"1").aget()?
+        assert instance.same_record(fixture.rows[0])
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_acreate" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let result = q.acreate([("field","4")])?
+        assert async_orm_field(result)? == 4
+        assert q.acount()? == 4
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_aget_or_create" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let first = q.aget_or_create([("field","4")])?
+        assert q.acount()? == 4 && first.created
+        let second = q.aget_or_create([("field","4")])?
+        assert !second.created && second.id == first.id
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_aupdate_or_create" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let id = async_orm_key(fixture.rows[0])?
+        let first = q.aupdate_or_create([("id","$id")],[("field","2")])?
+        assert first.id == id && first.row[1] == "2" && !first.created
+        let second = q.aupdate_or_create([("field","4")])?
+        assert q.acount()? == 4 && second.created
+        let third = q.aupdate_or_create([("field","5")],[("field","7")],.Some([("field","6")]))?
+        assert q.acount()? == 5 && third.created && third.row[1] == "6"
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_abulk_create" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let instances: Vec<DbInstance> = []
+        for field in 0..10 { instances.push(fixture.simple.instance([("field","$field")])?) }
+        let created = q.abulk_create(instances)?
+        assert created.len() == 10 && q.acount()? == 13
+        for i in 0..10 {
+            assert created[i].persisted() && created[i].pk().is_some()
+            assert async_orm_field(created[i])? == i.to_i64()
+        }
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_abulk_update" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let instances = q.alist()?
+        for i in 0..instances.len() {
+            let value = async_orm_field(instances[i])? * 10
+            let row = instances[i].clone()
+            row.assign("field","$value")?
+            instances[i] = move row
+        }
+        assert q.abulk_update(instances,["field"])? == 3
+        let fresh = q.order_by(["pk"])?
+        let results = fresh.alist()?
+        assert results.len() == 3
+        for i in 0..3 {
+            assert results[i].same_record(fixture.rows[i])
+            assert async_orm_field(results[i])? == (i.to_i64()+1)*10
+        }
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_ain_bulk" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let id = async_orm_key(fixture.rows[1])?
+        async_orm_check_bulk(q.ain_bulk()?,fixture.rows)?
+        async_orm_check_bulk(q.ain_bulk(.Some([id]))?,[fixture.rows[1].clone()])?
+        async_orm_check_bulk(q.ain_bulk(.Some([id]),"id")?,[fixture.rows[1].clone()])?
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_alatest" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        assert q.alatest("created")?.same_record(fixture.rows[2])
+        assert q.alatest("-created")?.same_record(fixture.rows[0])
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_aearliest" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        assert q.aearliest("created")?.same_record(fixture.rows[0])
+        assert q.aearliest("-created")?.same_record(fixture.rows[2])
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_afirst" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let row = q.afirst()? ?? fail AsyncOrmError.Missing
+        assert row.same_record(fixture.rows[0])
+        assert q.filter("field",.Eq,"4").afirst()?.is_none()
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_alast" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let row = q.alast()? ?? fail AsyncOrmError.Missing
+        assert row.same_record(fixture.rows[2])
+        assert q.filter("field",.Eq,"4").alast()?.is_none()
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_aaggregate" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let totals = q.aaggregate("total",.Sum,"field")?
+        assert totals.len() == 1
+        let .Some(.Some(total)) = totals.get_cloned("total") else { assert false; return }
+        assert std.num.parse_i64(total)? == 6
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_aexists" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        assert q.filter("field",.Eq,"1").aexists()?
+        assert !q.filter("field",.Eq,"4").aexists()?
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_acontains" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        assert q.acontains(fixture.rows[0])?
+        let id = async_orm_key(fixture.rows[2])?+1
+        let absent = fixture.simple.instance([("id","$id"),("field","4")])?
+        assert !q.acontains(absent)?
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_aupdate" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        assert q.aupdate([("field",.Some("99"))])? == 3
+        let fresh = q.all()
+        let rows = fresh.alist()?
+        assert rows.len() == 3
+        for row in rows { assert async_orm_field(row)? == 99 }
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_adelete" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let matches = q.filter("field",.Eq,"2")
+        assert matches.adelete()? == 1
+        let ordered = q.order_by(["id"])?
+        let rows = ordered.alist()?
+        assert rows.len() == 2 && rows[0].same_record(fixture.rows[0]) && rows[1].same_record(fixture.rows[2])
+        assert fixture.related.async_objects(fixture.store).acount()? == 2
+    }
+}
+
+test "django async.test_async_queryset.AsyncQuerySetTest.test_raw" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-orm")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        let sql = "SELECT id, field FROM async_simplemodel WHERE created=%s"
+        let first = q.filter("field",.Eq,"1").aget()?
+        let date = first.local_field("created")? ?? fail AsyncOrmError.Missing
+        let rows = fixture.simple.araw(fixture.store,sql,[date.clone()])?
+        assert rows.len() == 1 && rows[0].same_record(fixture.rows[0])
+        assert rows[0].deferred() == ["created"]
+    }
+}
+
+test "scoped ORM iterator keeps ordering and limits across task connections" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("async-pages")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store).order_by(["-field"])?
+        let reverse = DbRelation.reverse(fixture.simple,"children",fixture.related,"simple_id")?
+        let it = q.aiterator(2,[reverse.clone()],[Prefetch.new("children")])
+        let ids: Vec<i64> = []
+        while it.anext()? is .Some(row) {
+            let links = it.related("children")?
+            let id = row.id
+            assert links.len() == 1 && links[0].value("simple_id")? == "$id"
+            ids.push(id)
+        }
+        assert ids == [async_orm_key(fixture.rows[2])?,async_orm_key(fixture.rows[1])?,async_orm_key(fixture.rows[0])?]
+        assert it.batch_count() == 2 && it.anext()?.is_none()
+        let slice = fixture.simple.objects()
+        slice.offset(1)
+        slice.limit(1)
+        let limited = slice.as_async(fixture.store).aiterator(100)
+        let middle = limited.anext()? ?? fail AsyncOrmError.Missing
+        assert middle.id == async_orm_key(fixture.rows[1])? && limited.anext()?.is_none()
+    }
+}
+
+test "async queryset separates missing multiple and invalid inputs and preserves snapshot on failure" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        assert (try AsyncDatabase.new(":memory:")).is_err()
+        let dir = std.r#test.TempDir.with_prefix("async-errors")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let q = fixture.simple.async_objects(fixture.store)
+        assert (try q.aget()) is .Err(.Multiple)
+        assert (try q.filter("field",.Eq,"99").aget()) is .Err(.Missing)
+        let unsaved = fixture.simple.instance([("field","4")])?
+        assert (try q.acontains(unsaved)) is .Err(.Invalid(_))
+        assert (try unsaved.adelete(fixture.store)) is .Err(.Invalid(_))
+        assert !unsaved.persisted()
+        let _ = q.alist()?
+        assert (try q.aupdate([("no_such_field",.Some("3"))])).is_err()
+        assert q.acount()? == 3 && q.all().acount()? == 3
+        assert q.ain_bulk(.Some([]))?.is_empty()
+    }
+}
+
+test "async raw selects bind parameters and require an identity column" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("async-raw")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture = async_orm_setup(dir.join("data.db")?)?
+        let query = "SELECT created, id FROM async_simplemodel WHERE created=%s"
+        let none = fixture.simple.araw(fixture.store,query,["not a date'"])?
+        assert none.is_empty()
+        let missing = try fixture.simple.araw(fixture.store,"SELECT field FROM async_simplemodel")
+        assert missing is .Err(.Invalid(_))
+        let rows = fixture.simple.araw(fixture.store,query,["2022-01-01 00:00:02"])?
+        assert rows.len() == 1 && rows[0].same_record(fixture.rows[2])
+    }
+}

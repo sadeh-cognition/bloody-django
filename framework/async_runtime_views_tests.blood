@@ -1,0 +1,164 @@
+namespace briar
+
+// Adapted from tests/async/test_async_shortcuts.py and tests/async/tests.py,
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+priv fn task_probe_response(database: str, name: str, req: TaskViewRequest, ctx: TaskViewContext)
+    -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Batch15Error } {
+    if name == "hello" {
+        let body = if ctx.is_async() { "Hello (async) world!" } else { "Hello (sync) world!" }
+        return http.Response.text(200,move body).with_header("X-Path",req.path)
+    }
+    if name == "dangerous" {
+        let accepted = ctx.sync_only(|| -> bool { true })?
+        return http.Response.empty(if accepted { 200 } else { 500 })
+    }
+    if name == "query" {
+        let store = AsyncShortcutStore.new(database) ?? fail Batch15Error.RuntimeError("Invalid database path.")
+        let simple = Model { table: "SimpleModel", fields: [
+            Field { name: "field", kind: .Integer },
+            Field { name: "created", kind: .Text },
+        ] }
+        let rows = ctx.list_sync(store,simple.objects())?
+        return http.Response.text(200,"${rows.len()}")
+    }
+    http.Response.status(404)
+}
+
+priv layer TaskViewProbe(move database: str): TaskViewHandlers
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    fn invoke(name: str, req: TaskViewRequest, ctx: TaskViewContext) -> Result<http.Response,Batch15Error> {
+        try task_probe_response(database,name,req,ctx)
+    }
+}
+
+priv fn task_probe_views() -> Vec<(TaskView,bool)> {
+    [
+        (TaskView { name: "SyncView", handlers: [(.Get,.Inline("hello"))] },false),
+        (TaskView { name: "AsyncView", handlers: [(.Get,.Scheduled("hello"))] },true),
+    ]
+}
+
+test "django async.tests.ViewTests.test_views_are_correctly_marked" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, TaskViewProbe("unused") } {
+        for (view,expected) in task_probe_views() {
+            assert view.view_is_async()? == expected
+            let callback = view.as_view()?
+            assert callback.is_async() == expected
+            let reply = callback.call(TaskViewRequest { method: .Get })?
+            assert reply.is_pending() == expected
+            let actual = reply.resolve()?
+            assert actual.status == 200
+            let greeting = if expected { "Hello (async) world!" } else { "Hello (sync) world!" }
+            assert std.text.from_utf8_lossy(actual.body.as_bytes()) == greeting
+        }
+    }
+}
+
+test "django async.tests.ViewTests.test_mixed_views_raise_error" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, TaskViewProbe("unused") } {
+        let name = "ViewTests.test_mixed_views_raise_error.<locals>.MixedView"
+        let mixed = TaskView { name: name.clone(), handlers: [(.Get,.Inline("hello")),(.Post,.Scheduled("hello"))] }
+        let failure = try mixed.as_view()
+        let .Err(.ImproperlyConfigured(reason)) = failure else { fail Batch15Error.RuntimeError("Expected configuration error") }
+        assert reason == "$name HTTP handlers must either be all sync or all async."
+    }
+}
+
+test "django async.tests.ViewTests.test_options_handler_responds_correctly" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, TaskViewProbe("unused") } {
+        for (view,expected) in task_probe_views() {
+            let callback = view.as_view()?
+            let reply = callback.call(TaskViewRequest { method: .Options })?
+            assert reply.is_pending() == expected
+            let response: http.Response = reply.resolve()?
+            assert response.status == 200
+            assert response.header("Allow") == .Some("GET, HEAD, OPTIONS")
+            assert response.header("Content-Length") == .Some("0")
+        }
+    }
+}
+
+test "django async.tests.ViewTests.test_http_method_not_allowed_responds_correctly" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, TaskViewProbe("unused") } {
+        for (view,expected) in task_probe_views() {
+            let callback = view.as_view()?
+            let reply = callback.call(TaskViewRequest { method: .Post, path: "/" })?
+            assert reply.is_pending() == expected
+            let response: http.Response = reply.resolve()?
+            assert response.status == 405
+            assert response.header("Allow") == .Some("GET, HEAD, OPTIONS")
+        }
+    }
+}
+
+test "django async.tests.ViewTests.test_base_view_class_is_sync" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, TaskViewProbe("unused") } {
+        let base = TaskView {}
+        assert !base.view_is_async()?
+        assert !base.as_view()?.is_async()
+    }
+}
+
+test "django async.tests.AsyncUnsafeTest.test_async_unsafe" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, TaskViewProbe("unused") } {
+        provide { std.sys.Env.Test } {
+            let view = TaskView { handlers: [(.Get,.Scheduled("dangerous"))] }
+            let reply = view.as_view()?.call(TaskViewRequest { method: .Get })?
+            let failure = try reply.resolve()
+            let .Err(.SynchronousOnlyOperation(reason)) = failure else { fail Batch15Error.RuntimeError("Expected async guard") }
+            assert reason == "You cannot call this from an async context - use a thread or sync_to_async."
+        }
+    }
+}
+
+test "django async.tests.AsyncUnsafeTest.test_async_unsafe_suppressed" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, TaskViewProbe("unused") } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("DJANGO_ALLOW_ASYNC_UNSAFE","true")
+            let view = TaskView { handlers: [(.Get,.Scheduled("dangerous"))] }
+            let reply = view.as_view()?.call(TaskViewRequest { method: .Get })?
+            assert reply.is_pending()
+            assert reply.resolve()?.status == 200
+        }
+    }
+}
+
+test "django async.tests.DatabaseConnectionTest.test_get_async_connection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("async-guard")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("objects.db")?
+        let _ = shortcut_task_setup(path)?
+        provide { TaskViewProbe(path.clone()), std.sys.Env.Test } {
+            let req = TaskViewRequest { method: .Get }
+            let scheduled = TaskView { handlers: [(.Get,.Scheduled("query"))] }
+            let reply = scheduled.as_view()?.call(req)?
+            assert (try reply.resolve()) is .Err(.SynchronousOnlyOperation(_))
+            let inline = TaskView { handlers: [(.Get,.Inline("query"))] }
+            let sync_response = inline.as_view()?.call(req)?.resolve()?
+            assert std.text.from_utf8_lossy(sync_response.body.as_bytes()) == "2"
+        }
+    }
+}
+
+test "scheduled views deliver request data and use GET for implicit HEAD" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, TaskViewProbe("unused") } {
+        let view = TaskView { handlers: [(.Get,.Scheduled("hello"))] }
+        let reply = view.as_view()?.call(TaskViewRequest { method: .Head, path: "/objects/" })?
+        assert reply.is_pending()
+        assert reply.resolve()?.header("X-Path") == .Some("/objects/")
+    }
+}
+
+test "only explicit non-options handlers determine async classification" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, TaskViewProbe("unused") } {
+        let view = TaskView { handlers: [(.Options,.Inline("hello")),(.Post,.Scheduled("hello"))] }
+        assert view.view_is_async()?
+        let callback = view.as_view()?
+        assert callback.call(TaskViewRequest { method: .Post })?.is_pending()
+        let duplicate = TaskView { handlers: [(.Get,.Inline("hello")),(.Get,.Inline("duplicate"))] }
+        assert (try duplicate.as_view()) is .Err(.ImproperlyConfigured(_))
+    }
+}

@@ -1,0 +1,189 @@
+namespace briar
+
+/// Every job opens its own SQLite connection in a scoped task. Never hand a
+/// connection, transaction or mutable instance to another worker.
+pub struct AsyncDatabase { priv path: str }
+
+pub fn AsyncDatabase.new(path: str) -> AsyncDatabase fails { bsqlite.Error } {
+    if path.is_empty() || path == ":memory:" || path.contains("\0") { fail bsqlite.Error.Usage }
+    AsyncDatabase { path: path.clone() }
+}
+
+pub enum AsyncOrmError {
+    Database(bsqlite.Error),
+    Invalid(str),
+    Missing,
+    Multiple,
+    InvalidChunkSize,
+    UnexpectedResult,
+}
+
+pub fn AsyncOrmError.message(error: AsyncOrmError) -> str {
+    match error {
+        .Database(_) => "Database operation failed.",
+        .Invalid(text) => text.clone(),
+        .Missing => "Matching query does not exist.",
+        .Multiple => "Query returned multiple objects.",
+        .InvalidChunkSize => "Chunk size must be strictly positive.",
+        .UnexpectedResult => "Unexpected database worker response.",
+    }
+}
+
+pub struct AsyncQuerySet {
+    priv store: AsyncDatabase,
+    priv query: QuerySet,
+    priv cache: Option<Vec<DbInstance>> = .None,
+}
+
+pub fn QuerySet.as_async(query: QuerySet, store: AsyncDatabase) -> AsyncQuerySet {
+    AsyncQuerySet { store: store.clone(), query: query.clone() }
+}
+
+pub fn Model.async_objects(model: Model, store: AsyncDatabase) -> AsyncQuerySet {
+    model.objects().as_async(store)
+}
+
+/// Return a new query without the original result cache.
+pub fn AsyncQuerySet.all(q: AsyncQuerySet) -> AsyncQuerySet { q.query.as_async(q.store) }
+
+pub fn AsyncQuerySet.filter(q: AsyncQuerySet, field: str, op: Lookup, value: str) -> AsyncQuerySet {
+    let next = q.all()
+    let key = if field == "pk" { "id" } else { field.clone() }
+    next.query.filter(key,op,value)
+    next
+}
+
+pub fn AsyncQuerySet.order_by(q: AsyncQuerySet, fields: [str]) -> AsyncQuerySet
+    fails { bsqlite.Error, CalendarError } {
+    q.query.ordered(fields)?.as_async(q.store)
+}
+
+/// Access materialized fields only. Deferred fields require a refresh.
+pub fn DbInstance.local_field(row: DbInstance, name: str) -> Option<str> fails { bsqlite.Error } {
+    let field = instance_name(row.state.scope.model,name) ?? fail bsqlite.Error.Usage
+    instance_cell(row.state,field)?
+}
+
+priv enum AsyncOperation {
+    List, Get, Count, Exists, Contains(DbInstance),
+    Bound(bool,Vec<str>), Aggregate(Aggregate,str),
+    Save(DbInstance), Drop(DbInstance), Refresh(DbInstance),
+    Create(Vec<(str,str)>), Resolve(ResolveMode,Vec<(str,str)>,Vec<(str,str)>,Option<Vec<(str,str)>>),
+    Update(Vec<(str,Option<str>)>), Delete,
+    BulkCreate(Vec<BulkRow>,BulkOptions), BulkUpdate(Vec<BulkRow>,Vec<str>,i64),
+    Chunk(Vec<DbRelation>,Vec<Prefetch>),
+    Raw(RawQuerySet),
+}
+
+priv enum AsyncOutcome {
+    Rows(Vec<DbInstance>), Single(DbInstance), Optional(Option<DbInstance>),
+    Count(i64), Flag(bool), Value(Option<str>), Resolved(ResolvedRow),
+    Bulk(BulkResult), Chunk(Prefetched),
+}
+
+/// Raw projections support a primary key and any subset of model fields.
+/// SQL is trusted application code and values are always bound separately.
+priv fn async_raw_rows(mut db: bsqlite.Database, model: Model, raw: RawQuerySet)
+    -> Vec<DbInstance> needs { std.sys.Fs } fails { bsqlite.Error, InstanceError } {
+    if !std.text.ascii_lower_str(raw.raw_sql.trim()).starts_with("select ") || !raw.named_params.is_empty() {
+        fail InstanceError.Invalid("Use a SELECT and positional parameters for raw model rows.")
+    }
+    let (sql,args) = raw_format_sql(raw)
+    if args.len() != raw.positional_params.len() { fail InstanceError.Invalid("Wrong number of raw parameters.") }
+    let result = db.query_params(sql,args)?
+    let names: Vec<str> = []
+    let key: Option<u64> = .None
+    for column in result.columns {
+        let name = raw_translate_col(raw.translations,column.name)
+        if names.contains(name) || model.field(name).is_none() {
+            fail InstanceError.Invalid("A raw projection needs distinct fields from the model.")
+        }
+        if name == "id" { key = .Some(names.len()) }
+        names.push(name.clone())
+    }
+    let at = key ?? fail InstanceError.Invalid("Raw query must include the primary key.")
+    let values = db_strings(result)?
+    let rows: Vec<DbInstance> = []
+    for i in 0..values.len() {
+        let .Some(.Int(pk)) = result.cell(i,at) else { fail bsqlite.Error.Mismatch }
+        let state = InstanceState { scope: model.objects(), id: .Some(pk), persisted: true }
+        for j in 0..names.len() {
+            instance_put(mut state,names[j],instance_decode(result,values[i],i,j))
+        }
+        rows.push(DbInstance { state: move state })
+    }
+    rows
+}
+
+priv fn async_execute(mut db: bsqlite.Database, q: QuerySet, op: AsyncOperation)
+    -> AsyncOutcome needs { std.sys.Fs } fails { bsqlite.Error, InstanceError, DbFunctionError, CalendarError,
+        BulkError, ResolveError, MatchError, PrefetchError } {
+    match op {
+        .List => .Rows(q.load_plan()?.all(mut db)?),
+        .Get => .Single(q.load_plan()?.get(mut db)?),
+        .Count => .Count(q.count(mut db)?),
+        .Exists => .Flag(q.exists(mut db)?),
+        .Contains(row) => .Flag(q.load_plan()?.contains(mut db,row)?),
+        .Bound(reverse,fields) => {
+            let ordered = q.clone()
+            if !fields.is_empty() { ordered = q.ordered(fields)? }
+            if ordered.ordering.is_empty() { ordered.order_by("id",false) }
+            if reverse { ordered = ordered.reverse()? }
+            .Optional(ordered.load_plan()?.first(mut db)?)
+        },
+        .Aggregate(opcode,column) => .Value(q.aggregate(mut db,opcode,column)?),
+        .Save(original) => {
+            let row = original.clone()
+            row.save(mut db)?
+            .Single(move row)
+        },
+        .Drop(original) => {
+            let row = original.clone()
+            row.delete(mut db)?
+            .Single(move row)
+        },
+        .Refresh(original) => {
+            let row = original.clone()
+            row.refresh_via(mut db,q.load_plan()?)?
+            .Single(move row)
+        },
+        .Create(values) => {
+            let row = q.model.instance(values)?
+            row.save(mut db)?
+            .Single(move row)
+        },
+        .Resolve(mode,lookup,defaults,create_defaults) => {
+            if mode == .GetOrCreate { return .Resolved(q.get_or_create(mut db,lookup,defaults)?) }
+            .Resolved(q.update_or_create(mut db,lookup,defaults,create_defaults)?)
+        },
+        .Update(values) => .Count(q.update(mut db,values)?),
+        .Delete => .Count(q.delete(mut db)?),
+        .BulkCreate(rows,options) => .Bulk(q.model.bulk_create(mut db,rows,options)?),
+        .BulkUpdate(rows,fields,size) => .Bulk(q.bulk_update(mut db,rows,fields,size)?),
+        .Chunk(relations,lookups) => .Chunk(q.prefetch_related(relations,lookups).fetch(mut db)?),
+        .Raw(raw) => .Rows(async_raw_rows(mut db,q.model,raw)?),
+    }
+}
+
+priv fn async_worker(store: AsyncDatabase, query: QuerySet, op: AsyncOperation)
+    -> AsyncOutcome needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { AsyncOrmError } {
+    let db = open_database(store.path) catch { error => fail AsyncOrmError.Database(error) }
+    defer bsqlite.Database.close(move db)
+    async_execute(mut db,query,op) catch {
+        InstanceError.NotFound | InstanceError.Missing(_) | MatchError.NotFound => fail AsyncOrmError.Missing,
+        InstanceError.Multiple(_) | MatchError.Multiple => fail AsyncOrmError.Multiple,
+        InstanceError.Invalid(text) | DbFunctionError.Invalid(text) | CalendarError.Invalid(text) |
+            ResolveError.Invalid(text) | PrefetchError.Invalid(text) | BulkError.Invalid(text) |
+            BulkError.UnknownField(text) => fail AsyncOrmError.Invalid(text.clone()),
+        error => fail AsyncOrmError.Database(error),
+    }
+}
+
+priv fn async_submit(store: AsyncDatabase, query: QuerySet, operation: AsyncOperation)
+    -> AsyncOutcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AsyncOrmError } {
+    let result = scope {
+        let job = fork { try async_worker(store,query,operation) }
+        job.join_ok()
+    }
+    result?
+}
