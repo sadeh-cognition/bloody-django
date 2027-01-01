@@ -26,3 +26,26 @@ The guard resolves `sessionid` against active accounts. `request_identity(mut db
 A public route can receive anonymous visitors and signed-in users. Protected routes still need permission, staff and object checks. Apply [AccessPolicy](auth-access.md) or the view's existing checks to the resolved user. Duplicated exemptions for one route, missing configuration, unresolved route names and a login destination that redirects to itself are errors. Never continue to the view after a processing failure.
 
 The test site exercises real cookie and CSRF handling through `TestClient`, including public and protected routes, login overrides, administrator redirects, login key rotation and session invalidation. It leaves the Polls routes unchanged. From `framework/`, run `blood test --frozen --engine native auth_middleware_tests.blood`.
+
+## Checking imported middleware settings
+
+Use `AuthMiddlewareStack` when translating the middleware list of a Django installation. Supply the configured paths and any custom middleware ancestry from trusted application settings.
+
+```blood
+let stack = AuthMiddlewareStack {
+    paths: [
+        "django.contrib.sessions.middleware.SessionMiddleware",
+        "accounts.ProjectAuthentication",
+        "django.contrib.auth.middleware.LoginRequiredMiddleware",
+    ],
+    subclasses: [("accounts.ProjectAuthentication","django.contrib.auth.middleware.AuthenticationMiddleware")],
+}
+let issues = stack.check()
+let identity = stack.identity(mut db,req)?
+```
+
+The check reports `auth.E013` when the first login-required middleware has no preceding authentication middleware. It recognizes the three built-in class names, their full paths, and explicitly registered subclasses. It ignores unknown classes, ambiguous parents and inheritance cycles. The stack imports no Python modules and executes no third-party middleware.
+
+The identity lookup requires a session middleware before authentication and checks the configured order. It reads a server-side session and can return an anonymous identity. A browser without a session cookie is a normal anonymous request. A missing session middleware is a configuration error. Apply the route's access rules separately.
+
+Remote login redirects from this guard require a valid HTTPS destination. Django tests using a plaintext remote destination or a malformed URL with no authority remain outside this behavior.

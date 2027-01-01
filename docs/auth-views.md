@@ -28,6 +28,8 @@ Each result includes a response, the validated site authority, a display name an
 
 A submitted redirect field overrides the query parameter, which defaults to `next`. Client targets must be relative or match the current authority or an explicitly configured entry in `success_hosts`. An HTTPS request rejects insecure and protocol-relative remote targets. Unsafe input falls back to trusted configuration.
 
+Use `auth_default_redirect_url(next_page,routes,secure)?` to resolve an explicitly configured destination with the same target validation. Absent configuration returns `AuthViewError.MissingNextPage`.
+
 For login, the fallback is the optional `login_default` request callback, then `login_next`, then `login_redirect`. Logout uses `logout_next`, then `logout_redirect`. AuthLocation supports local paths, named routes, lazy reverse URLs and explicitly trusted external destinations. Never derive the trusted configuration from the request. When `redirect_authenticated` is enabled, directing an authenticated visitor back to the same login path raises `AuthViewError.RedirectLoop`.
 
 Run `blood test --frozen --engine native auth_views_tests.blood` from the framework directory.
