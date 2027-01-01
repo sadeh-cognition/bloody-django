@@ -50,13 +50,38 @@ For private stored files, call `email.attach_file(store, key)?` with a `FileStor
 
 An application can implement the `EnvelopeMail.submit` service and call `email.send()?`. The service receives the prepared envelope and message. A transport must use the envelope recipient list, including Bcc, and support the selected transfer encodings. The existing text-only Sendmail layer reads visible headers and cannot implement that contract. No SMTP client, TLS setup, authentication, retries or network delivery are included here.
 
+## Encoding and local sessions
+
+Use the built-in EmailMessage for UTF-8 mail. Set a per-message encoding for Latin-1, ASCII, quoted-printable, or base64. Encoding applies to the message body, text alternatives and display headers. File attachments carry their own settings. The following code runs in a context with Clock and Random capabilities and propagates EmailError.
+
+~~~blood
+let email = EmailMessage.new("Notice",.Some("Résumé"),"office@example.org",["to@example.org"])
+email.encoding = MailEncoding.for_message(.Latin1)
+email.attach_alternative(.Some(.Text("<p>Résumé</p>")),.Some("text/html"))?
+email.attachments.push(mime_text("Notes","plain",.Some(.Utf8))?)
+let mime = email.message()?
+let wire = mime.as_bytes(true)
+~~~
+
+The independent mime_text constructor follows standard MIME defaults, including base64 for explicit UTF-8. Framework text bodies use 7bit or 8bit as appropriate, switching to quoted-printable for overlong lines. These are value policies sharing a single encoder. No Python process or shared mutable charset registry is involved. MimePart.as_bytes() uses LF by default. Pass true for CRLF, or call as_string() for the existing CRLF string representation.
+
+EscapedMailText.from_ascii(raw) represents non-ASCII bytes using surrogateescape code points outside Blood strings. Supply this in place of a normal body with EmailMessage.message_escaped(). The UTF-8 line-length check operates on recovered bytes. Undecodable short payloads use a reversible base64 transfer and long lines use quoted-printable. MimePart.decoded_payload() reads back the transfer-decoded bytes of a leaf.
+
+MailConnection.session() owns a local outbox and optional open and close hooks. Its with_connection() accepts a MailOperation that composes messages while borrowing the open session. send_iter() pulls messages from a MailIterator and stops at the first error. Already delivered entries remain in the outbox. Closing is idempotent and nested sends leave an explicitly opened session active.
+
+Use MailProviders.get_connection() for configurable local, file, console, custom, or application-supplied SMTP delivery. Its optional string options are scoped to a single backend instance. A transport storage error can be suppressed with fail_silently. Invalid messages continue to fail. OutgoingEmail.set_connection() changes which channel may send a draft, using an opaque token that never enters the MIME stream.
+
+LazyEmailMessage resolves subject, sender, and recipient strings with the Translator passed at delivery. Explicit message IDs may be supplied in headers. For generated IDs the default domain is localhost. Supply a trusted hostname resolver to EmailMessage.with_fqdn() to use an IDNA-validated local hostname. Legacy Unicode and specially quoted local parts are supported for displaying headers. Delivery envelopes still require a transport-compatible address. This feature does not negotiate SMTPUTF8.
+
+Message size limits are applied to source bytes before MIME transfer encoding. Charset choices are UTF-8, ISO-8859-1 and US-ASCII. Neither Python charset codecs nor Django's entire backend keyword surface are imported. Existing applications persisting hand-written EmailMessage or EmailAttachment JSON should account for the new encoding and message_domain fields when reading older snapshots.
+
 ## Limits
 
 Composition allows at most 500 combined To, Cc, Bcc and Reply-To entries, 64 additional headers, 100 combined alternatives and attachments, and 10 MiB of raw content per message. Encoding and outbox snapshots require additional memory. Header controls, Bcc overrides, invalid MIME types, reserved transport headers and overlong header lines fail before outbox insertion.
 
-Address handling supports common ASCII mailbox names, local aliases, Unicode display names and IDNA domains. It excludes quoted local parts, SMTPUTF8 local parts and full RFC address-list syntax. The composer supports UTF-8, UTC dates and a bounded set of file types. Long text lines use quoted-printable. Binary attachments use base64. This is a message composer and local test backend, with no claim of general inbound email parsing.
+Delivery envelope validation supports common ASCII mailbox names, local aliases, Unicode display names and IDNA domains. It excludes quoted local parts, SMTPUTF8 local parts and full RFC address-list syntax. The composer supports UTF-8, Latin-1, ASCII, UTC dates and a bounded set of file types. Long text lines use quoted-printable. Binary attachments use base64. This is a message composer and local test backend, with no claim of general inbound email parsing.
 
-Run `blood test --frozen --engine native mail*_tests.blood services_tests.blood` from `framework`. The mail tests include named Django 5.2.20 ports and independent defensive checks. The upstream shared backend tests run through Django's in-memory backend. The header injection test is marked related because Python lazy strings have no direct representation here.
+Run `blood test --frozen --engine native mail*_tests.blood services_tests.blood` from `framework`. The mail tests include named Django 5.2.20 ports and independent defensive checks. The upstream shared backend tests run through Django's in-memory backend.
 
 ## Wire format check
 

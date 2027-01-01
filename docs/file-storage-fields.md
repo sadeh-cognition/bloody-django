@@ -2,6 +2,27 @@
 
 Use a private, application-owned storage root. Keep the root, its ancestors and all directories below it out of reach of untrusted writers. Path checks reject traversal, links and unsupported files. Checks and changes are separate filesystem operations. Another process with write access could change a directory between them.
 
+## Set Unix permissions on new uploads
+
+On Linux, use `PosixFileStorage` with an application-owned directory tree.
+The application package must opt into `ffi: Ffi {}` in `app/package.blood`
+and provide `std.os.Libc` alongside `std.sys.Host`. Generated applications
+leave this capability off by default. See the [standalone upload test](../scripts/consumer_upload_tests.blood)
+for a working example.
+
+~~~blood
+provide { std.sys.Host, std.os.Libc } {
+    let modes = briar.UploadModes { file: .Some(384),directory: .Some(448) }
+    let store = briar.PosixFileStorage.new(upload_root,modes)?
+    let name = store.save("reports/summary.txt",briar.ContentFile.text("private report")?)?
+}
+~~~
+
+These decimal modes correspond to `0600` and `0700`. The adapter uses
+file descriptors to set permissions on new items and leaves existing
+directories and the process creation mask alone. Keep writing through the
+adapter. Its `storage()` view returns a basic store without this mode policy.
+
 ## Save a relative key with a model
 
 Inside a scope providing the filesystem, random source and an open SQLite database, create a field specification and use its text column in the model.

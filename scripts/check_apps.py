@@ -178,6 +178,14 @@ def project(work):
         with contextlib.closing(sqlite3.connect(db)) as conn:
             assert conn.execute("select text from notes").fetchall() == [("<Milk> & tea",)]
             assert ("pinned" in [c[1] for c in conn.execute("pragma table_info(notes)")]) == (action == "migrate")
+    # Check opt-in Unix permissions separately, after testing the default package.
+    manifest = root / "app/package.blood"
+    package = manifest.read_text()
+    assert package.count("Package {") == 1 and "ffi: Ffi" not in package
+    manifest.write_text(package.replace("Package {", "Package {\n    ffi: Ffi {}"))
+    uploads = extensions.with_name("consumer_upload_tests.blood")
+    (root / "app" / uploads.name).write_bytes(uploads.read_bytes())
+    command("blood", "test", "--frozen", "--engine", "native", f"app/{uploads.name}", cwd=root)
     print("PASS  generated workspace, native build, note submission, rollback and upgrade", flush=True)
 
 
