@@ -1,0 +1,210 @@
+namespace briar
+
+/// Capture only locals explicitly supplied by the caller. A formatter is
+/// evaluated after filtering, so a hidden entry is never inspected.
+pub enum DiagnosticLocal {
+    Value(DataValue),
+    Post(QueryDict),
+    Format(fn() -> Result<str,str>),
+}
+
+pub struct DiagnosticFrame {
+    pub filename: str,
+    pub function: str,
+    pub lineno: u64,
+    pub source: str = "",
+    pub locals: Vec<(str,DiagnosticLocal)> = [],
+    pub sensitive: SensitiveFields = .None,
+    pub wrapper: bool = false,
+}
+
+pub fn DiagnosticFrame.context_line(frame: DiagnosticFrame) -> str {
+    if frame.lineno != 0 && !frame.source.is_empty() {
+        let lines = frame.source.replace("\r\n","\n").replace("\r","\n").split("\n")
+        if frame.lineno <= lines.len() { return lines[frame.lineno-1].clone() }
+    }
+    "<source code not available>"
+}
+
+priv fn diagnostic_trim(raw: str) -> str {
+    let n = raw.len()
+    if n <= 4096 { return raw.clone() }
+    let end = 4096u64
+    while end > 0 && (raw.byte(end) & 192) == 128 { end -= 1 }
+    "${raw[0..end]}... <trimmed $n bytes string>"
+}
+
+priv fn diagnostic_local_value(input: DiagnosticLocal,filter: SafeExceptionReporterFilter,post: SensitiveFields,debug: bool) -> str {
+    match input {
+        .Value(value) => diagnostic_trim(value.repr()),
+        .Format(render) => {
+            let result = render()
+            match result {
+                .Ok(value) => diagnostic_trim(value),
+                .Err(reason) => diagnostic_trim("Error in formatting: $reason"),
+            }
+        },
+        .Post(data) => {
+            let safe = filter.get_safe_post_parameters(data,post,debug)
+            let values: Vec<(str,DataValue)> = []
+            for (name,items) in safe.lists() {
+                let seq: Vec<DataValue> = []
+                for item in items { seq.push(.Text(item.clone())) }
+                values.push((name.clone(),.List(move seq)))
+            }
+            diagnostic_trim(DataValue.Mapping(move values).repr())
+        },
+    }
+}
+
+pub fn DiagnosticFrame.safe_locals(frame: DiagnosticFrame,filter: SafeExceptionReporterFilter,
+    post: SensitiveFields = .None,debug: bool = false) -> Vec<(str,str)> {
+    let result: Vec<(str,str)> = []
+    for (name,input) in frame.locals {
+        let wrapped = frame.wrapper && (name == "func_args" || name == "func_kwargs")
+        if wrapped || (filter.is_active(debug) && frame.sensitive.includes(name)) {
+            result.push((name.clone(),filter.cleansed_substitute.clone()))
+        } else { result.push((name.clone(),diagnostic_local_value(input,filter,post,debug))) }
+    }
+    result
+}
+
+@derive(Copy,std.Eq)
+pub enum DiagnosticLink { Context, Cause, Suppressed }
+
+pub struct DiagnosticCause {
+    pub message: str,
+    pub frames: Vec<DiagnosticFrame>,
+    pub link: DiagnosticLink,
+}
+
+pub fn DiagnosticCause.description(cause: DiagnosticCause) -> str {
+    let message = cause.message.clone()
+    match cause.link {
+        .Context => "During handling of the above exception ($message), another exception occurred:",
+        .Cause => "The above exception ($message) was the direct cause of the following exception:",
+        .Suppressed => "",
+    }
+}
+
+pub struct DiagnosticTemplate {
+    pub detail: TemplateDiagnostic,
+    pub contents: str,
+}
+
+/// Diagnostic metadata for one application error. Frames are ordered
+/// outermost first. The native runtime does not expose a Python call stack.
+pub struct DebugFailure {
+    pub kind: str,
+    pub message: str = "",
+    pub status: u16 = 500,
+    pub notes: Vec<str> = [],
+    pub frames: Vec<DiagnosticFrame> = [],
+    pub causes: Vec<DiagnosticCause> = [],
+    pub template: Option<DiagnosticTemplate> = .None,
+    pub unicode_hint: str = "",
+    pub sensitive_post: SensitiveFields = .None,
+    pub resolver_path: Option<str> = .None,
+}
+
+pub fn DebugFailure.new(kind: str,message: str = "",status: u16 = 500) -> DebugFailure {
+    DebugFailure { kind: kind.clone(),message: message.clone(),status }
+}
+
+pub fn DebugFailure.value(err: DebugFailure) -> str {
+    let text = err.message.clone()
+    for note in err.notes { text.push("\n$note") }
+    text
+}
+
+pub fn DebugFailure.chain(mut failure: DebugFailure,previous: DebugFailure,link: DiagnosticLink = .Context) {
+    // A previous failure may already have marked this request. Preserve
+    // those marks even when hiding its traceback from the current report.
+    if previous.sensitive_post is .All { failure.sensitive_post = .All }
+    if previous.sensitive_post is .Names(names) && !(failure.sensitive_post is .All) {
+        let combined = names.clone()
+        if failure.sensitive_post is .Names(other) { combined.append_cloned(other) }
+        failure.sensitive_post = .Names(move combined)
+    }
+    failure.causes = []
+    if link == .Suppressed { return }
+    failure.causes.append_cloned(previous.causes)
+    failure.causes.push(DiagnosticCause { message: previous.value(), frames: previous.frames.clone(),link })
+}
+
+/// Return the cause chain as a flat sequence with a missing-frame entry
+/// for errors constructed without a traceback.
+pub fn DebugFailure.traceback_frames(err: DebugFailure) -> Vec<Option<DiagnosticFrame>> {
+    let frames: Vec<Option<DiagnosticFrame>> = []
+    for cause in err.causes {
+        if cause.frames.is_empty() { frames.push(.None) }
+        for item in cause.frames { frames.push(.Some(item.clone())) }
+    }
+    if err.frames.is_empty() { frames.push(.None) }
+    for item in err.frames { frames.push(.Some(item.clone())) }
+    frames
+}
+
+pub fn DebugFailure.from_template(engine: Templates,issue: TemplateDiagnostic) -> DebugFailure {
+    let source = engine.sources.get_cloned(issue.source) ?? ""
+    let kind = if issue.failure == .Missing { "TemplateDoesNotExist" } else { "TemplateSyntaxError" }
+    DebugFailure {
+        kind, message: issue.message.clone(),template: .Some(DiagnosticTemplate { detail: issue.clone(),contents: source.clone() }),
+        frames: [DiagnosticFrame { filename: issue.source.clone(),lineno: issue.line,function: "render",source: source.clone() }],
+    }
+}
+
+/// Provide a short, character-bounded excerpt around an encoding failure.
+pub fn DebugFailure.encoding(text: str,start: u64,end: u64) -> DebugFailure {
+    let from = if start < 5 { 0u64 } else { start-5 }
+    let hint = ""
+    let i = 0u64
+    for ch in text.chars() {
+        if i >= end && i-end >= 5 { break }
+        if i >= from { std.text.push_char(mut hint,ch) }
+        i += 1
+    }
+    DebugFailure { kind: "UnicodeError",message: "Unable to encode text.",unicode_hint: move hint }
+}
+
+/// Snapshot arguments at a call boundary. The outer wrapper containers
+/// are always hidden to prevent leaks through a duplicate argument list.
+pub struct DiagnosticCall {
+    pub positional: Vec<DataValue> = [],
+    pub named: Vec<(str,DataValue)> = [],
+}
+
+pub fn DiagnosticCall.argument(call: DiagnosticCall,index: u64,name: str) -> Option<DataValue> {
+    for (key,value) in call.named { if key == name { return .Some(value.clone()) } }
+    call.positional.get_cloned(index)
+}
+
+pub fn DiagnosticCall.invoke(call: DiagnosticCall,handler: fn(DiagnosticCall) -> Result<HttpResponse,DebugFailure>,
+    sensitive: SensitiveFields) -> Result<HttpResponse,DebugFailure> {
+    let result = handler(call)
+    let .Err(error) = result else { return result.clone() }
+    let failure = error.clone()
+    let frames: Vec<DiagnosticFrame> = [DiagnosticFrame {
+        filename: "debug_trace.blood",lineno: 0,function: "sensitive_variables_wrapper",wrapper: true,
+        locals: [("func_args",.Value(.Tuple(call.positional.clone()))),("func_kwargs",.Value(.Mapping(call.named.clone())))],
+    }]
+    for frame in failure.frames {
+        let local = frame.clone()
+        if sensitive is .All { local.sensitive = .All }
+        if sensitive is .Names(names) && !(local.sensitive is .All) {
+            let combined = names.clone()
+            if local.sensitive is .Names(marked) { combined.append_cloned(marked) }
+            local.sensitive = .Names(move combined)
+        }
+        frames.push(move local)
+    }
+    failure.frames = move frames
+    .Err(move failure)
+}
+
+/// Only report an error category. Do not copy SQL text, connection settings
+/// or bound parameters into a diagnostic page.
+pub fn DebugFailure.from_database(error: bsqlite.Error) -> DebugFailure {
+    if error is .Constraint { return DebugFailure.new("IntegrityError","Database constraint violation.") }
+    DebugFailure.new("OperationalError","The database operation failed.")
+}

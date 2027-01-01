@@ -1,0 +1,171 @@
+namespace briar
+
+/// Override the report for a request or an entire debug view. Custom
+/// renderers are trusted application code and receive private diagnostics.
+pub enum DiagnosticLayout {
+    Standard,
+    Render(fn(ExceptionReporter,bool) -> str),
+    Templates(str,str),
+}
+
+pub struct DiagnosticOptions {
+    pub layout: Option<DiagnosticLayout> = .None,
+    pub filter: Option<SafeExceptionReporterFilter> = .None,
+    pub view: str = "",
+    pub user: Option<str> = .None,
+}
+
+pub struct DebugView {
+    pub debug: bool = false,
+    pub errors: ErrorViews = ErrorViews {},
+    pub layout: DiagnosticLayout = .Standard,
+    pub filter: SafeExceptionReporterFilter = SafeExceptionReporterFilter {},
+    pub settings: Vec<(str,DiagnosticValue)> = [],
+    pub routes: Vec<Route> = [],
+    pub views: Vec<(str,str)> = [],
+    pub backend: Option<TemplateBackend> = .None,
+}
+
+pub fn DebugView.reporter(view: DebugView, req: WebRequest, failure: DebugFailure,
+    options: DiagnosticOptions = DiagnosticOptions {}) -> ExceptionReporter {
+    let report = ExceptionReporter.for_request(req,.Some(failure.clone()))
+    report.debug = view.debug
+    report.view = options.view.clone()
+    report.filter = options.filter.clone() ?? view.filter.clone()
+    report.settings = view.settings.clone()
+    report.user = options.user.clone()
+    report
+}
+
+priv fn diagnostic_response(text: str,status: u16,html: bool) -> HttpResponse fails { ResponseError } {
+    let kind = if html { "text/html; charset=utf-8" } else { "text/plain; charset=utf-8" }
+    let response = HttpResponse.new(text,status,kind)?
+    response.set_header("Cache-Control","no-store")?
+    response.set_header("X-Content-Type-Options","nosniff")?
+    response.set_header("Content-Security-Policy","default-src 'none'; base-uri 'none'; form-action 'none'")?
+    response.set_header("Referrer-Policy","no-referrer")?
+    response
+}
+
+/// Explicit technical response. Prefer dispatch() or handle() for normal
+/// traffic, where debug=false always selects public error templates.
+pub fn ExceptionReporter.technical_response(report: ExceptionReporter,layout: DiagnosticLayout = .Standard)
+    -> HttpResponse fails { ResponseError,TemplateError } {
+    let html = if report.request is .Some(req) { req.accepts("text/html") } else { true }
+    let body = match layout {
+        .Standard => if html { report.get_traceback_html() } else { report.get_traceback_text() },
+        .Render(render) => render(report,html).clone(),
+        .Templates(markup,plain) => {
+            let ctx = Context.new()
+            ctx.set("exception",diagnostic_value(report))
+            ctx.set("title",diagnostic_title(report))
+            ctx.set("view",report.view)
+            let source = if html { markup.clone() } else { plain.clone() }
+            render_template(source,ctx)?
+        },
+    }
+    let code = if report.failure is .Some(failure) { failure.status } else { 500u16 }
+    diagnostic_response(body,code,html)?
+}
+
+priv fn diagnostic_path(path: str) -> str {
+    if path.starts_with("/") { return path[1..path.len()].clone() }
+    path.clone()
+}
+
+priv fn diagnostic_not_found(view: DebugView,req: WebRequest,failure: DebugFailure,options: DiagnosticOptions)
+    -> HttpResponse fails { ResponseError } {
+    let path = failure.resolver_path.clone() ?? req.path.clone()
+    let escaped = html_escape(diagnostic_path(path))
+    let matched = failure.resolver_path.is_none() && !options.view.is_empty()
+    let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Page not found</title></head><body>"
+    html.push("<header id=\"summary\"><h1>Page not found <small>(404)</small></h1>")
+    if matched {
+        html.push("<pre class=\"exception_value\">${html_escape(failure.value())}</pre>")
+        html.push("<table><tr><th scope=\"row\">Raised by:</th><td>${html_escape(options.view)}</td></tr></table>")
+    }
+    html.push("</header><main id=\"info\"><p>Django tried these URL patterns, in this order:</p><ol>")
+    for pattern in view.routes {
+        let raw = if pattern.expression.is_empty() { diagnostic_path(pattern.pattern) } else { pattern.expression.clone() }
+        let name = if pattern.name.is_empty() { "" } else { " [name='${html_escape(pattern.name)}']" }
+        html.push("<li><code>${html_escape(raw)}$name</code></li>")
+        if matched && resolve([pattern.clone()],path).is_some() { break }
+    }
+    html.push("</ol>")
+    let current = if escaped.is_empty() { "The empty path" } else { "The current path, <code>$escaped</code>," }
+    let result = if matched { "matched the last one." } else { "didn’t match any of these." }
+    html.push("<p>$current $result</p></main><footer id=\"explanation\">Debug mode is enabled.</footer></body></html>")
+    diagnostic_response(html,404,true)?
+}
+
+priv fn diagnostic_log(req: WebRequest,err: DebugFailure,mut log: Logger)
+    needs { std.sys.Random, std.sys.Clock } fails { LoggingError } {
+    let suspicious = err.kind == "SuspiciousOperation"
+    let logger = if suspicious { "django.security" } else { "django.request" }
+    let reason = match err.status {
+        400 => if err.kind == "BadRequest" && !err.message.is_empty() { err.message.clone() } else { "Bad Request" },
+        403 => "Forbidden",404 => "Not Found",_ => "Internal Server Error",
+    }
+    let level = if err.status >= 500 { LogLevel.Error } else { LogLevel.Warning }
+    let request = LogRequest.snapshot(req,log.include_path)
+    log.emit(LogRecord {
+        logger,level,message: "$reason: ${request.path}",status_code: .Some(err.status),request: .Some(move request),
+    })?
+}
+
+/// The normal error boundary. Detailed 400, 404 and 500 responses are
+/// opt-in. 403 uses only the public permission error handler.
+pub fn DebugView.handle(view: DebugView, req: WebRequest, failure: DebugFailure,mut log: Logger,
+    options: DiagnosticOptions = DiagnosticOptions {}) -> HttpResponse
+    needs { std.sys.Random,std.sys.Clock } fails { ResponseError,TemplateError,LoggingError } {
+    diagnostic_log(req,failure,mut log)?
+    if view.debug {
+        if failure.status == 404 { return diagnostic_not_found(view,req,failure,options)? }
+        if failure.status != 403 {
+            let report = view.reporter(req,failure,options)
+            return report.technical_response(options.layout.clone() ?? view.layout.clone())?
+        }
+    }
+    if view.backend is .Some(loader) {
+        let key = "${failure.status}.html"
+        let backend = loader.clone()
+        if (try backend.get_template(key)) is .Ok(template) {
+            let ctx = Context.new()
+            if failure.status == 403 { ctx.set("exception",failure.message) }
+            if (try template.render(ctx)) is .Ok(html) { return HttpResponse.new(html,failure.status)? }
+        }
+    }
+    match failure.status {
+        400 => view.errors.bad_request(req)?,
+        403 => view.errors.permission_denied(req,failure.message)?,
+        404 => view.errors.page_not_found(req)?,
+        _ => view.errors.server_error()?,
+    }
+}
+
+/// A route adapter for fallible handlers. Pass an already validated request,
+/// after the site's normal host, size, authentication and CSRF checks.
+pub fn DebugView.dispatch(view: DebugView,req: WebRequest,mut log: Logger,
+    handler: fn(WebRequest) -> Result<HttpResponse,DebugFailure>,options: DiagnosticOptions = DiagnosticOptions {})
+    -> HttpResponse needs { std.sys.Random,std.sys.Clock } fails { ResponseError,TemplateError,LoggingError } {
+    let .Some(info) = resolve(view.routes,req.path) else {
+        let missing = DebugFailure { kind: "Resolver404",status: 404,resolver_path: .Some(req.path.clone()) }
+        return view.handle(req,missing,mut log,options)?
+    }
+    if !info.methods.contains(req.method) && !(req.method == .Head && info.methods.contains(.Get)) {
+        let response = HttpResponse.new("",405)?
+        response.set_header("Allow",view_allow(info.methods))?
+        return response
+    }
+    let current = req.clone()
+    current.match_info = info.clone()
+    let context = options.clone()
+    if context.view.is_empty() {
+        context.view = info.name.clone()
+        for (key,name) in view.views { if key == info.name { context.view = name.clone(); break } }
+    }
+    match handler(current) {
+        .Ok(response) => response.clone(),
+        .Err(failure) => view.handle(current,failure,mut log,context)?,
+    }
+}

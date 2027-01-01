@@ -1,0 +1,141 @@
+namespace briar
+
+// Adapted from django/views/debug.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Values accepted from application code. Dictionary keys retain their
+/// original scalar or tuple type. Callable settings are never invoked.
+@derive(std.Eq,std.Show)
+pub enum DiagnosticValue {
+    Text(str), Bytes(Vec<u8>), Null, Number(i64), Callable(str),
+    Dictionary(Vec<(DataValue,DiagnosticValue)>), List(Vec<DiagnosticValue>), Tuple(Vec<DiagnosticValue>),
+}
+
+priv fn diagnostic_sequence(items: [DiagnosticValue], tuple: bool) -> str {
+    let parts: Vec<str> = []
+    for item in items { parts.push(item.repr()) }
+    let body = std.text.join(parts,", ")
+    if !tuple { return "[$body]" }
+    if items.len == 1 { return "($body,)" }
+    "($body)"
+}
+
+pub fn DiagnosticValue.repr(value: DiagnosticValue) -> str {
+    match value {
+        .Null => "None", .Text(s) => mapping_quote(s), .Number(n) => "$n",
+        .Bytes(bytes) => DataValue.Bytes(bytes.clone()).repr(),
+        .Callable(name) => "<callable $name>",
+        .Tuple(items) => diagnostic_sequence(items,true),
+        .List(items) => diagnostic_sequence(items,false),
+        .Dictionary(items) => {
+            let parts: Vec<str> = []
+            for (key,item) in items { parts.push("${key.repr()}: ${item.repr()}") }
+            let body = std.text.join(parts,", ")
+            "{$body}"
+        },
+    }
+}
+
+@derive(Copy,std.Eq)
+pub enum FilterActivation { Production, Always, Never }
+
+pub enum SensitiveFields { None, All, Names(Vec<str>) }
+
+pub fn SensitiveFields.includes(fields: SensitiveFields,key: str) -> bool {
+    match fields { .None => false,.All => true,.Names(names) => names.contains(key) }
+}
+
+pub struct SafeExceptionReporterFilter {
+    pub cleansed_substitute: str = "********************",
+    pub hidden_settings: Vec<str> = ["API","AUTH","TOKEN","KEY","SECRET","PASS","SIGNATURE","HTTP_COOKIE"],
+    pub session_cookie_name: str = "sessionid",
+    pub activation: FilterActivation = .Production,
+}
+
+pub fn SafeExceptionReporterFilter.is_active(filter: SafeExceptionReporterFilter, debug: bool) -> bool {
+    filter.activation == .Always || (filter.activation == .Production && !debug)
+}
+
+pub fn SafeExceptionReporterFilter.hidden(filter: SafeExceptionReporterFilter,key: str) -> bool {
+    if key == filter.session_cookie_name { return true }
+    let upper = std.text.upper(key)
+    for pattern in filter.hidden_settings {
+        if upper.contains(std.text.upper(pattern)) { return true }
+    }
+    false
+}
+
+priv fn diagnostic_clean(filter: SafeExceptionReporterFilter,value: DiagnosticValue,depth: u64) -> DiagnosticValue {
+    if depth >= 64 { return .Text(filter.cleansed_substitute.clone()) }
+    let list: Vec<DiagnosticValue> = []
+    match value {
+        .List(items) | .Tuple(items) => {
+            for item in items { list.push(diagnostic_clean(filter,item,depth+1)) }
+            if value is .List(_) { return .List(move list) }
+            .Tuple(move list)
+        },
+        .Dictionary(entries) => {
+            let safe: Vec<(DataValue,DiagnosticValue)> = []
+            for (key,item) in entries {
+                if key is .Text(name) && filter.hidden(name) {
+                    safe.push((key.clone(),.Text(filter.cleansed_substitute.clone())))
+                } else { safe.push((key.clone(),diagnostic_clean(filter,item,depth+1))) }
+            }
+            .Dictionary(move safe)
+        },
+        _ => value.clone(),
+    }
+}
+
+pub fn SafeExceptionReporterFilter.cleanse_setting(filter: SafeExceptionReporterFilter,key: str,value: DiagnosticValue)
+    -> DiagnosticValue {
+    if filter.hidden(key) { return .Text(filter.cleansed_substitute.clone()) }
+    diagnostic_clean(filter,value,0)
+}
+
+pub fn SafeExceptionReporterFilter.cleanse_text(filter: SafeExceptionReporterFilter,key: str,value: str) -> str {
+    if filter.hidden(key) { filter.cleansed_substitute.clone() } else { value.clone() }
+}
+
+/// Never include an unfiltered Cookie header, even with custom hidden keys.
+/// Duplicate header lines are independently processed before lookup.
+pub fn SafeExceptionReporterFilter.get_safe_request_meta(filter: SafeExceptionReporterFilter,req: WebRequest) -> QueryDict {
+    let pairs: Vec<(str,str)> = [
+        ("REQUEST_METHOD",client_method_name(req.method)),("PATH_INFO",req.path.clone()),
+        ("HTTP_COOKIE",filter.cleansed_substitute.clone()),
+    ]
+    let headers = std.text.from_utf8_lossy(req.raw_headers)
+    for line in headers.split("\n") {
+        let at = line.find(":") ?? continue
+        let name = HttpHeaders.to_wsgi_name(line[0..at].trim())
+        if name == "HTTP_COOKIE" { continue }
+        let value = line[at+1..line.len()].trim()
+        pairs.push((name.clone(),filter.cleanse_text(name,value)))
+    }
+    QueryDict.from_pairs(pairs)
+}
+
+pub fn SafeExceptionReporterFilter.get_safe_cookies(filter: SafeExceptionReporterFilter,req: WebRequest) -> QueryDict {
+    let pairs: Vec<(str,str)> = []
+    for part in req.cookies.split(";") {
+        let at = part.find("=") ?? continue
+        let key = part[0..at].trim()
+        if key.is_empty() { continue }
+        let value = part[at+1..part.len()].trim()
+        pairs.push((key.clone(),filter.cleanse_text(key,value)))
+    }
+    QueryDict.from_pairs(pairs)
+}
+
+/// Filtering takes place on a copy. Marking a repeated field redacts every
+/// occurrence, including values present in an error's QueryDict local.
+pub fn SafeExceptionReporterFilter.get_safe_post_parameters(filter: SafeExceptionReporterFilter,post: QueryDict,
+    marked: SensitiveFields,debug: bool = false) -> QueryDict {
+    if !filter.is_active(debug) { return post.clone() }
+    let pairs: Vec<(str,str)> = []
+    for (name,value) in post.entries() {
+        let safe = if marked.includes(name) { filter.cleansed_substitute.clone() } else { value.clone() }
+        pairs.push((name.clone(),move safe))
+    }
+    QueryDict.from_pairs(pairs)
+}

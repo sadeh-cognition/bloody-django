@@ -1,0 +1,276 @@
+namespace briar
+
+/// Explicit request-scoped diagnostic context. Build with for_request() to
+/// omit the body and file contents. Keep reports out of public responses.
+pub struct ExceptionReporter {
+    pub failure: Option<DebugFailure> = .None,
+    pub message: str = "",
+    pub user: Option<str> = .None,
+    pub view: str = "",
+    pub debug: bool = false,
+    pub filter: SafeExceptionReporterFilter = SafeExceptionReporterFilter {},
+    pub settings: Vec<(str,DiagnosticValue)> = [],
+    priv request: Option<WebRequest> = .None,
+}
+
+pub fn ExceptionReporter.new(failure: Option<DebugFailure> = .None,message: str = "") -> ExceptionReporter {
+    ExceptionReporter { failure: failure.clone(),message: message.clone() }
+}
+
+pub fn ExceptionReporter.for_request(req: WebRequest,failure: Option<DebugFailure> = .None,message: str = "") -> ExceptionReporter {
+    let light = WebRequest {
+        method: req.method,path: req.path.clone(),origin: req.origin.clone(),raw_headers: req.raw_headers.clone(),
+        raw_query: req.raw_query.clone(),match_info: req.match_info.clone(),query: req.query.clone(),post: req.post.clone(),
+        csrf_secret: "",csrf_token: "",cookies: req.cookies.clone(),content_type: req.content_type.clone(),
+        body: [],language: req.language.clone(),secure: req.secure,
+    }
+    for file in req.files {
+        light.files.push(UploadedFile { field: file.field.clone(),name: file.name.clone(),content_type: file.content_type.clone(),data: [] })
+    }
+    ExceptionReporter { request: .Some(move light),failure: failure.clone(),message: message.clone() }
+}
+
+pub fn ExceptionReporter.fetch_user(mut report: ExceptionReporter,read: fn() -> Result<str,str>) {
+    report.user = match read() {
+        .Ok(name) => .Some(name.clone()),
+        .Err(_) => .Some("[unable to retrieve the current user]"),
+    }
+}
+
+/// Register a callable for display, without invoking it or mutating it.
+pub fn ExceptionReporter.callable_setting(mut report: ExceptionReporter,key: str,provider: fn() -> str) {
+    let _ = provider
+    report.settings.push((key.clone(),.Callable(key.clone())))
+}
+
+/// Diagnostic only. Do not use the untrusted Host for navigation or links.
+pub fn ExceptionReporter.get_raw_insecure_uri(report: ExceptionReporter) -> str {
+    let .Some(req) = report.request else { return "" }
+    let scheme = if req.secure { "https" } else { "http" }
+    let origin = if req.header("Host") is .Some(host) { "$scheme://$host" } else { req.origin.clone() }
+    "$origin${req.get_full_path()}"
+}
+
+priv fn diagnostic_url(report: ExceptionReporter) -> str {
+    let .Some(req) = report.request else { return "" }
+    let raw = report.get_raw_insecure_uri()
+    for name in req.query.keys() {
+        if report.filter.hidden(name) {
+            let at = raw.find("?") ?? raw.len()
+            return "${raw[0..at]}?[redacted]"
+        }
+    }
+    raw
+}
+
+priv struct DiagnosticSection {
+    name: str,
+    entries: Vec<(str,str)> = [],
+}
+
+priv fn diagnostic_pairs(name: str,values: QueryDict) -> DiagnosticSection {
+    let result = DiagnosticSection { name: name.clone() }
+    for (key,value) in values.items() { result.entries.push((key.clone(),diagnostic_trim(mapping_quote(value)))) }
+    result
+}
+
+priv fn diagnostic_fields(report: ExceptionReporter) -> Vec<DiagnosticSection> {
+    let groups: Vec<DiagnosticSection> = []
+    let filter = report.filter
+    if report.request is .Some(req) {
+        let marked = if report.failure is .Some(err) { err.sensitive_post.clone() } else { SensitiveFields.None }
+        let query: Vec<(str,str)> = []
+        for (key,value) in req.query.items() { query.push((key.clone(),filter.cleanse_text(key,value))) }
+        groups.push(diagnostic_pairs("GET",QueryDict.from_pairs(query)))
+        groups.push(diagnostic_pairs("POST",filter.get_safe_post_parameters(req.post,marked,report.debug)))
+        let files = DiagnosticSection { name: "FILES" }
+        for file in req.files {
+            let name = file.name.clone()
+            let kind = file.content_type.clone()
+            let repr = if filter.is_active(report.debug) && marked.includes(file.field) { filter.cleansed_substitute.clone() }
+                else { "<InMemoryUploadedFile: $name ($kind)>" }
+            files.entries.push((file.field.clone(),move repr))
+        }
+        groups.push(move files)
+        groups.push(diagnostic_pairs("COOKIES",filter.get_safe_cookies(req)))
+        groups.push(diagnostic_pairs("META",filter.get_safe_request_meta(req)))
+    }
+    let settings = DiagnosticSection { name: "Settings" }
+    for (key,value) in report.settings {
+        if key == std.text.upper(key) {
+            settings.entries.push((key.clone(),diagnostic_trim(filter.cleanse_setting(key,value).repr())))
+        }
+    }
+    if !settings.entries.is_empty() { groups.push(move settings) }
+    groups
+}
+
+priv fn diagnostic_title(report: ExceptionReporter) -> str {
+    let name = if report.failure is .Some(err) { err.kind.clone() } else { "Report" }
+    if report.request is .Some(req) { return "$name at ${req.path}" }
+    name
+}
+
+priv fn diagnostic_value(report: ExceptionReporter) -> str {
+    if report.failure is .Some(err) { return err.value() }
+    if report.message.is_empty() { return "No exception message supplied" }
+    report.message.clone()
+}
+
+priv fn diagnostic_summary(report: ExceptionReporter) -> Vec<(str,str)> {
+    let rows: Vec<(str,str)> = []
+    if report.request is .Some(req) {
+        rows.push(("Request Method",client_method_name(req.method)))
+        rows.push(("Request URL",diagnostic_url(report)))
+    }
+    if report.failure is .Some(err) {
+        rows.push(("Exception Type",err.kind.clone()))
+        rows.push(("Exception Value",err.value()))
+    }
+    if !report.view.is_empty() { rows.push(("Raised during",report.view.clone())) }
+    rows
+}
+
+priv fn diagnostic_template_text(template: DiagnosticTemplate) -> str {
+    let issue = template.detail
+    let out = ""
+    if issue.failure == .Missing {
+        out.push("Template-loader postmortem:\n")
+        for attempt in issue.tried {
+            out.push("${attempt.origin.loader.name()}: ${attempt.origin.name} (${attempt.reason})\n")
+        }
+        return out
+    }
+    out.push("Template error:\nIn template ${issue.source}, error at line ${issue.line}\n   ${issue.message}\n")
+    let lines = template.contents.replace("\r\n","\n").split("\n")
+    for i in 0..lines.len() {
+        let n = i+1
+        if n+10 < issue.line || n > issue.line+10 { continue }
+        let text = if n == issue.line { " ${lines[i]} " } else { lines[i].clone() }
+        out.push("   $n : $text\n")
+    }
+    out
+}
+
+priv fn diagnostic_frames_text(frames: [DiagnosticFrame],first: bool) -> str {
+    if frames.len == 0 { return if first { "  None\n" } else { "  Traceback: None\n" } }
+    let out = ""
+    for frame in frames {
+        out.push("  File \"${frame.filename}\", line ${frame.lineno}, in ${frame.function}\n    ${frame.context_line().trim()}\n")
+    }
+    out
+}
+
+pub fn ExceptionReporter.get_traceback_text(report: ExceptionReporter) -> str {
+    let out = "${diagnostic_title(report)}\n${diagnostic_value(report)}\n"
+    for (name,value) in diagnostic_summary(report) { out.push("$name: $value\n") }
+    if report.failure is .Some(err) {
+        if err.template is .Some(template) { out.push(diagnostic_template_text(template)) }
+        out.push("\nTraceback (most recent call last):\n")
+        let first = true
+        for cause in err.causes {
+            out.push(diagnostic_frames_text(cause.frames,first))
+            out.push("${cause.description()}\n")
+            first = false
+        }
+        out.push(diagnostic_frames_text(err.frames,first))
+        out.push("${err.kind}: ${err.value()}\n")
+    }
+    out.push("\nRequest information:\n")
+    if report.request.is_none() { out.push("Request data not supplied\n") }
+    if report.user is .Some(name) { out.push("USER: $name\n") }
+    for section in diagnostic_fields(report) {
+        out.push("${section.name}:\n")
+        for (name,value) in section.entries { out.push("$name = $value\n") }
+    }
+    out
+}
+
+priv fn diagnostic_cells(pairs: [(str,str)]) -> str {
+    let out = "<table>"
+    for (name,value) in pairs {
+        out.push("<tr><td>${html_escape(name)}</td><td class=\"code\"><pre>${html_escape(value)}</pre></td></tr>")
+    }
+    out.push("</table>")
+    out
+}
+
+priv fn diagnostic_frames_html(report: ExceptionReporter,frames: [DiagnosticFrame],first: bool,group: u64) -> str {
+    let out = "<ol>"
+    if frames.len == 0 {
+        let label = if first { "None" } else { "Traceback: None" }
+        out.push("<li class=\"frame user\">$label</li>")
+    }
+    let post = if report.failure is .Some(err) { err.sensitive_post.clone() } else { SensitiveFields.None }
+    for i in 0..frames.len {
+        let frame = frames[i]
+        let name = html_escape(frame.filename)
+        let location = ", line ${frame.lineno}, in ${html_escape(frame.function)}"
+        out.push("<li class=\"frame user\"><span class=\"fname\">$name</span>$location")
+        out.push("<div class=\"context\" id=\"frame-$group-$i\"><code class=\"fname\">$name</code>$location")
+        out.push("<pre>${html_escape(frame.context_line())}</pre></div>")
+        let values = frame.safe_locals(report.filter,post,report.debug)
+        if !values.is_empty() { out.push(diagnostic_cells(values)) }
+        out.push("</li>")
+    }
+    out.push("</ol>")
+    out
+}
+
+priv fn diagnostic_trace_html(report: ExceptionReporter,err: DebugFailure) -> str {
+    let out = ""
+    if !err.unicode_hint.is_empty() {
+        out.push("<h2>Unicode error hint</h2>The string that could not be encoded/decoded was: <strong>${html_escape(err.unicode_hint)}</strong>")
+    }
+    if err.template is .Some(tpl) {
+        if tpl.detail.failure == .Missing {
+            out.push("<h2>Template-loader postmortem</h2><ul>")
+            for attempt in tpl.detail.tried {
+                let name = html_escape(attempt.origin.name)
+                let loader = html_escape(attempt.origin.loader.name())
+                let reason = html_escape(attempt.reason)
+                out.push("<li><code>$loader</code>: $name ($reason)</li>")
+            }
+            out.push("</ul>")
+        } else { out.push("<pre>${html_escape(diagnostic_template_text(tpl))}</pre>") }
+    }
+    out.push("<h2>Traceback (most recent call last)</h2>")
+    for i in 0..err.causes.len() {
+        let cause = err.causes[i]
+        out.push(diagnostic_frames_html(report,cause.frames,i == 0,i))
+        out.push("<p>${html_escape(cause.description())}</p>")
+    }
+    out.push(diagnostic_frames_html(report,err.frames,err.causes.is_empty(),err.causes.len()))
+    out
+}
+
+pub fn ExceptionReporter.get_traceback_html(report: ExceptionReporter) -> str {
+    let title = html_escape(diagnostic_title(report))
+    let out = "<!doctype html><html><head><meta charset=\"utf-8\"><title>$title</title></head><body>"
+    out.push("<header id=\"summary\"><h1>$title</h1><pre class=\"exception_value\">${html_escape(diagnostic_value(report))}</pre><table>")
+    for (name,value) in diagnostic_summary(report) {
+        out.push("<tr><th scope=\"row\">$name:</th><td>${html_escape(value)}</td></tr>")
+    }
+    out.push("</table></header><main id=\"info\">")
+    if report.failure is .Some(err) { out.push(diagnostic_trace_html(report,err)) }
+    else if !report.message.is_empty() { out.push("<h2>Traceback (most recent call last)</h2><p>No traceback supplied</p>") }
+    out.push("<h2>Request information</h2>")
+    if report.request.is_none() { out.push("<p>Request data not supplied</p>") }
+    if report.user is .Some(name) { out.push("<h3 id=\"user-info\">USER</h3><p>${html_escape(name)}</p>") }
+    for section in diagnostic_fields(report) {
+        out.push("<h3>${section.name}</h3>")
+        if section.entries.is_empty() { out.push("<p>No ${section.name} data</p>") }
+        else { out.push(diagnostic_cells(section.entries)) }
+    }
+    let copy = report.get_traceback_text().replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+    out.push("<details><summary>Plain text report</summary><pre>$copy</pre></details>")
+    out.push("</main><footer id=\"explanation\">Diagnostic report. Keep it private.</footer></body></html>")
+    out
+}
+
+/// Explicit local outbox delivery, with HTML as the alternative and
+/// a plain body that excludes all frame-local names and values.
+pub fn ExceptionReporter.mail_admins(report: ExceptionReporter,settings: MailSettings,mut outbox: MailOutbox) -> u64
+    needs { std.sys.Random, std.sys.Clock } fails { EmailError } {
+    settings.notify(mut outbox,.Admins,"Application error",report.get_traceback_text(),.Some(report.get_traceback_html()))?
+}
