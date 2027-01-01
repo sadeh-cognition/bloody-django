@@ -1,0 +1,194 @@
+namespace briar
+
+/// Natural keys use the codec's ordered set of non-null textual fields.
+/// Lookup must yield at most one row, even on legacy schemas without a
+/// uniqueness constraint. Database errors are never treated as missing keys.
+priv fn graph_find(model: FixtureModel,mut db: bsqlite.Database,key: [str]) -> Option<FixtureValue>
+        needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    if key.is_empty() || key.len() != model.natural_key.len() { fail FixtureError.Invalid("Invalid natural key.") }
+    let clauses: Vec<str> = []
+    for name in model.natural_key {
+        let field = model.field(name) ?? fail FixtureError.Schema("Missing natural key column.")
+        let column = db_name(field.storage())?
+        clauses.push("$column=?")
+    }
+    let predicate = std.text.join(clauses," AND ")
+    let primary = db_name(model.primary)?
+    let table = db_name(model.table)?
+    let rows = db_rows(mut db,"SELECT $primary FROM $table WHERE $predicate LIMIT 2",key)?
+    if rows.is_empty() { return .None }
+    if rows.len() != 1 { fail FixtureError.Invalid("Ambiguous natural key.") }
+    if model.text_pk { return .Some(.Text(rows[0][0].clone())) }
+    .Some(.Integer(std.num.parse_i64(rows[0][0]) ?? fail FixtureError.Invalid("Invalid primary key.")))
+}
+
+priv fn graph_key(model: FixtureModel,mut db: bsqlite.Database,pk: FixtureValue) -> Vec<str>
+        needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    let columns: Vec<str> = []
+    for name in model.natural_key {
+        let field = model.field(name) ?? fail FixtureError.Schema("Missing key field.")
+        columns.push(db_name(field.storage())?)
+    }
+    if columns.is_empty() { fail FixtureError.Schema("Natural key required.") }
+    let selection = std.text.join(columns,", ")
+    let table = db_name(model.table)?
+    let primary = db_name(model.primary)?
+    let found = db.query_params("SELECT $selection FROM $table WHERE $primary=? LIMIT 2",[fixture_bound(pk)?])?
+    if found.rows.len() != 1 { fail FixtureError.Invalid("Missing or ambiguous target.") }
+    let values: Vec<str> = []
+    for cell in found.rows[0].vals {
+        let .Text(value) = fixture_value(cell,.Text)? else { fail FixtureError.Invalid("Expected a text key.") }
+        values.push(value.clone())
+    }
+    values
+}
+
+@derive(Copy)
+pub struct NaturalKeyOptions { pub primary: bool = true,pub foreign: bool = true }
+
+/// Insert a row with an application-supplied UUID default. Explicit text
+/// primary keys remain unchanged. The database enforces uniqueness.
+pub fn FixtureCodec.insert_uuid_default(codec: FixtureCodec,mut db: bsqlite.Database,row: FixtureRecord)
+        -> FixtureRecord needs { std.sys.Fs,std.sys.Random } fails { FixtureError,bsqlite.Error } {
+    let model = codec.model(row.model)?
+    if !model.text_pk { fail FixtureError.Schema("A text primary key is required.") }
+    let item = row.clone()
+    if item.pk is .Null { item.pk = .Text(inline_uuid4() ?? fail bsqlite.Error.Io) }
+    let saved = codec.save(mut db,[move item],true)?
+    saved[0].clone()
+}
+
+/// Convert relation IDs to natural keys. Pass primary=false to
+/// preserve an explicit object key independently of relation conversion.
+pub fn FixtureCodec.natural_record(codec: FixtureCodec,mut db: bsqlite.Database,row: FixtureRecord,
+        options: NaturalKeyOptions = NaturalKeyOptions {}) -> FixtureRecord
+        needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    let model = codec.model(row.model)?
+    fixture_check_record(model,row)?
+    let out = FixtureRecord { model: row.model.clone(),pk: row.pk.clone() }
+    if options.primary && !model.natural_key.is_empty() {
+        for name in model.natural_key {
+            if !(row.get(name) is .Some(.Text(_))) { fail FixtureError.Invalid("Incomplete natural key.") }
+        }
+        out.pk = .Null
+    }
+    for (name,value) in row.fields {
+        let field = model.field(name) ?? fail FixtureError.Invalid("Unknown relation.")
+        let rendered = value.clone()
+        if options.foreign && field.kind is .Foreign(reference) && !(value is .Null) && !(value is .Natural(_)) {
+            let target = fixture_related(codec,reference)?
+            if !target.natural_key.is_empty() { rendered = .Natural(graph_key(target,mut db,value)?) }
+        }
+        if options.foreign && field.kind is .Many(join) && value is .Ids(ids) {
+            let target = fixture_related(codec,join.related)?
+            if !target.natural_key.is_empty() {
+                let keys: Vec<Vec<str>> = []
+                for id in ids { keys.push(graph_key(target,mut db,.Integer(id))?) }
+                rendered = .NaturalIds(move keys)
+            }
+        }
+        out.fields.push((name.clone(),move rendered))
+    }
+    out
+}
+
+pub fn FixtureCodec.restore_primary(codec: FixtureCodec,mut db: bsqlite.Database,row: FixtureRecord)
+        -> FixtureRecord needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    let model = codec.model(row.model)?
+    fixture_check_record(model,row)?
+    let result = row.clone()
+    if !(row.pk is .Null) || model.natural_key.is_empty() { return result }
+    let key: Vec<str> = []
+    for name in model.natural_key {
+        let .Some(.Text(value)) = row.get(name) else { fail FixtureError.Invalid("Incomplete natural key.") }
+        key.push(value.clone())
+    }
+    if graph_find(model,mut db,key)? is .Some(pk) { result.pk = pk.clone() }
+    result
+}
+
+pub struct DeferredFixture {
+    pub saved: FixtureRecord,
+    pub deferred_fields: Vec<(str,FixtureValue)> = [],
+}
+
+priv fn graph_resolve(codec: FixtureCodec,mut db: bsqlite.Database,field: FixtureField,value: FixtureValue)
+        -> Option<FixtureValue> needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    if field.kind is .Foreign(target) && value is .Natural(key) {
+        return graph_find(fixture_related(codec,target)?,mut db,key)?
+    }
+    if field.kind is .Many(join) && value is .NaturalIds(keys) {
+        let target = fixture_related(codec,join.related)?
+        let ids: Vec<i64> = []
+        for key in keys {
+            let .Some(found) = graph_find(target,mut db,key)? else { return .None }
+            let .Integer(id) = found else { fail FixtureError.Invalid("Only integer joins supported.") }
+            ids.push(id)
+        }
+        return .Some(.Ids(move ids))
+    }
+    .Some(value.clone())
+}
+
+/// The two stages must share a transaction. Unresolved fields are omitted
+/// from the first write and are only updated when every target exists.
+pub fn FixtureCodec.save_forward(codec: FixtureCodec,mut db: bsqlite.Database,row: FixtureRecord)
+        -> DeferredFixture needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    if !db.is_in_transaction() { fail FixtureError.Invalid("A transaction is required.") }
+    let model = codec.model(row.model)?
+    let restored = codec.restore_primary(mut db,row)?
+    let result = DeferredFixture { saved: FixtureRecord { model: row.model.clone(),pk: restored.pk.clone() } }
+    for (name,value) in row.fields {
+        let field = model.field(name) ?? fail FixtureError.Schema("Unknown relation.")
+        if graph_resolve(codec,mut db,field,value)? is .Some(bound) {
+            result.saved.fields.push((name.clone(),bound.clone()))
+        } else { result.deferred_fields.push((name.clone(),value.clone())) }
+    }
+    fixture_write(mut db,model,mut result.saved,false)?
+    fixture_write_links(mut db,model,result.saved)?
+    result
+}
+
+pub fn DeferredFixture.save_deferred_fields(item: DeferredFixture,codec: FixtureCodec,mut db: bsqlite.Database)
+        needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    if !db.is_in_transaction() { fail FixtureError.Invalid("A transaction is required.") }
+    let model = codec.model(item.saved.model)?
+    let update = FixtureRecord { model: item.saved.model.clone(),pk: item.saved.pk.clone() }
+    for (name,value) in item.deferred_fields {
+        let field = model.field(name) ?? fail FixtureError.Schema("Unknown relation.")
+        let .Some(bound) = graph_resolve(codec,mut db,field,value)? else {
+            let reference = match field.kind {
+                .Foreign(target) => target.clone(), .Many(join) => join.related.clone(), _ => fail FixtureError.Schema("Unknown target."),
+            }
+            let label = fixture_related(codec,reference)?.label.clone()
+            let name_part = label.split(".")[1].clone()
+            fail FixtureError.Invalid("$name_part matching query does not exist")
+        }
+        update.fields.push((name.clone(),bound.clone()))
+    }
+    if update.fields.is_empty() { return }
+    let table = db_name(model.table)?
+    let pk = db_name(model.primary)?
+    if db.query_params("SELECT 1 FROM $table WHERE $pk=? LIMIT 2",[fixture_bound(update.pk)?])?.rows.len() != 1 {
+        fail FixtureError.Invalid("Deferred source record missing or ambiguous.")
+    }
+    fixture_write(mut db,model,mut update,false)?
+    fixture_write_links(mut db,model,update)?
+}
+
+/// Atomic convenience wrapper. For deferred natural-key imports all supplied
+/// source rows must omit the numeric PK; explicit PK batches use codec.save.
+pub fn FixtureCodec.load_forward(codec: FixtureCodec,mut db: bsqlite.Database,rows: [FixtureRecord])
+        -> u64 needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    if rows.len() > codec.max_objects { fail FixtureError.Limit }
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> u64 {
+        let pending: Vec<DeferredFixture> = []
+        for row in rows {
+            if !(row.pk is .Null) { fail FixtureError.Invalid("Expected a natural primary key.") }
+            let item = codec.save_forward(mut tx,row)?
+            if !item.deferred_fields.is_empty() { pending.push(move item) }
+        }
+        for item in pending { item.save_deferred_fields(codec,mut tx)? }
+        pending.len()
+    })?
+}

@@ -1,0 +1,154 @@
+namespace briar
+
+/// Strict canonical XML fixture subset. No document types, entity
+/// definitions, processing instructions or external resource resolution.
+priv fn xml_fixture_escape(text: str) -> str {
+    text.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;")
+}
+
+priv fn xml_fixture_text(text: str) -> str {
+    text.replace("&quot;","\"").replace("&gt;",">").replace("&lt;","<").replace("&amp;","&")
+}
+
+priv fn xml_fixture_natural(parts: [str]) -> str {
+    let output = ""
+    for value in parts {
+        let safe = xml_fixture_escape(value)
+        output.push("<natural>$safe</natural>")
+    }
+    output
+}
+
+priv fn xml_fixture_encode(value: FixtureValue) -> str fails { FixtureError } {
+    match value {
+        .Null => "<None></None>",
+        .Text(text) => xml_fixture_escape(text),
+        .Integer(number) => "$number",
+        .Natural(parts) => xml_fixture_natural(parts),
+        .NaturalIds(keys) => {
+            let buffer = ""
+            for key in keys {
+                let body = xml_fixture_natural(key)
+                buffer.push("<object>$body</object>")
+            }
+            buffer
+        },
+        .Ids(ids) => {
+            let buffer = ""
+            for id in ids { buffer.push("<object pk=\"$id\"></object>") }
+            buffer
+        },
+        _ => fail FixtureError.Invalid("Unsupported XML field."),
+    }
+}
+
+priv fn xml_fixture_valid(value: str) -> bool {
+    for ch in std.bytes.of_str(value) {
+        if ch < 32 && ch != 9 && ch != 10 && ch != 13 { return false }
+    }
+    !value.contains("\u{fffe}") && !value.contains("\u{ffff}")
+}
+
+priv const FIXTURE_XML_START: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<django-objects version=\"1.0\">\n"
+priv const FIXTURE_XML_END: str = "</django-objects>"
+
+pub fn FixtureCodec.to_xml(codec: FixtureCodec,rows: [FixtureRecord]) -> str fails { FixtureError } {
+    if rows.len() > codec.max_objects { fail FixtureError.Limit }
+    let out = FIXTURE_XML_START.clone()
+    for row in rows {
+        let schema = codec.model(row.model)?
+        fixture_check_record(schema,row)?
+        let label = row.model.clone()
+        out.push("<object model=\"$label\"")
+        if !(row.pk is .Null) {
+            let attr = xml_fixture_encode(row.pk)?
+            if !xml_fixture_valid(attr) { fail FixtureError.Invalid("Invalid XML primary key.") }
+            let key = attr.replace("\n","&#10;").replace("\r","&#13;").replace("\t","&#9;")
+            out.push(" pk=\"$key\"")
+        }
+        out.push(">")
+        for (name,value) in row.fields {
+            let text = xml_fixture_encode(value)?
+            if !xml_fixture_valid(text) {
+                let raw = label.split(".")[1].clone()
+                let head = std.text.upper(raw[0..1])
+                let tail = raw[1..raw.len()].clone()
+                let class_name = "$head$tail"
+                let pk = fixture_literal(row.pk)
+                fail FixtureError.Invalid("$class_name.$name (pk:$pk) contains unserializable characters")
+            }
+            out.push("<field name=\"$name\">$text</field>")
+            if out.len() > codec.max_bytes { fail FixtureError.Limit }
+        }
+        out.push("</object>\n")
+    }
+    out.push(FIXTURE_XML_END)
+    if out.len() > codec.max_bytes { fail FixtureError.Limit }
+    out
+}
+
+priv fn xml_fixture_bad() -> FixtureError { .Invalid("Invalid or unsupported XML fixture.") }
+
+priv fn xml_fixture_parts(text: str) -> Vec<str> fails { FixtureError } {
+    let values: Vec<str> = []
+    for part in text.split("</natural>") {
+        if part.is_empty() { continue }
+        if !part.starts_with("<natural>") || values.len() >= 128 { fail xml_fixture_bad() }
+        values.push(xml_fixture_text(part[9..part.len()].clone()))
+    }
+    values
+}
+
+priv fn xml_fixture_decode(text: str,field: FixtureField) -> FixtureValue fails { FixtureError } {
+    if text == "<None></None>" { return .Null }
+    if field.kind is .Many(_) {
+        let keys: Vec<Vec<str>> = []
+        let ids: Vec<i64> = []
+        for obj in text.split("</object>") {
+            if obj.is_empty() { continue }
+            if keys.len()+ids.len() >= 10000 { fail FixtureError.Limit }
+            if obj.starts_with("<object>") { keys.push(xml_fixture_parts(obj[8..obj.len()].clone())?) }
+            else if obj.starts_with("<object pk=\"") && obj.ends_with("\">") && obj.len() > 14 {
+                ids.push(std.num.parse_i64(obj[12..obj.len()-2]) ?? fail xml_fixture_bad())
+            } else { fail xml_fixture_bad() }
+        }
+        if keys.is_empty() { return .Ids(move ids) }
+        return .NaturalIds(move keys)
+    }
+    if field.kind is .Foreign(_) && text.starts_with("<natural>") { return .Natural(xml_fixture_parts(text)?) }
+    if field.kind is .Integer || field.kind is .Foreign(_) { return .Integer(std.num.parse_i64(text) ?? fail xml_fixture_bad()) }
+    .Text(xml_fixture_text(text))
+}
+
+pub fn FixtureCodec.from_xml(codec: FixtureCodec,source: str) -> Vec<FixtureRecord> fails { FixtureError } {
+    if source.len() > codec.max_bytes { fail FixtureError.Limit }
+    if source.contains("<!DOCTYPE") { fail FixtureError.Invalid("DTDForbidden") }
+    if !source.starts_with(FIXTURE_XML_START) || !source.ends_with(FIXTURE_XML_END) { fail xml_fixture_bad() }
+    let content = source[FIXTURE_XML_START.len()..source.len()-FIXTURE_XML_END.len()].clone()
+    let rows: Vec<FixtureRecord> = []
+    for chunk in content.split("</object>\n") {
+        if chunk.is_empty() { continue }
+        if rows.len() >= codec.max_objects { fail FixtureError.Limit }
+        let end = chunk.find(">") ?? fail xml_fixture_bad()
+        let header = chunk[0..end].clone().split("\"")
+        if header.len() != 3 && header.len() != 5 { fail xml_fixture_bad() }
+        let schema = codec.model(header[1])?
+        let row = FixtureRecord { model: schema.label.clone() }
+        if header.len() == 5 {
+            let pk = xml_fixture_text(header[3].replace("&#10;","\n").replace("&#13;","\r").replace("&#9;","\t"))
+            row.pk = if schema.text_pk { .Text(move pk) } else { .Integer(std.num.parse_i64(pk) ?? fail xml_fixture_bad()) }
+        }
+        let fields = chunk[end+1..chunk.len()].clone()
+        for raw in fields.split("</field>") {
+            if raw.is_empty() { continue }
+            let start = raw.find(">") ?? fail xml_fixture_bad()
+            let attributes = raw[0..start].clone().split("\"")
+            if attributes.len() != 3 || row.fields.len() >= schema.fields.len() { fail xml_fixture_bad() }
+            let field = schema.field(attributes[1]) ?? fail xml_fixture_bad()
+            row.fields.push((field.name.clone(),xml_fixture_decode(raw[start+1..raw.len()].clone(),field)?))
+        }
+        rows.push(move row)
+    }
+    if codec.to_xml(rows)? != source { fail xml_fixture_bad() }
+    rows
+}
