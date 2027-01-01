@@ -1,0 +1,214 @@
+namespace briar
+
+/// Already verified by a trusted server integration. Never populate this
+/// from a public HTTP header, query argument, cookie, or submitted form.
+pub struct TrustedRemote {
+    pub username: Option<str>,
+    pub email: str = "",
+}
+
+pub struct RemoteProfile {
+    pub email: str = "",
+    pub last_name: str = "",
+    pub last_login: i64 = 0,
+}
+
+/// Install after auth_models(), backend_session_model() and
+/// auth_user_profile_model(). This address is not a recovery address.
+pub fn remote_profile_model() -> Model {
+    Model { table: "auth_remote_profile", fields: [
+        Field { name: "user_id", kind: .Foreign("auth_user"), unique: true },
+        Field { name: "last_name", kind: .Text, default_value: .Some(""), max_length: 150 },
+        Field { name: "last_login", kind: .Integer, default_value: .Some("0") },
+    ]}
+}
+
+pub struct RemoteContext {
+    pub identity: RequestIdentity,
+    pub profile: RemoteProfile = RemoteProfile {},
+    pub login: bool = false,
+    pub logout: bool = false,
+}
+
+@derive(Copy)
+priv struct RemotePolicy {
+    priv persistent: bool,
+    priv create_unknown: bool,
+    priv clean_username: Option<fn(str) -> str> = .None,
+    priv configure_user: Option<fn(TrustedRemote,str,RemoteProfile,bool) -> RemoteProfile> = .None,
+}
+
+pub struct RemoteUserMiddleware {
+    priv get_response: fn(WebRequest,RemoteContext) -> http.Response,
+    pub persistent: bool = false,
+    pub create_unknown: bool = false,
+    pub clean_username: Option<fn(str) -> str> = .None,
+    pub configure_user: Option<fn(TrustedRemote,str,RemoteProfile,bool) -> RemoteProfile> = .None,
+}
+
+@derive(std.Eq)
+pub enum RemoteConfigError { Invalid(str) }
+
+pub fn RemoteUserMiddleware.new(get_response: Option<fn(WebRequest,RemoteContext) -> http.Response>)
+    -> RemoteUserMiddleware fails { RemoteConfigError } {
+    let .Some(handler) = get_response else { fail RemoteConfigError.Invalid("get_response must be provided.") }
+    RemoteUserMiddleware { get_response: handler }
+}
+
+pub fn remote_profile(mut db: bsqlite.Database, user: User) -> RemoteProfile
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if user.is_anonymous() { return RemoteProfile {} }
+    let sql = "SELECT COALESCE(p.email,''),COALESCE(r.last_name,''),COALESCE(r.last_login,0) FROM auth_user u LEFT JOIN auth_user_profile p ON u.id=p.user_id LEFT JOIN auth_remote_profile r ON u.id=r.user_id WHERE u.id=?"
+    let rows = db_rows(mut db,sql,[user.id.clone()])?
+    if rows.len() != 1 { fail bsqlite.Error.NotFound }
+    let stamp = std.num.parse_i64(rows[0][2]) ?? fail bsqlite.Error.Corrupt
+    RemoteProfile { email: rows[0][0].clone(), last_name: rows[0][1].clone(), last_login: stamp }
+}
+
+priv fn remote_save(mut db: bsqlite.Database, user: User, profile: RemoteProfile)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let account = ManagedUser { user: user.clone(), email: profile.email.clone() }
+    account.clean() ?? fail bsqlite.Error.Usage
+    if profile.last_name.len() > 150 || profile.last_name.contains("\0") || account.user.username != user.username {
+        fail bsqlite.Error.Usage
+    }
+    let id = user.id.clone()
+    if db_rows(mut db,"SELECT id FROM auth_user_profile WHERE user_id=?",[id.clone()])?.is_empty() {
+        let _ = auth_user_profile_model().insert(mut db,[("user_id",id.clone()),("email",account.email.clone())])?
+    } else {
+        let _ = db_exec(mut db,"UPDATE auth_user_profile SET email=? WHERE user_id=?",[account.email.clone(),id.clone()])?
+    }
+    let stamp = profile.last_login
+    if db_rows(mut db,"SELECT id FROM auth_remote_profile WHERE user_id=?",[id.clone()])?.is_empty() {
+        let _ = remote_profile_model().insert(mut db,[("user_id",id.clone()),("last_name",profile.last_name.clone()),("last_login","$stamp")])?
+    } else {
+        let _ = db_exec(mut db,"UPDATE auth_remote_profile SET last_name=?,last_login=? WHERE user_id=?",[profile.last_name.clone(),"$stamp",id.clone()])?
+    }
+}
+
+priv fn remote_unauthenticated(mut db: bsqlite.Database, previous: str)
+    -> RemoteContext needs { std.sys.Fs } fails { bsqlite.Error } {
+    if token_valid(previous) { end_session(mut db,previous)? }
+    RemoteContext { identity: RequestIdentity { user: anonymous_user() }, logout: token_valid(previous) }
+}
+
+priv fn remote_resolve(config: RemotePolicy, mut db: bsqlite.Database, req: WebRequest,
+    verified: Option<TrustedRemote>) -> RemoteContext
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    let remote = "briar.RemoteUserBackend"
+    let chain = AuthBackends.new([AuthBackend.database(),AuthBackend { name: remote.clone() }]) ?? fail bsqlite.Error.Usage
+    let previous = req.cookie("sessionid") ?? ""
+    let current = chain.resume(mut db,previous)?
+    let assertion = verified ?? TrustedRemote { username: .None }
+    let supplied = assertion.username ?? ""
+    if supplied.is_empty() {
+        if current is .Some(prior) && prior.backend == remote && (!config.persistent || verified.is_some()) {
+            return remote_unauthenticated(mut db,previous)?
+        }
+        let identity = request_identity(mut db,req)?
+        let profile = remote_profile(mut db,identity.user)?
+        return RemoteContext { identity: move identity, profile: move profile }
+    }
+    if supplied.len() > 600 || supplied.contains("\0") || supplied.contains("\r") || supplied.contains("\n") {
+        return remote_unauthenticated(mut db,previous)?
+    }
+    let name = if config.clean_username is .Some(clean) { clean(supplied).clone() } else { supplied.clone() }
+    if name.is_empty() || name.len() > 150 || !valid_username(name) || normalize_nfkc(name) != name {
+        return remote_unauthenticated(mut db,previous)?
+    }
+    if current is .Some(prior) && prior.backend == remote && prior.user.username == name {
+        let profile = remote_profile(mut db,prior.user)?
+        return RemoteContext {
+            identity: RequestIdentity { user: prior.user.clone(), session_key: .Some(previous.clone()) },
+            profile: move profile,
+        }
+    }
+    let account = find_user(mut db,name)?
+    let created = account.is_none()
+    if created {
+        if !config.create_unknown { return remote_unauthenticated(mut db,previous)? }
+        // Never provision a usable password or any elevated role.
+        let _ = user_model().insert(mut db,[("username",name.clone()),("password","!")])?
+        account = find_user(mut db,name)?
+    }
+    let .Some(user) = account else { fail bsqlite.Error.Corrupt }
+    if !user.active { return remote_unauthenticated(mut db,previous)? }
+    let profile = remote_profile(mut db,user)?
+    if config.configure_user is .Some(configure) { profile = configure(assertion,name,profile,created).clone() }
+    profile.last_login = now_seconds()
+    remote_save(mut db,user,profile)?
+    let stored = remote_profile(mut db,user)?
+    let key = chain.start(mut db,user,previous,.Some(remote.clone())) ?? fail bsqlite.Error.Usage
+    RemoteContext {
+        identity: RequestIdentity { user: user.clone(), session_key: .Some(move key) },
+        profile: move stored, login: true,
+    }
+}
+
+priv fn remote_transaction(config: RemotePolicy, mut db: bsqlite.Database, req: WebRequest,
+    assertion: Option<TrustedRemote>) -> RemoteContext
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { bsqlite.Error } {
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> RemoteContext {
+        remote_resolve(config,mut tx,req,assertion)?
+    })?
+}
+
+priv fn remote_worker(persistent: bool, create_unknown: bool, path: str, req: WebRequest, assertion: Option<TrustedRemote>)
+    -> RemoteContext needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_database(path)?
+    defer bsqlite.Database.close(move db)
+    remote_transaction(RemotePolicy { persistent,create_unknown },mut db,req,assertion)?
+}
+
+pub struct RemoteReply { pub context: RemoteContext, pub response: http.Response }
+
+priv fn remote_reply(config: RemoteUserMiddleware, request: WebRequest, context: RemoteContext, settings: Settings)
+    -> RemoteReply needs { std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    let guard = CsrfGuard.from_cookie(request.cookie("csrftoken")) ?? fail bsqlite.Error.Io
+    let secure = request.secure || settings.scheme == "https"
+    let req = request.clone()
+    if context.login || context.logout {
+        guard.rotate() ?? fail bsqlite.Error.Io
+        req.csrf_token = guard.token() ?? fail bsqlite.Error.Io
+        req.csrf_secret = csrf_secret(req.csrf_token) ?? fail bsqlite.Error.Io
+    }
+    let input = CsrfSubmission {
+        method: req.method, host: req.header("Host") ?? "", origin: req.header("Origin"),
+        referer: req.header("Referer"), post_token: req.post.get("csrfmiddlewaretoken") ?? "",
+        header_token: req.header(settings.csrf_header),
+    }
+    let transport = settings.clone()
+    if secure { transport.scheme = "https" }
+    let checked = try guard.verify(input,transport)
+    let response = if checked is .Err(reason) { reason.response() } else { (config.get_response)(req,context).clone() }
+    if context.login || context.logout {
+        response = session_response(move response,context.identity.session_key ?? "",secure)
+    }
+    let final_response = guard.finish_cookie(move response,CsrfCookieOptions { secure }) ?? fail bsqlite.Error.Io
+    RemoteReply { context: context.clone(), response: move final_response }
+}
+
+pub fn RemoteUserMiddleware.process(config: RemoteUserMiddleware, mut db: bsqlite.Database,
+    req: WebRequest, assertion: Option<TrustedRemote>, settings: Settings)
+    -> RemoteReply needs { std.sys.Fs,std.sys.Random,std.sys.Clock,PasswordEngine } fails { bsqlite.Error } {
+    let policy = RemotePolicy { persistent: config.persistent,create_unknown: config.create_unknown,
+        clean_username: config.clean_username,configure_user: config.configure_user }
+    let context = remote_transaction(policy,mut db,req,assertion)?
+    remote_reply(config,req,context,settings)?
+}
+
+/// All database work runs on a scoped task with its own file connection.
+/// CSRF checks and the application handler run on the caller's task.
+pub fn RemoteUserMiddleware.aprocess(config: RemoteUserMiddleware, store: SessionDatabase,
+    req: WebRequest, assertion: Option<TrustedRemote>, settings: Settings)
+    -> RemoteReply needs { std.tasks.Tasks,std.sys.Fs,std.sys.Random,std.sys.Clock,PasswordEngine } fails { bsqlite.Error } {
+    if config.clean_username.is_some() || config.configure_user.is_some() { fail bsqlite.Error.Usage }
+    let persistent = config.persistent
+    let create_unknown = config.create_unknown
+    let result = scope {
+        let job = fork { try remote_worker(persistent,create_unknown,store.path,req,assertion) }
+        job.join_ok()
+    }
+    let context = result?
+    remote_reply(config,req,context,settings)?
+}

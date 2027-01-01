@@ -1,0 +1,523 @@
+namespace briar
+
+// Django 5.2.20 tests/auth_tests/test_remote_user.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+priv struct RemoteBrowser {
+    priv client: TestClient,
+    priv config: RemoteUserMiddleware,
+    priv store: SessionDatabase,
+    priv worker: bool,
+}
+
+priv fn remote_test_response(_req: WebRequest, context: RemoteContext) -> http.Response {
+    http.Response.ok(context.identity.user.username.clone())
+}
+
+priv fn remote_test_clean(name: str) -> str { name.split("@")[0].clone() }
+
+priv fn remote_test_configure(assertion: TrustedRemote, username: str, prior: RemoteProfile, created: bool) -> RemoteProfile {
+    let result = prior.clone()
+    result.email = assertion.email.clone()
+    if !created { result.last_name = username.clone() }
+    result
+}
+
+priv fn remote_browser(file: str, worker: bool) -> RemoteBrowser
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, RemoteConfigError } {
+    let models = auth_models()
+    models.push(backend_session_model())
+    models.push(auth_user_profile_model())
+    models.push(remote_profile_model())
+    let db = open_database(file)?
+    defer bsqlite.Database.close(move db)
+    db_migrate(mut db,[Migration { version: 1, models }],1)?
+    let config = RemoteUserMiddleware.new(.Some(remote_test_response))?
+    config.create_unknown = true
+    RemoteBrowser { client: TestClient.new() ?? fail bsqlite.Error.Io,config: move config,store: SessionDatabase.new(file)?,worker }
+}
+
+priv fn RemoteBrowser.send(mut browser: RemoteBrowser, assertion: Option<TrustedRemote>,
+    method: http.Method = .Get, token: str = "", headers: str = "") -> RemoteReply
+    needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { bsqlite.Error,ClientIssue } {
+    let cookies: Vec<str> = []
+    for name in ["sessionid","csrftoken"] {
+        if browser.client.cookie(name) is .Some(value) { cookies.push("$name=$value") }
+    }
+    let post = QueryDict {}
+    if !token.is_empty() { post = QueryDict.from_pairs([("csrfmiddlewaretoken",token.clone())]) }
+    let found = Resolution { name: "remote_user",args: QueryDict {},methods: [.Get,.Post] }
+    let req = WebRequest { method,path: "/remote_user/",match_info: move found,
+        query: QueryDict {},post: move post,csrf_token: "",csrf_secret: "",
+        cookies: std.text.join(cookies,"; "),content_type: "application/x-www-form-urlencoded",
+        raw_headers: std.bytes.of_str(headers),body: [],language: "en" }
+    let reply = if browser.worker {
+        browser.config.aprocess(browser.store,req,assertion,Settings {})?
+    } else {
+        let db = open_database(browser.store.path)?
+        defer bsqlite.Database.close(move db)
+        browser.config.process(mut db,req,assertion,Settings {})?
+    }
+    for line in reply.response.headers.split("\r\n") {
+        if line.starts_with("Set-Cookie: ") { browser.client.set_cookie(line[12..line.len()])? }
+    }
+    reply
+}
+
+priv fn RemoteBrowser.visit(mut browser: RemoteBrowser, name: str, email: str = "") -> RemoteContext
+    needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { bsqlite.Error,ClientIssue } {
+    let result = browser.send(.Some(TrustedRemote { username: .Some(name.clone()),email: email.clone() }))?
+    assert result.response.status == 200
+    let body = std.bytes.to_str(result.response.body.as_bytes()) ?? fail bsqlite.Error.Corrupt
+    assert body == result.context.identity.user.username
+    result.context.clone()
+}
+
+priv fn remote_count(file: str) -> i64 needs { std.sys.Random,std.sys.Clock,std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_database(file)?
+    defer bsqlite.Database.close(move db)
+    user_model().objects().count(mut db)?
+}
+
+priv fn remote_seed(file: str, name: str, active: bool = true, password: str = "") -> User
+    needs { std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { bsqlite.Error } {
+    let db = open_database(file)?
+    defer bsqlite.Database.close(move db)
+    let user = backend_principal(mut db,name,password)?
+    if !active { assert db_exec(mut db,"UPDATE auth_user SET is_active=0 WHERE id=?",[user.id.clone()])? == 1 }
+    user
+}
+
+priv fn remote_reset_stamp(file: str, user: User, stamp: i64) needs { std.sys.Random,std.sys.Clock,std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_database(file)?
+    defer bsqlite.Database.close(move db)
+    remote_save(mut db,user,RemoteProfile { last_login: stamp })?
+}
+
+test "django auth_tests.test_remote_user.PersistentRemoteUserTest.test_header_disappears" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,false)?
+        browser.config.persistent = true
+        let _ = remote_seed(file,"knownuser")?
+        let first = browser.visit("knownuser")?
+        assert first.identity.user.username == "knownuser"
+        let next = browser.send(.None)?
+        assert !next.context.identity.user.is_anonymous()
+        assert next.context.identity.user.username == "knownuser"
+        assert next.context.identity.session_key == first.identity.session_key
+    }
+}
+
+test "django auth_tests.test_remote_user.PersistentRemoteUserTest.test_header_disappears_async" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,true)?
+        browser.config.persistent = true
+        let _ = remote_seed(file,"knownuser")?
+        let first = browser.visit("knownuser")?
+        assert first.identity.user.username == "knownuser"
+        let next = browser.send(.None)?
+        assert !next.context.identity.user.is_anonymous()
+        assert next.context.identity.user.username == "knownuser"
+        assert next.context.identity.session_key == first.identity.session_key
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserCustomTest.test_known_user" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,false)?
+        browser.config.clean_username = .Some(remote_test_clean)
+        browser.config.configure_user = .Some(remote_test_configure)
+        let _ = remote_seed(file,"knownuser")?
+        let _ = remote_seed(file,"knownuser2")?
+        let count = remote_count(file)?
+        let first = browser.visit("knownuser@example.com")?
+        assert first.identity.user.username == "knownuser"
+        assert remote_count(file)? == count
+        let second = browser.visit("knownuser2@example.com")?
+        assert second.identity.user.username == "knownuser2"
+        assert remote_count(file)? == count
+        let db = open_database(file)?
+        defer bsqlite.Database.close(move db)
+        for username in ["knownuser","knownuser2"] {
+            let stored = managed_user(mut db,username)? ?? fail bsqlite.Error.NotFound
+            assert stored.email == ""
+            assert remote_profile(mut db,stored.user)?.last_name == username
+        }
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserCustomTest.test_unknown_user" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,false)?
+        browser.config.clean_username = .Some(remote_test_clean)
+        browser.config.configure_user = .Some(remote_test_configure)
+        let count = remote_count(file)?
+        let result = browser.visit("newuser","user@example.com")?
+        assert result.identity.user.username == "newuser"
+        assert result.profile.email == "user@example.com" && result.profile.last_name == ""
+        assert remote_count(file)? == count + 1
+        let db = open_database(file)?
+        defer bsqlite.Database.close(move db)
+        let stored = managed_user(mut db,"newuser")? ?? fail bsqlite.Error.NotFound
+        assert stored.email == "user@example.com"
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserNoCreateTest.test_unknown_user" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,false)?
+        browser.config.create_unknown = false
+        let count = remote_count(file)?
+        assert browser.visit("newuser")?.identity.user.is_anonymous()
+        assert remote_count(file)? == count
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserNoCreateTest.test_unknown_user_async" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,true)?
+        browser.config.create_unknown = false
+        let count = remote_count(file)?
+        assert browser.visit("newuser")?.identity.user.is_anonymous()
+        assert remote_count(file)? == count
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_csrf_validation_passes_after_process_request_login" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,false)?
+        let state = CsrfState {}
+        let cookie = state.token()?
+        let token = state.token()?
+        let person = TrustedRemote { username: .Some("fakeuser") }
+        browser.client.set_cookie("csrftoken=$cookie; Path=/")?
+        let rejected = browser.send(.Some(person.clone()),.Post)?
+        assert rejected.response.status == 403
+        let detail = std.bytes.to_str(rejected.response.body.as_bytes())?
+        assert detail.contains("CSRF verification failed.")
+        browser.client.clear_cookies()
+        browser.client.set_cookie("csrftoken=$cookie; Path=/")?
+        let accepted = browser.send(.Some(person.clone()),.Post,token)?
+        assert accepted.response.status == 200
+        assert accepted.context.login
+        let rotated = browser.client.cookie("csrftoken") ?? fail bsqlite.Error.NotFound
+        assert csrf_secret(rotated)? != csrf_secret(cookie)?
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_csrf_validation_passes_after_process_request_login_async" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,true)?
+        let state = CsrfState {}
+        let cookie = state.token()?
+        let token = state.token()?
+        let person = TrustedRemote { username: .Some("fakeuser") }
+        browser.client.set_cookie("csrftoken=$cookie; Path=/")?
+        let rejected = browser.send(.Some(person.clone()),.Post)?
+        assert rejected.response.status == 403
+        let detail = std.bytes.to_str(rejected.response.body.as_bytes())?
+        assert detail.contains("CSRF verification failed.")
+        browser.client.clear_cookies()
+        browser.client.set_cookie("csrftoken=$cookie; Path=/")?
+        let accepted = browser.send(.Some(person.clone()),.Post,token)?
+        assert accepted.response.status == 200
+        assert accepted.context.login
+        let rotated = browser.client.cookie("csrftoken") ?? fail bsqlite.Error.NotFound
+        assert csrf_secret(rotated)? != csrf_secret(cookie)?
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_header_disappears" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,false)?
+        let _ = remote_seed(file,"knownuser")?
+        let first = browser.visit("knownuser")?
+        assert first.identity.user.username == "knownuser"
+        let next = browser.send(.None)?
+        assert next.context.identity.user.is_anonymous()
+        assert browser.client.cookie("sessionid").is_none()
+        let _ = remote_seed(file,"modeluser",true,"foo")?
+        {
+            let db = open_database(file)?
+            defer bsqlite.Database.close(move db)
+            let user = authenticate(mut db,"modeluser","foo")? ?? fail bsqlite.Error.NotFound
+            let chain = AuthBackends.new([AuthBackend.database()])?
+            let key = chain.start(mut db,user)?
+            browser.client.set_cookie("sessionid=$key; Path=/; HttpOnly")?
+            assert authenticate(mut db,"modeluser","foo")?.is_some()
+        }
+        assert browser.send(.None)?.context.identity.user.username == "modeluser"
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_header_disappears_async" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,true)?
+        let _ = remote_seed(file,"knownuser")?
+        let first = browser.visit("knownuser")?
+        assert first.identity.user.username == "knownuser"
+        let next = browser.send(.None)?
+        assert next.context.identity.user.is_anonymous()
+        assert browser.client.cookie("sessionid").is_none()
+        let _ = remote_seed(file,"modeluser",true,"foo")?
+        let database = AuthTaskDatabase { store: browser.store.clone() }
+        assert browser.client.alogin(database,"modeluser","foo")?
+        let state = browser.client.asession(database)
+        assert state.aauthenticate("modeluser","foo")?.is_some()
+        assert browser.send(.None)?.context.identity.user.username == "modeluser"
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_inactive_user" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,false)?
+        let _ = remote_seed(file,"knownuser",false)?
+        assert browser.visit("knownuser")?.identity.user.is_anonymous()
+        assert browser.client.cookie("sessionid").is_none()
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_inactive_user_async" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,true)?
+        let _ = remote_seed(file,"knownuser",false)?
+        assert browser.visit("knownuser")?.identity.user.is_anonymous()
+        assert browser.client.cookie("sessionid").is_none()
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_known_user" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,false)?
+        let _ = remote_seed(file,"knownuser")?
+        let _ = remote_seed(file,"knownuser2")?
+        let count = remote_count(file)?
+        let first = browser.visit("knownuser")?
+        assert first.identity.user.username == "knownuser"
+        assert remote_count(file)? == count
+        let second = browser.visit("knownuser2")?
+        assert second.identity.user.username == "knownuser2"
+        assert remote_count(file)? == count
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_known_user_async" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,true)?
+        let _ = remote_seed(file,"knownuser")?
+        let _ = remote_seed(file,"knownuser2")?
+        let count = remote_count(file)?
+        let first = browser.visit("knownuser")?
+        assert first.identity.user.username == "knownuser"
+        assert remote_count(file)? == count
+        let second = browser.visit("knownuser2")?
+        assert second.identity.user.username == "knownuser2"
+        assert remote_count(file)? == count
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_last_login" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,false)?
+        let user = remote_seed(file,"knownuser")?
+        let old = 946684800i64
+        remote_reset_stamp(file,user,old)?
+        let first = browser.visit("knownuser")?
+        assert first.profile.last_login != old
+        remote_reset_stamp(file,user,old)?
+        let again = browser.visit("knownuser")?
+        assert again.profile.last_login == old
+        assert !again.login && again.identity.session_key == first.identity.session_key
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_last_login_async" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,true)?
+        let user = remote_seed(file,"knownuser")?
+        let old = 946684800i64
+        remote_reset_stamp(file,user,old)?
+        let first = browser.visit("knownuser")?
+        assert first.profile.last_login != old
+        remote_reset_stamp(file,user,old)?
+        let again = browser.visit("knownuser")?
+        assert again.profile.last_login == old
+        assert !again.login && again.identity.session_key == first.identity.session_key
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_no_remote_user" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,false)?
+        let count = remote_count(file)?
+        assert browser.send(.None)?.context.identity.user.is_anonymous()
+        assert remote_count(file)? == count
+        assert browser.send(.Some(TrustedRemote { username: .None }))?.context.identity.user.is_anonymous()
+        assert remote_count(file)? == count
+        assert browser.visit("")?.identity.user.is_anonymous()
+        assert remote_count(file)? == count
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_no_remote_user_async" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,true)?
+        let count = remote_count(file)?
+        assert browser.send(.None)?.context.identity.user.is_anonymous()
+        assert remote_count(file)? == count
+        assert browser.visit("")?.identity.user.is_anonymous()
+        assert remote_count(file)? == count
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_passing_explicit_none" {
+    let result = try RemoteUserMiddleware.new(.None)
+    assert result.err() == .Some(RemoteConfigError.Invalid("get_response must be provided."))
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_unknown_user" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,false)?
+        let count = remote_count(file)?
+        let result = browser.visit("newuser")?
+        assert result.identity.user.username == "newuser"
+        assert remote_count(file)? == count + 1
+        {
+            let db = open_database(file)?
+            defer bsqlite.Database.close(move db)
+            let stored = managed_user(mut db,"newuser")? ?? fail bsqlite.Error.NotFound
+            assert !stored.has_usable_password(mut db)?
+        }
+        let again = browser.visit("newuser")?
+        assert !again.login && again.identity.session_key == result.identity.session_key
+        assert remote_count(file)? == count + 1
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_unknown_user_async" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,true)?
+        let count = remote_count(file)?
+        let result = browser.visit("newuser")?
+        assert result.identity.user.username == "newuser"
+        assert remote_count(file)? == count + 1
+        {
+            let db = open_database(file)?
+            defer bsqlite.Database.close(move db)
+            let stored = managed_user(mut db,"newuser")? ?? fail bsqlite.Error.NotFound
+            assert !stored.has_usable_password(mut db)?
+        }
+        let again = browser.visit("newuser")?
+        assert !again.login && again.identity.session_key == result.identity.session_key
+        assert remote_count(file)? == count + 1
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_user_switch_forces_new_login" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,false)?
+        let _ = remote_seed(file,"knownuser")?
+        let first = browser.visit("knownuser")?
+        assert first.identity.user.username == "knownuser"
+        let key = first.identity.session_key ?? fail bsqlite.Error.NotFound
+        let second = browser.visit("newnewuser")?
+        assert second.identity.user.username == "newnewuser"
+        assert second.identity.session_key != first.identity.session_key
+        let db = open_database(file)?
+        defer bsqlite.Database.close(move db)
+        assert session_user(mut db,key)?.is_none()
+    }
+}
+
+test "django auth_tests.test_remote_user.RemoteUserTest.test_user_switch_forces_new_login_async" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,true)?
+        let _ = remote_seed(file,"knownuser")?
+        let first = browser.visit("knownuser")?
+        assert first.identity.user.username == "knownuser"
+        let key = first.identity.session_key ?? fail bsqlite.Error.NotFound
+        let second = browser.visit("newnewuser")?
+        assert second.identity.user.username == "newnewuser"
+        assert second.identity.session_key != first.identity.session_key
+        let db = open_database(file)?
+        defer bsqlite.Database.close(move db)
+        assert session_user(mut db,key)?.is_none()
+    }
+}
+
+test "remote identity is never read from client supplied headers" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("remote_user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("remote.db")?
+        let browser = remote_browser(file,false)?
+        let result = browser.send(.None,.Get,"","REMOTE_USER: untrusted\r\nRemote-User: untrusted\r\n")?
+        assert result.context.identity.user.is_anonymous()
+        assert remote_count(file)? == 0
+    }
+}

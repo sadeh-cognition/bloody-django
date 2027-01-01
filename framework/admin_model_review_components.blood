@@ -1,0 +1,145 @@
+namespace briar
+
+/// References from trusted JSON are looked up only in this application's
+/// component catalog. Checking a declaration never invokes a callback.
+pub enum AdminReviewComponent {
+    Model(Model), Proxy(ModelProxy), Form(Form), ModelForm(ModelForm),
+    FormSet(ModelFormSetFactory), Inline(AdminInlineDefinition),
+    FieldFilter(AdminListFilterKind), SimpleFilter(AdminSimpleListFilter),
+    Callable(fn()), Display(fn(Record) -> str), InstanceField(fn(Option<Record>) -> Option<str>),
+}
+
+pub struct AdminInlineDefinition {
+    pub admin: InlineAdmin,
+    pub model: Option<str> = .None,
+    pub formset: Option<str> = .None,
+}
+
+pub struct AdminReviewedInline {
+    pub admin: InlineAdmin,
+    pub child: Model,
+    pub factory: ModelFormSetFactory,
+}
+
+pub enum AdminReviewedFilter {
+    Field(AdminListFilter), Simple(AdminSimpleListFilter),
+}
+
+pub fn AdminModelReview.for_proxy(proxy: ModelProxy, options: ModelAdmin = ModelAdmin {}) -> AdminModelReview {
+    let review = AdminModelReview.new(proxy.objects().model,options)
+    review.components.push((proxy.name.clone(),.Proxy(proxy.clone())))
+    review
+}
+
+priv fn admin_review_component(review: AdminModelReview, name: str) -> Option<AdminReviewComponent> {
+    if name.is_empty() { return .None }
+    for (key,component) in review.components {
+        if key == name { return .Some(component.clone()) }
+    }
+    .None
+}
+
+priv fn admin_review_form(review: AdminModelReview, value: std.json.Value) -> ModelForm fails { AdminCheck } {
+    let name = value.as_str() ?? ""
+    if admin_review_component(review,name) is .Some(.ModelForm(form)) && form.model.table == review.model.table {
+        return form.clone()
+    }
+    fail admin_issue(review.options.name,"E016","The value of 'form' must inherit from 'BaseModelForm'.")
+}
+
+priv fn admin_review_inline(review: AdminModelReview, key: str, app: str) -> AdminReviewedInline fails { AdminCheck } {
+    let owner = review.options.name.clone()
+    let name = "$app.$key"
+    let .Some(.Inline(inline)) = admin_review_component(review,key) else {
+        fail admin_issue(owner,"E104","'$name' must inherit from 'InlineModelAdmin'.")
+    }
+    let .Some(model_name) = inline.model else {
+        fail admin_issue(owner,"E105","'$name' must have a 'model' attribute.")
+    }
+    let .Some(.Model(model)) = admin_review_component(review,model_name) else {
+        fail admin_issue(owner,"E106","The value of '$name.model' must be a Model.")
+    }
+    // Proxy relations share the underlying table. Resolve only declared
+    // proxies, and retain every other foreign key for ambiguity checks.
+    let child = model.clone()
+    for i in 0..child.fields.len() {
+        let .Foreign(target) = child.fields[i].kind else { continue }
+        if admin_review_component(review,target) is .Some(.Proxy(proxy)) {
+            child.fields[i].kind = .Foreign(proxy.objects().model.table.clone())
+        }
+    }
+    let config = inline.admin.clone()
+    if inline.formset is .Some(formset) {
+        let .Some(.FormSet(factory)) = admin_review_component(review,formset) else {
+            fail admin_issue(config.name,"E206","The value of 'formset' must inherit from 'BaseModelFormSet'.")
+        }
+        if factory.form().model.table != child.table {
+            fail admin_issue(config.name,"B019","The formset and inline models must agree.")
+        }
+        config.options = factory.options()
+        config.fields = factory.form().config.fields.clone()
+    }
+    let factory = config.factory(review.model,child,app)?
+    AdminReviewedInline { admin: config,child,factory }
+}
+
+priv fn admin_review_inlines(review: AdminModelReview, value: std.json.Value, app: str)
+    -> Vec<AdminReviewedInline> fails { AdminCheck } {
+    let .List { items } = value else { fail admin_bad_value(review.options.name,"inlines","E103") }
+    let resolved: Vec<AdminReviewedInline> = []
+    for i in 0..items.len() {
+        let .Some(key) = items.get(i).as_str() else {
+            let owner = review.options.name.clone()
+            fail admin_issue(owner,"E104","'$app.$owner' must inherit from 'InlineModelAdmin'.")
+        }
+        resolved.push(admin_review_inline(review,key,app)?)
+    }
+    resolved
+}
+
+priv fn admin_review_filters(review: AdminModelReview, value: std.json.Value) -> Vec<AdminReviewedFilter> fails { AdminCheck } {
+    let owner = review.options.name.clone()
+    let .List { items } = value else { fail admin_bad_value(owner,"list_filter","E112") }
+    let resolved: Vec<AdminReviewedFilter> = []
+    for i in 0..items.len() {
+        let entry = items.get(i)
+        let path = "list_filter[$i]"
+        if entry.as_str() is .Some(key) {
+            if admin_review_path(review,key).is_none() {
+                fail admin_issue(owner,"E116","The value of '$path' refers to '$key', which does not refer to a Field.")
+            }
+            resolved.push(.Field(AdminListFilter { field: key.clone() }))
+        } else if entry is .List { items: pair } {
+            let message = "The value of '$path[1]' must inherit from 'FieldListFilter'."
+            if pair.len() != 2 { fail admin_issue(owner,"E115",message) }
+            let key = pair.get(1).as_str() ?? fail admin_issue(owner,"E115",message)
+            let .Some(.FieldFilter(kind)) = admin_review_component(review,key) else {
+                fail admin_issue(owner,"E115",message)
+            }
+            let field = pair.get(0).as_str() ?? fail admin_issue(owner,"E115",message)
+            resolved.push(.Field(AdminListFilter { field,kind }))
+        } else {
+            let msg = "The value of '$path' must inherit from 'ListFilter'."
+            let detail = entry.get_view("component") ?? fail admin_issue(owner,"E113",msg)
+            let key = detail.as_str() ?? fail admin_issue(owner,"E113",msg)
+            match admin_review_component(review,key) {
+                .Some(.SimpleFilter(simple)) => resolved.push(.Simple(simple.clone())),
+                .Some(.FieldFilter(_)) => fail admin_issue(owner,"E114","The value of '$path' must not inherit from 'FieldListFilter'."),
+                _ => fail admin_issue(owner,"E113",msg),
+            }
+        }
+    }
+    resolved
+}
+
+/// Resolve a displayed value on a record already restricted by the caller.
+/// Instance-only fields must also be declared in ModelSpec. Their accessors
+/// are never evaluated during model class checks.
+pub fn AdminModelReview.display_value(review: AdminModelReview, name: str, record: Record) -> Option<str> {
+    for (key,render) in review.display_methods { if key == name { return .Some(render(record).clone()) } }
+    let component = admin_review_component(review,name)
+    if component is .Some(.Display(render)) { return .Some(render(record).clone()) }
+    if admin_review_path(review,name).is_none() { return .None }
+    if component is .Some(.InstanceField(accessor)) { return accessor(.Some(record.clone())).clone() }
+    record.fields.get_cloned(name)
+}
