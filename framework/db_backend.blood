@@ -1,0 +1,159 @@
+namespace briar
+
+// Adapted from django/db/backends/base/operations.py and introspection.py,
+// Django 5.2.20. See compatibility/LICENSE.Django.
+@derive(std.Eq,std.Show)
+pub enum DatabaseBackendError {
+    NotImplemented(str),
+    NotSupported(str),
+    Invalid(str),
+}
+
+priv fn missing_operation(method: str) -> DatabaseBackendError {
+    .NotImplemented("subclasses of BaseDatabaseOperations may require a $method() method")
+}
+
+@derive(Copy,std.Eq)
+pub enum BackendTemporal {
+    DateExtract, TimeExtract, DateTimeExtract,
+    DateTrunc, TimeTrunc, DateTimeTrunc,
+    CastDate, CastTime,
+}
+
+/// Per-connection SQL policy. Empty policies expose only portable operations.
+/// A backend may override a single SQL operation or install the SQLite set.
+pub struct DatabaseOperations {
+    pub quote: Option<fn(str) -> str> = .None,
+    pub unlimited: Option<fn() -> Option<i64>> = .None,
+    pub regex: Option<fn(str) -> str> = .None,
+    pub duration: Option<fn(str) -> str> = .None,
+    pub temporal: Option<fn(BackendTemporal,str,str) -> Result<str,DatabaseBackendError>> = .None,
+    pub tablespace: Option<fn(str) -> str> = .None,
+    pub deferred: str = "",
+    pub time_zone: str = "",
+    pub primary_default: str = "DEFAULT",
+    priv sqlite_storage: bool = false,
+}
+
+priv fn backend_sqlite_unlimited() -> Option<i64> { .Some(-1) }
+
+pub fn DatabaseOperations.sqlite() -> DatabaseOperations {
+    DatabaseOperations { quote: .Some(ddl_quote), unlimited: .Some(backend_sqlite_unlimited),
+        primary_default: "NULL", temporal: .Some(sqlite_temporal_fragment), sqlite_storage: true }
+}
+
+pub fn DatabaseOperations.quote_name(ops: DatabaseOperations,name: str) -> str fails { DatabaseBackendError } {
+    let quote = ops.quote ?? fail missing_operation("quote_name")
+    quote(name)
+}
+
+pub fn DatabaseOperations.no_limit_value(ops: DatabaseOperations) -> Option<i64> fails { DatabaseBackendError } {
+    let unlimited = ops.unlimited ?? fail missing_operation("no_limit_value")
+    unlimited()
+}
+
+pub fn DatabaseOperations.regex_lookup(ops: DatabaseOperations,lookup: str) -> str fails { DatabaseBackendError } {
+    let regex = ops.regex ?? fail missing_operation("regex_lookup")
+    regex(lookup)
+}
+
+pub fn DatabaseOperations.format_for_duration_arithmetic(ops: DatabaseOperations,sql: str) -> str
+    fails { DatabaseBackendError } {
+    let format = ops.duration ?? fail missing_operation("format_for_duration_arithmetic")
+    format(sql)
+}
+
+pub fn DatabaseOperations.tablespace_sql(ops: DatabaseOperations,name: Option<str>) -> str {
+    let render = ops.tablespace ?? return ""
+    render(name ?? return "")
+}
+
+pub fn DatabaseOperations.end_transaction_sql(ops: DatabaseOperations,success: bool) -> str {
+    if success { "COMMIT;" } else { "ROLLBACK;" }
+}
+
+pub fn DatabaseOperations.distinct_sql(ops: DatabaseOperations,fields: [str]) -> str fails { DatabaseBackendError } {
+    if fields.len > 0 {
+        fail DatabaseBackendError.NotSupported("DISTINCT ON fields is not supported by this database backend")
+    }
+    "DISTINCT"
+}
+
+@derive(std.Eq)
+pub struct JoinColumn {
+    pub table: str,
+    pub field: str,
+}
+
+pub fn DatabaseOperations.prepare_join_on_clause(ops: DatabaseOperations,left: (str,str),right: (str,str)) -> (JoinColumn,JoinColumn) {
+    let (lhs,from_field) = left
+    let (rhs,to_field) = right
+    (JoinColumn { table: lhs.clone(), field: from_field.clone() },
+        JoinColumn { table: rhs.clone(), field: to_field.clone() })
+}
+
+priv fn backend_temporal_method(op: BackendTemporal) -> str {
+    match op {
+        .DateExtract | .TimeExtract => "date_extract_sql",
+        .DateTimeExtract => "datetime_extract_sql",
+        .DateTrunc => "date_trunc_sql",
+        .TimeTrunc => "time_trunc_sql",
+        .DateTimeTrunc => "datetime_trunc_sql",
+        .CastDate => "datetime_cast_date_sql",
+        .CastTime => "datetime_cast_time_sql",
+    }
+}
+
+/// Source is a trusted SQL expression. Bind data independently of this fragment.
+pub fn DatabaseOperations.temporal_sql(ops: DatabaseOperations,op: BackendTemporal,part: str,source: str)
+    -> str fails { DatabaseBackendError } {
+    let render = ops.temporal ?? fail missing_operation(backend_temporal_method(op))
+    render(op,part,source).clone()?
+}
+
+priv fn sqlite_temporal_fragment(op: BackendTemporal,part: str,source: str) -> Result<str,DatabaseBackendError> {
+    let kind: TemporalType = match op {
+        .DateExtract | .DateTrunc => .Date,
+        .TimeExtract | .TimeTrunc => .Time,
+        _ => .DateTime,
+    }
+    let field = temporal_field("",kind)
+    if op == .DateExtract || op == .TimeExtract || op == .DateTimeExtract {
+        if (try field.extract(part)) is .Err(.Invalid(message)) {
+            return .Err(.Invalid(message.clone()))
+        }
+        return .Ok(temporal_extract_sql(part,source))
+    }
+    let unit = if op == .CastDate { "date" } else if op == .CastTime { "time" } else { part.clone() }
+    match try field.trunc(unit) {
+        .Err(.Invalid(message)) => .Err(.Invalid(message.clone())),
+        .Ok(expr) => .Ok(temporal_trunc_sql(expr,unit,source,source,0)),
+    }
+}
+
+pub fn DatabaseOperations.sql_flush(ops: DatabaseOperations,mut db: bsqlite.Database,tables: [str],
+    options: SqliteFlushOptions = SqliteFlushOptions {}) -> Vec<str>
+    needs { std.sys.Fs } fails { bsqlite.Error,DatabaseBackendError } {
+    if !ops.sqlite_storage {
+        fail DatabaseBackendError.NotImplemented("subclasses of BaseDatabaseOperations must provide an sql_flush() method")
+    }
+    sqlite_flush_sql(mut db,tables,options)?
+}
+
+pub fn DatabaseOperations.sequence_reset_by_name_sql(ops: DatabaseOperations,names: [str]) -> Vec<str>
+    fails { bsqlite.Error } {
+    if !ops.sqlite_storage || names.len == 0 { return [] }
+    [sqlite_sequence_reset_sql(names)?]
+}
+
+/// Plan and apply a flush on a dedicated connection. Reject calls inside
+/// transactions with active constraints. Check referential integrity before
+/// the schema editor commits the deletions and optional sequence reset.
+pub fn DatabaseOperations.execute_sql_flush(ops: DatabaseOperations,mut db: bsqlite.Database,tables: [str],
+    options: SqliteFlushOptions = SqliteFlushOptions {})
+    needs { std.sys.Fs } fails { bsqlite.Error,DatabaseBackendError,SqliteSchemaError } {
+    sqlite_schema_editor(mut db,|mut tx: bsqlite.Database| {
+        let plan = ops.sql_flush(mut tx,tables,options)?
+        for statement in plan { let _ = tx.exec(statement)? }
+    })?
+}
