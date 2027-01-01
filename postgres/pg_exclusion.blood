@@ -1,0 +1,643 @@
+namespace briar
+
+/// PostgreSQL declarations are trusted migration input. DDL uses a closed
+/// set of operators and expression shapes and validates every identifier.
+@derive(Copy, std.Eq, std.Show)
+pub enum PgExclusionOp { Equal, Overlaps, Adjacent }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PgDeferral { Immediate, Deferred }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PgOperatorClass { RangeOps, GistInt4Ops, TextPatternOps, VarcharPatternOps }
+
+@derive(std.Eq, std.Show)
+pub enum PgConstraintExpr {
+    Column(str), Field(str), Generated(str,str), TimestampRange(str,str),
+    Left(str,u64), KeyText(str,str), Index(str,u64), Integer(str), Lower(str),
+}
+
+@derive(std.Eq, std.Show)
+pub enum PgConstraintWhere {
+    Flag(str,bool), AtLeast(str,i64), RangeBefore(str,i64,i64), TextContains(str,str),
+}
+
+@derive(std.Eq, std.Show)
+pub struct PgConstraintTerm {
+    pub expression: PgConstraintExpr,
+    pub op: PgExclusionOp = .Equal,
+    pub opclass: Option<PgOperatorClass> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PgExclusion {
+    pub name: str,
+    pub expressions: Vec<PgConstraintTerm>,
+    pub index_type: str = "GIST",
+    pub condition: Option<PgConstraintWhere> = .None,
+    pub deferrable: Option<PgDeferral> = .None,
+    pub include: Vec<str> = [],
+    pub violation_error_code: Option<str> = .None,
+    pub violation_error_message: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PgConstraintViolation { pub message: str, pub code: Option<str> = .None }
+
+@derive(std.Eq, std.Show)
+pub enum PgExclusionError { Value(str) }
+
+pub fn PgExclusion.validate_options(spec: PgExclusion) fails { PgExclusionError } {
+    let kind = if spec.index_type.eq_ignore_ascii_case("gist") { "gist" } else if spec.index_type.eq_ignore_ascii_case("spgist") { "spgist" } else { "" }
+    if kind != "gist" && kind != "spgist" {
+        fail PgExclusionError.Value("Exclusion constraints only support GiST or SP-GiST indexes.")
+    }
+    if spec.expressions.is_empty() {
+        fail PgExclusionError.Value("At least one expression is required to define an exclusion constraint.")
+    }
+}
+
+priv fn pg_ex_name(name: str) -> str fails { sql.Error } {
+    if name.len() > 63 { fail sql.Error.Usage }
+    db_name(name) ?? fail sql.Error.Usage
+}
+
+priv fn pg_ex_column(model: Model, name: str, prefix: str = "") -> str fails { sql.Error } {
+    if model.field(name).is_none() { fail sql.Error.Usage }
+    let column = pg_ex_name(name)?
+    "$prefix$column"
+}
+
+// PostgreSQL does not accept bind parameters in DDL. Escape strings
+// explicitly with E literals, independent of standard_conforming_strings.
+priv fn pg_ex_literal(value: str) -> str fails { sql.Error } {
+    if value.contains("\0") { fail sql.Error.Usage }
+    let escaped = value.replace("\\","\\\\").replace("'","''")
+    "E'$escaped'"
+}
+
+priv fn PgExclusionOp.token(op: PgExclusionOp) -> str {
+    match op { .Equal => "=", .Overlaps => "&&", .Adjacent => "-|-" }
+}
+
+priv fn PgOperatorClass.token(op: PgOperatorClass) -> str {
+    match op {
+        .RangeOps => "range_ops", .GistInt4Ops => "gist_int4_ops",
+        .VarcharPatternOps => "varchar_pattern_ops", .TextPatternOps => "text_pattern_ops",
+    }
+}
+
+priv fn PgConstraintExpr.refs(expr: PgConstraintExpr) -> Vec<str> {
+    match expr {
+        .Column(n) => [n.clone()], .Field(n) => [n.clone()],
+        .Generated(n,s) => [n.clone(),s.clone()], .TimestampRange(a,b) => [a.clone(),b.clone()],
+        .Left(n,_) => [n.clone()], .KeyText(n,_) => [n.clone()], .Index(n,_) => [n.clone()],
+        .Integer(n) => [n.clone()], .Lower(n) => [n.clone()],
+    }
+}
+
+priv fn PgConstraintExpr.render(expr: PgConstraintExpr, m: Model, prefix: str, candidate: bool)
+    -> str fails { sql.Error } {
+    let names = expr.refs()
+    let column = pg_ex_column(m,names[0],prefix)?
+    match expr {
+        .Column(_) | .Field(_) => column.clone(),
+        .Generated(_,source) => {
+            let base_field = pg_ex_column(m,source,prefix)?
+            if candidate { base_field.clone() } else { column.clone() }
+        }
+        .TimestampRange(_,finish) => {
+            let end = pg_ex_column(m,finish,prefix)?
+            "(tstzrange($column, $end, '[)'))"
+        }
+        .Left(_,count) => {
+            if count > 2147483647 { fail sql.Error.Usage }
+            "(left($column, $count))"
+        }
+        .KeyText(_,key) => {
+            let literal = pg_ex_literal(key)?
+            "($column ->> $literal)"
+        }
+        .Index(_,offset) => {
+            if offset >= 2147483647 { fail sql.Error.Usage }
+            let index = offset + 1
+            "(${column}[$index])"
+        }
+        .Integer(_) => "(CAST($column AS integer))",
+        .Lower(_) => "(lower($column))",
+    }
+}
+
+priv fn PgConstraintWhere.column(predicate: PgConstraintWhere) -> str {
+    match predicate {
+        .Flag(field,_) => field.clone(), .AtLeast(field,_) => field.clone(),
+        .RangeBefore(field,_,_) => field.clone(), .TextContains(field,_) => field.clone(),
+    }
+}
+
+priv fn PgConstraintWhere.render(predicate: PgConstraintWhere, m: Model, prefix: str) -> str fails { sql.Error } {
+    let column = pg_ex_column(m,predicate.column(),prefix)?
+    match predicate {
+        .Flag(_,b) => if b { "$column IS TRUE" } else { "$column IS FALSE" },
+        .AtLeast(_,value) => "$column >= $value",
+        .RangeBefore(_,lo,hi) => "$column < int4range($lo, $hi)",
+        .TextContains(_,needle) => {
+            let escaped = needle.replace("!","!!").replace("%","!%").replace("_","!_")
+            let pattern = pg_ex_literal("%$escaped%")?
+            "$column LIKE $pattern ESCAPE '!'"
+        }
+    }
+}
+
+priv fn pg_ex_terms(m: Model, terms: [PgConstraintTerm], exclusion: bool) -> str fails { sql.Error } {
+    if terms.len == 0 { fail sql.Error.Usage }
+    let parts: Vec<str> = []
+    for term in terms {
+        let item = term.expression.render(m,"",false)?
+        if term.opclass is .Some(opclass) {
+            let name = opclass.token()
+            item.push(" $name")
+        }
+        if exclusion {
+            let op = term.op.token()
+            item.push(" WITH $op")
+        } else if term.op != .Equal { fail sql.Error.Usage }
+        parts.push(move item)
+    }
+    std.text.join(parts,", ")
+}
+
+priv fn pg_ex_suffix(m: Model, include: [str], condition: Option<PgConstraintWhere>, exclusion: bool)
+    -> str fails { sql.Error } {
+    let suffix = ""
+    if include.len > 0 {
+        let columns: Vec<str> = []
+        for field in include { columns.push(pg_ex_column(m,field)?) }
+        let names = std.text.join(columns,", ")
+        suffix.push(" INCLUDE ($names)")
+    }
+    if condition is .Some(filter) {
+        let rule = filter.render(m,"")?
+        if exclusion { suffix.push(" WHERE ($rule)") }
+        else { suffix.push(" WHERE $rule") }
+    }
+    suffix
+}
+
+/// A complete table constraint clause, also usable inside CREATE TABLE.
+pub fn PgExclusion.clause(spec: PgExclusion, model: Model) -> str fails { sql.Error } {
+    spec.validate_options() ?? fail sql.Error.Usage
+    let name = pg_ex_name(spec.name)?
+    let kind = if spec.index_type.eq_ignore_ascii_case("gist") { "gist" } else if spec.index_type.eq_ignore_ascii_case("spgist") { "spgist" } else { "" }
+    let terms = pg_ex_terms(model,spec.expressions,true)?
+    let suffix = pg_ex_suffix(model,spec.include,spec.condition,true)?
+    if spec.deferrable is .Some(mode) {
+        let timing = if mode == .Deferred { "DEFERRED" } else { "IMMEDIATE" }
+        suffix.push(" DEFERRABLE INITIALLY $timing")
+    }
+    "CONSTRAINT $name EXCLUDE USING $kind ($terms)$suffix"
+}
+
+pub fn PgExclusion.add(spec: PgExclusion, model: Model) needs { sql.Db } fails { sql.Error } {
+    let table = pg_ex_name(model.table)?
+    let clause = spec.clause(model)?
+    let _ = sql.exec("ALTER TABLE $table ADD $clause",[])?
+}
+
+pub fn PgExclusion.remove(spec: PgExclusion, model: Model) needs { sql.Db } fails { sql.Error } {
+    let table = pg_ex_name(model.table)?
+    let name = pg_ex_name(spec.name)?
+    let _ = sql.exec("ALTER TABLE $table DROP CONSTRAINT $name",[])?
+}
+
+/// Call within the transaction that owns the pending writes.
+pub fn PgExclusion.set_mode(spec: PgExclusion, mode: PgDeferral) needs { sql.Db } fails { sql.Error } {
+    if spec.deferrable.is_none() { fail sql.Error.Usage }
+    let name = pg_ex_name(spec.name)?
+    let value = if mode == .Deferred { "DEFERRED" } else { "IMMEDIATE" }
+    let _ = sql.exec("SET CONSTRAINTS $name $value",[])?
+}
+
+pub fn Model.pg_has_constraint(model: Model, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let table = pg_ex_name(model.table)?
+    let rows = pg_read(.Query,"SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid=to_regclass(?) AND conname=?",
+        [.Text(table.clone()),.Text(name.clone())])?
+    !rows.items.is_empty()
+}
+
+pub struct PgConstraintIndex {
+    pub name: str,
+    pub unique: bool,
+    pub method: str,
+    pub opclasses: Vec<str>,
+    pub included: Vec<str>,
+    pub partial: bool,
+}
+
+pub fn Model.pg_constraint_index(model: Model, name: str) -> Option<PgConstraintIndex> needs { sql.Db } fails { sql.Error } {
+    let table = pg_ex_name(model.table)?
+    let query = "SELECT c.relname::text, x.indisunique, am.amname::text, x.indpred IS NOT NULL, coalesce(op.opcname::text,''), coalesce(a.attname::text,''), ord.n > x.indnkeyatts FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class c ON c.oid=x.indexrelid JOIN pg_catalog.pg_am am ON am.oid=c.relam CROSS JOIN LATERAL generate_series(1,x.indnatts) AS ord(n) LEFT JOIN pg_catalog.pg_opclass op ON op.oid=x.indclass[ord.n-1] LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=x.indrelid AND a.attnum=x.indkey[ord.n-1] WHERE x.indrelid=to_regclass(?) AND c.relname=? ORDER BY ord.n"
+    let rows = pg_strings(pg_read(.Query,query,[.Text(table.clone()),.Text(name.clone())])?)?
+    if rows.is_empty() { return .None }
+    let result = PgConstraintIndex { name: rows[0][0].clone(), unique: rows[0][1] == "1", method: rows[0][2].clone(),
+        partial: rows[0][3] == "1",opclasses: [],included: [] }
+    for row in rows {
+        if row[6] == "1" { result.included.push(row[5].clone()) }
+        else { result.opclasses.push(row[4].clone()) }
+    }
+    .Some(move result)
+}
+
+pub struct PgUniqueIndex {
+    pub name: str,
+    pub terms: Vec<PgConstraintTerm>,
+    pub include: Vec<str> = [],
+    pub condition: Option<PgConstraintWhere> = .None,
+}
+
+pub fn PgUniqueIndex.add(index: PgUniqueIndex, model: Model) needs { sql.Db } fails { sql.Error } {
+    let name = pg_ex_name(index.name)?
+    let table = pg_ex_name(model.table)?
+    let terms = pg_ex_terms(model,index.terms,false)?
+    let suffix = pg_ex_suffix(model,index.include,index.condition,false)?
+    let _ = sql.exec("CREATE UNIQUE INDEX $name ON $table ($terms)$suffix",[])?
+}
+
+pub fn PgUniqueIndex.remove(index: PgUniqueIndex, model: Model) needs { sql.Db } fails { sql.Error } {
+    let .Some(found) = model.pg_constraint_index(index.name)? else { fail sql.Error.Usage }
+    if !found.unique { fail sql.Error.Usage }
+    let table = pg_ex_name(model.table)?
+    let rows = pg_strings(pg_read(.Query,"SELECT quote_ident(n.nspname) FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace WHERE t.oid=to_regclass(?)",[.Text(table.clone())])?)?
+    if rows.len() != 1 { fail sql.Error.Usage }
+    let schema = rows[0][0]
+    let name = pg_ex_name(index.name)?
+    let _ = sql.exec("DROP INDEX $schema.$name",[])?
+}
+
+/// Supply database input strings for a prospective row. Missing fields use
+/// descriptor literal defaults, or SQL NULL. pk excludes the row on update.
+pub struct PgCandidate {
+    pub values: Vec<(str,str)> = [],
+    pub nulls: Vec<str> = [],
+    pub exclude: Vec<str> = [],
+    pub pk: Option<i64> = .None,
+}
+
+priv fn PgCandidate.source(row: PgCandidate, model: Model, mut args: Vec<sql.Val>) -> str fails { sql.Error } {
+    let table = pg_ex_name(model.table)?
+    let seen: Vec<str> = []
+    let pairs: Vec<str> = []
+    for (name,value) in row.values {
+        if model.field(name).is_none() || seen.contains(name) || row.nulls.contains(name) { fail sql.Error.Usage }
+        seen.push(name.clone())
+        let field = std.json.encode(name)
+        let input = std.json.encode(value)
+        pairs.push("$field:$input")
+    }
+    for field in model.fields {
+        if seen.contains(field.name) || row.nulls.contains(field.name) { continue }
+        if field.default_value is .Some(value) {
+            let name = std.json.encode(field.name)
+            let input = std.json.encode(value)
+            pairs.push("$name:$input")
+        }
+    }
+    if row.pk is .Some(pk) {
+        if seen.contains("id") || row.nulls.contains("id") { fail sql.Error.Usage }
+        pairs.push("\"id\":$pk")
+    }
+    let body = std.text.join(pairs,",")
+    args.push(.Text("{$body}"))
+    "jsonb_populate_record(NULL::$table,CAST(? AS jsonb)) AS proposed"
+}
+
+priv fn pg_ex_conflict(model: Model, row: PgCandidate, terms: [PgConstraintTerm],
+    condition: Option<PgConstraintWhere>, exclusion: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    if terms.len == 0 { fail sql.Error.Usage }
+    let table = pg_ex_name(model.table)?
+    let checks: Vec<str> = []
+    for term in terms {
+        if !exclusion && term.op != .Equal { fail sql.Error.Usage }
+        for name in term.expression.refs() {
+            if row.exclude.contains(name) { return false }
+        }
+        let lhs = term.expression.render(model,"stored.",false)?
+        let rhs = term.expression.render(model,"proposed.",true)?
+        let op = term.op.token()
+        checks.push("($lhs $op $rhs)")
+    }
+    if condition is .Some(filter) {
+        if row.exclude.contains(filter.column()) { return false }
+        checks.push(filter.render(model,"stored.")?)
+        checks.push(filter.render(model,"proposed.")?)
+    }
+    if row.pk.is_some() { checks.push("stored.id <> proposed.id") }
+    let predicates = std.text.join(checks," AND ")
+    let args: Vec<sql.Val> = []
+    let values = row.source(model,mut args)?
+    let statement = "SELECT 1 FROM $table AS stored CROSS JOIN $values WHERE $predicates LIMIT 1"
+    !pg_read(.Query,statement,args)?.items.is_empty()
+}
+
+priv fn pg_ex_message(name: str) -> str { "Constraint “$name” is violated." }
+
+/// An advisory validation query. Only an installed constraint protects
+/// concurrent writers. Always handle errors from the actual write.
+pub fn PgExclusion.validate(spec: PgExclusion, model: Model, row: PgCandidate)
+    -> Option<PgConstraintViolation> needs { sql.Db } fails { sql.Error } {
+    spec.validate_options() ?? fail sql.Error.Usage
+    if !pg_ex_conflict(model,row,spec.expressions,spec.condition,true)? { return .None }
+    let message = spec.violation_error_message ?? pg_ex_message(spec.name)
+    .Some(PgConstraintViolation {
+        message: message.replace("%(name)s",spec.name),code: spec.violation_error_code.clone(),
+    })
+}
+
+pub fn PgUniqueIndex.validate(index: PgUniqueIndex, model: Model, row: PgCandidate)
+    -> Option<PgConstraintViolation> needs { sql.Db } fails { sql.Error } {
+    if !pg_ex_conflict(model,row,index.terms,index.condition,false)? { return .None }
+    .Some(PgConstraintViolation { message: pg_ex_message(index.name) })
+}
+
+pub enum PgCheckExpression {
+    Inside(str,i64,i64), Contains(str,i64,i64), ContainsColumn(str,str),
+    ArrayContains(str,Vec<i64>), ArrayLength(str,u64), Bounds(str,i64,Option<i64>,bool),
+}
+
+pub struct PgCheckConstraint {
+    pub name: str,
+    pub expression: PgCheckExpression,
+}
+
+priv fn PgCheckExpression.render(expr: PgCheckExpression, m: Model, prefix: str) -> str fails { sql.Error } {
+    match expr {
+        .Inside(name,lo,hi) => {
+            let field = pg_ex_column(m,name,prefix)?
+            "$field <@ int4range($lo, $hi)"
+        }
+        .Contains(name,lo,hi) => {
+            let field = pg_ex_column(m,name,prefix)?
+            "$field @> int4range($lo, $hi)"
+        }
+        .ContainsColumn(name,other) => {
+            let field = pg_ex_column(m,name,prefix)?
+            let rhs = pg_ex_column(m,other,prefix)?
+            "$field @> $rhs"
+        }
+        .ArrayContains(name,values) => {
+            let field = pg_ex_column(m,name,prefix)?
+            let parts: Vec<str> = []
+            for n in values { parts.push("$n") }
+            let items = std.text.join(parts,", ")
+            "$field @> CAST(ARRAY[$items] AS integer[])"
+        }
+        .ArrayLength(name,n) => {
+            let field = pg_ex_column(m,name,prefix)?
+            "(CASE WHEN $field IS NULL THEN NULL ELSE COALESCE(array_length($field,1),0) END) = $n"
+        }
+        .Bounds(name,lo,upper,explicit_null) => {
+            let field = pg_ex_column(m,name,prefix)?
+            let bounds = "lower($field) >= $lo"
+            if upper is .Some(hi) { bounds.push(" AND upper($field) <= $hi") }
+            if explicit_null { "$field IS NULL OR ($bounds)" } else { bounds.clone() }
+        }
+    }
+}
+
+pub fn PgCheckConstraint.add(spec: PgCheckConstraint, model: Model) needs { sql.Db } fails { sql.Error } {
+    let table = pg_ex_name(model.table)?
+    let name = pg_ex_name(spec.name)?
+    let check = spec.expression.render(model,"")?
+    let _ = sql.exec("ALTER TABLE $table ADD CONSTRAINT $name CHECK ($check)",[])?
+}
+
+pub fn PgCheckConstraint.remove(spec: PgCheckConstraint, model: Model) needs { sql.Db } fails { sql.Error } {
+    let table = pg_ex_name(model.table)?
+    let name = pg_ex_name(spec.name)?
+    let _ = sql.exec("ALTER TABLE $table DROP CONSTRAINT $name",[])?
+}
+
+pub fn PgCheckConstraint.validate(spec: PgCheckConstraint, model: Model, row: PgCandidate)
+    -> Option<PgConstraintViolation> needs { sql.Db } fails { sql.Error } {
+    let args: Vec<sql.Val> = []
+    let values = row.source(model,mut args)?
+    let test_sql = spec.expression.render(model,"proposed.")?
+    let stmt = "SELECT 1 FROM $values WHERE ($test_sql) IS FALSE"
+    if pg_read(.Query,stmt,args)?.items.is_empty() { return .None }
+    .Some(PgConstraintViolation { message: pg_ex_message(spec.name) })
+}
+
+@derive(std.Eq, std.Show)
+pub struct PgConstraintCheck { pub id: str, pub model: str, pub message: str }
+
+/// Check that references are local. Field transforms are resolved from the
+/// base field and foreign traversals are not allowed in table constraints.
+pub fn PgExclusion.check(spec: PgExclusion, model: Model) -> Vec<PgConstraintCheck> {
+    let refs: Vec<str> = []
+    for term in spec.expressions {
+        for name in term.expression.refs() { refs.push(name.clone()) }
+    }
+    refs.append_cloned(spec.include)
+    if spec.condition is .Some(filter) { refs.push(filter.column()) }
+    let errors: Vec<PgConstraintCheck> = []
+    for name in refs {
+        let path = name.split("__")
+        let detail = "nonexistent"
+        let id = "models.E012"
+        if model.field(path[0]) is .Some(field) {
+            if path.len() == 1 || !(field.kind is .Foreign(_)) { continue }
+            detail = "joined"
+            id = "models.E041"
+        }
+        let issue = PgConstraintCheck { id: id.clone(),model: model.table.clone(),
+            message: "'constraints' refers to the $detail field '$name'.",
+        }
+        if !errors.contains(issue) { errors.push(move issue) }
+    }
+    errors
+}
+
+/// Migration metadata preserves original expressions and omits defaults.
+@derive(std.Eq, std.Show)
+pub struct PgExclusionOptions {
+    pub name: str,
+    pub expressions: Vec<PgConstraintTerm>,
+    pub index_type: Option<str> = .None,
+    pub condition: Option<PgConstraintWhere> = .None,
+    pub deferrable: Option<PgDeferral> = .None,
+    pub include: Option<Vec<str>> = .None,
+    pub violation_error_code: Option<str> = .None,
+    pub violation_error_message: Option<str> = .None,
+}
+
+pub fn PgExclusion.deconstruct(spec: PgExclusion) -> (str,Vec<str>,PgExclusionOptions) {
+    let options = PgExclusionOptions {
+        name: spec.name.clone(),expressions: spec.expressions.clone(),condition: spec.condition.clone(),
+        deferrable: spec.deferrable,violation_error_code: spec.violation_error_code.clone(),
+        violation_error_message: spec.violation_error_message.clone(),
+    }
+    if !spec.index_type.eq_ignore_ascii_case("gist") { options.index_type = .Some(spec.index_type.clone()) }
+    if !spec.include.is_empty() { options.include = .Some(spec.include.clone()) }
+    ("django.contrib.postgres.constraints.ExclusionConstraint",[],move options)
+}
+
+pub fn PgExclusionOptions.build(options: PgExclusionOptions) -> PgExclusion fails { PgExclusionError } {
+    let spec = PgExclusion {
+        name: options.name.clone(),expressions: options.expressions.clone(),condition: options.condition.clone(),
+        index_type: options.index_type.clone() ?? "GIST",include: options.include.clone() ?? [],
+        deferrable: options.deferrable,violation_error_code: options.violation_error_code.clone(),
+        violation_error_message: options.violation_error_message.clone(),
+    }
+    spec.validate_options()?
+    spec
+}
+
+priv fn pg_ex_repr_str(raw: str) -> str {
+    let text = raw.replace("\\","\\\\").replace("'","\\'").replace("\n","\\n").replace("\r","\\r")
+    "'$text'"
+}
+
+priv fn PgConstraintTerm.describe(term: PgConstraintTerm) -> str {
+    let source = match term.expression {
+        .Column(n) => if term.opclass.is_some() { "F($n)" } else { pg_ex_repr_str(n) },
+        .Field(n) => "F($n)",
+        .Generated(n,_) => "F($n)",
+        .TimestampRange(a,b) => "TsTzRange(F($a), F($b), RangeBoundary())",
+        .Left(n,count) => "Left(F($n), Value($count))",
+        .KeyText(n,key) => "KeyTextTransform($key, F($n))",
+        .Index(n,pos) => "IndexTransform($pos, F($n))",
+        .Integer(n) => "Cast(F($n))",
+        .Lower(n) => "Lower(F($n))",
+    }
+    if term.opclass is .Some(typ) {
+        let kind = typ.token()
+        source = "OpClass($source, name=$kind)"
+    }
+    let op = term.op.token()
+    "($source, '$op')"
+}
+
+pub fn PgExclusion.repr(spec: PgExclusion) -> str {
+    let terms: Vec<str> = []
+    for term in spec.expressions { terms.push(term.describe()) }
+    let parts = std.text.join(terms,", ")
+    let name = pg_ex_repr_str(spec.name)
+    let kind = pg_ex_repr_str(spec.index_type)
+    let text = "<ExclusionConstraint: index_type=$kind expressions=[$parts] name=$name"
+    if spec.condition is .Some(filter) {
+        let value = match filter {
+            .Flag(n,b) => if b { "'$n', True" } else { "'$n', False" },
+            .AtLeast(n,low) => "'${n}__gte', $low",
+            .RangeBefore(n,lo,hi) => "'${n}__lt', ($lo, $hi)",
+            .TextContains(n,s) => {
+                let needle = pg_ex_repr_str(s)
+                "'${n}__contains', $needle"
+            }
+        }
+        text.push(" condition=(AND: ($value))")
+    }
+    if spec.deferrable is .Some(mode) {
+        let timing = if mode == .Deferred { "DEFERRED" } else { "IMMEDIATE" }
+        text.push(" deferrable=Deferrable.$timing")
+    }
+    if !spec.include.is_empty() {
+        let names: Vec<str> = []
+        for field in spec.include { names.push(pg_ex_repr_str(field)) }
+        let labels = std.text.join(names,", ")
+        let suffix = if names.len() == 1 { "," } else { "" }
+        text.push(" include=($labels$suffix)")
+    }
+    if spec.violation_error_code is .Some(code) {
+        let label = pg_ex_repr_str(code)
+        text.push(" violation_error_code=$label")
+    }
+    if spec.violation_error_message is .Some(message) {
+        let formatted = pg_ex_repr_str(message)
+        text.push(" violation_error_message=$formatted")
+    }
+    "$text>"
+}
+
+priv fn pg_ex_invalid_pairs() -> PgExclusionError {
+    PgExclusionError.Value("The expressions must be a list of 2-tuples.")
+}
+
+priv fn pg_ex_invalid_condition() -> PgExclusionError {
+    PgExclusionError.Value("ExclusionConstraint.condition must be a Q instance.")
+}
+
+priv fn pg_ex_parse_terms(doc: std.json.Value) -> Vec<PgConstraintTerm> fails { PgExclusionError } {
+    let parts: Vec<PgConstraintTerm> = []
+    let .Some(expressions) = doc.get_view("expressions") else { return parts }
+    if expressions.is_null() { return parts }
+    let .List { items } = expressions else { fail pg_ex_invalid_pairs() }
+    for i in 0..items.len() {
+        let .List { items: pair } = items.get(i) else { fail pg_ex_invalid_pairs() }
+        if pair.len() != 2 { fail pg_ex_invalid_pairs() }
+        let source = pair.get(0)
+        let expression: PgConstraintExpr = if source.as_str() is .Some(name) {
+            PgConstraintExpr.Column(name.clone())
+        } else {
+            let .Object { keys, values: _ } = source else { fail pg_ex_invalid_pairs() }
+            if keys.len() != 1 { fail pg_ex_invalid_pairs() }
+            let arg = source.get_view("F") ?? fail pg_ex_invalid_pairs()
+            PgConstraintExpr.Field(arg.as_str() ?? fail pg_ex_invalid_pairs())
+        }
+        let token = pair.get(1).as_str() ?? fail pg_ex_invalid_pairs()
+        let op: PgExclusionOp = match token {
+            "&&" => .Overlaps, "-|-" => .Adjacent, "=" => .Equal,
+            _ => fail PgExclusionError.Value("Unsupported exclusion operator."),
+        }
+        parts.push(PgConstraintTerm { expression: move expression,op })
+    }
+    parts
+}
+
+/// Read a declarative subset of the options from trusted configuration.
+/// Never execute an imported declaration without operator authorization.
+pub fn PgExclusion.from_json(raw: str) -> PgExclusion fails { PgExclusionError } {
+    let invalid = PgExclusionError.Value("Invalid exclusion declaration.")
+    let doc = std.json.Value.parse(raw) ?? fail invalid.clone()
+    let .Object { keys, values: _ } = doc else { fail invalid.clone() }
+    let known: Vec<str> = ["name","expressions","index_type","condition","include","deferrable","violation_error_code","violation_error_message"]
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if seen.contains(key) || !known.contains(key) { fail invalid.clone() }
+        seen.push(key.clone())
+    }
+    let label = doc.get_view("name") ?? fail invalid.clone()
+    let name = label.as_str() ?? fail invalid.clone()
+    let _ = pg_ex_name(name) ?? fail invalid.clone()
+    let spec = PgExclusion { name: name.clone(),expressions: pg_ex_parse_terms(doc)? }
+    if doc.get_view("index_type") is .Some(index_type) && !index_type.is_null() {
+        spec.index_type = index_type.as_str() ?? fail invalid.clone()
+    }
+    spec.validate_options()?
+    if doc.get_view("condition") is .Some(condition) && !condition.is_null() {
+        let .Object { keys: tags, values: _ } = condition else { fail pg_ex_invalid_condition() }
+        if tags.len() != 1 { fail pg_ex_invalid_condition() }
+        let q = condition.get_view("Q") ?? fail pg_ex_invalid_condition()
+        let .Object { keys: fields, values } = q else { fail pg_ex_invalid_condition() }
+        if fields.len() != 1 { fail pg_ex_invalid_condition() }
+        let flag = values.get(0).as_bool() ?? fail pg_ex_invalid_condition()
+        spec.condition = .Some(.Flag(fields.get(0).clone(),flag))
+    }
+    if doc.get_view("deferrable") is .Some(mode) && !mode.is_null() {
+        let value = mode.as_str() ?? ""
+        if value == "IMMEDIATE" { spec.deferrable = .Some(.Immediate) }
+        else if value == "DEFERRED" { spec.deferrable = .Some(.Deferred) }
+        else { fail PgExclusionError.Value("ExclusionConstraint.deferrable must be a Deferrable instance.") }
+    }
+    if doc.get_view("include") is .Some(list) && !list.is_null() {
+        let .List { items } = list else { fail PgExclusionError.Value("ExclusionConstraint.include must be a list or tuple.") }
+        for i in 0..items.len() { spec.include.push(items.get(i).as_str() ?? fail invalid.clone()) }
+    }
+    if doc.get_view("violation_error_code") is .Some(code) && !code.is_null() {
+        spec.violation_error_code = .Some(code.as_str() ?? fail invalid.clone())
+    }
+    if doc.get_view("violation_error_message") is .Some(message) && !message.is_null() {
+        spec.violation_error_message = .Some(message.as_str() ?? fail invalid.clone())
+    }
+    spec
+}

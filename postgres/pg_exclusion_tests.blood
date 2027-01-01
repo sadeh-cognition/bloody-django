@@ -1,0 +1,1287 @@
+namespace briar
+
+// Adapted from tests/postgres_tests/test_constraints.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+// Every test uses its own transaction and rolls back even the extension DDL.
+priv fn ex_test_pool() -> sql.pg.Pool needs { std.sys.Env } fails { sql.Error } {
+    let url = std.sys.Env.var("BRIAR_PG_TEST_URL") ?? ""
+    assert url.starts_with("postgres://postgres:") && url.contains("@127.0.0.1:")
+    sql.pg.Pool.open_url(url)?
+}
+
+priv fn ex_test_btree() needs { sql.Db } fails { sql.Error } {
+    let _ = pg_read(.Query,"SELECT 1 FROM pg_advisory_xact_lock(284712, 8735)",[])?
+    let _ = sql.exec("CREATE SCHEMA briar_exclusion_suite",[])?
+    let _ = sql.exec("CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA briar_exclusion_suite",[])?
+    let _ = sql.exec("SET LOCAL search_path TO pg_temp, pg_catalog, briar_exclusion_suite, public",[])?
+}
+
+priv fn ex_test_ranges() -> Model needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("CREATE TEMP TABLE ex_ranges (id serial PRIMARY KEY, ints int4range DEFAULT int4range(5,10), ints_generated int4range GENERATED ALWAYS AS (ints) STORED, decimals numrange, dates daterange, dates_inner daterange, timestamps tstzrange, timestamps_inner tstzrange) ON COMMIT DROP",[])?
+    Model { table: "ex_ranges",fields: [
+        Field { name: "ints",kind: .Text,nullable: true,default_value: .Some("[5,10)") },
+        Field { name: "ints_generated",kind: .Text,nullable: true },
+        Field { name: "decimals",kind: .Text,nullable: true },
+        Field { name: "dates",kind: .Text,nullable: true },
+        Field { name: "dates_inner",kind: .Text,nullable: true },
+        Field { name: "timestamps",kind: .Text,nullable: true },
+        Field { name: "timestamps_inner",kind: .Text,nullable: true },
+    ]}
+}
+
+priv fn ex_test_scene() -> Model needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("CREATE TEMP TABLE ex_scene (id serial PRIMARY KEY, scene text NOT NULL, setting varchar(255) NOT NULL DEFAULT '') ON COMMIT DROP",[])?
+    Model { table: "ex_scene",fields: [Field { name: "scene",kind: .Text },Field { name: "setting",kind: .Text }] }
+}
+
+priv fn ex_test_array() -> Model needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("CREATE TEMP TABLE ex_array (id serial PRIMARY KEY, field integer[] NOT NULL DEFAULT '{}') ON COMMIT DROP",[])?
+    Model { table: "ex_array",fields: [Field { name: "field",kind: .Text,default_value: .Some("{}") }] }
+}
+
+priv fn ex_test_ints(lo: i64, hi: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let query = PgRangeQuery { table: "ex_ranges" }
+    query.insert([(PgRangeField.new("ints",.Integer),.Some(PgRangeValue.numbers(lo,hi)))])?
+}
+
+priv fn ex_test_immediate() needs { sql.Db } fails { sql.Error } {
+    let _ = ex_test_ints(20,50)?
+    let result = try sql.tx(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } { let _ = ex_test_ints(10,20)? }
+    })
+    assert result is .Err(.Constraint)
+    let _ = ex_test_ints(10,19)?
+    let _ = ex_test_ints(51,60)?
+}
+
+priv fn ex_test_deferred(model: Model, spec: PgExclusion) needs { sql.Db } fails { sql.Error } {
+    let _ = ex_test_ints(20,50)?
+    let adjacent = ex_test_ints(10,20)?
+    let result = try sql.tx(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } { spec.set_mode(.Immediate)? }
+    })
+    assert result is .Err(.Constraint)
+    assert model.pg_delete(adjacent)? == 1
+    let _ = ex_test_ints(10,19)?
+    let _ = ex_test_ints(51,60)?
+    if spec.condition.is_some() {
+        let _ = ex_test_ints(200,500)?
+        let _ = ex_test_ints(100,200)?
+    }
+    spec.set_mode(.Immediate)?
+}
+
+priv fn ex_test_check_install(model: Model,spec: PgCheckConstraint) needs { sql.Db } fails { sql.Error } {
+    assert !model.pg_has_constraint(spec.name)?
+    spec.add(model)?
+    assert model.pg_has_constraint(spec.name)?
+}
+
+priv fn ex_test_install(model: Model,spec: PgExclusion) needs { sql.Db } fails { sql.Error } {
+    assert !model.pg_has_constraint(spec.name)?
+    spec.add(model)?
+    assert model.pg_has_constraint(spec.name)?
+    let index = model.pg_constraint_index(spec.name)? ?? fail sql.Error.NotFound
+    assert index.name == spec.name
+    assert index.method.eq_ignore_ascii_case(spec.index_type)
+    assert index.partial == spec.condition.is_some()
+    assert index.included == spec.include
+    for i in 0..spec.expressions.len() {
+        if spec.expressions[i].opclass is .Some(.RangeOps) { assert index.opclasses[i] == "range_ops" }
+        if spec.expressions[i].opclass is .Some(.GistInt4Ops) { assert index.opclasses[i] == "gist_int4_ops" }
+    }
+}
+
+priv fn ex_test_bookings() -> Model needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("CREATE TEMP TABLE ex_hotel_room (id serial PRIMARY KEY, number integer UNIQUE) ON COMMIT DROP",[])?
+    let _ = sql.exec("CREATE TEMP TABLE ex_booking (id serial PRIMARY KEY, room integer REFERENCES pg_temp.ex_hotel_room(id), datespan daterange NOT NULL, start timestamptz NOT NULL, \"end\" timestamptz NOT NULL, cancelled boolean NOT NULL DEFAULT FALSE, requirements jsonb) ON COMMIT DROP",[])?
+    Model { table: "ex_booking",fields: [
+        Field { name: "room",kind: .Foreign("ex_hotel_room") },
+        Field { name: "datespan",kind: .Text },Field { name: "start",kind: .Text },
+        Field { name: "end",kind: .Text },Field { name: "cancelled",kind: .Boolean },
+        Field { name: "requirements",kind: .Text,nullable: true },
+    ]}
+}
+
+priv fn ex_reservation(start: i64, end: i64, room: i64, cancelled: bool = false, empty: bool = false)
+    -> PgCandidate {
+    let begin = "2018-06-$start"
+    let finish = "2018-06-$end"
+    let until = if empty { begin.clone() } else { finish.clone() }
+    PgCandidate { values: [
+        ("datespan","[$begin,$until)"),("start","$begin 00:00:00+00"),("end","$finish 00:00:00+00"),
+        ("room","$room"),("cancelled",if cancelled { "true" } else { "false" }),
+    ]}
+}
+
+priv fn ex_reserve(rows: [PgCandidate]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let args: Vec<sql.Val> = []
+    let tuples: Vec<str> = []
+    for row in rows {
+        for (_,v) in row.values { args.push(.Text(v.clone())) }
+        tuples.push("(?::text::daterange, ?::text::timestamptz, ?::text::timestamptz, ?::text::integer, ?::text::boolean)")
+    }
+    let body = std.text.join(tuples,",")
+    let statement = "INSERT INTO ex_booking(datespan,start,\"end\",room,cancelled) VALUES $body RETURNING id"
+    let result = pg_read(.Returning,statement,args)?
+    assert result.items.len() == rows.len
+    let .Int(id) = result.items[0].vals[0] else { fail sql.Error.Decode }
+    id
+}
+
+priv fn ex_booking_conflicts(model: Model,spec: PgExclusion) needs { sql.Db } fails { sql.Error } {
+    ex_test_install(model,spec)?
+    let _ = sql.exec("INSERT INTO ex_hotel_room(number) VALUES (101),(102)",[])?
+    let first = ex_reservation(20,24,2)
+    first.pk = .Some(ex_reserve([first.clone()])?)
+    assert spec.validate(model,first)?.is_none()
+    let _ = ex_reserve([ex_reservation(24,28,2)])?
+    let _ = ex_reserve([ex_reservation(28,29,2,true)])?
+    let conflict = ex_reservation(24,26,2)
+    let issue = spec.validate(model,conflict)? ?? fail sql.Error.NotFound
+    let name = spec.name
+    assert issue.message == "Constraint “$name” is violated."
+    let result = try sql.tx(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } { let _ = ex_reserve([conflict.clone()])? }
+    })
+    assert result is .Err(.Constraint)
+    let valid = [ex_reservation(24,26,1),ex_reservation(24,26,2,true,true),ex_reservation(28,29,2)]
+    for row in valid { assert spec.validate(model,row)?.is_none() }
+    let _ = ex_reserve(valid)?
+    conflict.exclude = ["room"]
+    assert spec.validate(model,conflict)?.is_none()
+    conflict.exclude = ["datespan","start","end","room"]
+    assert spec.validate(model,conflict)?.is_none()
+}
+
+priv fn ex_check_issue(model: Model, spec: PgCheckConstraint, candidate: PgCandidate)
+    needs { sql.Db } fails { sql.Error } {
+    let issue = spec.validate(model,candidate)? ?? fail sql.Error.NotFound
+    let name = spec.name
+    assert issue.message == "Constraint “$name” is violated."
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_adjacent" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent",
+                    expressions: [PgConstraintTerm { expression: .Column("ints"),op: .Adjacent }],
+                }
+                ex_test_install(model,spec)?
+                ex_test_immediate()?
+                spec.remove(model)?
+                assert !model.pg_has_constraint(spec.name)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_adjacent_initially_deferred" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent_deferred",
+                    expressions: [PgConstraintTerm { expression: .Column("ints"),op: .Adjacent }],
+                    deferrable: .Some(.Deferred),
+                }
+                ex_test_install(model,spec)?
+                ex_test_deferred(model,spec)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_adjacent_initially_deferred_with_condition" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent_deferred_with_condition",
+                    expressions: [PgConstraintTerm { expression: .Column("ints"),op: .Adjacent }],
+                    condition: .Some(.RangeBefore("ints",100,200)),
+                    deferrable: .Some(.Deferred),
+                }
+                ex_test_install(model,spec)?
+                ex_test_deferred(model,spec)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_adjacent_gist_include" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent_gist_include",
+                    expressions: [PgConstraintTerm { expression: .Column("ints"),op: .Adjacent }],
+                    index_type: "gist",
+                    include: ["decimals", "ints"],
+                }
+                ex_test_install(model,spec)?
+                ex_test_immediate()?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_adjacent_spgist_include" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent_spgist_include",
+                    expressions: [PgConstraintTerm { expression: .Column("ints"),op: .Adjacent }],
+                    index_type: "spgist",
+                    include: ["decimals", "ints"],
+                }
+                ex_test_install(model,spec)?
+                ex_test_immediate()?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_adjacent_gist_include_condition" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent_gist_include_condition",
+                    expressions: [PgConstraintTerm { expression: .Column("ints"),op: .Adjacent }],
+                    index_type: "gist",
+                    include: ["decimals"],
+                    condition: .Some(.AtLeast("id",100)),
+                }
+                ex_test_install(model,spec)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_adjacent_spgist_include_condition" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent_spgist_include_condition",
+                    expressions: [PgConstraintTerm { expression: .Column("ints"),op: .Adjacent }],
+                    index_type: "spgist",
+                    include: ["decimals"],
+                    condition: .Some(.AtLeast("id",100)),
+                }
+                ex_test_install(model,spec)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_adjacent_gist_include_deferrable" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent_gist_include_deferrable",
+                    expressions: [PgConstraintTerm { expression: .Column("ints"),op: .Adjacent }],
+                    index_type: "gist",
+                    include: ["decimals"],
+                    deferrable: .Some(.Deferred),
+                }
+                ex_test_install(model,spec)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_adjacent_spgist_include_deferrable" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent_spgist_include_deferrable",
+                    expressions: [PgConstraintTerm { expression: .Column("ints"),op: .Adjacent }],
+                    index_type: "spgist",
+                    include: ["decimals"],
+                    deferrable: .Some(.Deferred),
+                }
+                ex_test_install(model,spec)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_adjacent_opclass" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent_opclass",
+                    expressions: [PgConstraintTerm { expression: .Column("ints"),op: .Adjacent,opclass: .Some(.RangeOps) }],
+                }
+                ex_test_install(model,spec)?
+                ex_test_immediate()?
+                spec.remove(model)?
+                assert !model.pg_has_constraint(spec.name)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_adjacent_opclass_condition" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent_opclass_condition",
+                    expressions: [PgConstraintTerm { expression: .Column("ints"),op: .Adjacent,opclass: .Some(.RangeOps) }],
+                    condition: .Some(.AtLeast("id",100)),
+                }
+                ex_test_install(model,spec)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_adjacent_opclass_deferrable" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent_opclass_deferrable",
+                    expressions: [PgConstraintTerm { expression: .Column("ints"),op: .Adjacent,opclass: .Some(.RangeOps) }],
+                    deferrable: .Some(.Deferred),
+                }
+                ex_test_install(model,spec)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_adjacent_gist_opclass_include" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent_gist_opclass_include",
+                    expressions: [PgConstraintTerm { expression: .Column("ints"),op: .Adjacent,opclass: .Some(.RangeOps) }],
+                    index_type: "gist",
+                    include: ["decimals"],
+                }
+                ex_test_install(model,spec)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_adjacent_spgist_opclass_include" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent_spgist_opclass_include",
+                    expressions: [PgConstraintTerm { expression: .Column("ints"),op: .Adjacent,opclass: .Some(.RangeOps) }],
+                    index_type: "spgist",
+                    include: ["decimals"],
+                }
+                ex_test_install(model,spec)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_validate_range_adjacent" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent",expressions: [PgConstraintTerm { expression: .Column("ints"),op: .Adjacent }],
+                    violation_error_code: .Some("custom_code"),violation_error_message: .Some("Custom error message."),
+                }
+                let existing = ex_test_ints(20,50)?
+                assert spec.validate(model,PgCandidate { values: [("ints","[20,50)")],pk: .Some(existing) })?.is_none()
+                let conflict = PgCandidate { values: [("ints","[10,20)")] }
+                assert spec.validate(model,conflict)? == .Some(PgConstraintViolation {
+                    message: "Custom error message.",code: .Some("custom_code"),
+                })
+                for valid in ["[10,19)","[51,60)"] {
+                    assert spec.validate(model,PgCandidate { values: [("ints",valid.clone())] })?.is_none()
+                }
+                conflict.exclude = ["ints"]
+                assert spec.validate(model,conflict)?.is_none()
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_validate_generated_field_range_adjacent" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent",expressions: [PgConstraintTerm { expression: .Generated("ints_generated","ints"),op: .Adjacent }],
+                    violation_error_code: .Some("custom_code"),violation_error_message: .Some("Custom error message."),
+                }
+                let _ = ex_test_ints(20,50)?
+                let conflict = PgCandidate { values: [("ints","[3,20)")] }
+                let issue = spec.validate(model,conflict)? ?? fail sql.Error.NotFound
+                assert issue.message == "Custom error message."
+                for excluded in ["ints","ints_generated"] {
+                    conflict.exclude = [excluded.clone()]
+                    assert spec.validate(model,conflict)?.is_none()
+                }
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_validate_with_custom_code_and_condition" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_adjacent",expressions: [PgConstraintTerm { expression: .Column("ints"),op: .Adjacent }],
+                    violation_error_code: .Some("custom_code"),condition: .Some(.RangeBefore("ints",100,200)),
+                }
+                let id = ex_test_ints(20,50)?
+                assert spec.validate(model,PgCandidate { values: [("ints","[20,50)")],pk: .Some(id) })?.is_none()
+                let issue = spec.validate(model,PgCandidate { values: [("ints","[10,20)")] })? ?? fail sql.Error.NotFound
+                assert issue.code == .Some("custom_code")
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_database_default" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgExclusion {
+                    name: "ints_equal",expressions: [PgConstraintTerm { expression: .Column("ints") }],
+                }
+                let _ = sql.exec("INSERT INTO ex_ranges DEFAULT VALUES",[])?
+                let issue = spec.validate(model,PgCandidate {})? ?? fail sql.Error.NotFound
+                assert issue.message == "Constraint “ints_equal” is violated."
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_expressions_with_params" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                ex_test_btree()?
+                let model = ex_test_scene()?
+                let spec = PgExclusion {
+                    name: "scene_left_equal",expressions: [PgConstraintTerm { expression: .Left("scene",4) }],
+                }
+                ex_test_install(model,spec)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_index_transform" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                ex_test_btree()?
+                let model = ex_test_array()?
+                let spec = PgExclusion {
+                    name: "first_index_equal",expressions: [PgConstraintTerm { expression: .Index("field",0) }],
+                }
+                ex_test_install(model,spec)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_equal_cast" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                ex_test_btree()?
+                let _ = sql.exec("CREATE TEMP TABLE ex_room (id serial PRIMARY KEY, number integer UNIQUE) ON COMMIT DROP",[])?
+                let model = Model { table: "ex_room",fields: [Field { name: "number",kind: .Integer }] }
+                let spec = PgExclusion {
+                    name: "exclusion_equal_room_cast",expressions: [PgConstraintTerm { expression: .Integer("number") }],
+                }
+                ex_test_install(model,spec)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_table_create" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                ex_test_btree()?
+                let model = Model { table: "ex_number",fields: [Field { name: "number",kind: .Integer }] }
+                let spec = PgExclusion {
+                    name: "exclusion_equal_number_tc",expressions: [PgConstraintTerm { expression: .Column("number") }],
+                }
+                let clause = spec.clause(model)?
+                let _ = sql.exec("CREATE TEMP TABLE ex_number (id serial PRIMARY KEY, number integer, $clause) ON COMMIT DROP",[])?
+                assert model.pg_has_constraint(spec.name)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_overlaps" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                ex_test_btree()?
+                let model = ex_test_bookings()?
+                let spec = PgExclusion {
+                    name: "exclude_overlapping_reservations",
+                    expressions: [
+                        PgConstraintTerm { expression: .Field("datespan"),op: .Overlaps },
+                        PgConstraintTerm { expression: .Column("room") },
+                    ],condition: .Some(.Flag("cancelled",false)),
+                }
+                ex_booking_conflicts(model,spec)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_range_overlaps_custom" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                ex_test_btree()?
+                let model = ex_test_bookings()?
+                let spec = PgExclusion {
+                    name: "exclude_overlapping_reservations_custom_opclass",
+                    expressions: [
+                        PgConstraintTerm { expression: .TimestampRange("start","end"),op: .Overlaps,opclass: .Some(.RangeOps) },
+                        PgConstraintTerm { expression: .Column("room"),opclass: .Some(.GistInt4Ops) },
+                    ],condition: .Some(.Flag("cancelled",false)),
+                }
+                ex_booking_conflicts(model,spec)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_expressions_with_key_transform" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                ex_test_btree()?
+                let model = ex_test_bookings()?
+                let spec = PgExclusion {
+                    name: "exclude_overlapping_reservations_smoking",
+                    expressions: [
+                        PgConstraintTerm { expression: .Field("datespan"),op: .Overlaps },
+                        PgConstraintTerm { expression: .KeyText("requirements","smoking") },
+                    ],
+                }
+                ex_test_install(model,spec)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.SchemaTests.test_check_constraint_range_value" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgCheckConstraint { name: "ints_between",expression: .Inside("ints",10,30) }
+                ex_test_check_install(model,spec)?
+                ex_reject_ints()?
+                let _ = ex_test_ints(10,30)?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.SchemaTests.test_check_constraint_array_contains" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_array()?
+                let spec = PgCheckConstraint { name: "array_contains",expression: .ArrayContains("field",[1]) }
+                ex_check_issue(model,spec,PgCandidate {})?
+                assert spec.validate(model,PgCandidate { values: [("field","{1}")] })?.is_none()
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.SchemaTests.test_check_constraint_array_length" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_array()?
+                let spec = PgCheckConstraint { name: "array_length",expression: .ArrayLength("field",1) }
+                ex_check_issue(model,spec,PgCandidate {})?
+                assert spec.validate(model,PgCandidate { values: [("field","{1}")] })?.is_none()
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.SchemaTests.test_check_constraint_daterange_contains" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgCheckConstraint { name: "dates_contains",expression: .ContainsColumn("dates","dates_inner") }
+                ex_test_check_install(model,spec)?
+                let query = PgRangeQuery { table: model.table.clone() }
+                let outer = PgRangeField.new("dates",.Date)
+                let inner = PgRangeField.new("dates_inner",.Date)
+                let range = PgRangeValue.between("2016-01-01","2016-01-04")
+                let invalid = PgRangeValue.between("2016-01-01","2016-01-05")
+                ex_reject_span(query,outer,inner,range,invalid)?
+                let _ = query.insert([(outer.clone(),.Some(range.clone())),(inner.clone(),.Some(range.clone()))])?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.SchemaTests.test_check_constraint_datetimerange_contains" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgCheckConstraint { name: "timestamps_contains",expression: .ContainsColumn("timestamps","timestamps_inner") }
+                ex_test_check_install(model,spec)?
+                let query = PgRangeQuery { table: model.table.clone() }
+                let outer = PgRangeField.new("timestamps",.DateTime)
+                let inner = PgRangeField.new("timestamps_inner",.DateTime)
+                let range = PgRangeValue.between("2016-01-01 00:00:00+00","2016-01-02 12:00:00+00")
+                let invalid = PgRangeValue.between("2016-01-01 00:00:00+00","2016-01-02 13:00:00+00")
+                ex_reject_span(query,outer,inner,range,invalid)?
+                let _ = query.insert([(outer.clone(),.Some(range.clone())),(inner.clone(),.Some(range.clone()))])?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.SchemaTests.test_check_constraint_range_contains" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgCheckConstraint { name: "ints_contains",expression: .Contains("ints",1,5) }
+                ex_check_issue(model,spec,PgCandidate { values: [("ints","[6,10)")] })?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.SchemaTests.test_check_constraint_range_lower_upper" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let spec = PgCheckConstraint { name: "ints_range_lower_upper",expression: .Bounds("ints",0,.Some(99),false) }
+                ex_check_issue(model,spec,PgCandidate { values: [("ints","[-1,20)")] })?
+                ex_check_issue(model,spec,PgCandidate { values: [("ints","[0,100)")] })?
+                assert spec.validate(model,PgCandidate { values: [("ints","[0,99)")] })?.is_none()
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.SchemaTests.test_check_constraint_range_lower_with_nulls" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_ranges()?
+                let specs = [
+                    PgCheckConstraint { name: "ints_optional_positive_range",expression: .Bounds("ints",0,.None,true) },
+                    PgCheckConstraint { name: "ints_positive_range",expression: .Bounds("ints",0,.None,false) },
+                ]
+                for spec in specs {
+                    assert spec.validate(model,PgCandidate {})?.is_none()
+                    assert spec.validate(model,PgCandidate { nulls: ["ints"] })?.is_none()
+                }
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.SchemaTests.test_opclass" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_scene()?
+                let index = PgUniqueIndex {
+                    name: "test_opclass",terms: [PgConstraintTerm { expression: .Column("scene"),opclass: .Some(.VarcharPatternOps) }],
+                }
+                index.add(model)?
+                let found = model.pg_constraint_index(index.name)? ?? fail sql.Error.NotFound
+                assert found.name == index.name && found.unique
+                assert found.included == index.include
+                assert found.partial == index.condition.is_some()
+                assert found.opclasses == ["varchar_pattern_ops"]
+                index.remove(model)?
+                assert model.pg_constraint_index(index.name)?.is_none()
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.SchemaTests.test_opclass_multiple_columns" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_scene()?
+                let index = PgUniqueIndex {
+                    name: "test_opclass_multiple",terms: [PgConstraintTerm { expression: .Column("scene"),opclass: .Some(.VarcharPatternOps) }, PgConstraintTerm { expression: .Column("setting"),opclass: .Some(.TextPatternOps) }],
+                }
+                index.add(model)?
+                let found = model.pg_constraint_index(index.name)? ?? fail sql.Error.NotFound
+                assert found.name == index.name && found.unique
+                assert found.included == index.include
+                assert found.partial == index.condition.is_some()
+                assert found.opclasses == ["varchar_pattern_ops", "text_pattern_ops"]
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.SchemaTests.test_opclass_partial" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_scene()?
+                let index = PgUniqueIndex {
+                    name: "test_opclass_partial",terms: [PgConstraintTerm { expression: .Column("scene"),opclass: .Some(.VarcharPatternOps) }],
+                    condition: .Some(.TextContains("setting","Sir Bedemir's Castle")),
+                }
+                index.add(model)?
+                let found = model.pg_constraint_index(index.name)? ?? fail sql.Error.NotFound
+                assert found.name == index.name && found.unique
+                assert found.included == index.include
+                assert found.partial == index.condition.is_some()
+                assert found.opclasses == ["varchar_pattern_ops"]
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.SchemaTests.test_opclass_include" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_scene()?
+                let index = PgUniqueIndex {
+                    name: "test_opclass_include",terms: [PgConstraintTerm { expression: .Column("scene"),opclass: .Some(.VarcharPatternOps) }],
+                    include: ["setting"],
+                }
+                index.add(model)?
+                let found = model.pg_constraint_index(index.name)? ?? fail sql.Error.NotFound
+                assert found.name == index.name && found.unique
+                assert found.included == index.include
+                assert found.partial == index.condition.is_some()
+                assert found.opclasses == ["varchar_pattern_ops"]
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.SchemaTests.test_opclass_func" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_scene()?
+                let index = PgUniqueIndex {
+                    name: "test_opclass_func",terms: [PgConstraintTerm { expression: .Lower("scene"),opclass: .Some(.TextPatternOps) }],
+                }
+                index.add(model)?
+                let found = model.pg_constraint_index(index.name)? ?? fail sql.Error.NotFound
+                assert found.name == index.name && found.unique
+                assert found.included == index.include
+                assert found.partial == index.condition.is_some()
+                assert found.opclasses == ["text_pattern_ops"]
+                let _ = model.pg_insert([("scene","Scene 10"),("setting","The dark forest of Ewing")])?
+                ex_reject_case(model)?
+                let _ = model.pg_insert([("scene","Scene 5"),("setting","Sir Bedemir's Castle")])?
+                index.remove(model)?
+                assert model.pg_constraint_index(index.name)?.is_none()
+                let _ = model.pg_insert([("scene","ScEnE 10"),("setting","Sir Bedemir's Castle")])?
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+test "postgres postgres_tests.test_constraints.SchemaTests.test_opclass_func_validate_constraints" {
+    provide { std.sys.Host } {
+        let pool = ex_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let model = ex_test_scene()?
+                let index = PgUniqueIndex {
+                    name: "test_opclass_func_validate_constraints",terms: [PgConstraintTerm { expression: .Lower("scene"),opclass: .Some(.TextPatternOps) }],
+                }
+                let _ = model.pg_insert([("scene","First scene")])?
+                let issue = index.validate(model,PgCandidate { values: [("scene","first Scene")] })? ?? fail sql.Error.NotFound
+                assert issue.message == "Constraint “test_opclass_func_validate_constraints” is violated."
+                assert index.validate(model,PgCandidate { values: [("scene","second Scene")] })?.is_none()
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
+
+priv fn ex_reject_ints() needs { sql.Db } fails { sql.Error } {
+    let result = try sql.tx(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } { let _ = ex_test_ints(20,50)? }
+    })
+    assert result is .Err(.Constraint)
+}
+
+priv fn ex_reject_span(query: PgRangeQuery,outer: PgRangeField,inner: PgRangeField,range: PgRangeValue,invalid: PgRangeValue) needs { sql.Db } fails { sql.Error } {
+    let result = try sql.tx(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } {
+            let _ = query.insert([(outer.clone(),.Some(range.clone())),(inner.clone(),.Some(invalid.clone()))])?
+        }
+    })
+    assert result is .Err(.Constraint)
+}
+
+priv fn ex_reject_case(model: Model) needs { sql.Db } fails { sql.Error } {
+    let result = try sql.tx(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } {
+            let _ = model.pg_insert([("scene","ScEnE 10"),("setting","Sir Bedemir's Castle")])?
+        }
+    })
+    assert result is .Err(.UniqueViolation)
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_invalid_condition" {
+    let declarations: Vec<str> = [
+        "{\"name\": \"exclude_invalid_condition\", \"expressions\": [[{\"F\": \"datespan\"}, \"&&\"]], \"index_type\": \"GIST\", \"condition\": {\"F\": \"invalid\"}}",
+    ]
+    for declaration in declarations {
+        let result = try PgExclusion.from_json(declaration)
+        assert result.err() == .Some(PgExclusionError.Value("ExclusionConstraint.condition must be a Q instance."))
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_invalid_index_type" {
+    let declarations: Vec<str> = [
+        "{\"name\": \"exclude_invalid_index_type\", \"expressions\": [[{\"F\": \"datespan\"}, \"&&\"]], \"index_type\": \"gin\"}",
+    ]
+    for declaration in declarations {
+        let result = try PgExclusion.from_json(declaration)
+        assert result.err() == .Some(PgExclusionError.Value("Exclusion constraints only support GiST or SP-GiST indexes."))
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_invalid_expressions" {
+    let declarations: Vec<str> = [
+        "{\"name\": \"exclude_invalid_expressions\", \"expressions\": [\"foo\"], \"index_type\": \"GIST\"}",
+        "{\"name\": \"exclude_invalid_expressions\", \"expressions\": [\"foo\"], \"index_type\": \"GIST\"}",
+        "{\"name\": \"exclude_invalid_expressions\", \"expressions\": [[\"foo_1\", \"foo_2\", \"foo_3\"]], \"index_type\": \"GIST\"}",
+    ]
+    for declaration in declarations {
+        let result = try PgExclusion.from_json(declaration)
+        assert result.err() == .Some(PgExclusionError.Value("The expressions must be a list of 2-tuples."))
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_empty_expressions" {
+    let declarations: Vec<str> = [
+        "{\"name\": \"exclude_empty_expressions\", \"expressions\": null, \"index_type\": \"GIST\"}",
+        "{\"name\": \"exclude_empty_expressions\", \"expressions\": [], \"index_type\": \"GIST\"}",
+    ]
+    for declaration in declarations {
+        let result = try PgExclusion.from_json(declaration)
+        assert result.err() == .Some(PgExclusionError.Value("At least one expression is required to define an exclusion constraint."))
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_invalid_deferrable" {
+    let declarations: Vec<str> = [
+        "{\"name\": \"exclude_invalid_deferrable\", \"expressions\": [[{\"F\": \"datespan\"}, \"&&\"]], \"deferrable\": \"invalid\"}",
+    ]
+    for declaration in declarations {
+        let result = try PgExclusion.from_json(declaration)
+        assert result.err() == .Some(PgExclusionError.Value("ExclusionConstraint.deferrable must be a Deferrable instance."))
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_invalid_include_type" {
+    let declarations: Vec<str> = [
+        "{\"name\": \"exclude_invalid_include\", \"expressions\": [[{\"F\": \"datespan\"}, \"&&\"]], \"include\": \"invalid\"}",
+    ]
+    for declaration in declarations {
+        let result = try PgExclusion.from_json(declaration)
+        assert result.err() == .Some(PgExclusionError.Value("ExclusionConstraint.include must be a list or tuple."))
+    }
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_check" {
+    let book = Model { table: "book",fields: [
+        Field { name: "title",kind: .Text },Field { name: "published_date",kind: .Text },
+        Field { name: "author",kind: .Foreign("author") },
+    ]}
+    let spec = PgExclusion { name: "exclude_check",expressions: [
+        PgConstraintTerm { expression: .Field("title") },
+        PgConstraintTerm { expression: .Field("published_date__year") },
+        PgConstraintTerm { expression: .Column("published_date__month") },
+        PgConstraintTerm { expression: .Field("author__name") },
+        PgConstraintTerm { expression: .Column("author__alias") },
+        PgConstraintTerm { expression: .Column("nonexistent") },
+    ]}
+    let issues = spec.check(book)
+    assert issues.len() == 3
+    assert issues.contains(PgConstraintCheck { id: "models.E012",model: "book",message: "'constraints' refers to the nonexistent field 'nonexistent'." })
+    assert issues.contains(PgConstraintCheck { id: "models.E041",model: "book",message: "'constraints' refers to the joined field 'author__alias'." })
+    assert issues.contains(PgConstraintCheck { id: "models.E041",model: "book",message: "'constraints' refers to the joined field 'author__name'." })
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_deconstruct" {
+    let spec = PgExclusion {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Column("datespan"),op: .Overlaps },PgConstraintTerm { expression: .Column("room") }],
+    }
+    let (path,args,kwargs) = spec.deconstruct()
+    assert path == "django.contrib.postgres.constraints.ExclusionConstraint"
+    assert args.is_empty()
+    let expected = PgExclusionOptions {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Column("datespan"),op: .Overlaps },PgConstraintTerm { expression: .Column("room") }],
+    }
+    assert kwargs == expected
+    assert kwargs.build()? == spec
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_deconstruct_index_type" {
+    let spec = PgExclusion {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Column("datespan"),op: .Overlaps },PgConstraintTerm { expression: .Column("room") }],index_type: "SPGIST",
+    }
+    let (path,args,kwargs) = spec.deconstruct()
+    assert path == "django.contrib.postgres.constraints.ExclusionConstraint"
+    assert args.is_empty()
+    let expected = PgExclusionOptions {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Column("datespan"),op: .Overlaps },PgConstraintTerm { expression: .Column("room") }],index_type: .Some("SPGIST"),
+    }
+    assert kwargs == expected
+    assert kwargs.build()? == spec
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_deconstruct_condition" {
+    let spec = PgExclusion {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Column("datespan"),op: .Overlaps },PgConstraintTerm { expression: .Column("room") }],condition: .Some(.Flag("cancelled",false)),
+    }
+    let (path,args,kwargs) = spec.deconstruct()
+    assert path == "django.contrib.postgres.constraints.ExclusionConstraint"
+    assert args.is_empty()
+    let expected = PgExclusionOptions {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Column("datespan"),op: .Overlaps },PgConstraintTerm { expression: .Column("room") }],condition: .Some(.Flag("cancelled",false)),
+    }
+    assert kwargs == expected
+    assert kwargs.build()? == spec
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_deconstruct_deferrable" {
+    let spec = PgExclusion {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Column("datespan"),op: .Overlaps }],deferrable: .Some(.Deferred),
+    }
+    let (path,args,kwargs) = spec.deconstruct()
+    assert path == "django.contrib.postgres.constraints.ExclusionConstraint"
+    assert args.is_empty()
+    let expected = PgExclusionOptions {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Column("datespan"),op: .Overlaps }],deferrable: .Some(.Deferred),
+    }
+    assert kwargs == expected
+    assert kwargs.build()? == spec
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_deconstruct_include" {
+    let spec = PgExclusion {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Column("datespan"),op: .Overlaps }],include: ["cancelled","room"],
+    }
+    let (path,args,kwargs) = spec.deconstruct()
+    assert path == "django.contrib.postgres.constraints.ExclusionConstraint"
+    assert args.is_empty()
+    let expected = PgExclusionOptions {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Column("datespan"),op: .Overlaps }],include: .Some(["cancelled","room"]),
+    }
+    assert kwargs == expected
+    assert kwargs.build()? == spec
+}
+
+test "postgres postgres_tests.test_constraints.ExclusionConstraintTests.test_repr" {
+    let spec_0 = PgExclusion {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Field("datespan"),op: .Overlaps },PgConstraintTerm { expression: .Field("room") }],
+    }
+    assert spec_0.repr() == "<ExclusionConstraint: index_type='GIST' expressions=[(F(datespan), '&&'), (F(room), '=')] name='exclude_overlapping'>"
+    let spec_1 = PgExclusion {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Field("datespan"),op: .Adjacent }],condition: .Some(.Flag("cancelled",false)),index_type: "SPGiST",
+    }
+    assert spec_1.repr() == "<ExclusionConstraint: index_type='SPGiST' expressions=[(F(datespan), '-|-')] name='exclude_overlapping' condition=(AND: ('cancelled', False))>"
+    let spec_2 = PgExclusion {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Field("datespan"),op: .Adjacent }],deferrable: .Some(.Immediate),
+    }
+    assert spec_2.repr() == "<ExclusionConstraint: index_type='GIST' expressions=[(F(datespan), '-|-')] name='exclude_overlapping' deferrable=Deferrable.IMMEDIATE>"
+    let spec_3 = PgExclusion {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Field("datespan"),op: .Adjacent }],include: ["cancelled","room"],
+    }
+    assert spec_3.repr() == "<ExclusionConstraint: index_type='GIST' expressions=[(F(datespan), '-|-')] name='exclude_overlapping' include=('cancelled', 'room')>"
+    let spec_4 = PgExclusion {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Column("datespan"),op: .Adjacent,opclass: .Some(.RangeOps) }],
+    }
+    assert spec_4.repr() == "<ExclusionConstraint: index_type='GIST' expressions=[(OpClass(F(datespan), name=range_ops), '-|-')] name='exclude_overlapping'>"
+    let spec_5 = PgExclusion {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Field("datespan"),op: .Adjacent }],violation_error_message: .Some("Overlapping must be excluded"),
+    }
+    assert spec_5.repr() == "<ExclusionConstraint: index_type='GIST' expressions=[(F(datespan), '-|-')] name='exclude_overlapping' violation_error_message='Overlapping must be excluded'>"
+    let spec_6 = PgExclusion {
+        name: "exclude_overlapping",
+        expressions: [PgConstraintTerm { expression: .Field("datespan"),op: .Adjacent }],violation_error_code: .Some("overlapping_must_be_excluded"),
+    }
+    assert spec_6.repr() == "<ExclusionConstraint: index_type='GIST' expressions=[(F(datespan), '-|-')] name='exclude_overlapping' violation_error_code='overlapping_must_be_excluded'>"
+}
+
+test "PostgreSQL constraint input checks and structural equality" {
+    let declaration = "{\"name\": \"exclude_overlap\", \"expressions\": [[{\"F\": \"datespan\"}, \"&&\"], [\"room\", \"=\"]], \"condition\": {\"Q\": {\"cancelled\": false}}, \"deferrable\": \"IMMEDIATE\", \"include\": [\"host\"]}"
+    let spec = PgExclusion.from_json(declaration)?
+    let expected = PgExclusion {
+        name: "exclude_overlap",expressions: [
+            PgConstraintTerm { expression: .Field("datespan"),op: .Overlaps },
+            PgConstraintTerm { expression: .Column("room") },
+        ],condition: .Some(.Flag("cancelled",false)),deferrable: .Some(.Immediate),include: ["host"],
+    }
+    assert spec == expected
+    expected.include = []
+    assert spec != expected
+}
