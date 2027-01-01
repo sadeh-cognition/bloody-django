@@ -9,10 +9,13 @@ pooling and the supported migration operations.
 | --- | --- |
 | DISTINCT ON | [Query implementation](../postgres/pg_distinct.blood) and [seven ordering, projection and join cases](../postgres/pg_distinct_tests.blood). Call `pg_distinct()`, specify the keys with `distinct(fields)`, then order by the same leading fields before calling `values()`. |
 | Locking reads | [Transactions, contention and related tables](postgres-locking.md) |
+| Schema operations | [Extensions, collations and staged checks](postgres-operations.md) |
+| Constraints | [Exclusion, checks and uniqueness](pg-constraints.md) |
+| Indexes | [Seven access methods, expressions and inspection](postgresql-indexes.md) |
 | Concurrent indexes | [B-tree and BRIN changes outside atomic migrations](postgres-indexes.md) |
 | Aggregates | [Grouping, statistics, ordering and window functions](pg-aggregates.md) |
 | Expressions | [Casts, comparison and math functions](postgres-functions.md) |
-| Arrays | [Storage, transforms and lookups](postgres-arrays.md) |
+| Arrays | [Storage, transforms and lookups](postgres-arrays.md) and [fields, forms and fixtures](postgres-array-forms.md) |
 | Range columns | [Bounds, queries and validation](postgres-ranges.md) |
 | JSON fields | [JSONB projections and predicates](pg-jsonfield.md) |
 | hstore | [Storage, queries and fixture conversion](pg-hstore.md) |

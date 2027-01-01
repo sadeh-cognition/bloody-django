@@ -121,6 +121,32 @@ class PostgresEvidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pg.audit()
 
+    def test_historical_review_never_credits_a_pending_or_incomplete_case(self):
+        old = [("review", [{"method": METHOD, "upstream": "original", "before": "old"}])]
+        core = {METHOD: {"upstream": "original", "status": "unreviewed", "native_file": "core.blood",
+                         "line": "1", "release": "", "asan": "", "python": ""}}
+        render = report.replacement_report.render
+        output, counts = render(old, core, {}, {METHOD})
+        self.assertIn("framework/core.blood,1,,,,old", output)
+        self.assertEqual(counts["review"], {"open": 1})
+        direct, counts = render(old, core, LABELS, set())
+        self.assertIn("postgres/pg_sample_tests.blood,2,pass,pass,pass", direct)
+        self.assertEqual(counts["review"], {"adapted": 1})
+        with self.assertRaises(ValueError):
+            render(old, core, LABELS, {METHOD})
+        with self.assertRaises(ValueError):
+            render(old, {}, {}, {METHOD})
+        core[METHOD]["release"] = "pass"
+        with self.assertRaises(ValueError):
+            render(old, core, {}, {METHOD})
+        core[METHOD]["status"] = "ported"
+        with self.assertRaises(ValueError):
+            render(old, core, {}, set())
+        core[METHOD].update({"asan": "pass", "python": "pass"})
+        self.assertEqual(render(old, core, {}, set())[1]["review"], {"adapted": 1})
+        with self.assertRaises(ValueError):
+            render(old, core, LABELS, set())
+
     def test_combined_totals_do_not_claim_sqlite_or_missing_cases(self):
         header = "method,django_sqlite,django_postgres\n"
         pg_only = f"{METHOD},skipped,passed\n"

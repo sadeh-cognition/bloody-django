@@ -1,0 +1,76 @@
+"""Trace both historical placeholder reviews through the current verification run."""
+
+import csv
+import hashlib
+import io
+from collections import Counter
+
+REVIEWS = {
+    "placeholders-d2b0845": (1929, "adc46a37f265b4c310c4442fbc888d217d52bccda8f628df002821e9be8dc055"),
+    "repetitions-060d3ae": (1843, "d3afa374d5242967946a5a3747459ae3381e7e1138a931dca86ff2f23537b04e"),
+}
+
+
+def history(directory):
+    for review, (size, digest) in REVIEWS.items():
+        data = (directory / (review + ".csv")).read_bytes().replace(b"\r\n", b"\n")
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"Historical audit {review} changed")
+        rows = list(csv.DictReader(io.StringIO(data.decode("utf-8"))))
+        if len({r["method"] for r in rows}) != size or len(rows) != size:
+            raise ValueError(f"Wrong number of distinct methods in {review}")
+        yield review, rows
+
+
+def render(reviews, current, postgres, outstanding):
+    """Call only after validation of the core and both PostgreSQL reports."""
+    output = io.StringIO(newline="")
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(["review", "method", "finding", "status", "implementation", "source", "line",
+                     "django", "release", "asan", "previous_source", "upstream"])
+    counts = {}
+    for review, rows in reviews:
+        total = counts[review] = Counter()
+        for row in rows:
+            name = row["method"]
+            source = current.get(name)
+            if source is None or source["upstream"] != row["upstream"]:
+                raise ValueError(f"Missing or mismatched reference for {name}")
+            finding = row.get("original_check", "repeated helper")
+            status = source["status"]
+            path = "framework/" + source["native_file"]
+            line = source["line"]
+            results = [source["python"], source["release"], source["asan"]]
+            implementation = "core" if status == "ported" else ""
+            if name in postgres:
+                if status == "ported":
+                    raise ValueError(f"Duplicate credit for {name}")
+                path = "postgres/" + postgres[name][0]
+                line = postgres[name][1]
+                status = "ported"
+                implementation = "PostgreSQL 16 and 17"
+                results = ["pass"] * 3
+            if (status == "ported") == (name in outstanding):
+                raise ValueError(f"Contradictory outstanding status for {name}")
+            if status == "ported" and results != ["pass"] * 3:
+                raise ValueError(f"Incomplete port results for {name}")
+            if status == "unreviewed" and any(results[1:]):
+                raise ValueError(f"Unexpected native verdict on pending method {name}")
+            total["adapted" if status == "ported" else "open"] += 1
+            writer.writerow([review, name, finding, status, implementation, path, line,
+                             *results, row["before"], source["upstream"]])
+    return output.getvalue(), counts
+
+
+def verify(directory, postgres, combined, write):
+    with (directory / "port-status.csv").open(newline="", encoding="utf-8") as file:
+        core = {r["source_name"]: r for r in csv.DictReader(file)}
+    outstanding = {row["method"] for row in csv.DictReader(io.StringIO(combined))}
+    report, counts = render(history(directory.parent / "audits"), core, postgres, outstanding)
+    path = directory / "replacement-status.csv"
+    if write:
+        path.write_text(report, encoding="utf-8", newline="")
+    elif path.read_text(encoding="utf-8") != report:
+        raise ValueError("Stale replacement status. Run python3 scripts/postgres_report.py --write")
+    for title, total in counts.items():
+        print(f"{title} has {total['adapted']:,} named adaptations and {total['open']:,} open cases.")

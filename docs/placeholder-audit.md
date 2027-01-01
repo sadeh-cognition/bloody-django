@@ -1,5 +1,26 @@
 # Django test replacements
 
+The [current replacement report](../compatibility/reports/replacement-status.csv)
+matches each finding in both audits to its current Blood source location
+and verification outcomes. The two audit lists describe different reviews.
+Use the [combined open list](../compatibility/reports/combined-outstanding.csv)
+for the number of unresolved methods across the whole project.
+
+At [d1a88c3](https://github.com/sadeh-cognition/bloody-django/commit/d1a88c3),
+**481 of the original 1,929 findings** had executable adaptations and
+**1,448 remained pending**. The second group of replacements added 78
+model-admin checks, 29 routing cases, 23 remote-user cases, 22 admin
+actions and 10 anonymous-user cases from the original audit. Another
+three methods in these batches were outside the original flagged set.
+
+Run `python3 scripts/postgres_report.py` to verify the evidence in a
+checkout. After fresh core and adapter runs, `--write` regenerates the
+replacement report and combined list. A missing method, a changed historical
+input, an unresolved case with port credit or a pending marker with a
+native verdict fails the audit.
+
+## First review checkpoint
+
 The [initial audit](../compatibility/audits/placeholders-d2b0845.csv) links
 each flagged Django method to the Blood source at
 [`d2b0845`](https://github.com/sadeh-cognition/bloody-django/commit/d2b0845)

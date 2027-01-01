@@ -7,6 +7,7 @@ import io
 import outstanding
 from port_report import ports, audit as audit_primary
 import postgres_ports
+import replacement_report
 
 
 def combine(open_text, postgres):
@@ -49,6 +50,7 @@ def verify(write=False):
         dest.write_text(combined, encoding="utf-8", newline="")
     elif dest.read_text(encoding="utf-8") != combined:
         raise ValueError("Stale combined list. Run python3 scripts/postgres_report.py --write")
+    replacement_report.verify(ports.FILES, labels, combined, write)
     totals = sum(primary.values(), Counter())
     direct = totals["ported"] + len(labels)
     if direct + counts["open"] != sum(totals.values()):
