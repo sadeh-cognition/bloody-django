@@ -1,0 +1,227 @@
+namespace briar
+
+/// Statements are generated only from registered model metadata. Dynamic
+/// hooks run for the current authenticated viewer, on a fresh declaration.
+pub struct AdminResultSpec {
+    pub review: AdminModelReview,
+    pub site_empty: str = "-",
+    pub model_empty: Option<str> = .None,
+    pub field_empty: Vec<(str,str)> = [],
+    pub computed: Vec<(str,fn(Record) -> FormValue)> = [],
+    pub widgets: Vec<FormField> = [],
+    pub files: Vec<str> = [],
+    pub object_html: Option<fn(Record) -> HtmlValue> = .None,
+    pub locale: Option<LocaleFormats> = .None,
+    pub links_for: Option<fn(User,Vec<str>) -> Vec<str>> = .None,
+    pub filters_for: Option<fn(User) -> Vec<str>> = .None,
+    pub search_for: Option<fn(User) -> Vec<str>> = .None,
+    pub select_for: Option<fn(User) -> Vec<str>> = .None,
+    pub preselected: Vec<str> = [],
+    pub order: Vec<AdminResultOrder> = [],
+    pub constraints: Vec<DbConstraint> = [],
+    pub pagination: Option<fn(u64,u64) -> AdminPagePolicy> = .None,
+    pub actions: bool = true,
+}
+
+pub struct AdminPagePolicy {
+    pub name: str = "Paginator",
+    pub per_page: u64,
+    pub orphans: u64 = 0,
+}
+
+@derive(std.Eq)
+pub struct AdminResultOrder {
+    pub field: str,
+    pub descending: bool = false,
+    pub upper: bool = false,
+    pub nulls_last: bool = false,
+}
+
+pub struct AdminResultGrid {
+    pub options: ModelAdmin,
+    pub links: Vec<str>,
+    pub selected: Vec<str>,
+    pub policy: AdminPagePolicy,
+    pub paginator: Paginator,
+    pub page: PageRange,
+    pub rows: Vec<Record>,
+    pub ordering_columns: Vec<(u64,str)>,
+    pub markup: HtmlValue,
+    priv table: str,
+}
+
+pub fn AdminResultGrid.repr(grid: AdminResultGrid) -> str {
+    "<ChangeList: model=${grid.table} model_admin=${grid.options.name}>"
+}
+
+priv struct AdminGridQuery {
+    joins: str = "",
+    aliases: Vec<(str,str,Model)> = [],
+    columns: Vec<str> = [],
+    keys: Vec<str> = [],
+    relations: Vec<(str,str)> = [],
+    models: Vec<Model> = [],
+}
+
+priv fn admin_grid_add(mut query: AdminGridQuery, name: str, column: str) {
+    if !query.keys.contains(name) {
+        query.keys.push(name.clone())
+        query.columns.push(column.clone())
+    }
+}
+
+priv fn admin_grid_base(mut query: AdminGridQuery, prefix: str, alias: str, model: Model) fails { bsqlite.Error } {
+    admin_grid_add(mut query,"${prefix}id","$alias.id")
+    for field in model.fields {
+        let column = model.column(field.name)?
+        admin_grid_add(mut query,"$prefix${field.name}","$alias.$column")
+    }
+}
+
+// LEFT joins preserve missing parents. Repeated paths share their aliases.
+priv fn admin_grid_column(site: AdminSite, model: Model, mut query: AdminGridQuery, key: str, eager: bool = false)
+    -> str fails { bsqlite.Error } {
+    if key == "__str__" { return "r.id" }
+    let parts = key.split("__")
+    if parts.len() > 8 || parts.is_empty() { fail bsqlite.Error.Usage }
+    let source = model.clone()
+    let alias = "r"
+    let prefix = ""
+    for i in 0..parts.len() {
+        let part = admin_column(parts[i])
+        let field = source.field(part) ?? fail bsqlite.Error.Usage
+        let db_column = source.column(part)?
+        let full = "$prefix$part"
+        let target = match field.kind {
+            .Foreign(table) => table.clone(),
+            _ => {
+                if i+1 != parts.len() || eager { fail bsqlite.Error.Usage }
+                return "$alias.$db_column"
+            }
+        }
+        let entry = admin_lookup(site,target) ?? fail bsqlite.Error.Usage
+        let known = for (path,label,_) in query.aliases { if path == full { break label.clone() } } else { "" }
+        if known.is_empty() {
+            let number = query.aliases.len()
+            let next_alias = "rel$number"
+            let table = db_name(target)?
+            query.joins.push(" LEFT JOIN $table $next_alias ON $alias.$db_column = $next_alias.id")
+            query.aliases.push((full.clone(),next_alias.clone(),entry.model.clone()))
+            query.models.push(entry.model.clone())
+            alias = next_alias
+        } else { alias = known.clone() }
+        prefix = "${full}__"
+        source = entry.model.clone()
+        if eager { admin_grid_base(mut query,prefix,alias,source)? }
+        if i+1 == parts.len() {
+            query.relations.push((key.clone(),target.clone()))
+            return "$alias.id"
+        }
+    }
+    fail bsqlite.Error.Usage
+}
+
+priv fn admin_grid_orders(spec: AdminResultSpec, options: ModelAdmin, raw: str, base: QuerySet) -> Vec<AdminResultOrder> {
+    let result: Vec<AdminResultOrder> = []
+    if !raw.is_empty() && raw.len() <= 256 {
+        for token in raw.split(".") {
+            let descending = token.starts_with("-")
+            let index = std.num.parse_u64(if descending { token[1..token.len()] } else { token }) ?? continue
+            if index >= options.list_display.len() { continue }
+            let name = options.list_display[index].clone()
+            if for (key,_) in spec.computed { if name == key { break true } } else { false } { continue }
+            result.push(AdminResultOrder { field: name.clone(), descending })
+        }
+    }
+    if !result.is_empty() { return result }
+    if !spec.order.is_empty() { return spec.order.clone() }
+    if options.ordering.is_empty() && !base.ordering.is_empty() {
+        for (name,desc) in base.ordering { result.push(AdminResultOrder { field: name.clone(), descending: desc }) }
+        return result
+    }
+    let configured = if options.ordering.is_empty() { options.model_ordering.clone() } else { options.ordering.clone() }
+    for raw_field in configured {
+        let desc = raw_field.starts_with("-")
+        let name = if desc { raw_field[1..raw_field.len()].clone() } else { raw_field.clone() }
+        result.push(AdminResultOrder { field: name, descending: desc })
+    }
+    result
+}
+
+/// Execute one count and a single ordered page query, retaining any
+/// restrictions from the supplied unsliced base QuerySet.
+pub fn AdminSite.result_grid(site: AdminSite, mut db: bsqlite.Database, actor: User,
+    base: QuerySet, spec: AdminResultSpec, params: QueryDict)
+    -> Option<AdminResultGrid> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let entry = admin_authorized_list(site,mut db,actor,base)? ?? return .None
+    if entry.model != base.model || spec.review.model != base.model || base.skip_rows != 0 || base.max_rows.is_some() {
+        fail bsqlite.Error.Usage
+    }
+    let options = spec.review.options.clone()
+    if spec.review.get_list_display is .Some(callback) { options.list_display = callback(actor.clone()).clone() }
+    if spec.filters_for is .Some(callback) { options.list_filter = callback(actor.clone()).clone() }
+    if spec.search_for is .Some(callback) { options.search_fields = callback(actor.clone()).clone() }
+    if options.list_display.is_empty() { fail bsqlite.Error.Usage }
+    if spec.links_for is .Some(callback) { options.list_display_links = .Some(callback(actor.clone(),options.list_display.clone()).clone()) }
+    let links: Vec<str> = []
+    if options.list_display_links is .Some(names) {
+        if names.is_empty() { links.push(options.list_display[0].clone()) }
+        else { links.append_cloned(names) }
+    }
+    for link in links { if !options.list_display.contains(link) { fail bsqlite.Error.Usage } }
+    let can_edit = admin_allowed(mut db,actor,entry.model,.Change)?
+    if !can_edit { options.list_editable = [] }
+    let actions = spec.actions && (can_edit || admin_allowed(mut db,actor,entry.model,.Delete)?)
+    let selected: Vec<str> = []
+    if !spec.preselected.is_empty() { selected.append_cloned(spec.preselected) }
+    else if spec.select_for is .Some(callback) { selected.append_cloned(callback(actor.clone()).clone()) }
+    else { selected.append_cloned(spec.review.select_paths) }
+    let query = AdminGridQuery {}
+    let model = base.model.clone()
+    admin_grid_base(mut query,"","r",model)?
+    for name in selected { let _ = admin_grid_column(site,model,mut query,name,true)? }
+    for j in 0..options.list_display.len() {
+        let name = options.list_display[j].clone()
+        if for (key,_) in spec.computed { if name == key { break true } } else { false } { continue }
+        let column = admin_grid_column(site,model,mut query,name)?
+        admin_grid_add(mut query,name,column)
+    }
+    let configured = admin_grid_orders(spec,options,params.get("o") ?? "",base)
+    let orders = spec.deterministic_ordering(configured)
+    let ordering_columns = options.ordering_field_columns(configured,actions)
+    let terms: Vec<str> = []
+    for order in orders {
+        let column = admin_grid_column(site,model,mut query,admin_sort_key(model,order.field))?
+        if order.upper { column = "UPPER($column)" }
+        let direction = if order.descending { "DESC" } else { "ASC" }
+        let nulls = if order.nulls_last { " NULLS LAST" } else { "" }
+        terms.push("$column $direction$nulls")
+    }
+    for related in query.models { if !admin_allowed(mut db,actor,related,.View)? { return .None } }
+    let ordering = std.text.join(terms,", ")
+    let q = base.clone()
+    q.ordering = []
+    entry.options = options.clone()
+    admin_apply_search(site,entry,mut db,actor,mut q,params.get("q") ?? "")?
+    let _ = admin_apply_filters(mut q,options.list_filter,params,[])?
+    let count = q.count(mut db)?.to_u64()
+    let policy = if spec.pagination is .Some(make) { make(count,options.list_per_page).clone() }
+        else { AdminPagePolicy { per_page: options.list_per_page } }
+    let pager = Paginator.new(count,policy.per_page,policy.orphans) ?? fail bsqlite.Error.Usage
+    let page = pager.get_page(.Text(params.get("p") ?? "1")) ?? fail bsqlite.Error.Usage
+    let names: Vec<str> = ["id"]
+    for field in model.fields { names.push(field.name.clone()) }
+    let (inner,arguments) = db_select_sql(q,names,.SQLite)?
+    let projection = std.text.join(query.columns,", ")
+    let size = page.end-page.start
+    let sql = "SELECT $projection FROM ($inner) r${query.joins} ORDER BY $ordering LIMIT $size OFFSET ${page.start}"
+    let rows: Vec<Record> = []
+    for values in db_strings(db.query_params(sql,arguments)?)? {
+        let row = Record.new()
+        for i in 0..query.keys.len() { row.set(query.keys[i],values[i]) }
+        rows.push(move row)
+    }
+    let markup = admin_grid_markup(site.app,spec,options,links,rows,query.relations,actions)?
+    .Some(AdminResultGrid { options: options.clone(), links: links.clone(), selected: selected.clone(), policy: policy.clone(), paginator: pager.clone(), page, rows: move rows,
+        ordering_columns, markup, table: model.table.clone() })
+}
