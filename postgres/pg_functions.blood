@@ -1,0 +1,213 @@
+namespace briar
+
+@derive(Copy,std.Eq)
+pub enum PgFunctionType { Integer, Decimal, Float, Text, Timestamp }
+
+@derive(Copy,std.Eq)
+pub enum PgFunctionCast { Integer, Decimal(u64,u64), Float, Text, Char(u64), Timestamp }
+
+pub enum PgFunctionValue { Null, Integer(i64), Decimal(DbDecimal), Float(f64), Text(str), Timestamp(std.time.Timestamp) }
+
+/// Describe a PostgreSQL source and the expected types of referenced columns.
+pub struct PgFunctionQuery {
+    pub table: str,
+    pub columns: Vec<(str,PgFunctionType)>,
+}
+
+pub struct PgFunction {
+    priv text: str,
+    priv params: Vec<sql.Val> = [],
+    priv kind: PgFunctionType,
+}
+
+pub struct PgFunctionResult {
+    pub statement: str,
+    pub rows: Vec<Vec<PgFunctionValue>>,
+}
+
+priv fn pg_function_ident(s: str) -> str fails { sql.Error } {
+    if s.len() > 63 { fail sql.Error.Usage }
+    db_name(s) ?? fail sql.Error.Usage
+}
+
+pub fn PgFunctionQuery.field(q: PgFunctionQuery, name: str) -> PgFunction fails { sql.Error } {
+    let source = pg_function_ident(q.table)?
+    let col = pg_function_ident(name)?
+    for (field, kind) in q.columns {
+        if field == name { return PgFunction { text: "$source.$col", kind } }
+    }
+    fail sql.Error.Usage
+}
+
+/// Always wrap the operand so postfix casts apply to the entire expression.
+pub fn PgFunction.cast(f: PgFunction, to: PgFunctionCast) -> PgFunction fails { sql.Error } {
+    let (target, kind) = match to {
+        .Integer => ("bigint",PgFunctionType.Integer),
+        .Float => ("double precision",PgFunctionType.Float),
+        .Text => ("text",PgFunctionType.Text),
+        .Timestamp => ("timestamptz",PgFunctionType.Timestamp),
+        .Decimal(digits,places) => {
+            if digits == 0 || digits > 1000 || places > digits { fail sql.Error.Usage }
+            ("numeric($digits,$places)",PgFunctionType.Decimal)
+        }
+        .Char(length) => {
+            if length == 0 || length > 10485760 { fail sql.Error.Usage }
+            ("varchar($length)", PgFunctionType.Text)
+        }
+    }
+    PgFunction { text: "(${f.text})::$target", params: f.params.clone(), kind }
+}
+
+pub fn PgFunction.average(f: PgFunction) -> PgFunction fails { sql.Error } {
+    if f.kind == .Text || f.kind == .Timestamp { fail sql.Error.Usage }
+    let kind = if f.kind == .Float { PgFunctionType.Float } else { PgFunctionType.Decimal }
+    PgFunction { text: "AVG(${f.text})", params: f.params.clone(), kind }
+}
+
+/// Collation identifiers can contain hyphens, including PostgreSQL ICU names.
+/// A single quoted identifier is emitted. Schema names and quotes are rejected.
+pub fn PgFunction.collate(f: PgFunction, name: str) -> PgFunction fails { sql.Error } {
+    if f.kind != .Text || name.is_empty() || name.len() > 63 { fail sql.Error.Usage }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_' || c == '-') { fail sql.Error.Usage }
+    }
+    PgFunction { text: "(${f.text}) COLLATE \"$name\"", params: f.params.clone(), kind: .Text }
+}
+
+priv fn pg_function_call(op: DbFn, parts: [PgFunction]) -> PgFunction fails { sql.Error } {
+    db_function_arity(op, parts.len) ?? fail sql.Error.Usage
+    if parts.len == 0 { fail sql.Error.Usage }
+    let kind = parts[0].kind
+    let params: Vec<sql.Val> = []
+    let operands: Vec<str> = []
+    for part in parts {
+        for p in part.params { params.push(p.clone()) }
+        operands.push(part.text.clone())
+    }
+    let text = match op {
+        .Round => {
+            if kind == .Timestamp || kind == .Text { fail sql.Error.Usage }
+            if parts.len == 2 && parts[1].kind != .Integer { fail sql.Error.Usage }
+            let precision = if parts.len == 2 { operands[1].clone() } else { "0" }
+            let rounded = "ROUND((${operands[0]})::numeric, ($precision)::integer)"
+            match kind {
+                .Integer => "($rounded)::bigint", .Float => "($rounded)::double precision", _ => rounded.clone(),
+            }
+        }
+        .Greatest | .Least | .Coalesce | .NullIf => {
+            for part in parts { if part.kind != kind { fail sql.Error.Usage } }
+            let symbol = match op {
+                .Greatest => "GREATEST", .Least => "LEAST", .Coalesce => "COALESCE", _ => "NULLIF",
+            }
+            let args = std.text.join(operands, ", ")
+            "$symbol($args)"
+        }
+        .AsText | .AsChar => return parts[0].cast(.Text)?,
+        .AsInteger => return parts[0].cast(.Integer)?,
+        .AsReal => return parts[0].cast(.Float)?,
+        .AsDateTime => return parts[0].cast(.Timestamp)?,
+        _ => fail sql.Error.Usage,
+    }
+    PgFunction { text, params: move params, kind }
+}
+
+pub fn PgFunction.round(f: PgFunction, precision: i64 = 0) -> PgFunction fails { sql.Error } {
+    let digits = PgFunction { text: "?::bigint", params: [.Int(precision)], kind: .Integer }
+    pg_function_call(.Round, [f.clone(), digits])?
+}
+
+/// Compile the comparison/rounding subset of the shared ORM expression tree.
+/// Unsupported functions fail before reaching the database.
+pub fn PgFunctionQuery.expression(q: PgFunctionQuery, expr: DbExpr) -> PgFunction fails { sql.Error } {
+    let stack: Vec<PgFunction> = []
+    for step in expr.steps {
+        match step {
+            .Column(name) => stack.push(q.field(name)?),
+            .Value(v) => {
+                let (text,kind) = match v {
+                    .Int(_) => ("?::bigint",PgFunctionType.Integer),
+                    .Real(_) => ("?::double precision",PgFunctionType.Float),
+                    .Text(_) => ("?::text",PgFunctionType.Text),
+                    _ => fail sql.Error.Usage,
+                }
+                stack.push(PgFunction { text, kind, params: pg_args([v.clone()])? })
+            }
+            .Apply(op,count) => {
+                if count > stack.len() { fail sql.Error.Usage }
+                let start = stack.len()-count
+                let result = pg_function_call(op, stack[start..stack.len()])?
+                for _ in 0..count { let _ = stack.pop() ?? fail sql.Error.Usage }
+                stack.push(result)
+            }
+        }
+    }
+    if stack.len() != 1 { fail sql.Error.Usage }
+    stack.pop() ?? fail sql.Error.Usage
+}
+
+priv fn pg_function_projection(f: PgFunction) -> str {
+    // Decimal values stay exact through the text protocol. Timestamp JSON
+    // provides the explicit offset needed for RFC 3339 decoding.
+    match f.kind {
+        .Timestamp => "to_json(${f.text})::text",
+        .Decimal => "(${f.text})::text",
+        _ => f.text.clone(),
+    }
+}
+
+priv fn pg_function_decode(v: sql.Val, kind: PgFunctionType) -> PgFunctionValue fails { sql.Error } {
+    if v is .Null { return .Null }
+    if v is .Int(n) && kind == .Integer { return .Integer(n) }
+    if v is .Real(n) && kind == .Float { return .Float(n) }
+    let .Text(s) = v else { fail sql.Error.Decode }
+    match kind {
+        .Text => .Text(s.clone()),
+        .Decimal => .Decimal(DbDecimal.parse(s) ?? fail sql.Error.Decode),
+        .Timestamp => {
+            let time = std.json.decode<str>(s) ?? fail sql.Error.Decode
+            .Timestamp(std.time.parse_rfc3339(time) ?? fail sql.Error.Decode)
+        }
+        _ => fail sql.Error.Decode,
+    }
+}
+
+/// Return both typed rows and the exact statement sent to sql.Db, without
+/// interpolating parameter values. Each order expression has a descending flag.
+pub fn PgFunctionQuery.select(q: PgFunctionQuery, fields: [(str,PgFunction)], order: [(PgFunction,bool)] = [])
+    -> PgFunctionResult needs { sql.Db } fails { sql.Error } {
+    if fields.len == 0 { fail sql.Error.Usage }
+    let table = pg_function_ident(q.table)?
+    let params: Vec<sql.Val> = []
+    let projections: Vec<str> = []
+    let names: Vec<str> = []
+    for (name,f) in fields {
+        let alias = pg_function_ident(name)?
+        if names.contains(alias) { fail sql.Error.Usage }
+        names.push(alias.clone())
+        let value = pg_function_projection(f)
+        projections.push("$value AS $alias")
+        for p in f.params { params.push(p.clone()) }
+    }
+    let list = std.text.join(projections, ", ")
+    let statement = "SELECT $list FROM $table"
+    let ordering: Vec<str> = []
+    for (sort,descending) in order {
+        let direction = if descending { "DESC" } else { "ASC" }
+        ordering.push("${sort.text} $direction")
+        for p in sort.params { params.push(p.clone()) }
+    }
+    if !ordering.is_empty() { statement.push(" ORDER BY ${std.text.join(ordering, ", ")}") }
+    let raw = pg_read(.Query, statement, params)?
+    let rows: Vec<Vec<PgFunctionValue>> = []
+    for row in raw.items {
+        if row.vals.len() != fields.len { fail sql.Error.Decode }
+        let decoded: Vec<PgFunctionValue> = []
+        for i in 0..fields.len {
+            let (_,f) = fields[i]
+            decoded.push(pg_function_decode(row.vals[i],f.kind)?)
+        }
+        rows.push(move decoded)
+    }
+    PgFunctionResult { statement, rows }
+}
