@@ -1,0 +1,109 @@
+namespace briar
+
+/// Bind an in-process session client to the selected storage layer. Reject
+/// unknown names before dispatching any user-controlled session data.
+pub fn TestClient.stored_session(client: TestClient,engine: str,options: SessionOptions = SessionOptions {})
+    -> Session needs { SessionStorage,std.sys.Clock } fails { SessionStorageError } {
+    if engine != SessionStorage.name() { fail SessionStorageError.NotImplemented("Unknown session engine: $engine") }
+    if !session_options_valid(options) { fail SessionStorageError.Database(.Usage) }
+    let id = client.cookie(options.name,options.path)
+    let reply = SessionStorage.run(.Load(move id,options.clone()))?
+    let .State(state) = reply else { fail SessionStorageError.Database(.Mismatch) }
+    state.clone()
+}
+
+/// An explicit test identity adapter. The signing key and cookie are local
+/// to the test and never accepted by the application's auth session backend.
+pub struct FixtureIdentity {
+    pub principal: User,
+    pub encoded: str,
+}
+
+pub struct FixtureBackend {
+    pub name: str,
+    pub model: str,
+    /// Trusted test configuration. Project id, login, password hash, staff,
+    /// superuser and active. Bind exactly one login parameter.
+    pub query: str = "SELECT id,username,password,is_staff,is_superuser,is_active FROM auth_user WHERE username=?",
+    pub allowed_inactive_users: Vec<str> = [],
+}
+
+priv fn fixture_identity(mut db: bsqlite.Database,backend: FixtureBackend,name: str)
+    -> Option<FixtureIdentity> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db_rows(mut db,backend.query,[name.clone()])?
+    if rows.is_empty() { return .None }
+    if rows.len() != 1 || rows[0].len() != 6 { fail bsqlite.Error.Mismatch }
+    .Some(FixtureIdentity { principal: user_from_row(rows[0]),encoded: rows[0][2].clone() })
+}
+
+pub struct FixtureLogins {
+    priv store: CookieSessionStore,
+    priv backend: FixtureBackend,
+}
+
+pub fn FixtureLogins.new(backend: FixtureBackend) -> FixtureLogins
+    needs { std.sys.Random,PasswordEngine,SignatureProvider } fails { SigningError } {
+    if backend.name.is_empty() || backend.model.is_empty() { fail SigningError.Cookie }
+    let key = random_token() ?? fail SigningError.Encoding
+    let opts = SessionOptions { name: "briar_test_login",age: 600 }
+    let store = CookieSessionStore.new(std.bytes.of_str(key),opts)?
+    FixtureLogins { store: move store,backend: backend.clone() }
+}
+
+priv fn fixture_allowed(backend: FixtureBackend,user: User) -> bool {
+    if user.is_anonymous() { return false }
+    if user.active { return true }
+    backend.allowed_inactive_users.contains(user.username)
+}
+
+pub fn FixtureLogins.user(logins: FixtureLogins,mut db: bsqlite.Database,cookies: str) -> Option<User>
+    needs { std.sys.Fs,PasswordEngine,SignatureProvider,std.sys.Clock } fails { bsqlite.Error,SigningError } {
+    let state = logins.store.load_at(cookies,now_seconds())?
+    let .Some(.Text(name)) = state.get("username") else { return .None }
+    if state.get("backend") != .Some(.Text(logins.backend.name.clone())) { return .None }
+    let .Some(record) = fixture_identity(mut db,logins.backend,name)? else { return .None }
+    if state.get("id") != .Some(.Text(record.principal.id.clone())) || !fixture_allowed(logins.backend,record.principal) {
+        return .None
+    }
+    .Some(record.principal.clone())
+}
+
+priv fn fixture_issue(mut c: TestClient,logins: FixtureLogins,user: User)
+    needs { std.sys.Clock,std.sys.Random,SignatureProvider } fails { SigningError,ClientIssue } {
+    let state = Session.new(logins.store.cookie.settings.clone())
+    state.set("backend",.Text(logins.backend.name.clone()))
+    state.set("id",.Text(user.id.clone()))
+    state.set("username",.Text(user.username.clone()))
+    state.set("nonce",.Text(random_token() ?? fail SigningError.Encoding))
+    let res = logins.store.finish(mut state,http.Response.empty(200))?
+    c.set_cookie(res.header("Set-Cookie") ?? fail SigningError.Cookie)?
+}
+
+pub fn TestClient.fixture_login(mut c: TestClient,mut db: bsqlite.Database,logins: FixtureLogins,
+    username: str,password: str) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider }
+    fails { bsqlite.Error,SigningError,ClientIssue } {
+    let .Some(record) = fixture_identity(mut db,logins.backend,username)? else {
+        let _ = hash_password(password)
+        return false
+    }
+    if !check_password(password,record.encoded) || !fixture_allowed(logins.backend,record.principal) { return false }
+    fixture_issue(mut c,logins,record.principal)?
+    true
+}
+
+pub fn TestClient.fixture_force_login(mut c: TestClient,mut db: bsqlite.Database,logins: FixtureLogins,user: User)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,SignatureProvider } fails { bsqlite.Error,SigningError,ClientIssue } {
+    let .Some(record) = fixture_identity(mut db,logins.backend,user.username)? else { fail bsqlite.Error.NotFound }
+    if record.principal.id != user.id || !fixture_allowed(logins.backend,record.principal) { fail bsqlite.Error.Usage }
+    fixture_issue(mut c,logins,record.principal)?
+}
+
+pub fn TestClient.fixture_logout<State: std.Storable>(mut c: TestClient,mut db: bsqlite.Database,logins: FixtureLogins,
+    signal: Signal<Option<User>,State>,mut state: State)
+    needs { std.sys.Fs,std.sys.Clock,PasswordEngine,SignatureProvider } fails { bsqlite.Error,SigningError,SignalFailure } {
+    let raw = c.jar.cookie_header(c.domain,"/",c.settings.scheme == "https",now_seconds()) ?? ""
+    let user = logins.user(mut db,raw)?
+    c.clear_cookies()
+    let _ = signal.send(if user.is_some() { logins.backend.model.clone() } else { "" },user,mut state)?
+}

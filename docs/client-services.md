@@ -68,3 +68,13 @@ A response carries both a snapshot of the submitted environment in `request.meta
 ## Handled view failures
 
 Implement `FallibleClientViews` and provide `CaptureClientFailures` with `ClientRecorder`. A view returns a typed error or an HTTP response. Calling `client.checked` propagates the error after restoring the enclosing request's recorder frame. With `raise_exception: false`, examine `events.exception` alongside the 500 response. Errors include the kind, message, arguments and request frames. Frames identify the path and handler, without a Python interpreter traceback. The response body contains no captured error details. Use a separate recorder per concurrent client.
+
+## Fixture identity and storage
+
+`client.stored_session(engine,options)?` reads from the active `SessionStorage` layer. An unrecognized engine fails before the session is read. `FixtureLogins.new` creates a short-lived, per-test signing key for a separate cookie. The fixture projects the login, password hash and roles from a trusted SQL query with one bound login parameter. `fixture_login` verifies the password. `fixture_force_login` rechecks the supplied identity against the database. Only explicitly named fixture users can be inactive. Neither operation creates a normal authenticated browser session. Keep these APIs and the fixture-specific view outside the production server. Clearing the cookie on fixture logout cannot revoke a previously copied cookie.
+
+## Response snapshots
+
+Call `client.snapshot(response)` immediately after a visit. `snapshot.duplicate()` copies the response while sharing an immutable handle to the browser snapshot, request and resolver match. Close each handle once using `defer ClientSnapshot.close(move snapshot)`. To read parsed JSON repeatedly, use `response.document()?` and borrow its single decoded value with `document.json()`. `ClientOptions.encode_json` accepts a typed encoder for JSON and vendor JSON requests.
+
+The redirect tests exercise HTTP 307 and 308 for all eight methods. Blood's HTTP transport disallows TRACE bodies. The TRACE cases check form data in request preparation and redirect handling, then use a bodyless request on the transport. This is a known difference from Django's test transport.

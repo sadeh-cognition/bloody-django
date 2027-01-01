@@ -1,0 +1,199 @@
+namespace briar
+
+// Django 5.2.20 tests/test_client and tests/test_client_regress.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+priv layer FileClientViews: Site needs { SessionStorage,std.sys.Clock } {
+    fn patterns() -> Vec<Route> { [route("session_view","/session_view/",[.Post])] }
+    fn respond(req: WebRequest) -> http.Response {
+        let options = SessionOptions {}
+        let read = SessionStorage.run(.Load(req.cookie(options.name),options))
+        let .Ok(.State(state)) = read else { return http.Response.status(500) }
+        let current = state.clone()
+        current.set("tobacconist",.Text("hovercraft"))
+        let outcome = SessionStorage.run(.Save(move current,false))
+        let .Ok(.State(saved)) = outcome else { return http.Response.status(500) }
+        http.Response.ok("saved").with_added_header("Set-Cookie",session_cookie(saved,false))
+    }
+}
+
+test "django test_client.tests.ClientTest.test_sessions_app_is_not_installed" {
+    provide { std.sys.Host,PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("no-app")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("session-data")?
+        std.sys.Fs.create_dir(path)?
+        let store = SessionFiles.new(path,"briar_session")?
+        provide { FileSessions(move store),FileClientViews } {
+            let client = fixture_client()?
+            let empty = client.stored_session("briar.session.file")?
+            assert empty.get("tobacconist").is_none()
+            assert client.send(.Post,"/session_view/",ClientOptions { auto_csrf: true })?.raw.status == 200
+            let loaded = client.stored_session("briar.session.file")?
+            assert loaded.get("tobacconist") == .Some(.Text("hovercraft"))
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_session_engine_is_invalid" {
+    provide { std.sys.Host,SessionBase("briar.session.database") } {
+        let client = fixture_client()?
+        let load = try client.stored_session("django.contrib.sessions.backends.nonexistent")
+        assert load is .Err(.NotImplemented(detail)) && detail.contains("nonexistent")
+    }
+}
+
+priv fn fixture_model_backend() -> FixtureBackend {
+    FixtureBackend { name: "ModelBackend",model: "User" }
+}
+
+priv fn fixture_all_users() -> FixtureBackend {
+    FixtureBackend { name: "AllowAllUsersModelBackend",model: "User",allowed_inactive_users: ["inactive"] }
+}
+
+priv layer FixtureCookieViews(move path: str,move logins: FixtureLogins): Site
+    needs { std.sys.Clock,std.sys.Random,std.sys.Fs,PasswordEngine,SignatureProvider,ClientProbe } {
+    fn patterns() -> Vec<Route> {
+        [route("login_protected_view","/login_protected_view/",[.Get]),route("login","/accounts/login/",[.Get])]
+    }
+    fn respond(req: WebRequest) -> http.Response {
+        if req.match_info.name == "login" { return http.Response.ok("Sign in") }
+        let db = open_database(path) ?? return http.Response.status(500)
+        defer bsqlite.Database.close(move db)
+        let current = logins.user(mut db,req.cookies) ?? return http.Response.status(500)
+        let .Some(user) = current else {
+            return access_login_redirect(AccessPolicy.decorator(.Login),req) ?? http.Response.status(500)
+        }
+        let templates = Templates.new()
+        templates.add("protected","{{ user.username }}")
+        let ctx = Context.new()
+        ctx.set("user.username",user.username)
+        page(200,templates.observe("protected",ctx) ?? "")
+    }
+}
+
+test "django test_client.tests.ClientTest.test_logout_cookie_sessions" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider,ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("login-cookie")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,false)?
+        let backend = FixtureLogins.new(fixture_model_backend())?
+        let c = fixture_client()?
+        provide { FixtureCookieViews(path.clone(),backend.clone()) } {
+            let url = "/login_protected_view/"
+            assert c.fixture_login(mut db,backend,"testclient","password")?
+            client_check_user(mut c,url)?
+            let signal = Signal.new<Option<User>,ClientListener>()
+            let events = ClientListener {}
+            c.fixture_logout(mut db,backend,signal,mut events)?
+            assert c.cookie("briar_test_login").is_none()
+            client_check_redirect(mut c,url)?
+        }
+    }
+}
+
+test "django test_client_regress.tests.SessionEngineTests.test_login" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider,ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("changing-key")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,false)?
+        let backend = FixtureLogins.new(fixture_model_backend())?
+        let c = fixture_client()?
+        provide { FixtureCookieViews(path.clone(),backend.clone()) } {
+            assert c.fixture_login(mut db,backend,"testclient","password")?
+            let previous = c.cookie("briar_test_login") ?? fail SigningError.Cookie
+            client_check_user(mut c,"/login_protected_view/")?
+            assert c.fixture_login(mut db,backend,"testclient","password")?
+            assert c.cookie("briar_test_login") != .Some(previous)
+            client_check_user(mut c,"/login_protected_view/")?
+            assert c.cookie("sessionid").is_none()
+        }
+    }
+}
+
+test "django test_client.tests.ClientTest.test_view_with_inactive_login" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let user = backend_principal(mut db,"inactive","password")?
+        let _ = db_exec(mut db,"UPDATE auth_user SET is_active=0 WHERE id=?",[user.id.clone()])?
+        let c = fixture_client()?
+        assert !c.fixture_login(mut db,FixtureLogins.new(fixture_model_backend())?,"inactive","password")?
+        let allow = FixtureLogins.new(fixture_all_users())?
+        assert !c.fixture_login(mut db,allow,"inactive","wrong")?
+        assert c.fixture_login(mut db,allow,"inactive","password")?
+        assert c.cookie("sessionid").is_none()
+    }
+}
+
+test "django test_client.tests.ClientTest.test_view_with_inactive_force_login" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider,ClientRecorder } {
+        let dir = std.r#test.TempDir.with_prefix("inactive-login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("users.db")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        client_auth_models(mut db,false)?
+        let user = backend_principal(mut db,"inactive","password")?
+        let _ = db_exec(mut db,"UPDATE auth_user SET is_active=0 WHERE id=?",[user.id.clone()])?
+        let backend = FixtureLogins.new(fixture_all_users())?
+        let c = fixture_client()?
+        provide { FixtureCookieViews(path.clone(),backend.clone()) } {
+            let url = "/login_protected_view/"
+            client_check_redirect(mut c,url)?
+            c.fixture_force_login(mut db,backend,user)?
+            let r = c.observe(.Get,url)?
+            assert r.response.raw.status == 200 && r.events.context.require("user.username")? == "inactive"
+            assert c.cookie("sessionid").is_none()
+        }
+    }
+}
+
+priv fn install_custom_client_user(mut db: bsqlite.Database) needs { std.sys.Fs,PasswordEngine } fails { bsqlite.Error } {
+    let _ = db_exec(mut db,"CREATE TABLE profile (id INTEGER PRIMARY KEY,email TEXT UNIQUE,secret TEXT,enabled INTEGER)",[])?
+    let hash = hash_password("password") ?? fail bsqlite.Error.Io
+    let _ = db_exec(mut db,"INSERT INTO profile(email,secret,enabled) VALUES(?,?,1)",["test@test.com",move hash])?
+}
+
+test "django test_client_regress.tests.SessionTests.test_logout_with_custom_user" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        install_custom_client_user(mut db)?
+        let backend = FixtureLogins.new(FixtureBackend { name: "ModelBackend",model: "CustomUser",
+            query: "SELECT id,email,secret,0,0,enabled FROM profile WHERE email=?" })?
+        let c = fixture_client()?
+        let signal = Signal.new<Option<User>,ClientListener>()
+        let events = ClientListener {}
+        assert signal.connect("listener",client_listener)
+        assert c.fixture_login(mut db,backend,"test@test.com","password")?
+        c.fixture_logout(mut db,backend,signal,mut events)?
+        assert signal.disconnect("listener")
+        assert events.called && events.sender == "CustomUser" && events.username == .Some("test@test.com")
+    }
+}
+
+test "django test_client_regress.tests.SessionTests.test_logout_with_custom_auth_backend" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        install_custom_client_user(mut db)?
+        let backend = FixtureLogins.new(FixtureBackend { name: "CustomUserBackend",model: "CustomUser",
+            query: "SELECT id,email,secret,0,0,enabled FROM profile WHERE email=? COLLATE NOCASE AND enabled=1" })?
+        let c = fixture_client()?
+        let signal = Signal.new<Option<User>,ClientListener>()
+        let events = ClientListener {}
+        assert signal.connect("listener",client_listener)
+        assert !c.login(mut db,client_auth_chain()?,"test@test.com","password")?
+        assert c.fixture_login(mut db,backend,"TEST@test.com","password")?
+        c.fixture_logout(mut db,backend,signal,mut events)?
+        assert signal.disconnect("listener")
+        assert events.called && events.sender == "CustomUser" && events.username == .Some("test@test.com")
+        assert c.cookie("briar_test_login").is_none()
+    }
+}
