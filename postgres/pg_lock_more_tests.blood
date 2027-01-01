@@ -1,0 +1,322 @@
+namespace briar
+
+// Adapted from tests/{basic,delete_regress,filtered_relation,get_or_create,select_for_update}
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django. Each worker opens its own PostgreSQL session.
+priv fn pg_lock_more_url() -> str needs { std.sys.Env } {
+    let url = std.sys.Env.var("BRIAR_PG_TEST_URL") ?? ""
+    assert url.starts_with("postgres://postgres:") && url.contains("@127.0.0.1:")
+    url
+}
+
+@derive(Copy)
+priv enum PgLockWork { Remove, Rename, Overwrite }
+
+priv fn pg_lock_more_job(model: Model,job: PgLockWork) needs { sql.Db } fails { sql.Error,PgLockError } {
+    sql.tx(|mut tx: sql.Tx| {
+        let _ = sql.Db.run(.In(tx.id()),.Exec,"SET LOCAL statement_timeout = '6s'",[],0)?
+        let q = model.objects()
+        if job is .Rename {
+            let person = q.pg_select_for_update()?.get(tx)?
+            assert person[1] == "Reinhardt"
+            let id = std.num.parse_i64(person[0]) ?? fail sql.Error.Decode
+            let n = provide { sql.InTx(tx.id()) } { model.pg_save(id,[("name","Fred")])? }
+            assert n == id
+        } else if job is .Remove {
+            q.filter("id",.Eq,"1")
+            let n = provide { sql.InTx(tx.id()) } { q.pg_delete()? }
+            assert n == 1
+        } else {
+            let table = db_name(model.table) ?? fail sql.Error.Usage
+            let n = provide { sql.InTx(tx.id()) } {
+                sql.exec("UPDATE $table SET last_name = ? WHERE first_name = ?",[sql.text("NotLennon"),sql.text("John")])?
+            }
+            assert n == 1
+        }
+    })?
+}
+
+priv fn pg_lock_more_worker(model: Model,job: PgLockWork) -> u64 needs { sql.Db,std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let success: Option<()> = try pg_lock_more_job(model,job)
+    if success.is_none() { return 0 }
+    std.sys.Clock.now()-start
+}
+
+// Observe the server's wait graph before allowing the holder to commit.
+// Avoid relying on scheduler timing to infer that a lock actually blocked.
+priv fn pg_lock_more_blocked(handle: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    let text = "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+    for _ in 0..250 {
+        let .Rows { rows } = sql.Db.run(.In(handle),.Query,text,[],0)? else { fail sql.Error.Decode }
+        if rows.items[0].vals[0] == .Bool(true) { return true }
+        let _ = sql.Db.run(.In(handle),.Query,"SELECT 1 FROM pg_sleep(0.01)",[],0)?
+    }
+    false
+}
+
+test "postgres select_for_update.tests.SelectForUpdateTests.test_block" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let pool = sql.pg.Pool.open_url(pg_lock_more_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let table = "lock_person_${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+            let model = Model { table: table.clone(),fields: [Field { name: "name",kind: .Text }] }
+            let _ = sql.exec("CREATE TABLE $table(id bigserial PRIMARY KEY,name text)",[])?
+            defer { let _ = (try sql.exec("DROP TABLE $table",[])).ok() }
+            let id = model.pg_insert([("name","Reinhardt")])?
+            let handle = sql.Db.begin(.Deferred)?
+            defer { let _ = (try sql.Db.rollback(handle)).ok() }
+            let _ = sql.Db.run(.In(handle),.Query,"SELECT * FROM $table FOR UPDATE",[],0)?
+            scope {
+                let writer = fork { pg_lock_more_worker(model,.Rename) }
+                let blocked = try pg_lock_more_blocked(handle)
+                let before = try model.pg_get(id)
+                let committed = try sql.Db.commit(handle)
+                let elapsed = writer.join_ok()
+                assert committed.is_ok() && blocked is .Ok(true) && elapsed > 0 && elapsed < 5000000000
+                assert before is .Ok(.Some(row)) && row == ["1","Reinhardt"]
+            }
+            assert model.pg_get(id)? == .Some(["1","Fred"])
+        }
+    }
+}
+
+test "postgres basic.tests.ConcurrentSaveTests.test_concurrent_delete_with_save" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let pool = sql.pg.Pool.open_url(pg_lock_more_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let table = "lock_article_${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+            let article = Model { table: table.clone(),fields: [
+                Field { name: "headline",kind: .Text },Field { name: "pub_date",kind: .Text },
+            ] }
+            let _ = sql.exec("CREATE TABLE $table(id bigserial PRIMARY KEY,headline text NOT NULL,pub_date text NOT NULL)",[])?
+            defer { let _ = (try sql.exec("DROP TABLE $table",[])).ok() }
+            let date = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns })
+            let instance: Vec<(str,str)> = [("headline","foo"),("pub_date",date.clone())]
+            let id = article.pg_insert(instance)?
+            assert id == 1
+            scope {
+                let deleter = fork { pg_lock_more_worker(article,.Remove) }
+                assert deleter.join_ok() > 0
+            }
+            assert article.pg_get(id)?.is_none()
+            assert article.pg_save(id,instance)? == id
+            assert article.pg_get(id)? == .Some(["1","foo",date.clone()])
+        }
+    }
+}
+
+test "postgres delete_regress.tests.DeleteLockingTest.test_concurrent_delete" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_lock_more_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let table = "lock_book_${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+            let book = Model { table: table.clone(),fields: [Field { name: "pagecount",kind: .Integer }] }
+            let _ = sql.exec("CREATE TABLE $table(id bigserial PRIMARY KEY,pagecount integer)",[])?
+            defer { let _ = (try sql.exec("DROP TABLE $table",[])).ok() }
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    for count in ["100","200","300"] { let _ = book.pg_insert([("pagecount",count.clone())])? }
+                }
+            })?
+            sql.tx(|mut tx: sql.Tx| {
+                let total = provide { sql.InTx(tx.id()) } { book.objects().pg_count()? }
+                assert total == 3
+                sql.tx(|mut second: sql.Tx| {
+                    assert tx.id() != second.id()
+                    let _ = sql.Db.run(.In(second.id()),.Exec,"DELETE FROM $table WHERE id = 1",[],0)?
+                })?
+                let q = book.objects()
+                q.filter("pagecount",.Lt,"250")
+                let affected = provide { sql.InTx(tx.id()) } { q.pg_delete()? }
+                assert affected == 1
+            })?
+            assert book.objects().pg_count()? == 1
+            assert book.objects().pg_all()? == [["3","300"]]
+        }
+    }
+}
+
+test "postgres select_for_update.tests.SelectForUpdateTests.test_for_update_after_from" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_lock_more_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                let model = Model { table: "select_for_update_person",fields: [Field { name: "name",kind: .Text }] }
+                let _ = sql.Db.run(.In(tx.id()),.Exec,"CREATE TEMP TABLE select_for_update_person(id serial,name text) ON COMMIT DROP",[],0)?
+                let source = model.objects()
+                source.filter("name",.Eq,"foo")
+                let query = source.pg_select_for_update()?
+                assert query.statement(true)?.contains("FOR UPDATE WHERE")
+                assert query.statement()?.ends_with(" FOR UPDATE")
+                assert query.compile()?.execute(.In(tx.id()))?.is_empty()
+            })?
+        }
+    }
+}
+
+test "postgres select_for_update.tests.SelectForUpdateTests.test_select_for_update_on_multidb" {
+    let model = Model { table: "select_for_update_person",fields: [Field { name: "name",kind: .Text }] }
+    let router = ConnectionRouter { routers: [.TestRouter] }
+    let query = model.objects().pg_select_for_update()?
+    assert router.db_for_read("select_for_update","Person")? == "other"
+    assert query.database(router,"select_for_update","Person")? == router.db_for_write("select_for_update","Person")?
+    assert query.database(ConnectionRouter { routers: [.WriteRouter] },"select_for_update")? == "writer"
+}
+
+test "postgres filtered_relation.tests.FilteredRelationTests.test_select_related_foreign_key_for_update_of" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_lock_more_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                let author = Model { table: "filtered_author",fields: [Field { name: "name",kind: .Text }] }
+                let book = Model { table: "filtered_book",fields: [
+                    Field { name: "title",kind: .Text },Field { name: "author",kind: .Foreign("filtered_author") },
+                ] }
+                let titles = ["Poem by Alice","The book by Jane A","The book by Jane B","The book by Alice"]
+                let names = ["Alice","Jane","Jane","Alice"]
+                let keys = ["1","2","2","1"]
+                provide { sql.InTx(tx.id()) } {
+                    let _ = sql.exec("CREATE TEMP TABLE filtered_author(id serial PRIMARY KEY,name text) ON COMMIT DROP",[])?
+                    let _ = sql.exec("CREATE TEMP TABLE filtered_book(id serial PRIMARY KEY,title text,author integer REFERENCES filtered_author) ON COMMIT DROP",[])?
+                    for author_name in ["Alice","Jane"] { let _ = author.pg_insert([("name",author_name.clone())])? }
+                    for i in 0..4 {
+                        let _ = book.pg_insert([("title",titles[i].clone()),("author",keys[i].clone())])?
+                    }
+                }
+                let source = book.objects()
+                source.order_by("pk",false)
+                let query = source.pg_select_for_update(PgRowLock { of: ["self"] })?
+                query.select_related(PgLockJoin { path: "author_join",model: author.clone(),local: "author" })?
+                let plan = query.compile(["id","title","author_join__id","author_join__name"])?
+                assert plan.statement.ends_with(" FOR UPDATE OF \"filtered_book\"")
+                provide { PgCountDb } {
+                    let rows = plan.records(tx)?
+                    assert rows.len() == 4
+                    for i in 0..4 {
+                        assert rows[i].get_cloned("id") == .Some("${i+1}")
+                        assert rows[i].get_cloned("title") == .Some(titles[i].clone())
+                        assert rows[i].get_cloned("author_join__id") == .Some(keys[i].clone())
+                        assert rows[i].get_cloned("author_join__name") == .Some(names[i].clone())
+                    }
+                    assert PgQueryCount.observed() == 1
+                }
+            })?
+        }
+    }
+}
+
+priv fn pg_lock_more_delay(handle: u64,move write: PgLockedWrite,values: [(str,str)])
+    needs { sql.Db } fails { sql.Error,PgLockError } {
+    assert pg_lock_more_blocked(handle)?
+    let _ = sql.Db.run(.In(handle),.Query,"SELECT 1 FROM pg_sleep(0.55)",[],0)?
+    assert write.finish(values)? is .Updated(1)
+    sql.Db.commit(handle)?
+}
+
+priv fn pg_lock_more_person(table: str) -> Model needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("CREATE TABLE $table(id bigserial PRIMARY KEY,first_name text NOT NULL UNIQUE,last_name text NOT NULL,birthday text NOT NULL)",[])?
+    Model { table: table.clone(),fields: [
+        Field { name: "first_name",kind: .Text,unique: true },Field { name: "last_name",kind: .Text },
+        Field { name: "birthday",kind: .Text },
+    ] }
+}
+
+priv fn pg_lock_more_race(person: Model,handle: u64,move target: PgLockedWrite,defaults: [(str,str)])
+    needs { sql.Db,std.tasks.Tasks,std.sys.Clock } {
+    scope {
+        let writer = fork { pg_lock_more_worker(person,.Overwrite) }
+        let result: Option<()> = try pg_lock_more_delay(handle,move target,defaults)
+        let elapsed = writer.join_ok()
+        assert result.is_some() && elapsed > 500000000
+    }
+}
+
+test "postgres get_or_create.tests.UpdateOrCreateTransactionTests.test_updates_in_transaction" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let pool = sql.pg.Pool.open_url(pg_lock_more_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let table = "lock_update_${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+            let person = pg_lock_more_person(table)?
+            defer { let _ = (try sql.exec("DROP TABLE $table",[])).ok() }
+            assert person.pg_insert([("first_name","John"),("last_name","Lennon"),("birthday","1940-10-09")])? == 1
+            let handle = sql.Db.begin(.Deferred)?
+            defer { let _ = (try sql.Db.rollback(handle)).ok() }
+            let target = person.pg_prepare_update_or_create(handle,"first_name","John")?
+            assert !target.is_create()
+            pg_lock_more_race(person,handle,move target,[("birthday","1940-10-10")])
+            assert person.objects().pg_all()? == [["1","John","NotLennon","1940-10-10"]]
+        }
+    }
+}
+
+test "postgres get_or_create.tests.UpdateOrCreateTransactionTests.test_creation_in_transaction" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let pool = sql.pg.Pool.open_url(pg_lock_more_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let table = "lock_create_${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+            let person = pg_lock_more_person(table)?
+            defer { let _ = (try sql.exec("DROP TABLE $table",[])).ok() }
+            let handle = sql.Db.begin(.Deferred)?
+            defer { let _ = (try sql.Db.rollback(handle)).ok() }
+            let first = person.pg_prepare_update_or_create(handle,"first_name","John")?
+            assert first.is_create()
+            let defaults: Vec<(str,str)> = [("last_name","Doe"),("birthday","1940-10-10")]
+            // A second session commits a conflicting row between lookup and insert.
+            assert person.pg_insert([("first_name","John"),("last_name","Lennon"),("birthday","1940-10-09")])? == 1
+            let .Retry(target) = first.finish(defaults)? else { fail sql.Error.Internal }
+            assert !target.is_create()
+            pg_lock_more_race(person,handle,move target,defaults)
+            assert person.objects().pg_all()? == [["1","John","NotLennon","1940-10-10"]]
+        }
+    }
+}
+
+test "native update_or_create creates and then updates in the same live transaction" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_lock_more_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let table = "lock_guard_${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+            let person = pg_lock_more_person(table)?
+            defer { let _ = (try sql.exec("DROP TABLE $table",[])).ok() }
+            sql.tx(|mut tx: sql.Tx| {
+                let initial: Vec<(str,str)> = [("last_name","Lennon"),("birthday","1940-10-09")]
+                assert person.pg_update_or_create(tx,"first_name","John",initial)? is .Created(1)
+                assert person.pg_update_or_create(tx,"first_name","John",[("last_name","Doe")])? is .Updated(1)
+                assert person.pg_update_or_create(tx,"first_name","John",[])? is .Updated(1)
+                assert (try person.pg_prepare_update_or_create(tx.id(),"last_name","Doe")) is .Err(.Options(_))
+                assert (try person.pg_prepare_update_or_create(tx.id(),"missing","Doe")) is .Err(.Field("missing"))
+            })?
+            assert person.objects().pg_all()? == [["1","John","Doe","1940-10-09"]]
+        }
+    }
+}
+
+test "native update_or_create refuses unrelated uniqueness conflicts and restores the savepoint" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_lock_more_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let table = "lock_guard_${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+            let person = pg_lock_more_person(table)?
+            defer { let _ = (try sql.exec("DROP TABLE $table",[])).ok() }
+            let _ = sql.exec("ALTER TABLE $table ADD UNIQUE(last_name)",[])?
+            sql.tx(|mut tx: sql.Tx| {
+                let initial: Vec<(str,str)> = [("last_name","Lennon"),("birthday","1940-10-09")]
+                assert person.pg_update_or_create(tx,"first_name","John",initial)? is .Created(1)
+                let conflict: Option<PgWriteOutcome> = try person.pg_update_or_create(tx,"first_name","Julian",initial)
+                assert conflict.is_none()
+                assert person.pg_update_or_create(tx,"first_name","John",[("last_name","Doe")])? is .Updated(1)
+            })?
+            assert person.objects().pg_all()? == [["1","John","Doe","1940-10-09"]]
+        }
+    }
+}

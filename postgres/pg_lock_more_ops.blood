@@ -1,0 +1,108 @@
+namespace briar
+
+/// Save a previously loaded record. If another transaction has deleted it,
+/// fall back to inserting the original primary key. Supply all required fields.
+pub fn Model.pg_save(m: Model,id: i64,values: [(str,str)]) -> i64 needs { sql.Db } fails { sql.Error } {
+    if m.pg_update(id,values)? == 1 { return id }
+    let fresh = values.to_vec()
+    fresh.push(("id","$id"))
+    m.pg_insert(fresh)?
+}
+
+/// Locking reads go to a write connection. Resolve the alias before acquiring
+/// the pool and transaction that will execute the query.
+pub fn PgLockQuery.database(q: PgLockQuery,router: ConnectionRouter,app: str,model_name: str = "")
+    -> str fails { OrmBatch7Error } {
+    router.db_for_write(app,if model_name.is_empty() { q.base.model.table.clone() } else { model_name.clone() })?
+}
+
+/// Backend feature switch for dialects that place row locks directly after
+/// the table. The alternate form is for SQL inspection, not PostgreSQL execution.
+pub fn PgLockQuery.statement(q: PgLockQuery,after_from: bool = false) -> str fails { PgLockError } {
+    if !after_from { return q.compile()?.statement }
+    if !q.joins.is_empty() { fail PgLockError.Options("After-FROM placement requires a single table.") }
+    let fields = [pg_lock_name("id")?].to_vec()
+    for f in q.base.model.fields { fields.push(pg_lock_name(f.name)?) }
+    let args: Vec<bsqlite.OwnedVal> = []
+    let suffix = db_suffix(q.base,.PostgreSQL,mut args) ?? fail PgLockError.Options("Invalid queryset.")
+    let table = pg_lock_name(q.base.model.table)?
+    let projection = std.text.join(fields,", ")
+    "SELECT $projection FROM $table${pg_lock_clause(q)?}$suffix"
+}
+
+/// A two-phase update_or_create for a single unique lookup. Compute defaults
+/// only after prepare. A conflicting INSERT returns a newly locked target,
+/// so callable defaults can be computed again before updating the winner.
+/// Use the same READ COMMITTED database session through finish, and roll back on errors.
+/// A transaction handle is the value of tx.id() or sql.Db.begin().
+pub struct PgLockedWrite {
+    priv model: Model,
+    priv key: str,
+    priv value: str,
+    priv transaction: u64,
+    priv pk: Option<i64>,
+}
+
+pub enum PgWriteOutcome {
+    Created(i64), Updated(i64), Retry(PgLockedWrite),
+}
+
+pub fn PgLockedWrite.is_create(w: PgLockedWrite) -> bool { w.pk.is_none() }
+
+priv fn pg_lock_more_primary(m: Model,handle: u64,key: str,value: str)
+    -> Option<i64> needs { sql.Db } fails { PgLockError } {
+    let source = m.objects()
+    source.filter(key,.Eq,value)
+    let rows = source.pg_select_for_update()?.compile(["id"])?.execute(.In(handle))?
+    if rows.is_empty() { return .None }
+    if rows.len() != 1 { fail PgLockError.Multiple }
+    .Some(std.num.parse_i64(rows[0][0]) ?? fail PgLockError.Database(.Decode))
+}
+
+pub fn Model.pg_prepare_update_or_create(m: Model,handle: u64,key: str,value: str)
+    -> PgLockedWrite needs { sql.Db } fails { PgLockError } {
+    let field = m.field(key) ?? fail PgLockError.Field(key.clone())
+    if !field.unique && key != "id" { fail PgLockError.Options("An update_or_create lookup must be unique.") }
+    let pk = pg_lock_more_primary(m,handle,key,value)?
+    PgLockedWrite { model: m.clone(),key: key.clone(),value: value.clone(),transaction: handle,pk }
+}
+
+priv fn pg_lock_more_create(m: Model,values: [(str,str)]) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.savepoint(|| { m.pg_insert(values)? })?
+}
+
+pub fn PgLockedWrite.finish(move w: PgLockedWrite,defaults: [(str,str)]) -> PgWriteOutcome
+    needs { sql.Db } fails { PgLockError, sql.Error } {
+    for (name,_) in defaults {
+        if name == w.key || name == "id" { fail PgLockError.Field(name.clone()) }
+    }
+    if w.pk is .Some(id) {
+        if !defaults.is_empty() {
+            let count = provide { sql.InTx(w.transaction) } { w.model.pg_update(id,defaults)? }
+            if count != 1 { fail PgLockError.Missing }
+        }
+        return .Updated(id)
+    }
+    let fresh = defaults.to_vec()
+    fresh.push((w.key.clone(),w.value.clone()))
+    let outcome = provide { sql.InTx(w.transaction) } { try pg_lock_more_create(w.model,fresh) }
+    match outcome {
+        .Ok(id) => .Created(id),
+        .Err(.UniqueViolation) => {
+            let next = w.model.pg_prepare_update_or_create(w.transaction,w.key,w.value)?
+            if next.is_create() { fail sql.Error.UniqueViolation }
+            .Retry(move next)
+        }
+        .Err(e) => fail e,
+    }
+}
+
+/// Constant defaults convenience wrapper. For deferred defaults use the
+/// two-phase API and resolve them again when finish returns Retry.
+pub fn Model.pg_update_or_create(m: Model,tx: sql.Tx,key: str,value: str,defaults: [(str,str)])
+    -> PgWriteOutcome needs { sql.Db } fails { PgLockError, sql.Error } {
+    let first = m.pg_prepare_update_or_create(tx.id(),key,value)?
+    let result = first.finish(defaults)?
+    if result is .Retry(next) { return next.clone().finish(defaults)? }
+    result
+}
