@@ -38,6 +38,13 @@ class OnlyMapping(pickle.Unpickler):
 def examples():
     yield from ({}, {"a": ["1", "2"], "b": ["3"]}, {"a": []}, {"a": ["1"], "k": []},
                 {"a": ["a"]}, {"first": [], "last": ["x"]}, {str(i): [str(i)] for i in range(310)})
+    shared = ["first", "last"]
+    yield {"a": shared, "b": shared}
+    empty = []
+    yield {"a": empty, "b": empty}
+    for size in (999, 1000, 1001, 2001):
+        yield {"k": ["x"] * size}
+        yield {str(i): ["1"] for i in range(size)}
     randomizer = random.Random(1205)
     options = ["one", "two", "☂", "東京", "Å" * 140, "\x00", ""]
     for _ in range(200):

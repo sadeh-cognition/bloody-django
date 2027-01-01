@@ -100,7 +100,7 @@ For redirect destinations use `redirect_target_allowed`. The Django utility `url
 Use `format_lazy` with a literal `.Text` or a translatable `.Message`. Pass the current `Translator` to `render`. The result is plain text. Escape it in the target output context.
 
 ```blood
-let env = LazyFormatBindings {}
+let env = LazyFormatBindings.new()
 let line = format_lazy(.Text("{0[project]} / {name}"),[.Mapping("labels")],[("name",.Text("issue"))])
 env.set("labels","project",.Text("April"))
 assert line.render(tr,env)? == "April / issue"
@@ -108,4 +108,4 @@ env.set("labels","project",.Text("May"))
 assert line.render(tr,env)? == "May / issue"
 ```
 
-Fields support automatic or numbered positions, keyword names and one sequence or mapping index. Full Python format specifications and arbitrary attribute access remain unsupported.
+Fields support automatic or numbered positions, keyword names and up to 64 nested sequence or mapping indexes. Full Python format specifications and arbitrary attribute access remain unsupported.

@@ -4,7 +4,7 @@ Briar's default authentication service uses libsodium Argon2id. The Django compa
 
 ## Passwords
 
-`DjangoPasswords {}` writes the Django 5.2 PBKDF2-SHA256 encoding through OpenSSL and verifies it with a libsodium constant-time comparison. Use `make_password(.Text(value))` or `make_password(.Bytes(bytes))` to encode a password, or `.Null` for an unusable password. For application accounts prefer the higher-level store below, which performs validation. Password hashing and verification need the `DjangoCrypto`, `PasswordEngine` and random service providers.
+`DjangoPasswords.new()` writes the Django 5.2 PBKDF2-SHA256 encoding through OpenSSL and verifies it with a libsodium constant-time comparison. Use `make_password(.Text(value))` or `make_password(.Bytes(bytes))` to encode a password, or `.Null` for an unusable password. For application accounts prefer the higher-level store below, which performs validation. Password hashing and verification need the `DjangoCrypto`, `PasswordEngine` and random service providers.
 
 Set the desired work factor with `with_rounds()`. It defaults to one million iterations and accepts settings between one and four million inclusive. Historical encodings can specify fewer iterations. Larger values, malformed records and unknown algorithms fail verification. Plaintext is limited to 4096 bytes. Supported salts are ASCII, with no dollar signs, NUL or line breaks and at most 64 bytes. Always let the policy generate fresh random salts when issuing credentials. Use the low-level explicit salt argument only for interoperability tests.
 

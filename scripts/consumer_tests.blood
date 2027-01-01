@@ -794,3 +794,216 @@ test "a generated site protects profile deletion and can retain unlisted records
         assert briar.db_rows(mut db,"SELECT owner IS NULL FROM library_album",[])? == [["1"]]
     }
 }
+
+test "a generated site can mix ordinary SQLite reads and nullable REGEXP projections" {
+    provide { std.sys.Host } {
+        let db = briar.open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let cursor = briar.BackendCursor.new(true)
+        let _ = db.exec("CREATE TABLE entry(id INTEGER PRIMARY KEY,title TEXT); INSERT INTO entry VALUES(1,'café 17'),(2,'tea'),(3,NULL)")?
+        cursor.query(mut db,"SELECT id,title FROM entry ORDER BY id")?
+        assert cursor.fetchone()? == .Some(["1","café 17"])
+        let matches = cursor.query_typed(mut db,"SELECT title REGEXP %s FROM entry ORDER BY id",
+            .Positional([bsqlite.OwnedVal.text("[0-9]+$")]))?
+        assert matches.columns.len() == 1 && matches.len() == 3
+        assert matches.cell(0,0) is .Some(.Int(1))
+        assert matches.cell(1,0) is .Some(.Int(0))
+        assert matches.cell(2,0) is .Some(.Null)
+        assert cursor.fetchone()?.is_none()
+        let ordinary = cursor.query_typed(mut db,"SELECT 'x REGEXP y' AS title,NULL AS absent,'' AS blank")?
+        assert ordinary.columns.len() == 3 && ordinary.columns[0].name == "title"
+        let .Some(.Text(bytes)) = ordinary.cell(0,0) else { fail bsqlite.Error.Mismatch }
+        assert std.text.from_utf8_slice(bytes)? == "x REGEXP y"
+        assert ordinary.cell(0,1) is .Some(.Null)
+        let .Some(.Text(empty)) = ordinary.cell(0,2) else { fail bsqlite.Error.Mismatch }
+        assert empty.is_empty()
+        assert (try cursor.query(mut db,"SELECT title REGEXP '[' FROM entry")) is .Err(.Mismatch)
+        cursor.query(mut db,"SELECT title FROM entry WHERE id=%s",.Positional([.Int(2)]))?
+        assert cursor.fetchall()? == [["tea"]]
+        assert cursor.queries().len() == 4
+        cursor.close()
+        assert (try cursor.query_typed(mut db,"SELECT 1")) is .Err(.Usage)
+    }
+}
+
+test "a generated app can restore cyclic database snapshots and reject a broken replacement atomically" {
+    provide { std.sys.Host } {
+        let db = briar.open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE note(id INTEGER PRIMARY KEY,title TEXT NOT NULL UNIQUE,peer_id INTEGER REFERENCES note(id) ON DELETE SET NULL)")?
+        let _ = db.exec("INSERT INTO note(id,title) VALUES(7,'day'); INSERT INTO note VALUES(21,'night',7); UPDATE note SET peer_id=21 WHERE id=7")?
+        let model = briar.Model { table: "note",fields: [
+            briar.Field { name: "title",kind: .Text,unique: true },
+            briar.Field { name: "peer_id",kind: .Foreign("note"),nullable: true },
+        ] }
+        let shape = briar.FixtureModel { table: "note",label: "journal.note",natural_key: ["title"],fields: [
+            briar.FixtureField { name: "title" },
+            briar.FixtureField { name: "peer",column: "peer_id",kind: .Foreign("journal.note") },
+        ] }
+        let policy = briar.SnapshotManager { label: shape.label.clone(),model,default_scope: briar.Q.compare("title",.Ne,"night") }
+        assert policy.objects().count(mut db)? == 1
+        let config = briar.DatabaseSnapshot { codec: briar.FixtureCodec.new([shape])?,
+            migrated_apps: ["journal"],managers: [policy] }
+        let data = config.serialize_db_to_string(mut db)?
+        assert data.contains("\"peer\": 21") && data.contains("\"peer\": 7")
+        let _ = db.exec("DELETE FROM note")?
+        config.deserialize_db_from_string(mut db,data)?
+        let pairs = "SELECT n.title,p.title FROM note n JOIN note p ON p.id=n.peer_id ORDER BY n.id"
+        assert briar.db_rows(mut db,pairs,[])? == [["day","night"],["night","day"]]
+        let broken = data.replace("day","morning").replace("\"peer\": 7","\"peer\": 98")
+        let rejected = false
+        config.deserialize_db_from_string(mut db,broken) catch {
+            bsqlite.Error.Constraint => { rejected = true }
+            err => fail err,
+        }
+        assert rejected && !db.is_in_transaction()
+        assert briar.db_rows(mut db,"PRAGMA foreign_keys",[])? == [["1"]]
+        assert config.serialize_db_to_string(mut db)? == data
+    }
+}
+
+test "a generated site retires SQLite sessions only after releasing all sharing grants" {
+    provide { std.sys.Host } {
+        let connections = briar.ThreadDatabases.new([("default",":memory:"),("archive",":memory:")])?
+        defer briar.ThreadDatabases.dispose(move connections)
+        let live = connections.connection()?
+        let history = connections.connection("archive")?
+        assert live != history && connections.all()? == [live,history]
+        connections.execute(live,"CREATE TABLE note(title TEXT UNIQUE)")?
+        connections.execute(live,"INSERT INTO note(title) VALUES(?)",["first"])?
+        assert (try connections.execute(live,"INSERT INTO note(title) VALUES(?)",["first"])) is .Err(.Constraint)
+        assert connections.query(live,"SELECT title FROM note")? == [["first"]]
+        connections.grant(history)?
+        connections.grant(history)?
+        connections.release(history)?
+        assert (try connections.retire()) is .Err(.Usage)
+        assert connections.query(live,"SELECT title FROM note")? == [["first"]]
+        connections.release(history)?
+        connections.retire()?
+        assert (try connections.query(live,"SELECT 1")) is .Err(.Usage)
+        assert (try connections.close(history)) is .Err(.Usage)
+        let fresh = connections.connection()?
+        assert fresh != live && fresh != history
+        assert connections.query(fresh,"SELECT COUNT(*) FROM sqlite_schema WHERE name='note'")? == [["0"]]
+    }
+}
+
+// Django 5.2.20 tests/auth_tests/test_hashers.py vectors, see compatibility/LICENSE.Django.
+test "a generated site can verify Django PBKDF2 records with an explicit legacy read policy" {
+    provide { std.sys.Host, briar.DjangoCrypto, briar.PasswordEngine } {
+        let policy = briar.DjangoPasswords.ordered([briar.DjangoPasswordHasher.sha256()])?
+        let sample = briar.DataValue.Text("lètmein")
+        let current = r"pbkdf2_sha256$1000000$seasalt2$egbhFghgsJVDo5Tpg/k9ZnfbySKQ1UQnBYXhR97a7sk="
+        assert policy.make_password(sample,.Some("seasalt2"))? == current
+        assert policy.check_password(sample,current)?
+        let legacy = r"pbkdf2_sha1$1000000$seasalt2$3R9hvSAiAy5ARspAFy5GJ/2rjXo="
+        assert !policy.check_password(sample,legacy)?
+        let reader = briar.DjangoPasswords.ordered([
+            briar.DjangoPasswordHasher.sha256(), briar.DjangoPasswordHasher.sha1(),
+        ])?
+        let outcome = reader.verify_password(sample,legacy)?
+        assert outcome.valid && outcome.upgrade
+        assert reader.make_password(sample)?.starts_with(r"pbkdf2_sha256$1000000$")
+        assert (try reader.with_rounds(999999)).is_err()
+        assert (try reader.with_rounds(4000001)).is_err()
+    }
+}
+
+test "a generated site upgrades a Django credential only after validating the account" {
+    provide { std.sys.Host, std.tasks.PoolTasks, briar.DjangoCrypto, briar.PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("consumer-pbkdf2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("accounts.sqlite")?
+        let db = briar.open_database(path)?
+        defer bsqlite.Database.close(move db)
+        let models = briar.auth_models()
+        models.push(briar.auth_user_profile_model())
+        briar.db_migrate(mut db,[briar.Migration { version: 1, models }],1)?
+        let users = briar.DjangoUserStore { database: briar.SessionDatabase.new(path)? }
+        let secret = "sample passphrase for a disposable database"
+        let account = users.create_user("test_member",secret,"member@example.com")?
+        let ids = [account.user.id.clone()]
+        let select = "SELECT password FROM auth_user WHERE id=?"
+        let before = briar.db_rows(mut db,select,ids)?
+        assert before.len() == 1 && before[0][0].starts_with(r"pbkdf2_sha256$1000000$")
+        users.passwords = users.passwords.with_rounds(1000001)?
+        assert !users.check_password(account,"incorrect")?
+        assert briar.db_rows(mut db,select,ids)? == before
+        assert users.acheck_password(account,secret)?
+        let after = briar.db_rows(mut db,select,ids)?
+        assert after.len() == 1 && after[0][0] != before[0][0]
+        assert users.passwords.get_hasher()?.decode(after[0][0])?.iterations == 1000001
+        assert briar.db_exec(mut db,"UPDATE auth_user SET is_active=0 WHERE id=?",ids)? == 1
+        assert !users.check_password(account,secret)?
+        assert briar.db_rows(mut db,select,ids)? == after
+    }
+}
+
+test "repeated query fields survive public form binding and URL encoding in a generated app" {
+    let query = briar.QueryDict.parse("tags=x%2By&title=May+notes&tags=%E6%9D%B1%E4%BA%AC&note=&tags=x%2By")
+    let data = query.multi()
+    assert data.keys() == ["tags","title","note"]
+    assert data.getlist("tags") == ["x+y","東京","x+y"]
+    assert data.getlist("note") == [""]
+    let params = briar.UrlParameters.from_lists(data)
+    assert params.encode(true)? == "tags=x%2By&tags=%E6%9D%B1%E4%BA%AC&tags=x%2By&title=May+notes&note="
+    let entry = briar.FormPresentation.new("Entry")
+    entry.add(briar.FormField { name: "title" })
+    entry.add(briar.FormField { name: "tags",kind: .MultipleSelect,choices: [("x+y","Algebra"),("東京","Tokyo")] })
+    let view = entry.present_lists(data)?
+    assert view.is_valid()
+    assert view.cleaned_data()?.lookup("tags") == .Some(.Many([.Text("x+y"),.Text("東京"),.Text("x+y")]))
+    let instance = entry.instance(.Some(query))
+    let copy = instance.data()
+    copy.appendlist("tags","unlisted")
+    assert !entry.present_lists(copy)?.is_valid()
+    assert instance.is_valid()?
+    assert instance.cleaned_data()?.lookup("tags") == view.cleaned_data()?.lookup("tags")
+    assert instance.cleaned_data()?.lookup("title") == .Some(.Text("May notes"))
+}
+
+test "public multivalue codec round trips empty rows, empty strings and ordered changes" {
+    let original = briar.MultiValueDict.from_lists<str>([("a",["1","2"]),("b",[]),("c",[""])])
+    let copy = original.duplicate()
+    copy.extend(briar.MultiValueDict.from_lists<str>([("a",["3"]),("d",[]),("b",["☂"])]))
+    assert original.getlist("a") == ["1","2"] && original.getlist("b").is_empty()
+    assert copy.lists() == [("a",["1","2","3"]),("b",["☂"]),("c",[""]),("d",[])]
+    for protocol in [4u8,5u8] {
+        let wire = copy.pickle(protocol)?
+        assert wire[1] == protocol
+        let restored = briar.MultiValueDict.unpickle(wire)?
+        assert restored.lists() == copy.lists()
+        restored.set("a","4")
+        assert restored.getlist("a") == ["4"] && copy.getlist("a") == ["1","2","3"]
+        wire.push(0)
+        assert (try briar.MultiValueDict.unpickle(wire)) is .Err(.Invalid)
+    }
+    assert (try copy.pickle(3)) is .Err(.Unsupported)
+    let raw = briar.MultiValueDict.from_mapping<str>([("null",.Null),("empty",.Values([]))])
+    assert raw.getlist_or("absent","missing") is .Err("missing")
+    assert raw.getlist_or("null","missing") is .Ok(.None)
+    assert raw.getlist_or("empty","missing").ok() == .Some(.Some([]))
+    assert (try raw.pickle()) is .Err(.Unsupported)
+}
+
+test "a generated app can defer translations and reuse a format with changing data" {
+    let catalog = briar.Catalog.new()
+    let source = "{{{0[topic]}}} {tag[1]} by {writer}"
+    catalog.add("fr",source,"{tag[1]} par {writer} ({{{0[topic]}}})")
+    catalog.add_context("fr",briar.ContextMessage { id: "May",context: "month",translation: "Mai" })
+    let tr = briar.Translator.new(catalog)
+    let line = briar.format_lazy(.Message(briar.gettext_lazy(source)),[.Mapping("labels")],
+        [("tag",.Tuple(["draft","issue"])),("writer",.Text("A & B"))])
+    let env = briar.LazyFormatBindings.new()
+    assert (try line.render(tr,env)) is .Err(.Missing)
+    env.set("labels","topic",.Message(briar.gettext_lazy("May","month")))
+    assert line.render(tr,env)? == "{May} issue by A & B"
+    let french = tr.override(.Some("fr"))
+    assert line.render(french,env)? == "issue par A & B ({Mai})"
+    env.set("labels","topic",.Text("<June>"))
+    let ctx = briar.Context.new()
+    ctx.set("line",line.render(tr,env)?)
+    assert briar.render_template("{{ line }}",ctx)? == "{&lt;June&gt;} issue by A &amp; B"
+    let mixed = briar.format_lazy(.Text("{0} {}"),[.Text("x")])
+    assert (try mixed.render(tr)) is .Err(.Syntax)
+}
