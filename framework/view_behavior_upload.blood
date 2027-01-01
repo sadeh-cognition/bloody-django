@@ -1,0 +1,140 @@
+namespace briar
+
+/// Mutable request state before the gateway has assigned a method or path.
+/// The request factory and parsed transport remain the HTTP entry points.
+pub struct HttpRequest {
+    pub method: str = "",
+    pub path: str = "",
+    pub query: QueryDict = QueryDict {},
+    pub post: QueryDict = QueryDict {},
+    pub cookies: QueryDict = QueryDict {},
+    pub meta: QueryDict = QueryDict {},
+    pub files: Vec<UploadedFile> = [],
+    pub content_type: Option<str> = .None,
+    pub content_params: Option<QueryDict> = .None,
+    pub resolver_match: Option<Resolution> = .None,
+    pub session: QueryDict = QueryDict {},
+}
+
+pub fn HttpRequest.from_web(req: WebRequest) -> HttpRequest {
+    let cookies = QueryDict {}
+    for pair in req.cookies.split(";") {
+        if (try pair.find("=")) is .Ok(i) {
+            cookies.pairs.push((pair[0..i].trim().clone(),pair[i+1..pair.len()].trim().clone()))
+        }
+    }
+    let method = client_method_name(req.method)
+    let meta = QueryDict.from_pairs([("REQUEST_METHOD",method.clone()),("PATH_INFO",req.path.clone())])
+    let output = HttpRequest {method: move method,path: req.path.clone(),query: req.query.clone(),post: req.post.clone(),
+        files: req.files.clone(),resolver_match: req.resolver_match(),meta: move meta,cookies: move cookies}
+    if !req.content_type.is_empty() {
+        output.content_type = .Some(request_media(req.content_type))
+        let params = QueryDict {}
+        let sections = req.content_type.split(";")
+        for i in 1..sections.len() {
+            let item = sections[i]
+            if (try item.find("=")) is .Ok(index) {
+                params.pairs.push((item[0..index].trim().clone(),item[index+1..item.len()].trim().clone()))
+            }
+        }
+        output.content_params = .Some(move params)
+    }
+    output
+}
+
+pub fn HttpRequest.get_files(req: HttpRequest,name: str) -> Vec<UploadedFile> {
+    let result: Vec<UploadedFile> = []
+    for file in req.files { if file.field == name { result.push(file.clone()) } }
+    result
+}
+
+pub fn HttpRequest.repr(req: HttpRequest) -> str {
+    let path = req.path.clone()
+    if !path.is_empty() && !req.query.pairs.is_empty() { path.push("?${req.query.urlencode()}") }
+    format_http_request_repr("HttpRequest",req.method,path)
+}
+
+/// A seekable body can reveal its actual length even for an understated
+/// header. For non-seekable WSGI input use only a transport-enforced bound.
+@derive(Copy)
+pub struct MemoryFileUploadHandler {
+    pub max_memory: u64 = 2621440,
+    pub activated: bool = false,
+}
+
+pub fn MemoryFileUploadHandler.seekable(mut handler: MemoryFileUploadHandler,mut file: ContentFile,reported: Option<u64>)
+    fails { FileError } {
+    let length = reported
+    if file.seekable() {
+        file.seek(file.size())?
+        length = .Some(file.tell())
+        file.seek(0)?
+    }
+    handler.activated = length is .Some(n) && memory_upload_activated(n,handler.max_memory)
+}
+
+pub fn MemoryFileUploadHandler.wsgi(mut handler: MemoryFileUploadHandler,stream: LimitedStream,reported: Option<u64>) {
+    handler.activated = reported is .Some(n) && n >= stream.remaining() && memory_upload_activated(n,handler.max_memory)
+}
+
+pub enum UploadProcessingError { Parser(str), Attribute(str), Value(str), Request(RequestBodyError) }
+pub enum UploadDecision { Continue, Parsed(Multipart), Custom(str,str), Reject(str) }
+
+/// Handlers run before parsing, with the original bounded bytes. A terminal
+/// decision is cached. A handler cannot be registered after the first read.
+pub struct MultipartPipeline {
+    priv request: RequestBody,
+    priv boundary: str,
+    priv handlers: Vec<fn([u8],str) -> UploadDecision>,
+    priv decision: Option<UploadDecision> = .None,
+    priv rejected: Option<UploadProcessingError> = .None,
+}
+
+pub fn MultipartPipeline.new(media: str,length: str,body: [u8],handlers: [fn([u8],str) -> UploadDecision] = [],
+    max_bytes: u64 = 1048576,limits: RequestLimits = RequestLimits {}) -> MultipartPipeline fails { UploadProcessingError } {
+    let declared = std.num.parse_i64(length) ?? 0
+    validate_multipart_header(media,declared,handlers.len) catch {
+        WebBatch12Error.ValueError(msg) => fail UploadProcessingError.Parser(msg.clone()),
+        _ => fail UploadProcessingError.Parser("Invalid multipart request")
+    }
+    let boundary = upload_boundary(media) ?? fail UploadProcessingError.Parser("Invalid boundary in multipart: $media")
+    let request = RequestBody.new(.Post,media,body,.Some(declared.to_u64()),1000,max_bytes,limits) catch {
+        reason => fail UploadProcessingError.Request(reason)
+    }
+    MultipartPipeline {request: move request,boundary: move boundary,handlers: handlers.to_vec()}
+}
+
+pub fn MultipartPipeline.content_length(p: MultipartPipeline) -> u64 { p.request.declared }
+
+pub fn MultipartPipeline.prepend(mut p: MultipartPipeline,handler: fn([u8],str) -> UploadDecision)
+    fails { UploadProcessingError } {
+    if p.decision.is_some() || p.rejected.is_some() {
+        fail UploadProcessingError.Attribute("You cannot alter upload handlers after the upload has been processed.")
+    }
+    let hooks: Vec<fn([u8],str) -> UploadDecision> = [handler]
+    hooks.append_cloned(p.handlers)
+    p.handlers = move hooks
+}
+
+pub fn MultipartPipeline.parse(mut p: MultipartPipeline) -> UploadDecision fails { UploadProcessingError } {
+    if p.rejected is .Some(error) { fail error.clone() }
+    if p.decision is .Some(output) { return output.clone() }
+    if p.content_length() == 0 { p.decision = .Some(.Parsed(Multipart {})); return .Parsed(Multipart {}) }
+    for handler in p.handlers {
+        let result = handler(p.request.stream.data,p.boundary)
+        if result is .Continue { continue }
+        if result is .Reject(message) {
+            p.rejected = .Some(.Value(message.clone()))
+            fail UploadProcessingError.Value(message.clone())
+        }
+        p.decision = .Some(result.clone())
+        return result.clone()
+    }
+    load_submission(mut p.request) catch {
+        issue => { p.rejected = .Some(.Request(issue)); fail UploadProcessingError.Request(issue) }
+    }
+    let data = Multipart {pairs: p.request.form.pairs.clone()}
+    if !p.handlers.is_empty() { data.files = p.request.uploads.clone() }
+    p.decision = .Some(.Parsed(data.clone()))
+    .Parsed(move data)
+}

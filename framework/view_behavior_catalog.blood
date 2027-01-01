@@ -1,0 +1,116 @@
+namespace briar
+
+/// Files supplied by the application's trusted opener are decoded before they
+/// reach the template engine. Searches configured for page views are bypassed.
+priv fn DiagnosticTemplates.direct(mut files: DiagnosticTemplates,name: str,ctx: Context) -> str fails { TemplateError } {
+    let encoding = "utf-8"
+    let bytes = match (files.open)(name,encoding) { .Ok(data) => data.clone(), .Err(err) => fail err }
+    files.opened.push((name.clone(),encoding.clone()))
+    let source = std.text.from_utf8_slice(bytes) ?? fail TemplateError.Syntax
+    Templates.new().render_source(source,ctx)?
+}
+
+pub fn DiagnosticTemplates.default_urlconf(mut files: DiagnosticTemplates,version: str = "5.2")
+    -> HttpResponse fails { TemplateError,ResponseError } {
+    let ctx = Context.new()
+    ctx.set("version",version)
+    HttpResponse.new(files.direct("default_urlconf.html",ctx)?,200)?
+}
+
+pub fn DiagnosticTemplates.technical_404(mut files: DiagnosticTemplates,req: WebRequest,failure: DebugFailure,
+    view: DebugView = DebugView {},options: DiagnosticOptions = DiagnosticOptions {})
+    -> HttpResponse fails { TemplateError,ResponseError } {
+    if failure.resolver_path.is_some() && view.routes.is_empty() { return files.default_urlconf()? }
+    let ctx = error_view_context(req)?
+    ctx.set("reason",failure.value())
+    ctx.set("request_path",diagnostic_path(failure.resolver_path.clone() ?? req.path.clone()))
+    ctx.set("raising_view_name",options.view)
+    ctx.set_safe("report",diagnostic_not_found(view,req,failure,options)?.text()?)
+    HttpResponse.new(files.direct("technical_404.html",ctx)?,404)?
+}
+
+/// Generate only from the validated gettext instruction tree. In particular,
+/// do not splice an MO header, message, or other free text into executable JS.
+priv fn browser_plural_expression(formula: PluralFormula,at: u64) -> str fails { CatalogError } {
+    let instruction = formula.code[at]
+    let op = instruction.op
+    if op == "n" { return "n" }
+    if op == "number" { return "${instruction.literal}" }
+    let a = browser_plural_expression(formula,instruction.lhs)?
+    if op == "!" { return "Number(!$a)" }
+    let b = browser_plural_expression(formula,instruction.rhs)?
+    if op == "?" {
+        let c = browser_plural_expression(formula,instruction.alternate)?
+        return "($a ? $b : $c)"
+    }
+    if op == "/" { return "Math.trunc($a / $b)" }
+    if op == "&&" || op == "||" { return "Number(Boolean($a) $op Boolean($b))" }
+    let allowed: Vec<str> = ["+","-","*","%","==","!=","<=","<",">=",">"]
+    if !allowed.contains(op) { fail CatalogError.InvalidFormula }
+    "Number($a $op $b)"
+}
+
+priv fn BrowserCatalog.plural_index(source: BrowserCatalog,language: str,packages: [str]) -> str fails { CatalogError } {
+    let languages: Vec<str> = []
+    let code = language_tag(language)
+    catalog_candidates(mut languages,code)
+    if language_primary(code) != "en" { catalog_candidates(mut languages,source.default_language) }
+    for candidate in languages {
+        for custom in [true,false] {
+            let at = source.resources.len()
+            while at > 0 {
+                at -= 1
+                let entry = source.resources[at]
+                if entry.language != candidate || entry.locale_path != custom { continue }
+                if !custom && packages.len > 0 && !packages.to_vec().contains(entry.package) { continue }
+                let formula = entry.messages.formula
+                if !entry.messages.multiple.keys().is_empty() && !formula.code.is_empty() {
+                    return browser_plural_expression(formula,formula.code.len()-1)?
+                }
+            }
+        }
+    }
+    ""
+}
+
+pub struct JavaScriptCatalog {
+    pub source: BrowserCatalog,
+    pub packages: Vec<str> = [],
+    pub use_i18n: bool = true,
+}
+
+priv fn browser_script_source(name: str,encoding: str) -> Result<Vec<u8>,TemplateError> {
+    if name != "i18n_catalog.js" || encoding != "utf-8" { return .Err(.Missing) }
+    let source = "'use strict';\n{\nconst django = globalThis.django || (globalThis.django = {});\n"
+    source.push("{% if plural %}django.pluralidx = function(n) { return {{ plural }}; };\n")
+    source.push("{% else %}django.pluralidx = function(count) { return (count == 1) ? 0 : 1; };\n{% endif %}")
+    source.push("django.catalog = django.catalog || Object.create(null);\n")
+    source.push("{% if catalog_str %}const newcatalog = {{ catalog_str }};\n")
+    source.push("for (const key of Object.keys(newcatalog)) Object.defineProperty(django.catalog, key, {value: newcatalog[key], configurable: true, enumerable: true});\n{% endif %}")
+    source.push("django.gettext = function(id) { const d = django.catalog; if (!Object.prototype.hasOwnProperty.call(d,id)) return id; const v = d[id]; return Array.isArray(v) ? v[0] : v; };\n")
+    source.push("django.ngettext = function(id, many, n) { const d = django.catalog; if (!Object.prototype.hasOwnProperty.call(d,id)) return n == 1 ? id : many; const v = d[id]; return Array.isArray(v) ? v[django.pluralidx(n)] : v; };\n")
+    source.push("django.pgettext = function(c,id) { const key = c + '\\x04' + id; const v = django.gettext(key); return v === key ? id : v; };\n")
+    source.push("django.npgettext = function(c,id,many,n) { const key = c + '\\x04' + id; return Object.prototype.hasOwnProperty.call(django.catalog,key) ? django.ngettext(key,many,n) : django.ngettext(id,many,n); };\n")
+    source.push("for (const key of ['gettext','ngettext','pgettext','npgettext','pluralidx']) globalThis[key] = django[key];\n}\n")
+    .Ok(std.bytes.of_str(source))
+}
+
+pub fn JavaScriptCatalog.response(view: JavaScriptCatalog,request: WebRequest,mut files: DiagnosticTemplates)
+    -> HttpResponse fails { ResponseError,TemplateError,CatalogError } {
+    let language = if request.language.is_empty() { view.source.default_language.clone() } else { request.language.clone() }
+    let ctx = Context.new()
+    if view.use_i18n {
+        let messages = view.source.select(language,view.packages)
+        let json = messages.json().replace("\"__proto__\": ","[\"__proto__\"]: ")
+        if json != "{}" { ctx.set_safe("catalog_str",json) }
+        ctx.set_safe("plural",view.source.plural_index(language,view.packages)?)
+    }
+    let text = files.direct("i18n_catalog.js",ctx)?
+    HttpResponse.new(text,200,"text/javascript; charset=\"utf-8\"")?
+}
+
+pub fn JavaScriptCatalog.get(view: JavaScriptCatalog,request: WebRequest)
+    -> HttpResponse fails { ResponseError,TemplateError,CatalogError } {
+    let files = DiagnosticTemplates {open: browser_script_source}
+    view.response(request,mut files)?
+}

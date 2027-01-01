@@ -1,0 +1,134 @@
+namespace briar
+
+/// Dynamic configuration boundary for code which constructs URL patterns
+/// from application registrations. Only function values are dispatchable.
+pub enum RouteTarget {
+    Callable(fn(WebRequest) -> http.Response),
+    Instance(str),
+    Text(str),
+    Value(DataValue),
+}
+
+pub enum RouteKeywords { Defaults(Vec<(str,str)>), Invalid(str) }
+
+pub struct RegisteredPath {
+    pub pattern: Route,
+    priv invoke: fn(WebRequest) -> http.Response,
+}
+
+pub fn RegisteredPath.new(pattern: str,target: RouteTarget,name: str = "",regex: bool = false,
+    kwargs: RouteKeywords = .Defaults([]),methods: [http.Method] = [.Get])
+    -> RegisteredPath fails { WebBatch12Error } {
+    let defaults = match kwargs {
+        .Invalid(kind) => fail WebBatch12Error.TypeError("kwargs argument must be a dict, but got $kind."),
+        .Defaults(values) => values.clone(),
+    }
+    let callback = match target {
+        .Callable(view) => view,
+        .Instance(kind) => fail WebBatch12Error.TypeError("view must be a callable, pass $kind.as_view(), not $kind()."),
+        _ => fail WebBatch12Error.TypeError("view must be a callable or a list/tuple in the case of include()."),
+    }
+    let path = if pattern.starts_with("/") { pattern.clone() } else { "/$pattern" }
+    let spec = if regex { re_path(name,pattern,methods.to_vec()) } else { route(name,path,methods.to_vec()) }
+    spec.defaults = QueryDict.from_pairs(defaults)
+    RegisteredPath {pattern: move spec,invoke: callback}
+}
+
+pub fn RegisteredPath.dispatch(entry: RegisteredPath,req: WebRequest) -> http.Response {
+    let current = req.clone()
+    current.match_info = resolve([entry.pattern.clone()],req.path) ?? return http.Response.status(404)
+    if !entry.pattern.methods.contains(req.method) && !(req.method == .Head && entry.pattern.methods.contains(.Get)) {
+        return http.Response.wrong_method(view_allow(entry.pattern.methods))
+    }
+    (entry.invoke)(current).clone()
+}
+
+pub struct IncludedRoutes {
+    pub patterns: Vec<Route>,
+    pub app_name: str,
+    pub namespace_name: str,
+}
+
+/// Tuple elements after the module/pattern list. None represents a bare list.
+pub fn IncludedRoutes.new(patterns: [Route],tail: Option<Vec<str>> = .None,namespace_name: str = "")
+    -> IncludedRoutes fails { WebBatch12Error } {
+    let app = ""
+    if tail is .Some(items) {
+        if items.len() != 1 {
+            if !namespace_name.is_empty() {
+                fail WebBatch12Error.ImproperlyConfigured("Cannot override the namespace for a dynamic module that provides a namespace.")
+            }
+            let n = items.len()+1
+            fail WebBatch12Error.ImproperlyConfigured("Passing a ${n}-tuple to include() is not supported. Pass a 2-tuple containing the list of patterns and app_name, and provide the namespace argument to include() instead.")
+        }
+        app = items[0].clone()
+    }
+    if !namespace_name.is_empty() && app.is_empty() {
+        fail WebBatch12Error.ImproperlyConfigured("Specifying a namespace in include() without providing an app_name is not supported. Set the app_name attribute in the included module, or pass a 2-tuple containing the list of patterns and app_name instead.")
+    }
+    let ns = if namespace_name.is_empty() { app.clone() } else { namespace_name.clone() }
+    IncludedRoutes {patterns: patterns.to_vec(),app_name: move app,namespace_name: move ns}
+}
+
+pub fn IncludedRoutes.mount(group: IncludedRoutes,mut table: Vec<Route>,prefix: str) fails { ReverseError } {
+    if group.app_name.is_empty() { include(mut table,prefix,group.patterns) }
+    else { include_app(mut table,prefix,group.patterns,group.app_name,group.namespace_name)? }
+}
+
+/// Reverse a lazy link at the configured middleware stage. Streams capture
+/// the selected URL configuration and never consult a later request's routes.
+@derive(Copy)
+pub enum RouteMiddleware {
+    Response(fn(WebRequest,[Route],http.Response) -> Result<http.Response,ReverseError>),
+    Stream(fn(WebRequest,[Route],u64) -> Result<Option<Vec<u8>>,ReverseError>),
+}
+
+pub struct RouteReply {
+    pub response: http.Response,
+    priv generator: Option<fn(WebRequest,[Route],u64) -> Result<Option<Vec<u8>>,ReverseError>> = .None,
+    priv request: WebRequest,
+    priv routes: Vec<Route> = [],
+    priv position: u64 = 0,
+    priv finished: bool = false,
+}
+
+pub fn RouteReply.next(mut reply: RouteReply) -> Option<Vec<u8>> fails { ReverseError } {
+    if reply.finished { return .None }
+    let .Some(generate) = reply.generator else {
+        reply.finished = true
+        return .Some(reply.response.body.as_bytes().to_vec())
+    }
+    match generate(reply.request,reply.routes,reply.position) {
+        .Ok(.Some(chunk)) => { reply.position += 1; .Some(chunk.clone()) },
+        .Ok(.None) => { reply.finished = true; .None },
+        .Err(reason) => { reply.finished = true; fail reason.clone() },
+    }
+}
+
+pub fn RequestRoutes.middleware(mut scope: RequestRoutes,req: WebRequest,select: fn(WebRequest) -> Option<Vec<Route>>,
+    view: fn(WebRequest,[Route]) -> http.Response,hook: RouteMiddleware) -> RouteReply fails { ReverseError } {
+    let previous = scope.active.clone()
+    scope.active = select(req)
+    defer { scope.active = previous.clone() }
+    let routes = scope.active.clone() ?? scope.defaults.clone()
+    let current = req.clone()
+    let .Some(info) = resolve(routes,req.path) else {
+        return RouteReply {response: http.Response.status(404),request: move current}
+    }
+    current.match_info = info.clone()
+    if !info.methods.contains(req.method) && !(req.method == .Head && info.methods.contains(.Get)) {
+        return RouteReply {response: http.Response.wrong_method(view_allow(info.methods)),request: move current}
+    }
+    match hook {
+        .Response(after) => {
+            let response = view(current,routes)
+            let result = match after(current,routes,response) {
+                .Ok(value) => value.clone(),
+                .Err(reason) => fail reason.clone(),
+            }
+            RouteReply {response: move result,request: move current}
+        },
+        .Stream(generate) => RouteReply {response: http.Response.empty(200),request: move current,
+            generator: .Some(generate),routes: move routes},
+    }
+}
