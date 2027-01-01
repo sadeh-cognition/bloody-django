@@ -1,0 +1,152 @@
+namespace briar
+
+// Decode the private OGR snapshot format. Each length is checked before
+// slicing, and each geometry is validated by the bounded WKB reader.
+priv fn invalid_dataset_frame() -> OgrError { .GDALException("Invalid or unsupported OGR dataset.") }
+
+priv fn dataset_word(data: [u8],mut at: u64) -> u64 fails { OgrError } {
+    if at > data.len || data.len-at < 8 { fail invalid_dataset_frame() }
+    let bits = 0u64
+    for i in 0..8 { bits = (bits << 8u64) | data[at+7-i].to_u64() }
+    at += 8
+    bits
+}
+
+priv fn dataset_int(data: [u8],mut at: u64) -> i64 fails { OgrError } {
+    let v = dataset_word(data,mut at)?
+    if v > 0x7fffffffffffffffu64 { return -1-(std.u64.MAX-v).to_i64() }
+    v.to_i64()
+}
+
+priv fn dataset_double(data: [u8],mut at: u64) -> f64 fails { OgrError } {
+    let value = std.f64.from_bits(dataset_word(data,mut at)?)
+    if !value.is_finite() { fail invalid_dataset_frame() }
+    value
+}
+
+priv fn dataset_count(data: [u8],mut at: u64,limit: u64) -> u64 fails { OgrError } {
+    let size = dataset_word(data,mut at)?
+    if size > limit { fail invalid_dataset_frame() }
+    size
+}
+
+priv fn dataset_text(data: [u8],mut at: u64,limit: u64) -> str fails { OgrError } {
+    let size = dataset_count(data,mut at,limit)?
+    if size > data.len-at { fail invalid_dataset_frame() }
+    let start = at
+    at += size
+    std.text.from_utf8_slice(data[start..at]) ?? fail invalid_dataset_frame()
+}
+
+priv fn dataset_column(data: [u8],mut at: u64) -> OgrColumn fails { OgrError } {
+    let name = dataset_text(data,mut at,256)?
+    let kind = match dataset_int(data,mut at)? {
+        0 => OgrFieldType.Integer,
+        2 => OgrFieldType.Real,
+        4 => OgrFieldType.String,
+        9 => OgrFieldType.Date,
+        10 => OgrFieldType.Time,
+        11 => OgrFieldType.DateTime,
+        12 => OgrFieldType.Integer64,
+        _ => fail invalid_dataset_frame(),
+    }
+    let subtype = dataset_int(data,mut at)?
+    let width = dataset_int(data,mut at)?
+    let precision = dataset_int(data,mut at)?
+    OgrColumn { name,kind,subtype,width,precision }
+}
+
+priv fn dataset_value(data: [u8],mut at: u64,field: OgrColumn) -> OgrFieldValue fails { OgrError } {
+    if dataset_count(data,mut at,1)? == 0 { return .Null }
+    match field.kind {
+        .Integer | .Integer64 => {
+            let n = dataset_int(data,mut at)?
+            if field.subtype == 1 { return .Boolean(n != 0) }
+            .Integer(n)
+        },
+        .Real => .Real(dataset_double(data,mut at)?),
+        .String => .Text(dataset_text(data,mut at,131072)?),
+        .Date | .Time | .DateTime => {
+            let year = dataset_int(data,mut at)?
+            let month = dataset_int(data,mut at)?
+            let day = dataset_int(data,mut at)?
+            let hour = dataset_int(data,mut at)?
+            let minute = dataset_int(data,mut at)?
+            let second = dataset_int(data,mut at)?
+            // Django's OFTDateTime returns a naive date/time.
+            let _ = dataset_int(data,mut at)?
+            if field.kind != .Time {
+                if year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 { return .Null }
+                let days: i64 = match month {
+                    2 => if year%4 == 0 && (year%100 != 0 || year%400 == 0) { 29 } else { 28 },
+                    4 | 6 | 9 | 11 => 30,
+                    _ => 31,
+                }
+                if day > days { return .Null }
+                if field.kind == .Date { return .Date(year,month,day) }
+            }
+            if hour < 0 || minute < 0 || second < 0 || hour > 23 || minute > 59 || second > 59 { return .Null }
+            if field.kind == .Time { return .Time(hour,minute,second) }
+            .DateTime(OgrDateTime { year,month,day,hour,minute,second })
+        },
+    }
+}
+
+priv fn dataset_feature(data: [u8],mut at: u64,columns: [OgrColumn],kind: OgrGeomType,srid: Option<i64>)
+    -> OgrFeature needs { OgrApi } fails { OgrError } {
+    let fid = dataset_int(data,mut at)?
+    let n = dataset_count(data,mut at,1048576)?
+    if n > data.len-at { fail invalid_dataset_frame() }
+    let geometry: Option<OgrGeometry> = .None
+    if n > 0 { geometry = .Some(OgrGeometry.from_wkb(data[at..at+n],srid)?) }
+    at += n
+    let fields: Vec<OgrField> = []
+    for column in columns {
+        let value = dataset_value(data,mut at,column)?
+        fields.push(OgrField { column: column.clone(),value })
+    }
+    OgrFeature { fid,geom_type: kind.clone(),fields,geometry }
+}
+
+priv fn dataset_decode(path: str,data: [u8]) -> OgrDataSource needs { OgrApi } fails { OgrError } {
+    if data.len > 4194304 { fail invalid_dataset_frame() }
+    let at = 0u64
+    let driver = GdalDriver { name: dataset_text(data,mut at,64)? }
+    let count = dataset_count(data,mut at,16)?
+    if count == 0 { fail invalid_dataset_frame() }
+    let total = 0u64
+    let cells = 0u64
+    let layers: Vec<OgrLayer> = []
+    for _ in 0..count {
+        let name = dataset_text(data,mut at,1024)?
+        let geom_type = OgrGeomType.number(dataset_int(data,mut at)?)?
+        let wkt = dataset_text(data,mut at,65536)?
+        let code = dataset_text(data,mut at,16)?
+        let srid: Option<i64> = if code.is_empty() { .None } else { .Some(std.num.parse_i64(code) ?? fail invalid_dataset_frame()) }
+        let srs: Option<SpatialReference> = .None
+        if !wkt.is_empty() { srs = .Some(SpatialReference { definition: wkt,axis_order: .Traditional }) }
+        let field_count = dataset_count(data,mut at,128)?
+        let columns: Vec<OgrColumn> = []
+        for _ in 0..field_count { columns.push(dataset_column(data,mut at)?) }
+        let rows: Vec<OgrFeature> = []
+        let visible: Vec<u64> = []
+        while dataset_count(data,mut at,1)? != 0 {
+            total += 1
+            cells += field_count
+            if total > 4096 || cells > 65536 { fail invalid_dataset_frame() }
+            visible.push(rows.len())
+            rows.push(dataset_feature(data,mut at,columns,geom_type,srid)?)
+        }
+        let extent: Option<GeoBox> = .None
+        if dataset_count(data,mut at,1)? == 1 {
+            let min_x = dataset_double(data,mut at)?
+            let min_y = dataset_double(data,mut at)?
+            let max_x = dataset_double(data,mut at)?
+            let max_y = dataset_double(data,mut at)?
+            extent = .Some(GeoBox.checked(min_x,min_y,max_x,max_y) ?? fail invalid_dataset_frame())
+        }
+        layers.push(OgrLayer { name,geom_type,extent,srs,columns,rows,visible })
+    }
+    if at != data.len { fail invalid_dataset_frame() }
+    OgrDataSource { name: path.clone(),driver,layers }
+}

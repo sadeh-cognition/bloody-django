@@ -1,0 +1,87 @@
+namespace briar
+
+test "vector snapshots refuse connection strings, virtual files, unsafe names and implicit VRT" {
+    provide { std.sys.Host,OgrDatasetApi,OgrApi } {
+        for path in ["https://example.test/vector.geojson","/vsicurl/host/data.shp","PG:host=db","abc\0.shp",
+            "//share/file.shp","dir/../data.shp","dir\\data.shp","table.csv","map.tif",".vrt","file.gpkg"] {
+            assert (try VectorPath.new(path)) is .Err(.GDALException(_))
+        }
+        let path = "fixtures/test_vrt/test_vrt.vrt"
+        assert (try OgrDataSource.open(path)) is .Err(.GDALException("Local CSV VRT requires explicit trust."))
+        assert OgrDataSource.open(path,.TrustedCsvVrt)?.len() == 1
+        assert (try OgrDataSource.open(path)) is .Err(.GDALException(_))
+    }
+}
+
+priv fn open_vrt_buffers(text: str,csv: str) -> i32 needs { OgrDatasetApi } {
+    let output: Vec<u8> = Vec.filled(2048,0)
+    let empty: Vec<u8> = []
+    OgrDatasetApi.read(std.bytes.of_str("sample"),std.bytes.of_str(text),std.bytes.of_str(csv),
+        empty,empty,4,mut output.items.slice_mut(0,2048))
+}
+
+test "trusted vector VRT permits only same-stem CSV in the private directory" {
+    provide { OgrDatasetApi } {
+        let local = "<OGRVRTDataSource><OGRVRTLayer name=\"sample\"><SrcDataSource relativeToVRT=\"1\">sample.csv</SrcDataSource><GeometryType>wkbPoint</GeometryType><GeometryField encoding=\"PointFromColumns\" x=\"X\" y=\"Y\"/></OGRVRTLayer></OGRVRTDataSource>"
+        let csv = "X,Y\n1,2\n3,4\n"
+        assert open_vrt_buffers(local,csv) > 0
+        for path in ["../sample.csv","other.csv","/tmp/sample.csv","/vsimem/sample.csv","https://example.test/file.csv"] {
+            assert open_vrt_buffers(local.replace("sample.csv",path),csv) < 0
+        }
+        assert open_vrt_buffers(local.replace("relativeToVRT=\"1\"","relativeToVRT=\"0\""),csv) < 0
+        assert open_vrt_buffers(local.replace("<GeometryType>","<SrcSQL>SELECT 1</SrcSQL><GeometryType>"),csv) < 0
+        assert open_vrt_buffers(local,local) < 0
+        assert open_vrt_buffers(local,csv) > 0
+    }
+}
+
+priv fn snapshot_geojson(input: str,capacity: u64) -> (i32,Vec<u8>) needs { OgrDatasetApi } {
+    let output: Vec<u8> = Vec.filled(capacity,0)
+    let empty: Vec<u8> = []
+    let n = OgrDatasetApi.read(std.bytes.of_str("custom"),std.bytes.of_str(input),empty,empty,empty,3,
+        mut output.items.slice_mut(0,capacity))
+    (n,move output)
+}
+
+test "short buffers report a bounded full size and truncated frames are rejected" {
+    provide { OgrDatasetApi,OgrApi } {
+        let input = "{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"id\":17,\"properties\":{\"count\":-9000000000},\"geometry\":null}]}"
+        let (size,_) = snapshot_geojson(input,9)
+        assert size > 9 && size <= 4194304
+        let n = size.to_u64()
+        let (length,bytes) = snapshot_geojson(input,n)
+        assert length == size
+        for i in [0u64,1u64,8u64,n-8,n-1] {
+            assert (try dataset_decode("custom",bytes[0..i])) is .Err(.GDALException(_))
+        }
+        let source = dataset_decode("custom",bytes)?
+        let layer = source.layer(0)?
+        assert layer.len() == 1 && layer.extent.is_none()
+        let feature = layer.feature(17)?
+        assert feature.get("count")? == .Integer(-9000000000)
+        assert (try feature.geom()) is .Err(.GDALException(_))
+        assert (try layer.feature(0)) is .Err(.IndexError(_))
+        assert (try source.layer(-1)) is .Err(.IndexError(_))
+        let malformed: Vec<u8> = Vec.filled(8,255)
+        assert (try dataset_decode("bad",malformed)) is .Err(.GDALException(_))
+    }
+}
+
+test "vector snapshots bound total rows, oversized cells and invalid schema widths" {
+    provide { OgrDatasetApi } {
+        let start = "{\"type\":\"FeatureCollection\",\"features\":["
+        let feature = "{\"type\":\"Feature\",\"geometry\":null,\"properties\":{}}"
+        let tail = "]}"
+        let rows: Vec<str> = Vec.filled(4097,feature.clone())
+        let content = std.text.join(rows,",")
+        assert snapshot_geojson("$start$content$tail",64).0 < 0
+        let parts: Vec<str> = []
+        for i in 0..129 { parts.push("\"column$i\":$i") }
+        let fields = std.text.join(parts,",")
+        let too_wide = feature.replace("{}", "{$fields}")
+        assert snapshot_geojson("$start$too_wide$tail",64).0 < 0
+        let payload = std.text.from_utf8_lossy(Vec.filled(131073,65u8))
+        let long = feature.replace("{}","{\"text\":\"$payload\"}")
+        assert snapshot_geojson("$start$long$tail",64).0 < 0
+    }
+}

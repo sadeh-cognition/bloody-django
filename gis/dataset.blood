@@ -1,0 +1,116 @@
+namespace briar
+
+// Adapted from django/contrib/gis/gdal/{datasource,layer,feature,field}.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Only this scoped ABI sees borrowed buffers. Native code cannot choose
+/// filesystem paths. Each call opens a private /vsimem dataset, copies a
+/// bounded snapshot into the caller's frame, and closes all native handles.
+pub shareable extern service OgrDatasetApi {
+    priv fn read(stem: [u8],source: [u8],sibling: [u8],index: [u8],projection: [u8],
+        format: i32,mut output: [u8]) -> i32 = "briar_ogr_dataset"
+}
+
+@derive(Copy,std.Eq)
+pub enum VectorTrust { LocalFiles, TrustedCsvVrt }
+
+/// Explicit trusted local files only. This is not a filesystem sandbox:
+/// callers select trusted parent directories and must not pass upload paths.
+/// Shapefiles require a sibling DBF and SHX, and may have a PRJ. A VRT
+/// additionally requires TrustedCsvVrt and one same-stem sibling CSV.
+pub struct VectorPath {
+    priv value: str,
+    priv base: str,
+    priv stem: str,
+    priv format: i32,
+}
+
+priv fn invalid_vector_path() -> OgrError {
+    .GDALException("Expected a local vector file with a supported extension.")
+}
+
+pub fn VectorPath.new(path: str) -> VectorPath fails { OgrError } {
+    if path.is_empty() || path.len() > 4096 || path.contains(":") || path.contains("\\") ||
+        path.starts_with("//") || path.starts_with("/vsi") { fail invalid_vector_path() }
+    for byte in std.bytes.of_str(path) { if byte < 32 || byte == 127 { fail invalid_vector_path() } }
+    let parts = path.split("/")
+    if parts.contains("..") { fail invalid_vector_path() }
+    let leaf = parts[parts.len()-1].clone()
+    let (format,length) = if leaf.ends_with(".shp") { (1i32,4u64) }
+        else if leaf.ends_with(".dbf") { (2i32,4u64) }
+        else if leaf.ends_with(".geojson") { (3i32,8u64) }
+        else if leaf.ends_with(".vrt") { (4i32,4u64) }
+        else { fail invalid_vector_path() }
+    if leaf.len() <= length || leaf.len()-length > 128 || leaf.starts_with(".") { fail invalid_vector_path() }
+    let stem = leaf[0..leaf.len()-length].clone()
+    for c in std.bytes.of_str(stem) {
+        if !(std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '-' || c == '_' || c == '.') {
+            fail invalid_vector_path()
+        }
+    }
+    VectorPath { value: path.clone(),base: path[0..path.len()-length].clone(),stem,format }
+}
+
+pub fn VectorPath.join(directory: str,filename: str) -> VectorPath fails { OgrError } {
+    if filename.contains("/") || directory.is_empty() { fail invalid_vector_path() }
+    let separator = if directory.ends_with("/") { "" } else { "/" }
+    VectorPath.new("$directory$separator$filename")?
+}
+
+pub fn VectorPath.as_text(path: VectorPath) -> str { path.value.clone() }
+
+pub struct OgrDataSource {
+    pub name: str,
+    pub driver: GdalDriver,
+    pub layers: Vec<OgrLayer>,
+}
+
+pub fn OgrDataSource.len(source: OgrDataSource) -> u64 { source.layers.len() }
+pub fn OgrDataSource.as_text(source: OgrDataSource) -> str { "${source.name} (${source.driver.name})" }
+
+pub fn OgrDataSource.layer(source: OgrDataSource,index: i64) -> OgrLayer fails { OgrError } {
+    if index < 0 || index.to_u64() >= source.len() {
+        fail OgrError.IndexError("Index out of range when accessing layers in a datasource: $index.")
+    }
+    source.layers[index.to_u64()].clone()
+}
+
+pub fn OgrDataSource.named(source: OgrDataSource,name: str) -> OgrLayer fails { OgrError } {
+    for layer in source.layers { if layer.name == name { return layer.clone() } }
+    for layer in source.layers { if std.text.eq_ignore_ascii_case(layer.name,name) { return layer.clone() } }
+    fail OgrError.IndexError("Invalid OGR layer name given: $name.")
+}
+
+pub fn OgrDataSource.open(path: str,trust: VectorTrust = .LocalFiles) -> OgrDataSource
+    needs { std.sys.Fs,OgrDatasetApi,OgrApi } fails { OgrError } {
+    OgrDataSource.from_path(VectorPath.new(path)?,trust)?
+}
+
+pub fn OgrDataSource.from_path(path: VectorPath,trust: VectorTrust = .LocalFiles) -> OgrDataSource
+    needs { std.sys.Fs,OgrDatasetApi,OgrApi } fails { OgrError } {
+    if path.format == 4 && trust != .TrustedCsvVrt { fail OgrError.GDALException("Local CSV VRT requires explicit trust.") }
+    let error = OgrError.GDALException("Could not open the datasource at \"${path.value}\"")
+    let limit = if path.format == 4 { 65536u64 } else { 8388608u64 }
+    let input = std.sys.Fs.read_regular_bounded_nofollow(path.value,limit) ?? fail error.clone()
+    let sibling = std.bytes.Bytes.new()
+    let index = std.bytes.Bytes.new()
+    let projection = std.bytes.Bytes.new()
+    if path.format == 1 {
+        sibling = std.sys.Fs.read_regular_bounded_nofollow("${path.base}.dbf",8388608) ?? fail error.clone()
+        index = std.sys.Fs.read_regular_bounded_nofollow("${path.base}.shx",8388608) ?? fail error.clone()
+        projection = std.sys.Fs.read_regular_bounded_nofollow("${path.base}.prj",65536) ?? std.bytes.Bytes.new()
+    } else if path.format == 4 {
+        sibling = std.sys.Fs.read_regular_bounded_nofollow("${path.base}.csv",8388608) ?? fail error.clone()
+    }
+    let stem = std.bytes.of_str(path.stem)
+    let capacity = 32768u64
+    for _ in 0..2 {
+        let output: Vec<u8> = Vec.filled(capacity,0)
+        let n = OgrDatasetApi.read(stem,input.view_of(),sibling.view_of(),index.view_of(),projection.view_of(),path.format,mut output.items.slice_mut(0,capacity))
+        if n <= 0 || n > 4194304 { fail error.clone() }
+        let length = n.to_u64()
+        if length > capacity { capacity = length; continue }
+        return dataset_decode(path.value,output.view_of()[0..length])?
+    }
+    fail error
+}

@@ -1,0 +1,186 @@
+namespace briar
+
+// Adapted from django/contrib/gis/gdal/raster/{base,source}.py (Django 5.2.20).
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// No callback or path is accepted by the raster operations bridge. The
+/// GeoTIFF bytes, GDALInfo output and grids are copied before releasing GDAL.
+pub shareable extern service RasterOperations {
+    priv fn encode(grid: [f64],data: [u8],mut out: [u8]) -> i32 = "briar_geotiff_encode"
+    priv fn describe(data: [u8],operation: i32,mut out: [u8]) -> i32 = "briar_geotiff_describe"
+    priv fn warp(grid: [f64],pixels: [u8],mut target: [f64],kind: i32,mut out: [f64]) -> i32 = "briar_georaster_warp"
+}
+
+priv fn raster_cells(width: u64,height: u64) -> u64 fails { GisError } {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 || width*height > 1048576 {
+        fail GisError.ValueError("Raster operations support up to 1048576 pixels and 16384 per side.")
+    }
+    width*height
+}
+
+priv fn raster_grid(image: ByteRaster) -> Vec<f64> needs { SrsApi } fails { GisError } {
+    if image.bands.len() != 1 { fail GisError.ValueError("Expected one byte band.") }
+    let n = raster_cells(image.width(),image.height())?
+    let grid = image.geotransform()
+    if grid.len() != 6 || image.bands[0].pixels.len() != n {
+        fail GisError.ValueError("Invalid source grid.")
+    }
+    let code = image.srid()? ?? fail GisError.ValueError("Expected an EPSG spatial reference.")
+    grid.push(image.width().to_f64())
+    grid.push(image.height().to_f64())
+    grid.push(code.to_f64())
+    grid.push(match image.bands[0].nodata() { .Some(v) => v.to_f64(),.None => -1.0 })
+    move grid
+}
+
+pub fn ByteRaster.geotiff(image: ByteRaster) -> Vec<u8> needs { SrsApi,RasterOperations } fails { GisError } {
+    let grid = raster_grid(image)?
+    let capacity = image.width()*image.height()+16384
+    for _ in 0..2 {
+        let out: Vec<u8> = Vec.filled(capacity,0)
+        let n = RasterOperations.encode(grid,image.bands[0].pixels,mut out.items.slice_mut(0,capacity))
+        if n <= 0 || n > 16777216 { break }
+        if n.to_u64() <= capacity { return out[0..n.to_u64()].to_vec() }
+        capacity = n.to_u64()
+    }
+    fail GisError.GDALException("Could not encode GeoTIFF.")
+}
+
+priv fn raster_buffer_decode(data: [u8],name: str,writable: bool)
+    -> ByteRaster needs { RasterApi,SrsApi } fails { GisError } {
+    let msg = "Failed creating VSI raster from the input buffer."
+    if data.len < 8 || data.len > 16777216 { fail GisError.GDALException(msg) }
+    let shape: Vec<f64> = Vec.filled(12,0.0)
+    let cap = 32768u64
+    for _ in 0..2 {
+        let out: Vec<u8> = Vec.filled(cap,0)
+        let n = RasterApi.read(data,mut shape.items.slice_mut(0,12),mut out.items.slice_mut(0,cap))
+        if n <= 0 || n > 1048576 { break }
+        if n.to_u64() > cap { cap = n.to_u64(); continue }
+        for f in shape { if !f.is_finite() { fail GisError.GDALException(msg) } }
+        if shape[6] < 1.0 || shape[7] < 1.0 || shape[6] > 16384.0 || shape[7] > 16384.0 ||
+           shape[6]*shape[7] != n.to_f64() { break }
+        let band = ByteBand { cols: shape[6].to_u64(),rows: shape[7].to_u64(),
+            pixels: out[0..n.to_u64()].to_vec(),writable,
+            missing: if shape[9] < 0.0 { .None } else { .Some(shape[9].to_u8()) },
+            code: shape[10].to_i32(),color: shape[11].to_i32() }
+        return ByteRaster { name: name.clone(),driver: "GTiff",bands: [move band],writable,
+            raster_srs: SpatialReference.epsg(shape[8].to_i64())?,affine: shape[0..6].to_vec() }
+    }
+    fail GisError.GDALException(msg)
+}
+
+priv fn geotiff_text(bytes: [u8],op: i32) -> str needs { RasterOperations } fails { GisError } {
+    let output: Vec<u8> = Vec.filled(262144,0)
+    let n = RasterOperations.describe(bytes,op,mut output.items.slice_mut(0,262144))
+    if n < 0 || n > 262144 { fail GisError.GDALException("Unable to describe GeoTIFF.") }
+    std.text.from_utf8_slice(output[0..n.to_u64()]) ?? fail GisError.GDALException("Invalid UTF-8 metadata.")
+}
+
+pub struct RasterMetadata {
+    priv entries: Vec<(str,str,str)> = [],
+}
+
+pub fn RasterMetadata.domain(data: RasterMetadata,domain: str) -> Vec<(str,str)> {
+    let entries: Vec<(str,str)> = []
+    for (group,key,value) in data.entries {
+        if group == domain { entries.push((key.clone(),value.clone())) }
+    }
+    move entries
+}
+
+pub fn RasterMetadata.get(data: RasterMetadata,domain: str,key: str) -> Option<str> {
+    for (group,entry,value) in data.entries {
+        if group == domain && entry == key { return .Some(value.clone()) }
+    }
+    .None
+}
+
+/// Change the in-memory snapshot, leaving the underlying input unchanged.
+pub fn RasterMetadata.set(mut data: RasterMetadata,domain: str,key: str,value: Option<str>) fails { GisError } {
+    let invalid = "Invalid raster metadata."
+    if domain.is_empty() || domain.len() > 255 || key.is_empty() || key.len() > 1024 ||
+       key.contains("=") || key.contains("\0") || domain.contains("\0") { fail GisError.ValueError(invalid) }
+    if value is .Some(text) {
+        if text.len() > 65536 || text.contains("\0") { fail GisError.ValueError(invalid) }
+    }
+    for i in 0..data.entries.len() {
+        if data.entries[i].0 != domain || data.entries[i].1 != key { continue }
+        if value is .Some(text) { data.entries[i].2 = text.clone() }
+        else { let _ = data.entries.remove(i) ?? fail GisError.ValueError(invalid) }
+        return
+    }
+    if value is .Some(text) {
+        if data.entries.len() >= 512 { fail GisError.ValueError("Too many raster metadata entries.") }
+        data.entries.push((domain.clone(),key.clone(),text.clone()))
+    }
+}
+
+priv fn raster_domains(bytes: [u8],base: i32) -> RasterMetadata needs { RasterOperations } fails { GisError } {
+    let data = RasterMetadata {}
+    for (domain,op) in [("DEFAULT",base),("IMAGE_STRUCTURE",base+1)] {
+        let text = geotiff_text(bytes,op)?
+        for line in text.split("\n") {
+            if line.is_empty() { continue }
+            let at = line.find("=") ?? fail GisError.GDALException("Malformed GDAL metadata.")
+            data.set(domain,line[0..at].clone(),.Some(line[(at+1)..].clone()))?
+        }
+    }
+    move data
+}
+
+pub struct RasterDocument {
+    priv raster: ByteRaster,
+    priv encoded: Vec<u8> = [],
+    priv virtual_file: bool = false,
+    pub metadata: RasterMetadata = RasterMetadata {},
+    pub band_metadata: RasterMetadata = RasterMetadata {},
+}
+
+/// The image and its descriptions are snapshots, never live native handles.
+pub fn RasterDocument.memory(image: ByteRaster) -> RasterDocument fails { GisError } {
+    if image.bands.len() != 1 || image.driver != "MEM" { fail GisError.ValueError("Expected a single MEM band.") }
+    let _ = raster_cells(image.width(),image.height())?
+    RasterDocument { raster: image.clone() }
+}
+
+priv fn raster_document(bytes: [u8],name: str,virtual_file: bool,writable: bool)
+    -> RasterDocument needs { RasterApi,SrsApi,RasterOperations } fails { GisError } {
+    let image = raster_buffer_decode(bytes,name,writable)?
+    RasterDocument { raster: move image,encoded: bytes.to_vec(),virtual_file,
+        metadata: raster_domains(bytes,1)?,band_metadata: raster_domains(bytes,3)? }
+}
+
+pub fn RasterDocument.from_buffer(bytes: [u8],name: str = "/vsimem/raster.tif")
+    -> RasterDocument needs { RasterApi,SrsApi,RasterOperations } fails { GisError } {
+    if !name.starts_with("/vsimem/") || name.len() > 512 || name.contains("\0") || name.contains("\n") || name.contains("\r") {
+        fail GisError.ValueError("Invalid virtual raster name.")
+    }
+    raster_document(bytes,name,true,false)?
+}
+
+pub fn RasterDocument.virtual_tiff(image: ByteRaster,name: str)
+    -> RasterDocument needs { RasterApi,SrsApi,RasterOperations } fails { GisError } {
+    RasterDocument.from_buffer(image.geotiff()?,name)?
+}
+
+pub fn RasterDocument.image(doc: RasterDocument) -> ByteRaster { doc.raster.clone() }
+pub fn RasterDocument.name(doc: RasterDocument) -> str { doc.raster.name.clone() }
+
+pub fn RasterDocument.vsi_buffer(doc: RasterDocument) -> Option<Vec<u8>> {
+    if doc.virtual_file { .Some(doc.encoded.clone()) } else { .None }
+}
+
+pub fn RasterDocument.info(doc: RasterDocument) -> str needs { RasterOperations } fails { GisError } {
+    if doc.encoded.is_empty() { fail GisError.GDALException("Expected a GeoTIFF for GDALInfo.") }
+    let report = geotiff_text(doc.encoded,0)?
+    let result = ""
+    // GDAL saw our private VSI buffer. Only substitute the caller-visible
+    // display name in the file header. All other lines come from GDALInfo.
+    for line in report.split("\n") {
+        if line.starts_with("Files: /vsimem/briar-raster-extra-") { result.push("Files: ${doc.name()}") }
+        else { result.push(line) }
+        result.push("\n")
+    }
+    move result
+}

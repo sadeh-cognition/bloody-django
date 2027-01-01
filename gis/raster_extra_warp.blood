@@ -1,0 +1,125 @@
+namespace briar
+
+// Adapted from django/contrib/gis/gdal/raster/source.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(Copy,std.Eq)
+pub enum WarpType { Byte, Float32 }
+
+pub struct RasterWarp {
+    pub width: Option<u64> = .None,
+    pub height: Option<u64> = .None,
+    pub origin: Option<(f64,f64)> = .None,
+    pub scale: Option<(f64,f64)> = .None,
+    pub skew: Option<(f64,f64)> = .None,
+    pub name: Option<str> = .None,
+    pub datatype: WarpType = .Byte,
+}
+
+pub enum WarpPixels { Bytes(Vec<u8>), Float32(Vec<f32>) }
+
+pub struct WarpedGrid {
+    pub name: str,
+    pub driver: str,
+    pub width: u64,
+    pub height: u64,
+    pub geotransform: Vec<f64>,
+    pub srid: i64,
+    pub nodata: Option<u8>,
+    pub pixels: WarpPixels,
+}
+
+pub fn WarpedGrid.scale(grid: WarpedGrid) -> (f64,f64) { (grid.geotransform[1],grid.geotransform[5]) }
+pub fn WarpedGrid.datatype(grid: WarpedGrid) -> i32 { if grid.pixels is .Bytes(_) { 1 } else { 6 } }
+
+pub fn WarpedGrid.byte_raster(grid: WarpedGrid) -> ByteRaster needs { SrsApi } fails { GisError } {
+    if grid.pixels is .Bytes(values) {
+        let image = ByteRaster.memory(grid.width,grid.height,grid.srid,grid.nodata)?
+        image.name = grid.name.clone()
+        image.set_geotransform(grid.geotransform)?
+        image.bands[0].write(values)?
+        return move image
+    }
+    fail GisError.ValueError("Byte output required. Float32 is not implicitly truncated.")
+}
+
+priv fn perform_warp(source: ByteRaster,input: [f64],mut dest: Vec<f64>,name: str,datatype: WarpType)
+    -> WarpedGrid needs { RasterOperations } fails { GisError } {
+    let invalid = "Invalid warp result."
+    let width = dest[6].to_u64()
+    let height = dest[7].to_u64()
+    let size = raster_cells(width,height)?
+    let output: Vec<f64> = Vec.filled(size,0.0)
+    let code = if datatype == .Byte { 1i32 } else { 6i32 }
+    let count = RasterOperations.warp(input,source.bands[0].pixels,mut dest.items.slice_mut(0,10),code,
+        mut output.items.slice_mut(0,size))
+    if count <= 0 || count.to_u64() != size { fail GisError.GDALException("Could not warp raster.") }
+    let bytes: Vec<u8> = []
+    let floats: Vec<f32> = []
+    for value in output {
+        if !value.is_finite() || value < 0.0 || value > 255.0 { fail GisError.GDALException(invalid) }
+        if datatype == .Byte { bytes.push(value.to_u8()) } else { floats.push(value.to_f32()) }
+    }
+    WarpedGrid { name: name.clone(),driver: "MEM",width,height,geotransform: dest[0..6].to_vec(),
+        srid: dest[8].to_i64(),nodata: source.bands[0].nodata(),
+        pixels: if datatype == .Byte { .Bytes(move bytes) } else { .Float32(move floats) } }
+}
+
+/// Warp into a memory grid. Names are display labels, never filesystem paths.
+pub fn ByteRaster.warp(image: ByteRaster,options: RasterWarp)
+    -> WarpedGrid needs { SrsApi,RasterOperations } fails { GisError } {
+    let input = raster_grid(image)?
+    let target = input.clone()
+    let width = options.width ?? image.width()
+    let height = options.height ?? image.height()
+    let _ = raster_cells(width,height)?
+    target[6] = width.to_f64()
+    target[7] = height.to_f64()
+    if options.origin is .Some(origin) { target[0] = origin.0; target[3] = origin.1 }
+    if options.scale is .Some(scale) { target[1] = scale.0; target[5] = scale.1 }
+    if options.skew is .Some(skew) { target[2] = skew.0; target[4] = skew.1 }
+    let name = options.name ?? "${image.name}_copy.${image.driver}"
+    perform_warp(image,input,mut target,name,options.datatype)?
+}
+
+pub enum RasterReference { Integer(i64), Text(str), Srs(SpatialReference) }
+
+priv fn raster_epsg(reference: RasterReference) -> i64 needs { SrsApi } fails { GisError } {
+    let target = match reference {
+        .Integer(id) => SpatialReference.epsg(id)?,
+        .Text(code) => SpatialReference.new(code)?,
+        .Srs(srs) => srs.clone(),
+    }
+    target.srid()? ?? fail GisError.ValueError("An EPSG target is required.")
+}
+
+/// Let GDAL calculate a new grid before allocating any destination pixels.
+pub fn ByteRaster.reproject(image: ByteRaster,reference: RasterReference)
+    -> WarpedGrid needs { SrsApi,RasterOperations } fails { GisError } {
+    let input = raster_grid(image)?
+    let target = input.clone()
+    target[8] = raster_epsg(reference)?.to_f64()
+    let dummy: Vec<f64> = [0.0]
+    let size = RasterOperations.warp(input,image.bands[0].pixels,mut target.items.slice_mut(0,10),
+        0,mut dummy.items.slice_mut(0,1))
+    if size <= 0 || size > 1048576 { fail GisError.GDALException("Could not determine target raster grid.") }
+    perform_warp(image,input,mut target,"${image.name}_copy.${image.driver}",.Byte)?
+}
+
+/// Create a writable or read-only memory copy with independent pixel storage.
+pub fn ByteRaster.copy_memory(image: ByteRaster,name: Option<str> = .None) -> ByteRaster fails { GisError } {
+    if image.driver != "MEM" || image.bands.len() != 1 { fail GisError.ValueError("Expected one MEM band.") }
+    let _ = raster_cells(image.width(),image.height())?
+    let copy = image.clone()
+    copy.name = name.clone() ?? "${image.name}_copy.MEM"
+    move copy
+}
+
+pub fn ByteRaster.is_writable(image: ByteRaster) -> bool { image.writable }
+
+/// Resolve a numeric EPSG identifier, WKT with an EPSG authority, or a
+/// previously validated spatial reference before creating a memory image.
+pub fn ByteRaster.memory_with_reference(width: u64,height: u64,reference: RasterReference,
+    nodata: Option<u8> = .None) -> ByteRaster needs { SrsApi } fails { GisError } {
+    ByteRaster.memory(width,height,raster_epsg(reference)?,nodata)?
+}

@@ -22,6 +22,8 @@ CORE = ports.FRAMEWORK / "gis_engine_ext.blood"
 EVIDENCE = ports.FILES / "gis-ports.json"
 LIST = "gis_tests.geos_tests.test_mutable_list.ListMixinTest."
 SCOPES = (
+    "gis_tests.geos_tests.test_coordseq.GEOSCoordSeqTest.",
+    "gis_tests.gdal_tests.test_ds.DataSourceTest.",
     "gis_tests.test_geoforms.SpecializedFieldTest.",
     "gis_tests.test_geoforms.OSMWidgetTest.",
     "gis_tests.test_geoforms.GeometryWidgetTests.",
@@ -42,14 +44,37 @@ SCOPES = (
 )
 
 
+def fixture_names(root):
+    files = []
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            raise ValueError(f"Unexpected GIS fixture type: {path}")
+        if path.is_file():
+            files.append(path.relative_to(root).as_posix())
+    return files
+
+
+def check_vector_fixtures(data, fixtures):
+    expected = {"texas.dbf"}
+    for name in ("test_point", "test_poly", "test_vrt", "has_nulls", "cities"):
+        expected.update(f"{name}/{path}" for path in fixture_names(data / name))
+    actual = set(fixture_names(fixtures)) - {"raster.tif", "raster.u8"}
+    if actual != expected:
+        raise ValueError(f"GIS vector fixture inventory differs: {sorted(actual ^ expected)}")
+    for name in sorted(expected):
+        if (fixtures / name).read_bytes() != (data / name).read_bytes():
+            raise ValueError(f"GIS fixture differs from Django's test data: {name}")
+
+
 def source_hash():
     digest = hashlib.sha256()
     for path in [CORE, *sorted(GIS.glob("*.blood")), *sorted(GIS.glob("*.c")),
                  GIS / "package.lock", Path(__file__),
                  ports.HOME / "port_status.py", ports.HOME / "uv.lock"]:
         digest.update(path.name.encode() + b"\0" + path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
-    for path in sorted((GIS / "fixtures").iterdir()):
-        digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
+    for name in fixture_names(GIS / "fixtures"):
+        path = GIS / "fixtures" / name
+        digest.update(name.encode() + b"\0" + path.read_bytes() + b"\0")
     return digest.hexdigest()
 
 
@@ -135,6 +160,7 @@ def reference(archive, originals):
         values = [float(s) for s in (rasters / "raster.numpy.txt").read_text().split()]
         if values != list((GIS / "fixtures/raster.u8").read_bytes()):
             raise ValueError("Raster samples differ from Django's expected output")
+        check_vector_fixtures(rasters.parent, GIS / "fixtures")
         run_originals(root, originals)
 
 

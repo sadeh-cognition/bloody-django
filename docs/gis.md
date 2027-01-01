@@ -38,8 +38,18 @@ Choose a fresh workspace for `--prepare`. The last two commands replay the origi
 
 The [GeoTIFF and pixel expectations](../gis/fixtures) come from Django 5.2.20 under its [BSD license](../compatibility/LICENSE.Django). The TIFF is unchanged. The byte array stores each integer in `tests/gis_tests/data/rasters/raster.numpy.txt` as one byte in row order. The runner compares both files against the locked source distribution before executing the native port. The native test checks all 28,362 pixels independently of the Python environment's optional NumPy package.
 
+### Vector datasets and GEOS conversion
+
+The [dataset guide](gis-dataset.md) shows how to read trusted vector data and apply spatial filters. The test runner checks all components of the cities, test_point, test_poly, test_vrt and has_nulls datasets and the texas.dbf fixture against the pinned source archive. The adapter only accepts the restricted CSV-backed VRT profile with explicit opt-in. Keep untrusted uploads outside this path.
+
+The [GEOS bridge](../gis/geos_final.c) checks geometry identity including measures. The Blood conversions cover KML and GeoJSON, Point GML fragments and point transformations. These interfaces do not provide general GML or Python object serialization.
+
+### Raster conversion
+
+The [raster adapter](../gis/raster_extra.blood) supports a single grayscale byte band with at most 1,048,576 cells and 16,384 cells per side. In-memory GeoTIFFs have a 16 MiB limit. Metadata edits change the snapshot. The [warp API](../gis/raster_extra_warp.blood) supports nearest-neighbor sampling, byte or Float32 output, and EPSG reprojection. [File writes](../gis/raster_extra_storage.blood) require a trusted directory and create new owner-only files. ZIP files, PAM sidecars and compressed output are outside this adapter.
+
 ## Limits
 
-The verified GDAL 3.8.4 and GEOS 3.12.1 checkpoint includes 283 named methods. Two of Django's spatial-reference tests require GDAL 3.9 or later and remain unclaimed. The adapter tests run without a spatial database. They do not establish PostGIS or SpatiaLite support, spatial migrations, model-field storage, arbitrary reprojection pipelines, multi-band raster processing, raster warping or map administration. The [combined list](../compatibility/reports/combined-outstanding.csv) is authoritative for unresolved definitions. Core markers remain in place for adapter-only methods to preserve the SQLite inventory.
+The verified GDAL 3.8.4 and GEOS 3.12.1 checkpoint includes 323 named methods. Two of Django's spatial-reference tests require GDAL 3.9 or later and remain unclaimed. The adapter tests run without a spatial database. They do not establish PostGIS or SpatiaLite support, spatial migrations, model-field storage, arbitrary reprojection pipelines, multi-band raster processing, arbitrary raster warps or map administration. The [combined list](../compatibility/reports/combined-outstanding.csv) is authoritative for unresolved definitions. Core markers remain in place for adapter-only methods to preserve the SQLite inventory.
 
 The full verification command with `--postgres` also runs the isolated GIS suite before updating the combined report. The GIS suite itself does not need PostgreSQL or Docker.

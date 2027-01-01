@@ -17,6 +17,28 @@ LABELS = {NAME: (str(PATH), 1)}
 
 
 class TestGISVerification(unittest.TestCase):
+    def test_vector_fixture_integrity(self):
+        with tempfile.TemporaryDirectory() as work:
+            data = Path(work) / "reference"
+            fixtures = Path(work) / "fixtures"
+            for root in (data, fixtures):
+                root.mkdir()
+                (root / "texas.dbf").write_bytes(b"fixture")
+                for name in ("test_point", "test_poly", "test_vrt", "has_nulls", "cities"):
+                    (root / name).mkdir()
+                    (root / name / "data.bin").write_bytes(b"\r\n\0")
+            gis.check_vector_fixtures(data, fixtures)
+            item = fixtures / "test_poly/data.bin"
+            item.write_bytes(b"\n\0")
+            with self.assertRaisesRegex(ValueError, "test_poly/data.bin"):
+                gis.check_vector_fixtures(data, fixtures)
+            item.unlink()
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                gis.check_vector_fixtures(data, fixtures)
+            item.symlink_to(data / "test_poly/data.bin")
+            with self.assertRaisesRegex(ValueError, "fixture type"):
+                gis.check_vector_fixtures(data, fixtures)
+
     def test_inheritance_counts_once(self):
         entries, originals, manifest = gis.selection(INDEX, {PATH: TEST + '\ntest "extra" { assert run()? }'})
         self.assertEqual(entries, {NAME: ("django", str(PATH), 1)})
