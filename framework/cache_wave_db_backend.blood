@@ -1,0 +1,79 @@
+namespace briar
+
+@derive(Copy,std.Eq)
+pub enum CacheTableStatus { RoutedElsewhere, AlreadyExists, Created }
+
+priv fn cache_table_statement(mut c: DatabaseCache,mut db: bsqlite.Database,sql: str)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if c.record_sql && c.statements.len() < 1024 { c.statements.push(sql.clone()) }
+    let _ = db.exec(sql)?
+}
+
+/// Install a database cache only where the project's migration router
+/// allows django_cache.CacheEntry. The callback runs before any SQL.
+/// Existing tables are left untouched. A savepoint protects both DDL
+/// statements, including when a caller already owns a transaction.
+pub fn DatabaseCache.install_routed(mut c: DatabaseCache,mut db: bsqlite.Database,alias: str,
+    allow_migrate: fn(str,str,str) -> Option<bool>)
+    -> CacheTableStatus needs { std.sys.Fs } fails { bsqlite.Error } {
+    if allow_migrate(alias,"django_cache","CacheEntry") == .Some(false) { return .RoutedElsewhere }
+    let check = "SELECT name FROM sqlite_schema WHERE lower(name) = lower(?) AND type = 'table'"
+    if c.record_sql && c.statements.len() < 1024 { c.statements.push(check.clone()) }
+    if !db_rows(mut db,check,[c.table.clone()])?.is_empty() { return .AlreadyExists }
+    cache_table_statement(mut c,mut db,"SAVEPOINT briar_cache_install")?
+    errdefer {
+        let _ = try cache_table_statement(mut c,mut db,"ROLLBACK TO SAVEPOINT briar_cache_install")
+        let _ = try cache_table_statement(mut c,mut db,"RELEASE SAVEPOINT briar_cache_install")
+    }
+    // A racing installer must not attach an index to an unrelated table.
+    let template = c.create_sql()
+    let prefix = "CREATE TABLE IF NOT EXISTS "
+    if !template.starts_with(prefix) { fail bsqlite.Error.Usage }
+    let create = "CREATE TABLE ${template[prefix.len()..template.len()]}"
+    cache_table_statement(mut c,mut db,create)?
+    let index = "CREATE INDEX \"${c.table}_expires_idx\" ON ${c.quoted} (\"expires\")"
+    cache_table_statement(mut c,mut db,index)?
+    cache_table_statement(mut c,mut db,"RELEASE SAVEPOINT briar_cache_install")?
+    .Created
+}
+
+/// A single-use delete cursor for callers that require explicit statement
+/// lifetime. The count is only valid between executing and closing the
+/// prepared statement. On success delete_with_cursor returns it by value.
+@derive(Copy)
+pub struct CacheDeleteCursor {
+    priv count: Option<i64> = .None,
+    priv closed: bool = false,
+    priv accesses: u64 = 0,
+}
+
+pub fn CacheDeleteCursor.is_closed(cursor: CacheDeleteCursor) -> bool { cursor.closed }
+pub fn CacheDeleteCursor.read_count(cursor: CacheDeleteCursor) -> u64 { cursor.accesses }
+
+pub fn CacheDeleteCursor.rowcount(mut cursor: CacheDeleteCursor) -> i64 fails { bsqlite.Error } {
+    if cursor.closed { fail bsqlite.Error.Usage }
+    let n = cursor.count ?? fail bsqlite.Error.Usage
+    cursor.accesses += 1
+    n
+}
+
+priv fn cache_cursor_affected(mut cursor: CacheDeleteCursor,mut db: bsqlite.Database,
+    mut statement: bsqlite.Statement,key: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    statement.bind(1,.Text(std.bytes.of_str(key)))?
+    if statement.step(mut db)? == .Row { fail bsqlite.Error.Mismatch }
+    cursor.count = .Some(db.changes())
+    cursor.rowcount()?
+}
+
+pub fn DatabaseCache.delete_with_cursor(mut c: DatabaseCache,mut db: bsqlite.Database,mut cursor: CacheDeleteCursor,
+    key: str,version: Option<i64> = .None) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if cursor.closed || cursor.count.is_some() { fail bsqlite.Error.Usage }
+    let sql = "DELETE FROM ${c.quoted} WHERE cache_key=?"
+    if c.record_sql && c.statements.len() < 1024 { c.statements.push(sql.clone()) }
+    let statement = db.prepare(sql)?
+    let result = try cache_cursor_affected(mut cursor,mut db,mut statement,c.make_key(key,version))
+    cursor.closed = true
+    cursor.count = .None
+    date_close(move statement,mut db)?
+    result? == 1
+}
