@@ -1,0 +1,109 @@
+namespace briar
+
+/// Permissions for a dedicated local static assets tree. The mask is scoped
+/// to this collector. It never changes the process-wide umask. Constructor
+/// modes take priority over upload defaults, then the creation mask applies.
+pub struct StaticPermissions {
+    pub storage: StorageOptions = StorageOptions {},
+    pub defaults: StorageDefaults = StorageDefaults {},
+    pub creation_mask: u32 = 18,
+}
+
+priv fn static_publish_modes(config: StaticPermissions) -> (u32,u32) fails { StaticProblem } {
+    let mask = config.creation_mask
+    if mask > 511 { fail StaticProblem.Config("Invalid permission mask.") }
+    let file = config.storage.file_permissions_mode ?? config.defaults.file_mode ?? (438u32 & (511u32-mask))
+    let directory = config.storage.directory_permissions_mode ?? config.defaults.directory_mode ?? (511u32-mask)
+    if file > 511 || directory > 511 { fail StaticProblem.Config("Invalid permission mode.") }
+    if config.storage.location.is_some() {
+        fail StaticProblem.Config("Use STATIC_ROOT to choose the collection destination.")
+    }
+    (file,directory)
+}
+
+// Publish by rename from an exclusive, initially private file. Never chmod
+// an existing destination, including when another process replaced it.
+priv fn static_publish_file(root: str,name: str,data: [u8],mode: u32,directory: u32)
+    needs { std.sys.Fs,std.sys.Random,std.os.Libc } fails { StaticProblem } {
+    let path = static_local_path(root,name)?
+    let (parent,_) = storage_tail(name)
+    let dir = if parent.is_empty() { root.clone() } else { std.path.join(root,parent[0..parent.len()-1].clone()) }
+    safe_makedirs(dir,directory,true) catch { _ => fail StaticProblem.Io }
+    let token = std.enc.hex_str(std.sys.Random.bytes(20) ?? fail StaticProblem.Io)
+    let stage = std.path.join(dir,".publish-$token")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage),.CreateNew,384) ?? fail StaticProblem.Io
+    errdefer { let _ = try std.sys.Fs.remove(stage) }
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,data) catch { _ => fail StaticProblem.Io }
+        let info = std.sys.Fs.stat_fd(fd) ?? fail StaticProblem.Io
+        if info.kind != .File || info.nlink != 1 { fail StaticProblem.UnsafePath }
+        std.os.fchmod(fd.borrow().raw_fd(),mode) catch { _ => fail StaticProblem.Io }
+        std.sys.Fs.sync(fd,.Stable) catch { _ => fail StaticProblem.Io }
+        let fresh = std.sys.Fs.lstat(stage) ?? fail StaticProblem.Io
+        if fresh.dev != info.dev || fresh.inode != info.inode || fresh.nlink != 1 { fail StaticProblem.UnsafePath }
+    }
+    std.sys.Fs.close(move fd) catch { _ => fail StaticProblem.Io }
+    static_output_path(root,name)?
+    std.sys.Fs.rename(stage,path) catch { _ => fail StaticProblem.Io }
+}
+
+priv fn static_publish_candidates(settings: StaticSettings,options: CollectOptions,root: Option<str>,mut result: StaticCollection)
+    -> Vec<StaticBuild> needs { std.sys.Fs } fails { StaticProblem } {
+    if options.manifest || options.prune || options.confirm.is_some() {
+        fail StaticProblem.Config("This collector supports plain, non-interactive publication only.")
+    }
+    let files: Vec<StaticBuild> = []
+    let reserved = StaticReservations {}
+    let seen: Map<str,bool> = Map.new()
+    let remaining = settings.max_total_bytes
+    for candidate in settings.list(options)? {
+        let name = candidate.name.clone()
+        if seen.contains(name) {
+            result.shadowed.push(name.clone())
+            if options.verbosity > 0 { result.output.push("Found another file with the destination path '$name'. Ignored.\n") }
+            continue
+        }
+        seen.insert(name.clone(),true)
+        static_reserve(mut reserved,name)?
+        if root is .Some(target) { static_output_path(target,name)? }
+        let body = static_read(candidate.path,std.num.min(remaining,settings.max_file_bytes))?
+        remaining -= body.len()
+        files.push(StaticBuild { name: move name,source: candidate.path.clone(),bytes: move body,versioned: "" })
+    }
+    move files
+}
+
+priv fn static_publish_record(mut report: StaticCollection,options: CollectOptions,file: StaticBuild) {
+    report.copied.push(file.name.clone())
+    if options.verbosity >= 2 {
+        let action = if options.dry_run { "Would copy" } else { "Copying" }
+        report.output.push("$action '${file.source}'\n")
+    }
+}
+
+priv fn static_publish_summary(mut report: StaticCollection,options: CollectOptions,destination: str) {
+    if options.verbosity > 0 {
+        let action = if options.dry_run { "would be copied" } else { "copied" }
+        let label = if report.copied.len() == 1 { "file" } else { "files" }
+        report.output.push("${report.copied.len()} static $label $action to '$destination'.\n")
+    }
+}
+
+/// Plain POSIX collection into an application-owned directory. Validate
+/// containment, all file names, conflicts and size policies before writing.
+/// Directory modes affect only newly created directories.
+pub fn StaticSettings.collect_with_permissions(settings: StaticSettings,policy: StaticPermissions,options: CollectOptions = CollectOptions {})
+    -> StaticCollection needs { std.sys.Fs,std.sys.Random,std.os.Libc } fails { StaticProblem } {
+    let (file_mode,dir_mode) = static_publish_modes(policy)?
+    let root = static_output_root(settings)?
+    let report = StaticCollection {}
+    let files = static_publish_candidates(settings,options,.Some(root.clone()),mut report)?
+    if !options.dry_run { safe_makedirs(root,dir_mode,true) catch { _ => fail StaticProblem.Io } }
+    for file in files {
+        if !options.dry_run { static_publish_file(root,file.name,file.bytes,file_mode,dir_mode)? }
+        static_publish_record(mut report,options,file)
+    }
+    static_publish_summary(mut report,options,root)
+    move report
+}
