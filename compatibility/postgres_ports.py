@@ -70,10 +70,27 @@ def selection():
         "queries.test_qs_combinators.", "aggregation.tests.AggregateTestCase.",
         "model_fields.test_decimalfield.DecimalFieldTests."
     )) and name not in excluded}
-    selected = {ports.runnable(name): name for name in reference | set(labels)}
-    if len(selected) != len(reference | set(labels)) or not reference:
-        raise ValueError("Missing or duplicate Django PostgreSQL runtime labels")
-    return labels, selected
+    return labels, select_originals(reference, labels, runtime)
+
+
+def select_originals(reference, labels, runtime):
+    """Replay every passing concrete realization of a backend-only method."""
+    selected = {ports.runnable(name): name for name in reference}
+    if not reference or len(selected) != len(reference):
+        raise ValueError("Missing or duplicate Django PostgreSQL reference labels")
+    seen = set()
+    for row in runtime:
+        name = row["defining_method"]
+        if name not in labels or row["python"] != "passed":
+            continue
+        invocation = row["runtime_name"]
+        if not invocation or invocation in seen or selected.get(invocation, name) != name:
+            raise ValueError(f"Ambiguous Django PostgreSQL runtime label: {invocation}")
+        seen.add(invocation)
+        selected[invocation] = name
+    if {selected[key] for key in seen} != set(labels):
+        raise ValueError("Missing passing Django PostgreSQL runtime label")
+    return selected
 
 
 def check_originals(path, selected):

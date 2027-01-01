@@ -64,6 +64,21 @@ class PostgresEvidence(unittest.TestCase):
                              [["docker", "exec"], ["docker", "stop"]])
             self.assertEqual(dest.read_text(), "unchanged")
 
+    def test_every_passing_inherited_case_is_selected(self):
+        def row(cls, outcome="passed"):
+            return {"runtime_name": f"app.tests.{cls}.test_one", "defining_method": METHOD, "python": outcome}
+
+        rows = [row("First"), row("Other"), row("Skipped", "skipped")]
+        reference = {"app.tests.Baseline.test_preexisting"}
+        result = pg.select_originals(reference, LABELS, rows)
+        self.assertEqual(result, {"app.tests.Baseline.test_preexisting": "app.tests.Baseline.test_preexisting",
+                                  "app.tests.First.test_one": METHOD, "app.tests.Other.test_one": METHOD})
+        for bad in ([], [rows[-1]], rows + rows[:1]):
+            with self.assertRaises(ValueError):
+                pg.select_originals(reference, LABELS, bad)
+        with self.assertRaises(ValueError):
+            pg.select_originals({"app.tests.First.test_one"}, LABELS, rows)
+
     def test_match_exact_python_methods_and_outcomes(self):
         csv_path = self.directory / "originals.csv"
         header = "runtime_name,defining_method,python\n"
