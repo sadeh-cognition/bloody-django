@@ -1,0 +1,197 @@
+namespace briar
+
+priv fn portal_javascript(portal: AdminPortal, req: WebRequest) -> http.Response {
+    let source = portal.catalog.clone() ?? Catalog.new()
+    let keys: Vec<str> = []
+    for id in portal.js_messages {
+        let translated = source.gettext(req.language,id)
+        if translated == id { continue }
+        let name = std.json.encode(id)
+        let text = std.json.encode(translated)
+        keys.push("$name: $text")
+    }
+    let profile = LocaleFormats.new(req.language)
+    let formats: Vec<str> = []
+    for key in ["DATE_FORMAT","TIME_FORMAT","DATETIME_FORMAT","DATETIME_INPUT_FORMATS","DATE_INPUT_FORMATS","TIME_INPUT_FORMATS"] {
+        let value = if key.ends_with("_FORMATS") { std.json.encode(profile.get_formats(key)) }
+            else { std.json.encode(profile.get_format(key)) }
+        formats.push("\"$key\": $value")
+    }
+    let code = "window.django = window.django || {};\ndjango.catalog = {${std.text.join(keys,", ")}};\n"
+    code.push("django.formats = {${std.text.join(formats,", ")}};\n")
+    code.push("django.gettext = function(msgid) { return Object.prototype.hasOwnProperty.call(django.catalog, msgid) ? django.catalog[msgid] : msgid; };\n")
+    http.Response.text(200,move code).with_content_type("text/javascript; charset=utf-8").with_header("Cache-Control","private, no-store").with_header("Vary","Cookie, Accept-Language")
+}
+
+priv fn portal_form_content(req: WebRequest, form: Form, row: Record, readonly: bool, buttons: str = "") -> str {
+    let csrf = html_escape(req.csrf_token)
+    let html = "<form method=\"post\"><input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"$csrf\">"
+    for field in form.fields {
+        let key = field.name.clone()
+        let raw = if field.kind == .Password { "" } else if row.get("id").is_empty() {
+            req.query.get(key) ?? field.initial.clone()
+        } else { row.get(key) }
+        html.push("<div class=\"form-row field-${html_escape(key)}\">")
+        if readonly { html.push("<label>${html_escape(field.label)}</label><output>${html_escape(raw)}</output>") }
+        else { html.push(field.render(raw)) }
+        html.push("</div>")
+    }
+    if !buttons.is_empty() { html.push(buttons) }
+    else if !readonly { html.push("<button type=\"submit\" name=\"_save\">Save</button>") }
+    html.push("</form>")
+    html
+}
+
+priv fn portal_account_form(login: bool) -> Form {
+    let form = Form.new()
+    if login {
+        form.add(FormField { name: "username",label: "Username" })
+        form.add(FormField { name: "password",label: "Password",kind: .Password })
+    } else {
+        for pair in [("old_password","Old password"),("new_password1","New password"),("new_password2","New password confirmation")] {
+            form.add(FormField { name: pair.0.clone(),label: pair.1.clone(),kind: .Password })
+        }
+    }
+    form
+}
+
+priv fn portal_change_list(portal: AdminPortal, req: WebRequest, ctx: AdminPortalContext,
+    entry: AdminPortalModel, mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let actor = ctx.actor ?? fail bsqlite.Error.Usage
+    let opts = entry.options.clone()
+    let spec = AdminResultSpec { review: AdminModelReview.new(entry.model,opts) }
+    let actions = portal.site.get_actions(mut db,actor,entry.model,req.query.contains("_popup"))?
+    spec.actions = !actions.is_empty()
+    let result = portal.site.result_grid(mut db,actor,entry.model.objects(),spec,req.query)? ?? fail bsqlite.Error.Usage
+    let table = std.text.lower(entry.model.table)
+    let original = "/admin/${portal.site.app}/$table/"
+    let href = html_escape(portal.model_url(entry))
+    let html = result.markup.html().replace("href=\"$original","href=\"$href")
+    for date in entry.dates {
+        let key = html_escape(date)
+        html = html.replace("<td class=\"field-$key\">","<td class=\"field-$key nowrap\">")
+    }
+    let data = portal_extra(portal)
+    data.set_safe("results",html)
+    data.set_int("result_count",result.paginator.count.to_i64())
+    let output = portal_fragment(portal,entry,"change_list_object_tools",data)?
+    if !opts.search_fields.is_empty() { output.push(portal_fragment(portal,entry,"search_form",data)?) }
+    if entry.date_hierarchy.is_some() { output.push(portal_fragment(portal,entry,"date_hierarchy",data)?) }
+    if !actions.is_empty() && !result.rows.is_empty() { output.push(portal_fragment(portal,entry,"actions",data)?) }
+    output.push(portal_fragment(portal,entry,"change_list_results",data,html)?)
+    output.push(portal_fragment(portal,entry,"pagination",data)?)
+    output
+}
+
+priv fn portal_model_view(portal: AdminPortal, req: WebRequest, context: AdminPortalContext, route: AdminPortalRoute,
+    mut db: bsqlite.Database) -> AdminPortalPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ctx = context.clone()
+    let entry = route.entry ?? fail bsqlite.Error.Usage
+    let item = portal_item(ctx,entry.model) ?? return portal_immediate(ctx,http.Response.status(403))
+    let view = route.view
+    if view == .Add && !item.perms.add || view == .Delete && !item.perms.delete ||
+        view != .Add && view != .Delete && !item.perms.view { return portal_immediate(ctx,http.Response.status(403)) }
+    let label = entry.singular.clone()
+    if view == .List {
+        ctx.title = if item.perms.change { "Select $label to change" } else { "Select $label to view" }
+        let html = portal_change_list(portal,req,ctx,entry,mut db)?
+        return portal_layout(portal,ctx,req,route,html)?
+    }
+    if view == .Legacy {
+        let key = admin_quote_pk(route.object_id)
+        return portal_immediate(ctx,redirect_to(iri_to_uri("${item.admin_url}$key/change/")))
+    }
+    let row = Record.new()
+    let content = ""
+    if view != .Add {
+        let id = std.num.parse_i64(route.object_id) ?? return portal_immediate(ctx,redirect_to(portal.root))
+        let values = entry.model.get(mut db,id)? ?? return portal_immediate(ctx,redirect_to(portal.root))
+        row = portal_full_row(entry.model,values)
+        if view == .Public {
+            let resolve_url = entry.absolute_url ?? return portal_immediate(ctx,http.Response.status(404))
+            return portal_immediate(ctx,redirect_to(resolve_url(row).clone()))
+        }
+        let object = if entry.options.object_label.is_empty() { "${entry.object_name} object ($id)" }
+            else { row.get(entry.options.object_label) }
+        if view == .Delete {
+            ctx.title = "Delete $label"
+            return portal_layout(portal,ctx,req,route,"<p>Are you sure you want to delete ${html_escape(object)}?</p>")?
+        }
+        if view == .History {
+            ctx.title = "Change history: $object"
+            let logs = admin_log_model().objects()
+            logs.filter("content_type",.Eq,entry.model.table)
+            logs.filter("object_id",.Eq,"$id")
+            logs.order_by("id",true)
+            logs.limit(100)
+            for record in logs.all(mut db)? {
+                let log = admin_log_decode(record)?
+                content.push("<p>${html_escape(log.description())}</p>")
+            }
+            return portal_layout(portal,ctx,req,route,content)?
+        }
+        ctx.subtitle = object
+        ctx.title = if item.perms.change { "Change $label" } else { "View $label" }
+        content = portal_on_site(portal,ctx,mut db,entry,row)?
+    } else { ctx.title = "Add $label" }
+    let form = entry.options.form(entry.model)
+    let submit = item.submit_row(view,req,portal.flags)
+    let buttons = portal_buttons(portal,item,submit)?
+    let data = submit.context(portal_extra(portal))
+    ctx.submit = .Some(submit.clone())
+    if view == .Change { content.push(portal_fragment(portal,entry,"change_form_object_tools",data)?) }
+    content.push(portal_form_content(req,form,row,view == .Change && !item.perms.change,buttons))
+    content.push(portal_fragment(portal,entry,"prepopulated_fields_js",data)?)
+    portal_layout(portal,ctx,req,route,content)?
+}
+
+/// Read-only dispatcher. Mount POST handlers independently behind the
+/// application's existing CSRF middleware and authorization checks.
+pub fn AdminPortal.read(portal: AdminPortal, req: WebRequest, mut db: bsqlite.Database)
+    -> AdminPortalPage needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    if !local_location(portal.root) || !portal.root.ends_with("/") || portal.root.contains("?") || portal.root.contains("#") {
+        fail bsqlite.Error.Usage
+    }
+    let ctx = portal.each_context(req,mut db)?
+    if req.method != .Get && req.method != .Head { return portal_immediate(ctx,http.Response.wrong_method("GET, HEAD")) }
+    let path = req.path_info.clone() ?? req.path.clone()
+    if !local_location(iri_to_uri(path)) { return portal_immediate(ctx,http.Response.status(400)) }
+    if !path.ends_with("/") && portal.resolve("$path/").is_some() {
+        let query = if req.query.pairs.is_empty() { "" } else { "?${req.query.urlencode()}" }
+        let next = iri_to_uri("$path/$query")
+        return portal_immediate(ctx,http.Response.empty(301).with_header("Location",next))
+    }
+    let route = portal.resolve(path) ?? return portal_immediate(ctx,http.Response.status(404))
+    if route.view != .Login && !ctx.has_permission {
+        let next = QueryDict.from_pairs([("next",path.clone())]).urlencode()
+        return portal_immediate(ctx,redirect_to("${portal.root}login/?$next"))
+    }
+    ctx.app_label = route.app_label.clone()
+    let html = ""
+    match route.view {
+        .Index => {
+            ctx.title = portal.index_title.clone()
+            html = portal_apps(ctx.app_list)
+        }
+        .App => {
+            ctx.app_list = []
+            for app in ctx.available_apps {
+                if app.app_label == route.app_label {
+                    ctx.title = "${app.name} administration"
+                    ctx.app_list.push(app.clone())
+                }
+            }
+            if ctx.app_list.is_empty() { return portal_immediate(ctx,http.Response.status(404)) }
+            html = portal_apps(ctx.app_list)
+        }
+        .Login | .PasswordChange => {
+            let login = route.view == .Login
+            ctx.title = if login { "Log in" } else { "Password change" }
+            html = portal_form_content(req,portal_account_form(login),Record.new(),false)
+        }
+        .PasswordDone => { ctx.title = "Password change successful"; html = "<p>Your password was changed.</p>" }
+        .JavaScript => return portal_immediate(ctx,portal_javascript(portal,req)),
+        _ => return portal_model_view(portal,req,ctx,route,mut db)?,
+    }
+    portal_layout(portal,ctx,req,route,html)?
+}
