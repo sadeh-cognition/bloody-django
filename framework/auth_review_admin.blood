@@ -1,0 +1,169 @@
+namespace briar
+
+/// User profile and password administration. Mount inside the CSRF-protected
+/// gateway. Account privileges are always read from storage. This endpoint
+/// never uses a client-supplied password hash, role, or verification flag.
+pub fn account_admin_routes() -> Vec<Route> {
+    [route("auth_user_changelist","/admin/auth/user/",[.Get]),
+     route("auth_user_change","/admin/auth/user/<int:id>/change/",[.Get,.Post]),
+     route("auth_user_password_change","/admin/auth/user/<int:id>/password/",[.Get,.Post])]
+}
+
+pub struct AccountAdmin {
+    pub policy: AuthFormOptions = AuthFormOptions {},
+    /// Additional object-level restriction. It cannot grant access.
+    pub allow_change: Option<fn(WebRequest,User,User) -> bool> = .None,
+    pub security: Logger = Logger { name: "django.security.DisallowedModelAdminLookup" },
+}
+
+pub struct AccountAdminPage {
+    pub response: http.Response,
+    pub messages: Vec<Message> = [],
+}
+
+priv fn account_admin_status(code: u16) -> AccountAdminPage {
+    AccountAdminPage { response: http.Response.status(code) }
+}
+
+priv fn account_admin_redirect(url: str,text: str = "",level: i64 = 25) -> AccountAdminPage {
+    let page = AccountAdminPage { response: http.Response.empty(302).with_header("Location",url) }
+    if !text.is_empty() { page.messages.push(Message.new(level,text)) }
+    page
+}
+
+priv fn account_admin_html(content: str) -> AccountAdminPage {
+    AccountAdminPage { response: page(200,content.clone()).with_header("Cache-Control","private, no-store") }
+}
+
+priv fn account_admin_list(mut site: AccountAdmin,req: WebRequest,mut db: bsqlite.Database) -> AccountAdminPage
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error,LoggingError } {
+    for name in req.query.keys() {
+        if name != "username" {
+            site.security.log(.Error,"Filtering by this field is not allowed.")?
+            return account_admin_status(400)
+        }
+    }
+    let sql = "SELECT id,username FROM auth_user"
+    let args: Vec<str> = []
+    if req.query.get("username") is .Some(name) { sql.push(" WHERE username=?"); args.push(name.clone()) }
+    sql.push(" ORDER BY username LIMIT 100")
+    let html = "<h1>Users</h1><ul>"
+    for row in db_rows(mut db,sql,args)? {
+        let id = db_integer(row[0])?
+        html.push("<li><a href=\"/admin/auth/user/$id/change/\">${html_escape(row[1])}</a></li>")
+    }
+    html.push("</ul>")
+    account_admin_html(html)
+}
+
+priv fn account_admin_assert(mut db: bsqlite.Database,key: str,actor: User)
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,AuthFormError } {
+    let current = session_user(mut db,key)? ?? fail AuthFormError.NotAuthorized
+    if !current.staff || !current.superuser || current.id != actor.id { fail AuthFormError.NotAuthorized }
+}
+
+priv fn account_admin_entry(mut db: bsqlite.Database,actor: User,target: User,fields: [str])
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let actor_id = db_integer(actor.id)?
+    let target_id = db_integer(target.id)?
+    let message = if fields.len == 0 { "[]" } else {
+        let json = std.json.encode(fields.to_vec())
+        "[{\"changed\":{\"fields\":$json}}]"
+    }
+    let _ = admin_log_actions(mut db,actor_id,user_model(),[(target_id,target.username.clone())],ADMIN_CHANGE,message)?
+}
+
+priv fn account_admin_password(site: AccountAdmin,req: WebRequest,mut db: bsqlite.Database,key: str,
+    actor: User,target: User,id: i64) -> AccountAdminPage
+    needs { std.sys.Fs,std.sys.Clock,PasswordEngine } fails { bsqlite.Error,AuthFormError } {
+    let usable = user_has_password(mut db,target)?
+    let form = AuthForm.admin_password(mut db,actor,target,site.policy.clone())?
+    let change = "/admin/auth/user/$id/change/"
+    if req.method == .Post {
+        for name in ["password1","password2","usable_password","set-password","unset-password"] {
+            if req.post.getlist(name).len() > 1 { return account_admin_status(400) }
+        }
+        let disable = req.post.get("usable_password") == .Some("false")
+        if disable != req.post.contains("unset-password") || (disable && (!usable || req.post.contains("set-password"))) {
+            return account_admin_redirect("/admin/auth/user/$id/password/","Conflicting form data submitted. Please try again.",40)
+        }
+        form.bind(mut db,req.post.items())?
+        if form.is_valid() {
+            if db.is_in_transaction() { fail AuthFormError.NestedTransaction }
+            let candidate = form.cleaned("password1")
+            // Reauthenticate the actor and check stale credentials within
+            // the same transaction that writes the audit trail.
+            db_atomic(mut db,|mut tx: bsqlite.Database| {
+                account_admin_assert(mut tx,key,actor)?
+                let _ = auth_persist(form,mut tx,candidate)?
+                account_admin_entry(mut tx,actor,target,["password"])?
+            })?
+            if !disable {
+                let state = Record.new()
+                password_changed(candidate,site.policy.rules,[("username",target.username.clone())],mut state)
+            }
+            let note = if disable { "Password-based authentication was disabled." } else { "Password changed successfully." }
+            return account_admin_redirect(change,note)
+        }
+    }
+    let label = if usable { "Change password" } else { "Set password" }
+    let name = html_escape(target.username)
+    let html = "<a href=\"$change\">$name</a>\n&rsaquo; $label<h1>$label: $name</h1>"
+    html.push("<form method=\"post\"><input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${html_escape(req.csrf_token)}\">")
+    html.push(form.render())
+    html.push("<input type=\"submit\" name=\"set-password\" value=\"$label\">")
+    if usable { html.push("<input type=\"submit\" name=\"unset-password\" value=\"Disable password-based authentication\">") }
+    html.push("</form>")
+    account_admin_html(html)
+}
+
+priv fn account_admin_profile(req: WebRequest,mut db: bsqlite.Database,key: str,actor: User,target: User,id: i64)
+    -> AccountAdminPage needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,AuthFormError } {
+    let profile = managed_user(mut db,target.username)? ?? return account_admin_status(404)
+    if req.method == .Post {
+        if req.post.getlist("email").len() != 1 { return account_admin_status(400) }
+        let updated = profile.clone()
+        updated.email = req.post.get("email") ?? ""
+        updated.clean() catch { UserManagerError.Invalid(_) => return account_admin_status(400),
+            _ => fail AuthFormError.Stale }
+        db_atomic(mut db,|mut tx: bsqlite.Database| {
+            account_admin_assert(mut tx,key,actor)?
+            let changed: Vec<str> = []
+            if profile.email != updated.email {
+                let n = db_exec(mut tx,"UPDATE auth_user_profile SET email=? WHERE user_id=? AND email=?",
+                    [updated.email.clone(),target.id.clone(),profile.email.clone()])?
+                if n != 1 { fail AuthFormError.Stale }
+                changed.push("Email address")
+            }
+            account_admin_entry(mut tx,actor,target,changed)?
+        })?
+        return account_admin_redirect("/admin/auth/user/")
+    }
+    let name = html_escape(target.username)
+    let label = if user_has_password(mut db,target)? { "Reset password" } else { "Set password" }
+    let html = "<h1>$name</h1><a class=\"button\" href=\"/admin/auth/user/$id/password/\">$label</a>"
+    html.push("<form method=\"post\"><input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${html_escape(req.csrf_token)}\">")
+    html.push("<input name=\"email\" type=\"email\" value=\"${html_escape(profile.email)}\"><button>Save</button></form>")
+    account_admin_html(html)
+}
+
+/// Explicitly scoped administration. Signed-in superusers only. Return flash
+/// messages separately for the application's message storage middleware.
+pub fn AccountAdmin.dispatch(mut site: AccountAdmin,req: WebRequest,mut db: bsqlite.Database)
+    -> AccountAdminPage needs { std.sys.Fs,std.sys.Random,std.sys.Clock,PasswordEngine }
+    fails { bsqlite.Error,AuthFormError,LoggingError } {
+    let found = resolve(account_admin_routes(),req.path) ?? return account_admin_status(404)
+    if !found.methods.contains(req.method) { return account_admin_status(405) }
+    let key = req.cookie("sessionid") ?? return account_admin_status(403)
+    let actor = session_user(mut db,key)? ?? return account_admin_status(403)
+    if !actor.staff || !actor.superuser { return account_admin_status(403) }
+    if found.name == "auth_user_changelist" { return account_admin_list(mut site,req,mut db)? }
+    let pk = found.args.get("id") ?? return account_admin_status(404)
+    let id = std.num.parse_i64(pk) ?? return account_admin_status(404)
+    let rows = db_rows(mut db,"SELECT id,username,'',is_staff,is_superuser,is_active FROM auth_user WHERE id=?",[pk.clone()])?
+    if rows.len() != 1 { return account_admin_status(404) }
+    let target = user_from_row(rows[0])
+    if site.allow_change is .Some(rule) && !rule(req,actor,target) { return account_admin_status(403) }
+    if found.name == "auth_user_password_change" { return account_admin_password(site,req,mut db,key,actor,target,id)? }
+    account_admin_profile(req,mut db,key,actor,target,id)?
+}

@@ -1,0 +1,149 @@
+namespace briar
+
+// Adapted from tests/auth_tests, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn review_reset_templates(html: bool = false) -> ResetLetterTemplates {
+    let source = "{{ protocol }}://{{ domain }}/reset/{{ uid }}/{{ token }}/"
+    let config = ResetLetterTemplates {
+        subject: "{% autoescape off %}Custom password reset on {{ site_name }}{% endautoescape %}",
+        plain: "$source\nEmail email context: \"{{ greeting }}\"\n",
+    }
+    if html { config.html = .Some("<html><a href=\"$source\">Link</a></html>") }
+    config
+}
+
+priv fn review_letter_check(mut db: bsqlite.Database,html: bool)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,PasswordEngine,SignatureProvider }
+    fails { bsqlite.Error,RecoveryError,EmailError,SigningError,TemplateError } {
+    let user = recovery_test_user(mut db,"jsmith","jsmith@example.com")?
+    let form = recovery_test_form("jsmith@example.com")
+    assert form.is_valid()
+    let keys = recovery_test_keys()?
+    let messages = form.messages(mut db,keys,recovery_test_mail())?
+    let tpl = review_reset_templates(html)
+    let outbox = tpl.outbox(Templates.new(),"example.com",messages,true)?
+    assert outbox.messages.len() == 1
+    let delivery = outbox.messages[0]
+    let mime = delivery.mime
+    assert mime.header("Subject") == .Some("Custom password reset on example.com")
+    assert mime.get_all("To") == ["jsmith@example.com"]
+    let text = if html { mime.parts[0].payload.clone() } else { mime.payload.clone() }
+    let url = text.split("\n")[0].clone()
+    assert url.starts_with("http://example.com/reset/") && url.ends_with("/")
+    let path = url.split("/")
+    assert path.len() == 7 && path[4] == user.id && keys.check(mut db,user.id,path[5])?
+    if html {
+        assert delivery.original.alternatives.len() == 1
+        assert mime.mimetype == "multipart/alternative" && mime.parts.len() == 2
+        assert mime.parts[0].mimetype == "text/plain" && mime.parts[1].mimetype == "text/html"
+        assert mime.parts[1].payload == "<html><a href=\"$url\">Link</a></html>"
+    } else {
+        assert delivery.original.alternatives.is_empty()
+        assert mime.parts.is_empty() && mime.mimetype == "text/plain"
+    }
+    let secure = tpl.render(Templates.new(),"example.com",messages[0])?
+    assert secure.body.starts_with("https://example.com/reset/")
+}
+
+test "django auth_tests.test_forms.PasswordResetFormTest.test_save_html_email_template_name" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = recovery_test_db()?
+        defer bsqlite.Database.close(move db)
+        review_letter_check(mut db,true)?
+    }
+}
+
+test "django auth_tests.test_forms.PasswordResetFormTest.test_save_plaintext_email" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = recovery_test_db()?
+        defer bsqlite.Database.close(move db)
+        review_letter_check(mut db,false)?
+    }
+}
+
+test "django auth_tests.test_forms.PasswordResetFormTest.test_custom_email_field" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = recovery_test_db()?
+        defer bsqlite.Database.close(move db)
+        let model = Model { table: "custom_email",fields: [
+            Field { name: "username",kind: .Text,unique: true },Field { name: "email_address",kind: .Text }] }
+        model.create(mut db)?
+        let schema = AuthUserSchema { schema: model.constraints(),email_field: "email_address" }
+        let profile = Record.new()
+        profile.set("username","test name")
+        profile.set("email_address","test@mail.com")
+        let _ = model.insert(mut db,[("username",profile.get("username")),("email_address",profile.get("email_address"))])?
+        let user = backend_principal(mut db,"test name","test password")?
+        schema.enroll_verified_contact(mut db,user,profile)?
+        let form = recovery_test_form("test@mail.com")
+        assert form.is_valid()
+        let box = MailOutbox {}
+        form.save(mut db,recovery_test_keys()?,recovery_test_mail(),mut box)?
+        assert form.email() == "test@mail.com"
+        assert box.messages.len() == 1 && box.messages[0].original.to == ["test@mail.com"]
+    }
+}
+
+priv fn failed_review_delivery(mut _outbox: MailOutbox,_message: EmailMessage) -> Result<u64,EmailError> {
+    .Err(.Storage)
+}
+
+test "django auth_tests.test_forms.PasswordResetFormTest.test_save_send_email_exceptions_are_catched_and_logged" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = recovery_test_db()?
+        defer bsqlite.Database.close(move db)
+        let user = recovery_test_user(mut db,"jsmith","jsmith@example.com")?
+        let form = recovery_test_form("jsmith@example.com")
+        assert form.is_valid()
+        let box = MailOutbox {}
+        let log = Logger { format: .Named }
+        let transport = RecoveryTransport { submit: failed_review_delivery,
+            failure: LogException { kind: "ValueError",summary: "FailingEmailBackend is doomed to fail." } }
+        form.send_logged(mut db,recovery_test_keys()?,recovery_test_mail(),transport,mut box,mut log)?
+        assert box.messages.is_empty() && log.records.len() == 1
+        let lines = log.output().trim().split("\n")
+        assert lines[0] == "ERROR:django.contrib.auth:Failed to send password reset email to ${user.id}"
+        assert lines[lines.len()-1] == "ValueError: FailingEmailBackend is doomed to fail."
+        assert !log.output().contains("@example.com") && !log.output().contains("/reset/")
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_email_found" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let views = PasswordResetViews { mail: RecoveryMail { domain: "example.com",sender: "webmaster@localhost" } }
+        let request = reset_view_request("/password_reset/",[("email","staffmember@example.com")])
+        let result = views.dispatch(request,mut db,recovery_test_keys()?)?
+        assert result.response.status == 302
+        let outbox = review_reset_templates().outbox(Templates.new(),views.mail.domain,result.messages,true)?
+        assert outbox.messages.len() == 1
+        let message = outbox.messages[0]
+        assert message.original.body.contains("http://")
+        assert message.original.from_email == "webmaster@localhost"
+        assert message.mime.parts.is_empty()
+    }
+}
+
+test "django auth_tests.test_views.PasswordResetTest.test_extra_email_context" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = reset_view_db()?
+        defer bsqlite.Database.close(move db)
+        let views = PasswordResetViews { mail: RecoveryMail { domain: "custom.example.com",sender: "webmaster@localhost" } }
+        let path = "/password_reset_extra_email_context/"
+        let request = reset_view_request(path,[("email","staffmember@example.com")])
+        let routes = password_reset_routes()
+        routes.push(route("password_reset",path,[.Post]))
+        request.match_info = resolve(routes,path) ?? fail bsqlite.Error.Usage
+        let result = views.dispatch(request,mut db,recovery_test_keys()?,routes)?
+        assert result.response.status == 302
+        let templates = review_reset_templates()
+        templates.variables.push(("greeting","Hello!"))
+        let outbox = templates.outbox(Templates.new(),views.mail.domain,result.messages,true)?
+        assert outbox.messages.len() == 1
+        let body = outbox.messages[0].original.body.clone()
+        assert body.contains("Email email context: \"Hello!\"")
+        assert body.contains("http://custom.example.com/reset/")
+    }
+}

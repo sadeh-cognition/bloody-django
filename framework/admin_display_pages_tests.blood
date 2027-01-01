@@ -1,0 +1,456 @@
+namespace briar
+
+// Adapted from tests/admin_views/{tests.py,admin.py,customadmin.py,templates}
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+priv fn display_fixture_db() -> bsqlite.Database needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let db = open_database(":memory:")?
+    errdefer bsqlite.Database.close(move db)
+    db_migrate(mut db,[Migration { version: 1,models: auth_models() }],1)?
+    install_admin_log(mut db)?
+    let _ = user_model().insert(mut db,[("username","super"),("password","!"),("is_staff","1"),("is_superuser","1")])?
+    move db
+}
+
+priv fn display_force_login(mut db: bsqlite.Database) -> str needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let actor = find_user(mut db,"super")? ?? fail bsqlite.Error.Usage
+    start_session(mut db,actor,"")?
+}
+
+priv fn display_test_view(_req: WebRequest,_actor: User) -> http.Response {
+    http.Response.text(200,"Django is a magical pony!")
+}
+
+priv fn display_test_username(name: str) -> str {
+    if name == "customform" { return "custom form error" }
+    ""
+}
+
+priv fn display_test_queryset(row: Record) -> bool { row.get("is_superuser") == "0" }
+
+priv fn display_entry(name: str,model: Model,label: str = "",app: str = "admin_views") -> AdminPortalModel {
+    AdminPortalModel { app_label: app.clone(),object_name: name.clone(),model: model.clone(),
+        options: ModelAdmin { object_label: label.clone(),list_display: if label.is_empty() { ["id"] } else { [label.clone()] } } }
+}
+
+priv fn display_fixture(mut db: bsqlite.Database,site_name: str = "admin")
+    -> AdminDisplay needs { std.sys.Fs } fails { AdminError,bsqlite.Error } {
+    let portal = AdminPortal.new("/test_admin/$site_name/",site_name)?
+    portal.register(display_entry("User",user_model(),"username","auth"))?
+    let article = Model { table: "article",fields: [Field { name: "title",kind: .Text },Field { name: "content",kind: .Text },Field { name: "date",kind: .Text }] }
+    article.create(mut db)?
+    portal.register(display_entry("Article",article,"title"))?
+    for name in ["Section","Group"] {
+        let table = std.text.lower(name)
+        let model = Model { table: table.clone(),fields: [Field { name: "name",kind: .Text }] }
+        model.create(mut db)?
+        let app = if name == "Group" { "auth" } else { "admin_views" }
+        portal.register(display_entry(name,model,"name",app))?
+    }
+    let .Ok(similarity) = PasswordRule.similarity() else { fail bsqlite.Error.Usage }
+    let site = AdminDisplay { portal: portal.clone(),password_rules: [similarity,PasswordRule.numeric()] }
+    site.sources.push(("admin/base_site.html",r#"{% extends "admin/base.html" %}
+{% block bodyclass %}bodyclass_consistency_check{% endblock %}
+{% block extrabody %}extrabody_check{% endblock extrabody %}"#))
+    if site_name == "admin2" {
+        site.login_check = .Some(display_test_username)
+        site.login_css = ["path/to/media.css"]
+        site.password_visible = .Some(display_test_queryset)
+        site.views.push(AdminDisplayView { suffix: "my_view/",render: display_test_view })
+        for key in ["app_index","login","logout","password_change_form","password_change_done"] {
+            site.names.push((key.clone(),"custom_admin/$key.html"))
+        }
+        site.candidates.push(("index",["custom_admin/index.html"]))
+        site.sources.push(("custom_admin/app_index.html","Hello from a custom app_index template"))
+        site.sources.push(("custom_admin/index.html","Hello from a custom index template {{ foo }}"))
+        site.sources.push(("custom_admin/login.html","Hello from a custom login template {{ media|safe }}{{ content|safe }}"))
+        site.sources.push(("custom_admin/logout.html","Hello from a custom logout template"))
+        site.sources.push(("custom_admin/password_change_form.html","Hello from a custom password change form template {{ spam }}"))
+        site.sources.push(("custom_admin/password_change_done.html","Hello from a custom password change done template"))
+        site.extra.push(AdminDisplayContext { view: "index",values: [("foo","*bar*")] })
+        site.extra.push(AdminDisplayContext { view: "password_change_form",values: [("spam","eggs")] })
+    }
+    if site_name == "admin4" { site.candidates.push(("change_password",["admin/auth/user/change_password.html"])) }
+    site
+}
+
+priv fn display_request(site: AdminDisplay,suffix: str,key: str,post: [(str,str)] = [],query: str = "",lang: str = "en")
+    -> WebRequest {
+    let csrf = "abcdefghijklmnopqrstuvwxyz012345"
+    let inputs = post.to_vec()
+    if !post.is_empty() { inputs.push(("csrfmiddlewaretoken",csrf.clone())) }
+    WebRequest { method: if post.is_empty() { .Get } else { .Post },path: "${site.portal.root}$suffix",
+        match_info: Resolution { name: "",args: QueryDict {},methods: [.Get,.Post] },
+        query: QueryDict.parse(query),raw_query: .Some(query.clone()),post: QueryDict.from_pairs(inputs),secure: true,
+        csrf_secret: csrf.clone(),csrf_token: csrf.clone(),cookies: if key.is_empty() { "" } else { "sessionid=$key" },
+        origin: "https://testserver",content_type: "application/x-www-form-urlencoded",body: [],language: lang.clone() }
+}
+
+priv fn display_test(site: AdminDisplay,mut db: bsqlite.Database,key: str,suffix: str,post: [(str,str)] = [],
+    query: str = "",lang: str = "en") -> AdminPortalPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AuthViewError,AuthFormError } {
+    let req = display_request(site,suffix,key,post,query,lang)
+    site.dispatch(req,mut db)?
+}
+
+priv fn display_follow(site: AdminDisplay,mut db: bsqlite.Database,key: str,previous: AdminPortalPage)
+    -> AdminPortalPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AuthViewError,AuthFormError } {
+    assert previous.response.status == 302
+    let url = previous.response.header("Location") ?? fail bsqlite.Error.Usage
+    assert url.starts_with(site.portal.root)
+    let parts = url[site.portal.root.len()..url.len()].clone().split("?")
+    let query = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let req = display_request(site,parts[0],key,[],query)
+    site.follow(req,previous,mut db)?
+}
+
+priv fn display_used(page: AdminPortalPage,name: str) fails { bsqlite.Error } {
+    assert page.response.status == 200
+    let result = page.template ?? fail bsqlite.Error.Usage
+    assert result.is_rendered()
+    let .Named(selected) = result.template_name else { fail bsqlite.Error.Usage }
+    assert selected == name
+}
+
+priv fn display_ok(page: AdminPortalPage) -> str {
+    assert page.response.status == 200
+    page.html()
+}
+
+test "django admin_views.tests.CustomModelAdminTest.test_custom_admin_site_app_index_view_and_template" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin2")?
+        let key = display_force_login(mut db)?
+        let out = display_test(site,mut db,key,"admin_views/")?
+        display_used(out,"custom_admin/app_index.html")?
+        assert out.html().contains("Hello from a custom app_index template")
+    }
+}
+
+test "django admin_views.tests.CustomModelAdminTest.test_custom_admin_site_index_view_and_template" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin2")?
+        let key = display_force_login(mut db)?
+        let out = display_test(site,mut db,key,"")?
+        display_used(out,"custom_admin/index.html")?
+        assert out.html().contains("Hello from a custom index template *bar*")
+    }
+}
+
+test "django admin_views.tests.CustomModelAdminTest.test_custom_admin_site_password_change_template" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin2")?
+        let key = display_force_login(mut db)?
+        let out = display_test(site,mut db,key,"password_change/")?
+        display_used(out,"custom_admin/password_change_form.html")?
+        assert out.html().contains("Hello from a custom password change form template")
+    }
+}
+
+test "django admin_views.tests.CustomModelAdminTest.test_custom_admin_site_password_change_with_extra_context" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin2")?
+        let key = display_force_login(mut db)?
+        let out = display_test(site,mut db,key,"password_change/")?
+        display_used(out,"custom_admin/password_change_form.html")?
+        assert out.html().contains("eggs")
+    }
+}
+
+test "django admin_views.tests.CustomModelAdminTest.test_custom_admin_site_password_change_done_template" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin2")?
+        let key = display_force_login(mut db)?
+        let out = display_test(site,mut db,key,"password_change/done/")?
+        display_used(out,"custom_admin/password_change_done.html")?
+        assert out.html().contains("Hello from a custom password change done template")
+    }
+}
+
+test "django admin_views.tests.CustomModelAdminTest.test_custom_admin_site_logout_template" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin2")?
+        let key = display_force_login(mut db)?
+        let out = display_test(site,mut db,key,"logout/",[("next","")])?
+        display_used(out,"custom_admin/logout.html")?
+        assert out.html().contains("Hello from a custom logout template")
+        assert session_user(mut db,key)?.is_none()
+    }
+}
+
+test "django admin_views.tests.CustomModelAdminTest.test_custom_admin_site_login_template" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin2")?
+        let key = display_force_login(mut db)?
+        end_session(mut db,key)?
+        let initial = display_test(site,mut db,"","")?
+        let page = display_follow(site,mut db,"",initial)?
+        display_used(page,"custom_admin/login.html")?
+        assert page.html().contains("Hello from a custom login template")
+    }
+}
+
+test "django admin_views.tests.CustomModelAdminTest.test_custom_admin_site_login_form" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin2")?
+        let key = display_force_login(mut db)?
+        end_session(mut db,key)?
+        let initial = display_test(site,mut db,"","")?
+        let page = display_follow(site,mut db,"",initial)?
+        display_used(page,"custom_admin/login.html")?
+        let result = display_test(site,mut db,"","login/",[("next",site.portal.root.clone()),("username","customform"),("password","secret")])?
+        display_used(result,"custom_admin/login.html")?
+        assert result.html().contains("custom form error")
+        assert result.html().contains("path/to/media.css")
+    }
+}
+
+test "django admin_views.tests.CustomModelAdminTest.test_custom_admin_site_view" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin2")?
+        let key = display_force_login(mut db)?
+        let out = display_test(site,mut db,key,"my_view/")?
+        assert out.html() == "Django is a magical pony!"
+    }
+}
+
+test "django admin_views.tests.CustomModelAdminTest.test_pwd_change_custom_template" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin4")?
+        let key = display_force_login(mut db)?
+        let actor = find_user(mut db,"super")? ?? fail bsqlite.Error.Usage
+        let path = "auth/user/${actor.id}/password/"
+        let out = display_test(site,mut db,key,path)?
+        display_used(out,"admin/auth/user/change_password.html")?
+    }
+}
+
+test "django admin_views.tests.AdminCustomTemplateTests.test_extended_bodyclass_template_change_form" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin")?
+        let key = display_force_login(mut db)?
+        let out = display_test(site,mut db,key,"admin_views/section/add/")?
+        assert display_ok(out).contains("bodyclass_consistency_check ")
+    }
+}
+
+test "django admin_views.tests.AdminCustomTemplateTests.test_extended_bodyclass_template_index" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin")?
+        let key = display_force_login(mut db)?
+        let out = display_test(site,mut db,key,"")?
+        assert display_ok(out).contains("bodyclass_consistency_check ")
+    }
+}
+
+test "django admin_views.tests.AdminCustomTemplateTests.test_extended_bodyclass_change_list" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin")?
+        let key = display_force_login(mut db)?
+        let out = display_test(site,mut db,key,"admin_views/article/")?
+        assert display_ok(out).contains("bodyclass_consistency_check ")
+    }
+}
+
+test "django admin_views.tests.AdminCustomTemplateTests.test_extended_bodyclass_template_login" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin")?
+        let key = display_force_login(mut db)?
+        end_session(mut db,key)?
+        let out = display_test(site,mut db,key,"login/")?
+        assert display_ok(out).contains("bodyclass_consistency_check ")
+    }
+}
+
+test "django admin_views.tests.AdminCustomTemplateTests.test_extended_bodyclass_template_delete_confirmation" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin")?
+        let key = display_force_login(mut db)?
+        let _ = db_exec(mut db,r#"INSERT INTO "group" (name) VALUES (?)"#,["foogroup"])?
+        let out = display_test(site,mut db,key,"auth/group/1/delete/")?
+        assert display_ok(out).contains("bodyclass_consistency_check ")
+    }
+}
+
+test "django admin_views.tests.AdminCustomTemplateTests.test_extended_bodyclass_template_delete_selected_confirmation" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin")?
+        let key = display_force_login(mut db)?
+        let _ = db_exec(mut db,r#"INSERT INTO "group" (name) VALUES (?)"#,["foogroup"])?
+        let out = display_test(site,mut db,key,"auth/group/",[("action","delete_selected"),("selected_across","0"),("index","0"),("_selected_action","1")])?
+        assert display_ok(out).contains("bodyclass_consistency_check ")
+        assert out.context.site_header == "Django administration"
+    }
+}
+
+test "django admin_views.tests.AdminCustomTemplateTests.test_extended_extrabody" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin")?
+        let key = display_force_login(mut db)?
+        let out = display_test(site,mut db,key,"admin_views/section/add/")?
+        assert display_ok(out).contains("extrabody_check\n</body>")
+    }
+}
+
+test "django admin_views.tests.AdminCustomTemplateTests.test_change_password_template" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin")?
+        let key = display_force_login(mut db)?
+        let actor = find_user(mut db,"super")? ?? fail bsqlite.Error.Usage
+        let path = "auth/user/${actor.id}/password/"
+        let html = display_ok(display_test(site,mut db,key,path)?)
+        assert html.contains("bodyclass_consistency_check ")
+        assert html.contains(r#"<input type="text" name="username" value="super" class="hidden">"#)
+        assert html.contains(r#"<div class="help" id="id_password1_helptext"><ul><li>Your password can’t be too similar to your other personal information.</li><li>Your password can’t be entirely numeric.</li></ul></div>"#)
+        assert html.contains(r#"<div class="help" id="id_password2_helptext">Enter the same password as before, for verification.</div>"#)
+    }
+}
+
+test "django admin_views.tests.AdminCustomTemplateTests.test_change_password_template_helptext_no_id" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin")?
+        let key = display_force_login(mut db)?
+        let actor = find_user(mut db,"super")? ?? fail bsqlite.Error.Usage
+        let path = "auth/user/${actor.id}/password/"
+        site.first_password_help = .Some("Your new password")
+        site.password_id_for_label = false
+        let html = display_ok(display_test(site,mut db,key,path)?)
+        assert html.contains(r#"<div class="help">Your new password</div>"#)
+    }
+}
+
+test "django admin_views.tests.AdminCustomTemplateTests.test_filter_with_custom_template" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin")?
+        let key = display_force_login(mut db)?
+        let model = Model { table: "color2",fields: [Field { name: "warm",kind: .Boolean }] }
+        model.create(mut db)?
+        let _ = model.insert(mut db,[("warm","1")])?
+        site.portal.register(display_entry("Color2",model))?
+        let filter = AdminDisplayFilter { template: "custom_filter_template.html",field: "warm",title: "Warm" }
+        site.models.push(AdminDisplayModel { table: model.table.clone(),filter: .Some(filter.clone()) })
+        site.sources.push((filter.template.clone(),"<aside>{{ title }}{% for choice in choices %}{{ choice.display }}{% endfor %}</aside>"))
+        let out = display_test(site,mut db,key,"admin_views/color2/")?
+        assert display_ok(out).contains("<aside>Warm1</aside>")
+    }
+}
+
+test "django admin_views.tests.AdminCustomTemplateTests.test_custom_model_admin_templates" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin")?
+        let key = display_force_login(mut db)?
+        let model = Model { table: "customarticle",fields: [Field { name: "content",kind: .Text },Field { name: "date",kind: .Text }] }
+        model.create(mut db)?
+        site.portal.register(display_entry("CustomArticle",model))?
+        let cfg = AdminDisplayModel { table: model.table.clone(),writable: ["content","date"],split_datetime: ["date"] }
+        for view in ["change_list","add_form","change_form","delete_confirmation","delete_selected_confirmation","object_history","popup_response"] {
+            let name = "custom_admin/$view.html"
+            cfg.names.push((view.clone(),name.clone()))
+            let body = if view == "change_list" { "var hello = '{{ extra_var }}';" } else { "{{ content|safe }}" }
+            site.sources.push((name.clone(),body.clone()))
+        }
+        site.models.push(move cfg)
+        site.extra.push(AdminDisplayContext { view: "change_list",values: [("extra_var","Hello!")] })
+        let list = "admin_views/customarticle/"
+        let page = display_test(site,mut db,key,list)?
+        assert page.html().contains("var hello = 'Hello!';")
+        display_used(page,"custom_admin/change_list.html")?
+        display_used(display_test(site,mut db,key,"${list}add/")?,"custom_admin/add_form.html")?
+        let fields: Vec<(str,str)> = [("content","<p>great article</p>"),("date_0","2008-03-18"),("date_1","10:54:39")]
+        let saved = display_test(site,mut db,key,"${list}add/",fields)?
+        assert saved.response.header("Location") == .Some("${site.portal.root}$list")
+        assert display_follow(site,mut db,key,saved)?.response.status == 200
+        let rows = db_rows(mut db,"SELECT id,content FROM customarticle",[])?
+        assert rows.len() == 1 && rows[0][1] == "<p>great article</p>"
+        let object = "$list${rows[0][0]}/"
+        display_used(display_test(site,mut db,key,"${object}change/")?,"custom_admin/change_form.html")?
+        display_used(display_test(site,mut db,key,"${object}delete/")?,"custom_admin/delete_confirmation.html")?
+        let delete = display_test(site,mut db,key,list,[("index","0"),("action","delete_selected"),("_selected_action","1")])?
+        display_used(delete,"custom_admin/delete_selected_confirmation.html")?
+        display_used(display_test(site,mut db,key,"${object}history/")?,"custom_admin/object_history.html")?
+        fields.push(("_popup","1"))
+        let popup = display_test(site,mut db,key,"${list}add/",fields,"_popup=1")?
+        display_used(popup,"custom_admin/popup_response.html")?
+    }
+}
+
+test "django admin_views.tests.ReadonlyTest.test_user_password_change_limited_queryset" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin2")?
+        let key = display_force_login(mut db)?
+        let actor = find_user(mut db,"super")? ?? fail bsqlite.Error.Usage
+        let path = "auth/user/${actor.id}/password/"
+        let out = display_test(site,mut db,key,path)?
+        assert out.response.status == 404
+    }
+}
+
+test "django admin_views.tests.AdminViewBasicTest.test_password_change_helptext" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let site = display_fixture(mut db,"admin")?
+        let key = display_force_login(mut db)?
+        let out = display_test(site,mut db,key,"password_change/")?
+        assert display_ok(out).contains(r#"<div class="help" id="id_new_password1_helptext">"#)
+    }
+}
+
+test "django admin_views.tests.AdminViewBasicTest.test_popup_add_POST" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let key = display_force_login(mut db)?
+        let site = display_fixture(mut db)?
+        site.models.push(AdminDisplayModel { table: "article",writable: ["title","content","date"],split_datetime: ["date"] })
+        let out = display_test(site,mut db,key,"admin_views/article/add/",[("_popup","1"),("title","title with a new\nline"),
+            ("content","some content"),("date_0","2010-09-10"),("date_1","14:55:39")])?
+        assert display_ok(out).contains("title with a new\\nline")
+    }
+}

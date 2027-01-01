@@ -1,0 +1,249 @@
+namespace briar
+
+priv fn display_filter(site: AdminDisplay,entry: AdminPortalModel,filter: AdminDisplayFilter,req: WebRequest,
+    mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if entry.options.exclude.contains(filter.field) { fail bsqlite.Error.Usage }
+    let table = db_name(entry.model.table)?
+    let name = entry.model.column(filter.field)?
+    let choices = db_rows(mut db,"SELECT DISTINCT $name FROM $table ORDER BY $name LIMIT 251",[])?
+    let data = Context.new()
+    data.set("title",filter.title)
+    for row in choices {
+        let choice = Record.new()
+        choice.set("display",row[0])
+        let query = req.query.mutable_copy()
+        query.set(filter.field,row[0]) ?? fail bsqlite.Error.Usage
+        choice.set("query_string","?${query.urlencode()}")
+        choice.set("selected",if req.query.get(filter.field) == .Some(row[0].clone()) { "1" } else { "" })
+        data.append("choices",move choice)
+    }
+    display_templates(site).render(filter.template,data) ?? fail bsqlite.Error.Usage
+}
+
+priv fn display_confirm(site: AdminDisplay,req: WebRequest,route: AdminPortalRoute,context: AdminPortalContext,
+    mut db: bsqlite.Database) -> AdminPortalPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let entry = route.entry ?? fail bsqlite.Error.Usage
+    let item = portal_item(context,entry.model) ?? return portal_immediate(context,http.Response.status(403))
+    if !item.perms.delete || !item.perms.view || site.portal.get_action("delete_selected",true).is_none() {
+        return portal_immediate(context,http.Response.status(403))
+    }
+    let selected = req.post.getlist("_selected_action")
+    if ! (req.post.get("action") == .Some("delete_selected")) || req.post.contains("post") ||
+        selected.is_empty() || selected.len() > 1000 || req.post.get("select_across") == .Some("1") {
+        return portal_immediate(context,http.Response.status(400))
+    }
+    let content = "<ul>"
+    for raw in selected {
+        let id = std.num.parse_i64(raw) ?? return portal_immediate(context,http.Response.status(400))
+        let values = entry.model.get(mut db,id)? ?? return portal_immediate(context,http.Response.status(404))
+        let row = portal_full_row(entry.model,values)
+        let label = if entry.options.object_label.is_empty() { "${entry.object_name} object ($id)" } else { row.get(entry.options.object_label) }
+        content.push("<li>${html_escape(label)}<input type=\"hidden\" name=\"_selected_action\" value=\"$id\"></li>")
+    }
+    content.push("</ul>")
+    let ctx = context.clone()
+    ctx.title = "Are you sure?"
+    let page = portal_layout(site.portal,ctx,req,route,content)?
+    display_render(site,req,route,move page,"delete_selected_confirmation")?
+}
+
+/// The scalar editor accepts only empty extra rows. Never report success
+/// for a submitted inline that this editor cannot persist.
+priv fn display_empty_set(prefix: str,post: QueryDict) -> bool {
+    if prefix.is_empty() { return true }
+    let total = std.num.parse_i64(post.get("$prefix-TOTAL_FORMS") ?? "") ?? return false
+    if total < 0 || total > 1000 || post.get("$prefix-INITIAL_FORMS") != .Some("0") { return false }
+    for (name,value) in post.entries() {
+        if !name.starts_with("$prefix-") || value.is_empty() { continue }
+        if name != "$prefix-TOTAL_FORMS" && name != "$prefix-INITIAL_FORMS" &&
+            name != "$prefix-MAX_NUM_FORMS" && name != "$prefix-MIN_NUM_FORMS" { return false }
+    }
+    true
+}
+
+priv fn display_bind(cfg: AdminDisplayModel,entry: AdminPortalModel,post: QueryDict) -> Form fails { bsqlite.Error } {
+    let form = Form.new()
+    let inputs = post.mutable_copy()
+    let editable = entry.options.form(entry.model)
+    for key in cfg.writable {
+        let enabled = false
+        for field in editable.fields { if key == field.name { enabled = true } }
+        if !enabled || cfg.auto_today.contains(key) { fail bsqlite.Error.Usage }
+        for line in cfg.lines {
+            for field in line {
+                if field.name == key && (field.readonly || field.relation.is_some() || field.computed.is_some()) { fail bsqlite.Error.Usage }
+            }
+        }
+        let spec = entry.model.field(key) ?? fail bsqlite.Error.Usage
+        let control = FormField.from_field(spec)
+        if cfg.split_datetime.contains(key) {
+            control.kind = .DateTime
+            let day = post.get("${key}_0") ?? ""
+            let time = post.get("${key}_1") ?? ""
+            inputs.set(key,"$day $time") ?? fail bsqlite.Error.Usage
+        }
+        form.add(move control)
+    }
+    form.bind(inputs.entries())
+    if !display_empty_set(cfg.empty_formset,post) { form.add_error("","Invalid inline data.") }
+    form
+}
+
+priv fn display_save(site: AdminDisplay,req: WebRequest,route: AdminPortalRoute,context: AdminPortalContext,
+    mut db: bsqlite.Database) -> AdminPortalPage needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let cfg = display_model(site,route)
+    let add = route.view == .Add
+    let entry = route.entry ?? fail bsqlite.Error.Usage
+    let item = portal_item(context,entry.model) ?? return portal_immediate(context,http.Response.status(403))
+    if cfg.writable.is_empty() || (add && !item.perms.add) || (!add && (!item.perms.change || !cfg.allow_change)) ||
+        entry.model.table == user_model().table { return portal_immediate(context,http.Response.status(403)) }
+    if req.post.contains("_saveasnew") || (req.post.get("_to_field") ?? "id") != "id" {
+        return portal_immediate(context,http.Response.status(400))
+    }
+    let form = display_bind(cfg,entry,req.post)?
+    if !form.is_valid() {
+        let get = req.clone()
+        get.method = .Get
+        let page = site.portal.read(get,mut db)?
+        return display_render(site,req,route,move page,display_view(route.view),form.render(),"",true)?
+    }
+    let fields = form.values()
+    for name in cfg.auto_today {
+        let now = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns })
+        fields.push((name.clone(),now[0..10].clone()))
+    }
+    let id: i64 = 0
+    if add { id = entry.model.insert(mut db,fields)? }
+    else {
+        id = std.num.parse_i64(route.object_id) ?? return portal_missing(site.portal,context,entry,route.object_id)
+        if entry.model.update(mut db,id,fields)? == 0 { return portal_missing(site.portal,context,entry,route.object_id) }
+    }
+    let label = if entry.options.object_label.is_empty() { "${entry.object_name} object ($id)" } else { form.cleaned(entry.options.object_label) }
+    if req.post.contains("_popup") {
+        let page = portal_layout(site.portal,context,req,route,"")?
+        let data = "{\"value\":${std.json.encode("$id")},\"obj\":${std.json.encode(label)}}"
+        return display_render(site,req,route,move page,"popup_response","",data)?
+    }
+    let target = item.admin_url.clone()
+    if req.post.contains("_continue") || req.post.contains("_addanother") {
+        let suffix = if req.post.contains("_continue") { "$id/change/" } else { "add/" }
+        target.push(suffix)
+        let query = req.raw_query ?? req.query.urlencode()
+        if !query.is_empty() { target.push("?$query") }
+    }
+    if !http.is_valid_header("Location",target) || !local_location(target) { fail bsqlite.Error.Usage }
+    portal_immediate(context,redirect_to(target))
+}
+
+/// Mount behind the same host, CSRF, origin and request-size middleware
+/// as AdminPortal.account. A POST also requires a matching CSRF token.
+/// Standard account POSTs use the framework's authentication handlers.
+/// Per-user password pages are GET-only, for a separate password handler.
+pub fn AdminDisplay.dispatch(site: AdminDisplay,req: WebRequest,mut db: bsqlite.Database)
+    -> AdminPortalPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AuthViewError,AuthFormError } {
+    let ctx = site.portal.each_context(req,mut db)?
+    let path = req.path_info.clone() ?? req.path.clone()
+    let root = site.portal.root.clone()
+    if !local_location(iri_to_uri(path)) || !path.starts_with(root) { return portal_immediate(ctx,http.Response.status(404)) }
+    let posting = req.method == .Post
+    if posting {
+        let valid = csrf_verify(req.csrf_secret,req.post.get("csrfmiddlewaretoken") ?? "") ?? false
+        if !valid { return portal_immediate(ctx,http.Response.status(403)) }
+    } else if req.method != .Get && req.method != .Head {
+        return portal_immediate(ctx,http.Response.wrong_method("GET, HEAD, POST"))
+    }
+    if path == "${root}login/" {
+        let check = ""
+        if posting && site.login_check is .Some(validate) { check = validate(req.post.get("username") ?? "").clone() }
+        let login = if check.is_empty() { site.portal.account(req,mut db)? } else {
+            let get = req.clone()
+            get.method = .Get
+            site.portal.account(get,mut db)?
+        }
+        if login.response.status != 200 { return portal_immediate(ctx,move login.response) }
+        ctx.title = "Log in"
+        let content = std.text.from_utf8_lossy(login.response.body.as_bytes())
+        if !check.is_empty() { content.push("<p class=\"errornote\">${html_escape(check)}</p>") }
+        let route = AdminPortalRoute { site_name: site.portal.name.clone(),view: .Login }
+        let page = portal_layout(site.portal,ctx,req,route,content)?
+        return display_render(site,req,route,move page,"login","","",posting)?
+    }
+    if !ctx.has_permission {
+        let denial = site.portal.guard(req,mut db)? ?? http.Response.status(403)
+        return portal_immediate(ctx,move denial)
+    }
+    if path == "${root}logout/" {
+        let result = auth_logout(AuthViews {},req,mut db,[],req.cookie("sessionid") ?? "")?
+        if result.response.status != 200 { return portal_immediate(ctx,move result.response) }
+        ctx.has_permission = false
+        ctx.actor = .None
+        ctx.available_apps = []
+        ctx.app_list = []
+        ctx.title = "Logged out"
+        let route = AdminPortalRoute { site_name: site.portal.name.clone(),view: .Login }
+        let page = portal_layout(site.portal,ctx,req,route,"<p>Thanks for spending some quality time with the website today.</p>")?
+        return display_render(site,req,route,move page,"logout")?
+    }
+    for custom in site.views {
+        if path == "$root${custom.suffix}" {
+            let actor = ctx.actor ?? fail bsqlite.Error.Usage
+            let render = custom.render
+            return portal_immediate(ctx,render(req,actor).clone())
+        }
+    }
+    if path.ends_with("/password/") {
+        let change = "${path[0..path.len()-9]}change/"
+        let route = site.portal.resolve(change) ?? return portal_immediate(ctx,http.Response.status(404))
+        let entry = route.entry ?? return portal_immediate(ctx,http.Response.status(404))
+        if entry.model.table != user_model().table { return portal_immediate(ctx,http.Response.status(404)) }
+        if posting { return portal_immediate(ctx,http.Response.wrong_method("GET, HEAD")) }
+        return display_account_form(site,req,route,ctx,mut db)?
+    }
+    let route = site.portal.resolve(path) ?? return site.portal.read(req,mut db)?
+    ctx.app_label = route.app_label.clone()
+    let view = display_view(route.view)
+    if route.view == .PasswordChange {
+        ctx.title = "Password change"
+        let form = display_password(site,req,.None)
+        if posting {
+            let views = AuthViews { password_changed: .Path("${root}password_change/done/"),form_options: AuthFormOptions { rules: site.password_rules.clone() } }
+            let out = auth_change(views,req,mut db,[],req.cookie("sessionid") ?? "")?
+            if out.response.status != 200 { return portal_immediate(ctx,move out.response) }
+            form = std.text.from_utf8_lossy(out.response.body.as_bytes())
+        }
+        let page = portal_layout(site.portal,ctx,req,route,form)?
+        return display_render(site,req,route,move page,view,"","",posting)?
+    }
+    if posting && route.view == .List { return display_confirm(site,req,route,ctx,mut db)? }
+    if posting && (route.view == .Change || route.view == .Add) { return display_save(site,req,route,ctx,mut db)? }
+    let page = site.portal.read(req,mut db)?
+    if page.response.status != 200 || page.template.is_none() || view.is_empty() { return move page }
+    let cfg = display_model(site,route)
+    let addon = ""
+    if (route.view == .Change || route.view == .Add) && !cfg.lines.is_empty() {
+        let content = display_form(cfg,req,route,page.context,mut db)?
+        page = portal_layout(site.portal,page.context,req,route,content)?
+    }
+    if route.view == .List && cfg.filter is .Some(filter) {
+        let entry = route.entry ?? fail bsqlite.Error.Usage
+        addon = display_filter(site,entry,filter,req,mut db)?
+    }
+    display_render(site,req,route,move page,view,addon)?
+}
+
+/// Transfer flash messages on a local redirect for an in-process request
+/// chain. HTTP clients across requests need a session-backed message store.
+pub fn AdminDisplay.follow(site: AdminDisplay,req: WebRequest,previous: AdminPortalPage,mut db: bsqlite.Database)
+    -> AdminPortalPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AuthViewError,AuthFormError } {
+    let next = previous.response.header("Location") ?? fail bsqlite.Error.Usage
+    let query = req.raw_query ?? req.query.urlencode()
+    let target = if query.is_empty() { req.path.clone() } else { "${req.path}?$query" }
+    if req.method != .Get || previous.response.status != 302 || target != next || !next.starts_with(site.portal.root) {
+        fail bsqlite.Error.Usage
+    }
+    let out = site.dispatch(req,mut db)?
+    for message in previous.context.messages { out.context.messages.push(message.clone()) }
+    out
+}

@@ -19,6 +19,7 @@ PATTERNS = (
     "README.md", "PROPOSAL.md", ".gitignore", ".gitattributes", ".github/workflows/verify.yml",
     "framework/*.blood", "framework/package.lock", "framework/blood-lint.json",
     "framework/native/libsodium.so", "framework/starter/*.in", "framework/polls",
+    "framework/fixtures/common-passwords.txt.gz",
     "gis/*.blood", "gis/fixtures/raster.tif", "gis/fixtures/raster.u8",
     "gis/fixtures/texas.dbf", "gis/fixtures/*/*", "gis/*.c", "gis/package.lock", "compatibility/reports/gis-ports.json",
     "postgres/*.blood", "postgres/package.lock", "postgres/test_pg.py",
@@ -190,6 +191,10 @@ def main():
     version = re.search(r'version: "([0-9]+\.[0-9]+\.[0-9]+)"', source)[1]
     prefix = f"briar-{version}"
     files = inputs()
+    fixture = ROOT / "framework/fixtures/common-passwords.txt.gz"
+    expected = "3c1baed62596de36860824eb3f436d5932d37ca8b06e59df78f5a44ec175afe4"
+    if hashlib.sha256(fixture.read_bytes()).hexdigest() != expected:
+        raise SystemExit("Incorrect Django 5.2.20 password validation fixture")
     subprocess.run([sys.executable, ROOT / "scripts/outstanding.py"], check=True)
     check_reports(check_binary())
     subprocess.run([sys.executable, ROOT / "scripts/runtime_report.py", "--check"], check=True)

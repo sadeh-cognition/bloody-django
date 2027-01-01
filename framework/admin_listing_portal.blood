@@ -1,0 +1,173 @@
+namespace briar
+
+/// Optional changelist, editable formset and detail views for a registered
+/// portal model. Pass the request through the regular CSRF middleware first.
+/// Scope is application-owned and applies to detail, history and list writes.
+/// Text keys are unique non-null fields, with the integer row id retained for
+/// audit joins. Key changes through these views are intentionally forbidden.
+pub struct AdminListing {
+    pub table: str,
+    pub key: str = "id",
+    pub fields: Vec<str> = [],
+    pub choices: Vec<(str,Vec<(str,str)>)> = [],
+    pub unique_together: Vec<Vec<str>> = [],
+    pub clean: Option<fn([Record]) -> Vec<str>> = .None,
+    pub scope: Option<fn(User,Model) -> QuerySet> = .None,
+    pub changelist: Option<fn(QuerySet) -> QuerySet> = .None,
+    pub display: Option<fn(Record) -> str> = .None,
+    pub allow_add: bool = true,
+    pub allow_delete: bool = false,
+    pub actions: bool = false,
+    pub accounts: bool = false,
+    pub password_minimum: u64 = 12,
+}
+
+pub struct AdminListingPage {
+    pub page: AdminPortalPage,
+    pub editable: Vec<str> = [],
+    pub form_errors: Vec<(str,str)> = [],
+    pub non_form_errors: ErrorList = ErrorList {},
+}
+
+pub fn AdminListingPage.html(result: AdminListingPage) -> str { result.page.html() }
+
+priv fn listing_reply(ctx: AdminPortalContext, move response: http.Response) -> AdminListingPage {
+    AdminListingPage { page: portal_immediate(ctx,move response) }
+}
+
+priv fn listing_status(ctx: AdminPortalContext, code: u16) -> AdminListingPage {
+    listing_reply(ctx,http.Response.status(code))
+}
+
+priv fn listing_url(base: str, id: str, view: str) -> str {
+    let path = iri_to_uri(admin_quote_pk(id))
+    "$base$path/$view/"
+}
+
+/// Preserve the nested query string on detail links. Flatten it on return
+/// to the changelist. No untrusted parameter is ever used as a URL path.
+pub fn admin_listing_link(base: str, params: QueryDict, target: str) -> str {
+    let raw = params.get("_changelist_filters") ?? params.urlencode()
+    if raw.is_empty() { return target.clone() }
+    let filters = QueryDict.parse(raw).urlencode()
+    if filters.is_empty() { return target.clone() }
+    if target == base { return "$base?$filters" }
+    let encoded = QueryDict.from_pairs([("_changelist_filters",filters)]).urlencode()
+    "$target?$encoded"
+}
+
+priv fn listing_route(portal: AdminPortal, entry: AdminPortalModel, req: WebRequest) -> Option<AdminPortalRoute> {
+    let base = portal.model_url(entry)
+    let path = req.path.clone()
+    if path == base || path == "${base}add/" || path == portal.root { return portal.resolve(path) }
+    if !path.starts_with(base) { return .None }
+    for (tail,view) in [("/change/",AdminPortalView.Change),("/history/",.History),("/delete/",.Delete)] {
+        if path.ends_with(tail) && path.len() > base.len()+tail.len() {
+            let raw = path[base.len()..path.len()-tail.len()].clone()
+            let key = ""
+            std.enc.push_percent_decode_form_lossy(mut key,raw.replace("+","%2B"))
+            return .Some(AdminPortalRoute { site_name: portal.name.clone(),app_label: entry.app_label.clone(),
+                view,entry: .Some(entry.clone()),object_id: admin_unquote_pk(key) })
+        }
+    }
+    .None
+}
+
+priv struct ListingRequest {
+    spec: AdminListing,
+    item: AdminPortalItem,
+    reg: AdminRegistration,
+    actor: User,
+    route: AdminPortalRoute,
+    base: str,
+    scope: QuerySet,
+}
+
+priv fn listing_label(view: ListingRequest, row: [str]) -> str {
+    if view.spec.display is .Some(display) { return display(portal_full_row(view.reg.model,row)).clone() }
+    admin_history_label(view.reg,row)
+}
+
+priv fn listing_recent(portal: AdminPortal, view: ListingRequest, ctx: AdminPortalContext,
+    req: WebRequest, mut db: bsqlite.Database) -> AdminListingPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let page = ctx.clone()
+    page.title = portal.index_title.clone()
+    let html = portal_apps(ctx.app_list)
+    html.push("<ul class=\"actionlist\">")
+    let model = view.reg.model.clone()
+    for log in portal.site.recent_actions(mut db,view.actor)? {
+        if log.content_type != model.table { continue }
+        let current = view.scope.clone()
+        current.filter("id",.Eq,log.object_id)
+        let row = current.first(mut db)?
+        if row.is_none() && view.spec.scope.is_some() { continue }
+        let operation = if log.action_flag == ADMIN_ADDITION { "Added" }
+            else if log.action_flag == ADMIN_CHANGE { "Changed" } else { "Deleted" }
+        let link = html_escape(log.object_repr)
+        if log.action_flag != ADMIN_DELETION && row is .Some(values) {
+            let key = admin_value(model,values,view.spec.key)
+            let url = html_escape(listing_url(view.base,key,"change"))
+            link = "<a href=\"$url\">$link</a>"
+        }
+        html.push("<li><span class=\"visually-hidden\">$operation:</span> $link</li>")
+    }
+    html.push("</ul>")
+    AdminListingPage { page: portal_layout(portal,page,req,view.route,html)? }
+}
+
+/// Each POST is resolved against a fresh session and scoped inside the
+/// writer transaction, including uniqueness checks and admin audit records.
+pub fn AdminPortal.listing(portal: AdminPortal, req: WebRequest, mut db: bsqlite.Database, spec: AdminListing)
+    -> AdminListingPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    if req.method == .Post {
+        let presented = req.post.get("csrfmiddlewaretoken") ?? ""
+        let valid = csrf_verify(req.csrf_secret,presented) ?? false
+        if !valid { return listing_status(portal.each_context(req,mut db)?,403) }
+        return db_atomic(mut db,|mut tx: bsqlite.Database| -> AdminListingPage {
+            listing_handle(portal,req,mut tx,spec)?
+        }) catch { bsqlite.Error.Constraint => return listing_status(portal.each_context(req,mut db)?,400), e => fail e }
+    }
+    listing_handle(portal,req,mut db,spec)?
+}
+
+priv fn listing_handle(portal: AdminPortal, req: WebRequest, mut db: bsqlite.Database, spec: AdminListing)
+    -> AdminListingPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    let ctx = portal.each_context(req,mut db)?
+    let actor = ctx.actor.clone() ?? return listing_status(ctx,403)
+    if !ctx.has_permission || !actor.staff { return listing_status(ctx,403) }
+    if req.method != .Post && req.method != .Get { return listing_status(ctx,405) }
+    let reg = admin_lookup(portal.site,spec.table) ?? fail bsqlite.Error.Usage
+    let model = reg.model.clone()
+    let item = portal_item(ctx,model) ?? return listing_status(ctx,403)
+    if !item.perms.view { return listing_status(ctx,403) }
+    if !spec.allow_add { item.perms.add = false }
+    if !spec.allow_delete { item.perms.delete = false }
+    if spec.table == user_model().table {
+        if !spec.accounts || model != user_model() || spec.key != "id" || !spec.fields.is_empty() ||
+           !reg.options.list_editable.is_empty() || spec.display.is_some() { fail bsqlite.Error.Usage }
+        for field in reg.options.list_filter {
+            if !["is_staff","is_superuser","is_active"].to_vec().contains(field) { fail bsqlite.Error.Usage }
+        }
+        for field in reg.options.list_display {
+            if !["username","is_staff","is_superuser","is_active","id"].to_vec().contains(field) { fail bsqlite.Error.Usage }
+        }
+        if !actor.superuser { item.perms.add = false; item.perms.change = false; item.perms.delete = false }
+    } else if spec.accounts { fail bsqlite.Error.Usage }
+    if spec.key != "id" {
+        let field = model.field(spec.key) ?? fail bsqlite.Error.Usage
+        if !field.unique || field.nullable || reg.options.list_editable.contains(spec.key) { fail bsqlite.Error.Usage }
+    }
+    for field in spec.fields {
+        if model.field(field).is_none() || reg.options.exclude.contains(field) || reg.options.readonly_fields.contains(field) {
+            fail bsqlite.Error.Usage
+        }
+    }
+    let route = listing_route(portal,item.entry,req) ?? return listing_status(ctx,404)
+    let scope = model.objects()
+    if spec.scope is .Some(narrow) { scope = narrow(actor,model).clone() }
+    if scope.model != model || scope.skip_rows > 0 || scope.max_rows.is_some() { fail bsqlite.Error.Usage }
+    let view = ListingRequest { item: item.clone(),reg,actor,spec: spec.clone(),scope,route: route.clone(),base: portal.model_url(item.entry) }
+    if route.view == .Index && req.method == .Get { return listing_recent(portal,view,ctx,req,mut db)? }
+    if route.view == .List { return listing_grid(portal,view,ctx,req,mut db)? }
+    listing_detail(portal,view,ctx,req,mut db)?
+}

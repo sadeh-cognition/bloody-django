@@ -1,0 +1,121 @@
+namespace briar
+
+/// User creation callbacks run after a successful transaction. The event
+/// carries account metadata only. Listener failures are returned separately
+/// so callers cannot confuse them with a failed database insert.
+pub struct AccountCreated {
+    pub account: ManagedUser,
+    pub replies: Vec<SignalReply>,
+}
+
+pub fn UserManager.create_with_signal<State: std.Storable>(manager: UserManager,mut db: bsqlite.Database,
+    role: UserRole,name: str,events: Signal<User,State>,mut state: State,
+    email: Option<str> = .None,secret: Option<str> = .None)
+    -> AccountCreated needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error, UserManagerError } {
+    let account = if role == .Superuser { manager.create_superuser(mut db,name,email,secret)? }
+        else { manager.create_user(mut db,name,email,secret,role == .Staff)? }
+    let replies = events.send_robust("auth.User",account.user,mut state)
+    AccountCreated { account: move account,replies: move replies }
+}
+
+/// Deferred password update for account editors. A committed update clears
+/// its dirty state, making a repeated save a no-op. No observer gets an
+/// unredacted credential except explicitly configured PasswordRule hooks.
+pub struct AccountPasswordEdit {
+    priv account: ManagedUser,
+    priv manager: UserManager,
+    priv pending: Option<str> = .None,
+    priv hooks: Record = Record.new(),
+}
+
+pub fn UserManager.edit_password(manager: UserManager,account: ManagedUser) -> AccountPasswordEdit {
+    AccountPasswordEdit { manager: manager.clone(),account: account.clone() }
+}
+
+pub fn AccountPasswordEdit.set_password(mut edit: AccountPasswordEdit,password: str) { edit.pending = .Some(password.clone()) }
+
+pub fn AccountPasswordEdit.save(mut edit: AccountPasswordEdit,mut db: bsqlite.Database)
+    -> bool needs { std.sys.Fs,PasswordEngine } fails { bsqlite.Error,UserManagerError } {
+    if edit.pending.is_none() { return false }
+    let manager = edit.manager.clone()
+    // Keep the post-commit hook results on this editor rather than discarding
+    // them in the standalone manager's notification path.
+    for i in 0..manager.rules.len() { manager.rules[i].changed = .None }
+    manager.set_password(mut db,edit.account,edit.pending)?
+    if edit.pending is .Some(value) {
+        password_changed(value,edit.manager.rules,managed_attributes(edit.account),mut edit.hooks)
+    }
+    edit.pending = .None
+    true
+}
+
+pub fn AccountPasswordEdit.hook_state(edit: AccountPasswordEdit) -> Record { edit.hooks.clone() }
+
+/// Runtime option adapters for command and fixture inputs. The typed
+/// AuthBackends API remains the only source of account selection.
+pub enum BackendSetting { Path(str), Definition(AuthBackend), Other(DataValue) }
+pub enum PermissionSetting { Name(str), Permission(CatalogPermission), Other(DataValue) }
+
+@derive(std.Eq,std.Show)
+pub enum AccountArgumentError { Type(str), Lookup(BackendError), Database(bsqlite.Error), Login }
+
+priv fn backend_setting(setting: BackendSetting) -> str fails { AccountArgumentError } {
+    let found = match setting {
+        .Path(name) => return name.clone(),
+        .Definition(entry) => "<class '${entry.name}'>",
+        .Other(value) => value.repr(),
+    }
+    fail AccountArgumentError.Type("backend must be a dotted import path string (got $found).")
+}
+
+pub fn TestClient.force_login_using(mut client: TestClient,mut db: bsqlite.Database,chain: AuthBackends,user: User,
+    backend: BackendSetting) -> AuthIdentity needs { std.sys.Random, std.sys.Clock, std.sys.Fs }
+    fails { AccountArgumentError } {
+    let path = backend_setting(backend)?
+    client.force_login(mut db,chain,user,.Some(move path)) catch {
+        BackendError.Unknown(name) => fail AccountArgumentError.Lookup(.Unknown(name.clone())),
+        _ => fail AccountArgumentError.Login,
+    }
+}
+
+pub fn AuthBackends.users_with_permission(chain: AuthBackends,mut db: bsqlite.Database,permission: PermissionSetting,
+    backend: Option<BackendSetting> = .None) -> Vec<User> needs { std.sys.Fs } fails { AccountArgumentError } {
+    let name = match permission {
+        .Name(code) => code.clone(),
+        .Permission(perm) => perm.code(),
+        .Other(_) => fail AccountArgumentError.Type("The `perm` argument must be a string or a permission instance."),
+    }
+    let path: Option<str> = .None
+    if backend is .Some(option) { path = .Some(backend_setting(option)?) }
+    chain.with_perm(mut db,name,PermissionQuery {},path) catch {
+        BackendError.Configuration(message) => fail AccountArgumentError.Lookup(.Configuration(message.clone())),
+        BackendError.Ambiguous(message) => fail AccountArgumentError.Lookup(.Ambiguous(message.clone())),
+        BackendError.Unknown(message) => fail AccountArgumentError.Lookup(.Unknown(message.clone())),
+        _ => fail AccountArgumentError.Database(.Io),
+    }
+}
+
+/// Natural key lookups always query the supplied connection, independent of
+/// the order in which the databases installed their content type rows.
+pub fn PermissionCatalog.permission_key(catalog: PermissionCatalog,mut db: bsqlite.Database,
+    codename: str,application: str,model: str) -> Option<CatalogPermission>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "${catalog_select()} WHERE c.app_label=? AND c.model=? AND p.codename=? LIMIT 2"
+    let rows = db_rows(mut db,sql,[application.clone(),model.clone(),codename.clone()])?
+    if rows.len() > 1 { fail bsqlite.Error.Corrupt }
+    if rows.is_empty() { return .None }
+    .Some(catalog_permission_row(catalog,rows[0])?)
+}
+
+@derive(Copy)
+pub enum SystemUserError { Unavailable, Missing, OperatingSystem }
+
+/// The system username supplies a prompt default, never an identity proof.
+pub fn get_system_username(lookup: Option<fn() -> Result<str,SystemUserError>> = .None)
+    -> str needs { std.sys.Env } {
+    if lookup is .Some(resolve) { return match resolve() { .Ok(name) => name.clone(), .Err(_) => "" } }
+    for key in ["LOGNAME","USER","LNAME","USERNAME"] {
+        if std.sys.Env.var(key) is .Some(name) && !name.is_empty() { return name.clone() }
+    }
+    ""
+}

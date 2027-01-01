@@ -1,0 +1,99 @@
+namespace briar
+
+/// Render trusted application templates after the recovery form has selected
+/// verified destinations and generated single-use links. Additional values
+/// cannot replace the protocol, authority, user ID, or token.
+pub struct ResetLetterTemplates {
+    pub subject: str,
+    pub plain: str,
+    pub html: Option<str> = .None,
+    pub variables: Vec<(str,str)> = [],
+}
+
+priv fn reset_letter_context(config: ResetLetterTemplates,domain: str,message: EmailMessage,preview: bool)
+    -> Context fails { EmailError } {
+    let parts = message.body.split("/")
+    if parts.len() != 7 || parts[0] != "https:" || !parts[1].is_empty() || parts[2] != domain ||
+        parts[3] != "reset" || !parts[6].is_empty() || (std.num.parse_i64(parts[4]) ?? 0) <= 0 || parts[5].is_empty() {
+        fail EmailError.InvalidContent
+    }
+    let ctx = Context.new()
+    for (name,value) in config.variables { ctx.set(name,value) }
+    ctx.set("protocol",if preview { "http" } else { "https" })
+    ctx.set("domain",domain)
+    ctx.set("site_name",domain)
+    ctx.set("uid",parts[4])
+    ctx.set("token",parts[5])
+    ctx
+}
+
+priv fn render_reset_letter(config: ResetLetterTemplates,engine: Templates,domain: str,
+    message: EmailMessage,preview: bool) -> EmailMessage fails { EmailError,TemplateError } {
+    let ctx = reset_letter_context(config,domain,message,preview)?
+    let subject = engine.render_source(config.subject,ctx)?.trim().clone()
+    let body = engine.render_source(config.plain,ctx)?
+    let composed = EmailMessage.new(subject,.Some(move body),message.from_email,message.to)
+    if config.html is .Some(source) {
+        let html = engine.render_source(source,ctx)?
+        composed.attach_alternative(.Some(.Text(move html)),.Some("text/html"))?
+    }
+    composed
+}
+
+pub fn ResetLetterTemplates.render(config: ResetLetterTemplates,engine: Templates,domain: str,
+    message: EmailMessage) -> EmailMessage fails { EmailError,TemplateError } {
+    render_reset_letter(config,engine,domain,message,false)?
+}
+
+/// A local test outbox. Non-TLS previews are confined to reserved example
+/// domains. Network delivery goes through render(), which always uses HTTPS.
+pub fn ResetLetterTemplates.outbox(config: ResetLetterTemplates,engine: Templates,domain: str,
+    messages: [EmailMessage],preview_http: bool = false) -> MailOutbox
+    needs { std.sys.Random,std.sys.Clock } fails { EmailError,TemplateError } {
+    if preview_http && domain != "example.com" && !domain.ends_with(".example.com") {
+        fail EmailError.InvalidContent
+    }
+    let outbox = MailOutbox {}
+    for message in messages {
+        let letter = render_reset_letter(config,engine,domain,message,preview_http)?
+        let _ = outbox.send(letter)?
+    }
+    outbox
+}
+
+/// The operator configures a constant diagnostic for a failed submit. Never
+/// log a transport's raw exception, recipient address or reset link.
+pub struct RecoveryTransport {
+    pub submit: fn(mut MailOutbox,EmailMessage) -> Result<u64,EmailError>,
+    pub failure: LogException = LogException { kind: "DeliveryError",summary: "Backend submission failed." },
+}
+
+pub fn PasswordResetForm.send_logged(form: PasswordResetForm,mut db: bsqlite.Database,tokens: PasswordResetTokens,
+    config: RecoveryMail,backend: RecoveryTransport,mut outbox: MailOutbox,mut logger: Logger)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,SignatureProvider }
+    fails { RecoveryError,EmailError,SigningError,bsqlite.Error,LoggingError } {
+    if config.compose.is_some() { fail EmailError.InvalidContent }
+    let submit = backend.submit
+    for email in form.messages(mut db,tokens,config)? {
+        let segments = email.body.split("/")
+        if segments.len() != 7 { fail EmailError.InvalidContent }
+        let id = std.num.parse_i64(segments[4]) ?? fail EmailError.InvalidContent
+        if submit(mut outbox,email) is .Err(_) {
+            logger.emit(LogRecord { logger: "django.contrib.auth",level: .Error,
+                message: "Failed to send password reset email to $id",exception: .Some(backend.failure.clone()) })?
+        }
+    }
+}
+
+/// Bridge a trusted custom profile to a local recovery principal after
+/// independent verification. Never invoke this from a public reset request.
+pub fn AuthUserSchema.enroll_verified_contact(spec: AuthUserSchema,mut db: bsqlite.Database,user: User,record: Record)
+    needs { std.sys.Fs,std.sys.Random } fails { RecoveryError,bsqlite.Error } {
+    let field = spec.get_email_field_name()
+    if spec.schema.model.field(field).is_none() || spec.schema.model.field(spec.username_field).is_none() ||
+        record.get(spec.username_field) != user.username { fail RecoveryError.InvalidEmail }
+    let current = find_user(mut db,user.username)? ?? fail RecoveryError.InvalidEmail
+    if current.id != user.id { fail RecoveryError.InvalidEmail }
+    let id = std.num.parse_i64(current.id) ?? fail bsqlite.Error.Corrupt
+    set_verified_recovery_email(mut db,id,record.get(field))?
+}

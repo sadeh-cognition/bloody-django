@@ -1,0 +1,160 @@
+namespace briar
+
+priv fn listing_input(name: str, value: str, kind: str = "text") -> str {
+    let escaped = html_escape(name)
+    "<input type=\"$kind\" name=\"$escaped\" value=\"${html_escape(value)}\" id=\"id_$escaped\">"
+}
+
+priv fn listing_form_link(view: ListingRequest, req: WebRequest, target: str) -> str {
+    if !req.query.contains("_changelist_filters") { return target.clone() }
+    admin_listing_link(view.base,req.query,target)
+}
+
+priv fn listing_success(ctx: AdminPortalContext, req: WebRequest, mut db: bsqlite.Database, target: str, text: str)
+    -> AdminListingPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let session = Session.from_request(req,mut db)?
+    let messages = MessageStorage.from_session(mut session) ?? fail bsqlite.Error.Corrupt
+    messages.add(.Success,text) ?? fail bsqlite.Error.Usage
+    listing_reply(ctx,messages.finish(mut session,mut db,redirect_to(target))?)
+}
+
+priv fn listing_commit(view: ListingRequest, ctx: AdminPortalContext, req: WebRequest, mut db: bsqlite.Database, id: i64)
+    -> AdminListingPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    let adding = view.route.view == .Add
+    let deleting = view.route.view == .Delete
+    let key = view.route.object_id.clone()
+    let post = req.post.clone()
+    let spec = view.spec.clone()
+    let target = view.base.clone()
+    let perm = view.item.perms
+    if deleting {
+        if !perm.delete || post.get("post") != .Some("yes") { return listing_status(ctx,403) }
+        if spec.accounts && "$id" == view.actor.id { return listing_status(ctx,403) }
+        if admin_mutate(mut db,view.actor,view.reg,.Delete(id),[])? != id { fail bsqlite.Error.Corrupt }
+        return listing_success(ctx,req,mut db,listing_form_link(view,req,target),"Deleted successfully.")?
+    }
+    if (adding && !perm.add) || (!adding && !perm.change) { return listing_status(ctx,403) }
+    let saved = id
+    if spec.accounts {
+        let name = admin_once(post,"username") ?? return listing_status(ctx,400)
+        if name.trim().is_empty() || name.len() > 150 { return listing_status(ctx,400) }
+        if adding {
+            let secret = admin_once(post,"password1") ?? return listing_status(ctx,400)
+            if (admin_once(post,"password2") ?? "") != secret || secret.len() < spec.password_minimum || secret.len() > 4096 {
+                return listing_status(ctx,400)
+            }
+            saved = auth_create_with_minimum(mut db,name,secret,.Member,spec.password_minimum)?
+            if !admin_log_installed(mut db)? { install_admin_log(mut db)? }
+            let _ = admin_log_actions(mut db,db_integer(view.actor.id)?,view.reg.model,[(saved,name.clone())],ADMIN_ADDITION)?
+        } else {
+            saved = admin_mutate(mut db,view.actor,view.reg,.Change(id),[("username",name)])?
+        }
+    } else {
+        let values: Vec<(str,str)> = []
+        for field in spec.fields {
+            if field == spec.key && !adding { continue }
+            let value = admin_once(post,field) ?? return listing_status(ctx,400)
+            if field == spec.key && value.is_empty() { return listing_status(ctx,400) }
+            values.push((field.clone(),value))
+        }
+        if values.is_empty() { return listing_status(ctx,403) }
+        let form = Form.for_fields(view.reg.model,if adding { spec.fields.clone() } else {
+            let names: Vec<str> = []
+            for (name,_) in values { names.push(name.clone()) }
+            names
+        })
+        form.bind(values)
+        if !form.is_valid() { return listing_status(ctx,400) }
+        let operation = if adding { AdminWrite.Add } else { AdminWrite.Change(id) }
+        saved = admin_mutate(mut db,view.actor,view.reg,operation,form.values())?
+    }
+    if saved <= 0 { fail bsqlite.Error.Corrupt }
+    let current = view.reg.model.get(mut db,saved)? ?? fail bsqlite.Error.Corrupt
+    key = admin_value(view.reg.model,current,spec.key)
+    if post.contains("_addanother") && perm.add { target.push("add/") }
+    else if post.contains("_continue") || (spec.accounts && adding) { target = listing_url(view.base,key,"change") }
+    let verb = if adding { "added" } else { "changed" }
+    let text = "The ${view.item.entry.singular} “${listing_label(view,current)}” was $verb successfully."
+    listing_success(ctx,req,mut db,listing_form_link(view,req,target),text)?
+}
+
+priv fn listing_detail(portal: AdminPortal, view: ListingRequest, context: AdminPortalContext,
+    req: WebRequest, mut db: bsqlite.Database) -> AdminListingPage
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    let ctx = context.clone()
+    let entry = view.item.entry.clone()
+    let name = entry.singular.clone()
+    let kind = view.route.view
+    let add = kind == .Add
+    let model = entry.model.clone()
+    let row = Record.new()
+    let key = view.route.object_id.clone()
+    let label = ""
+    let id: i64 = 0
+    if !add {
+        if kind != .Change && kind != .History && kind != .Delete { return listing_status(ctx,404) }
+        if kind == .Delete && !view.item.perms.delete { return listing_status(ctx,403) }
+        let query = view.scope.clone()
+        query.filter(view.spec.key,.Eq,key)
+        let values = query.first(mut db)? ?? return listing_status(ctx,404)
+        id = db_integer(values[0])?
+        label = listing_label(view,values)
+        row = portal_full_row(model,values)
+        if kind == .History {
+            if req.method != .Get { return listing_status(ctx,405) }
+            if entry.history_access is .Some(allow) && !allow(view.actor,id) { return listing_status(ctx,403) }
+            if !admin_log_installed(mut db)? { return listing_status(ctx,404) }
+            return AdminListingPage { page: portal_history(portal,req,ctx,view.route,entry,id,row,mut db)? }
+        }
+    } else if !view.item.perms.add { return listing_status(ctx,403) }
+    if req.method == .Post { return listing_commit(view,ctx,req,mut db,id)? }
+    let form = std.text.lower(entry.object_name)
+    let query = listing_form_link(view,req,"")
+    let action = if query.is_empty() { "" } else { " action=\"${html_escape(query)}\"" }
+    let html = "<form$action method=\"post\" id=\"${form}_form\" novalidate>"
+    html.push(listing_input("csrfmiddlewaretoken",req.csrf_token,"hidden"))
+    if kind == .Delete {
+        ctx.title = "Delete $name"
+        let back = listing_form_link(view,req,listing_url(view.base,key,"change"))
+        html.push("<a href=\"${html_escape(back)}\">${html_escape(label)}</a>")
+        html.push(listing_input("post","yes","hidden"))
+        html.push("<button type=\"submit\">Confirm deletion</button>")
+    } else {
+        let can_edit = add || view.item.perms.change
+        ctx.title = if add { "Add $name" } else if can_edit { "Change $name" } else { "View $name" }
+        ctx.subtitle = label
+        if !add {
+            let history = listing_form_link(view,req,listing_url(view.base,key,"history"))
+            html.push("<a href=\"${html_escape(history)}\" class=\"historylink\">History</a>")
+            if entry.absolute_url.is_some() && portal.public_url(entry.content_type,key) is .Some(public_link) {
+                html.push("<a href=\"${html_escape(public_link)}\" class=\"viewsitelink\">View on site</a>")
+            }
+            if view.item.perms.delete {
+                let deletion = listing_form_link(view,req,listing_url(view.base,key,"delete"))
+                html.push("<a href=\"${html_escape(deletion)}\" class=\"deletelink\">Delete</a>")
+            }
+        }
+        if can_edit {
+            if view.spec.accounts {
+                html.push(listing_input("username",row.get("username")))
+                if add {
+                    html.push(listing_input("password1","","password"))
+                    html.push(listing_input("password2","","password"))
+                }
+            } else {
+                for field in view.spec.fields {
+                    if !add && view.spec.key == field { continue }
+                    html.push(listing_input(field,row.get(field)))
+                }
+            }
+            html.push(listing_input("_save","Save","submit"))
+            html.push(listing_input("_continue","Save and continue editing","submit"))
+            if view.item.perms.add { html.push(listing_input("_addanother","Save and add another","submit")) }
+        } else {
+            let close = listing_form_link(view,req,view.base)
+            html.push("<a href=\"${html_escape(close)}\" class=\"closelink\">Close</a>")
+        }
+    }
+    html.push("</form>")
+    AdminListingPage { page: portal_layout(portal,ctx,req,view.route,html)? }
+}
