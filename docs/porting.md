@@ -75,7 +75,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 
 ### Areas with native adaptations
 
-**2,955 unresolved** across 208 areas. The inventory includes 13,847 named ports, 28 partial, 2,927 unreviewed and 0 known gaps. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
+**2,921 unresolved** across 208 areas. The inventory includes 13,881 named ports, 28 partial, 2,893 unreviewed and 0 known gaps. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
 
 | Django area | Named ports | Partial | Remaining | Source definitions |
 | --- | ---: | ---: | ---: | ---: |
@@ -127,7 +127,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `db_typecasts` | 1 | 0 | 0 | 1 |
 | `db_utils` | 5 | 0 | 1 | 6 |
 | `dbshell` | 22 | 0 | 5 | 27 |
-| `decorators` | 87 | 0 | 13 | 100 |
+| `decorators` | 97 | 0 | 3 | 100 |
 | `defer` | 36 | 0 | 0 | 36 |
 | `defer_regress` | 18 | 0 | 0 | 18 |
 | `delete` | 58 | 0 | 1 | 59 |
@@ -144,7 +144,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `field_defaults` | 15 | 0 | 2 | 17 |
 | `field_subclassing` | 2 | 0 | 0 | 2 |
 | `file_storage` | 96 | 0 | 15 | 111 |
-| `file_uploads` | 31 | 0 | 9 | 40 |
+| `file_uploads` | 33 | 0 | 7 | 40 |
 | `files` | 35 | 0 | 10 | 45 |
 | `filtered_relation` | 61 | 0 | 2 | 63 |
 | `fixtures` | 47 | 0 | 1 | 48 |
@@ -158,7 +158,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `generic_inline_admin` | 22 | 0 | 0 | 22 |
 | `generic_relations` | 78 | 0 | 4 | 82 |
 | `generic_relations_regress` | 26 | 0 | 1 | 27 |
-| `generic_views` | 203 | 0 | 14 | 217 |
+| `generic_views` | 205 | 0 | 12 | 217 |
 | `get_earliest_or_latest` | 9 | 0 | 0 | 9 |
 | `get_object_or_404` | 4 | 0 | 0 | 4 |
 | `get_or_create` | 47 | 0 | 2 | 49 |
@@ -183,7 +183,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `m2m_through` | 55 | 0 | 0 | 55 |
 | `m2m_through_regress` | 27 | 0 | 0 | 27 |
 | `m2o_recursive` | 2 | 0 | 0 | 2 |
-| `mail` | 84 | 0 | 53 | 137 |
+| `mail` | 91 | 0 | 46 | 137 |
 | `managers_regress` | 13 | 0 | 1 | 14 |
 | `many_to_many` | 37 | 0 | 2 | 39 |
 | `many_to_one` | 37 | 0 | 6 | 43 |
@@ -272,9 +272,9 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `unmanaged_models` | 3 | 0 | 0 | 3 |
 | `update` | 25 | 0 | 5 | 30 |
 | `update_only_fields` | 18 | 0 | 2 | 20 |
-| `urlpatterns` | 35 | 0 | 5 | 40 |
-| `urlpatterns_reverse` | 98 | 0 | 18 | 116 |
-| `user_commands` | 37 | 0 | 15 | 52 |
+| `urlpatterns` | 36 | 0 | 4 | 40 |
+| `urlpatterns_reverse` | 107 | 0 | 9 | 116 |
+| `user_commands` | 40 | 0 | 12 | 52 |
 | `utils_tests` | 522 | 0 | 75 | 597 |
 | `validation` | 59 | 0 | 4 | 63 |
 | `validators` | 14 | 1 | 1 | 15 |

@@ -1,0 +1,143 @@
+namespace briar
+
+/// Method decorators run around a receiver-bound application callback. A new
+/// frame belongs to each invocation. Static metadata is copied from the bound
+/// method, never inferred from a wrapper's name or supplied by the request.
+@derive(std.Eq,std.Show)
+pub enum MethodValue { Text(str), Integer(i64), Flag(bool) }
+
+pub struct MethodFrame {
+    pub receiver: str,
+    pub method: str,
+    pub module: str,
+    pub args: Vec<MethodValue>,
+    pub result: Option<MethodValue> = .None,
+    pub context: Vec<(str,str)> = [],
+}
+
+/// Workers use named services. Function pointers cannot safely cross a
+/// task boundary in Blood. Unregistered callbacks must fail closed.
+pub shareable service MethodHandlers {
+    fn execute(name: str,frame: MethodFrame) -> Option<MethodFrame>
+}
+
+pub enum MethodAction { Direct(fn(mut MethodFrame)), Task(str) }
+
+pub struct MethodHook {
+    pub enter: Option<MethodAction> = .None,
+    pub leave: Option<MethodAction> = .None,
+    pub attributes: Vec<(str,MethodValue)> = [],
+    /// An optional asynchronous delay before the wrapped operation.
+    pub delay_ms: u32 = 0,
+}
+
+pub struct DecoratedMethod {
+    pub name: str,
+    pub module: str,
+    pub arity: u64 = 0,
+    pub body: MethodAction,
+    priv hooks: Vec<MethodHook> = [],
+}
+
+pub struct MethodTable {
+    pub methods: Vec<DecoratedMethod> = [],
+}
+
+@derive(std.Eq,std.Show)
+pub enum MethodError { Missing(str), ArgumentCount, NotScheduled, Cancelled, MissingResult }
+
+pub fn DecoratedMethod.decorate(method: DecoratedMethod,hooks: [MethodHook]) -> DecoratedMethod {
+    let output = method.clone()
+    output.hooks = hooks.to_vec()
+    output.hooks.append_cloned(method.hooks)
+    move output
+}
+
+pub fn DecoratedMethod.attribute(method: DecoratedMethod,name: str) -> Option<MethodValue> {
+    for hook in method.hooks {
+        for (key,value) in hook.attributes { if key == name { return .Some(value.clone()) } }
+    }
+    .None
+}
+
+pub fn MethodTable.decorate(mut table: MethodTable,name: str,hooks: [MethodHook]) fails { MethodError } {
+    for i in 0..table.methods.len() {
+        if table.methods[i].name != name { continue }
+        let updated = table.methods[i].decorate(hooks)
+        table.methods[i] = move updated
+        return
+    }
+    fail MethodError.Missing(name.clone())
+}
+
+pub fn MethodTable.method(table: MethodTable,name: str) -> DecoratedMethod fails { MethodError } {
+    for method in table.methods { if method.name == name { return method.clone() } }
+    fail MethodError.Missing(name.clone())
+}
+
+priv fn method_frame(method: DecoratedMethod,receiver: str,args: [MethodValue]) -> MethodFrame fails { MethodError } {
+    if args.len != method.arity { fail MethodError.ArgumentCount }
+    MethodFrame { receiver: receiver.clone(),method: method.name.clone(),module: method.module.clone(),args: args.to_vec() }
+}
+
+pub fn DecoratedMethod.scheduled(method: DecoratedMethod) -> bool { method.body is .Task(_) }
+
+pub fn DecoratedMethod.invoke(method: DecoratedMethod,receiver: str,args: [MethodValue] = [])
+    -> MethodFrame fails { MethodError } {
+    let .Direct(run) = method.body else { fail MethodError.NotScheduled }
+    let frame = method_frame(method,receiver,args)?
+    for hook in method.hooks {
+        if hook.delay_ms != 0 { fail MethodError.NotScheduled }
+        if hook.enter is .Some(.Task(_)) || hook.leave is .Some(.Task(_)) { fail MethodError.NotScheduled }
+        if hook.enter is .Some(.Direct(before)) { before(mut frame) }
+    }
+    run(mut frame)
+    let i = method.hooks.len()
+    while i > 0 {
+        i -= 1
+        if method.hooks[i].leave is .Some(.Direct(after)) { after(mut frame) }
+    }
+    if frame.result.is_none() { fail MethodError.MissingResult }
+    move frame
+}
+
+priv fn method_task(frame: MethodFrame,callback: Option<MethodAction>,delay_ms: u32)
+    -> MethodFrame needs { std.tasks.Tasks,MethodHandlers } fails { MethodError } {
+    let key = match callback {
+        .Some(.Task(name)) => name.clone(),
+        .Some(.Direct(_)) => fail MethodError.NotScheduled,
+        .None => "",
+    }
+    let result = scope {
+        let task = fork {
+            let waited = if delay_ms == 0 { true } else { (try std.tasks.sleep(std.time.millis(delay_ms.to_i64()))).is_ok() }
+            let empty: Option<MethodFrame> = .None
+            if !waited { empty }
+            else if key.is_empty() { Option.Some(frame.clone()) }
+            else { MethodHandlers.execute(key,frame).clone() }
+        }
+        task.join_ok()
+    }
+    result ?? fail MethodError.Cancelled
+}
+
+/// Each wrapper and the original method execute on joined tasks, preserving
+/// order and propagating cancellation instead of producing partial results.
+pub fn DecoratedMethod.invoke_async(method: DecoratedMethod,receiver: str,args: [MethodValue] = [])
+    -> MethodFrame needs { std.tasks.Tasks,MethodHandlers } fails { MethodError } {
+    if !method.scheduled() { fail MethodError.NotScheduled }
+    let frame = method_frame(method,receiver,args)?
+    for hook in method.hooks {
+        if hook.enter.is_some() || hook.delay_ms != 0 {
+            frame = method_task(frame,hook.enter,hook.delay_ms)?
+        }
+    }
+    frame = method_task(frame,.Some(method.body.clone()),0)?
+    let i = method.hooks.len()
+    while i > 0 {
+        i -= 1
+        if method.hooks[i].leave.is_some() { frame = method_task(frame,method.hooks[i].leave,0)? }
+    }
+    if frame.result.is_none() { fail MethodError.MissingResult }
+    move frame
+}

@@ -1,0 +1,206 @@
+namespace briar
+
+/// Explicit provider selection. SMTP submission is supplied by the application's
+/// EnvelopeMail service and is never attempted while resolving a backend.
+pub enum MailProvider {
+    Smtp,
+    LocalMemory,
+    Dummy,
+    Console,
+    File(FileStorage),
+    Custom(CustomMailer),
+}
+
+pub struct CustomMailer {
+    pub name: str,
+    pub initial: MailState = MailState {},
+    pub receive: fn(mut MailState,[EmailMessage]) -> Result<u64,EmailError>,
+}
+
+/// Per-connection, backend-owned state. A registered callback can keep its own
+/// message queues without sharing the local-memory backend's outbox.
+pub struct MailState {
+    pub queues: Map<str,Vec<EmailMessage>> = Map.new(),
+}
+
+pub struct MailProviders {
+    pub default_backend: str = "django.core.mail.backends.locmem.EmailBackend",
+    pub custom: Vec<CustomMailer> = [],
+    pub local_timezone: Option<TimeZone> = .None,
+}
+
+@derive(std.Eq,std.Show)
+pub enum MailConfigError { BadPath(str), Unknown(str) }
+
+pub struct MailChannel {
+    pub provider: MailProvider,
+    pub outbox: MailOutbox = MailOutbox {},
+    pub state: MailState = MailState {},
+    pub stream: ContentFile,
+    priv token: str,
+    priv timezone: Option<TimeZone>,
+    priv filename: Option<str> = .None,
+    priv active: bool = false,
+}
+
+/// file_path is a trusted configuration option, not request data. The caller
+/// must supply an absolute, private directory. By default file and console
+/// streams are capped at 8 MiB per connection.
+pub fn MailProviders.get_connection(providers: MailProviders,name: str = "",
+    file_path: Option<std.json.Value> = .None,stream: Option<ContentFile> = .None)
+    -> MailChannel needs { std.sys.Random, std.sys.Fs } fails { MailConfigError,EmailError } {
+    let path = if name.is_empty() { providers.default_backend.clone() } else { name.clone() }
+    let backend: MailProvider = match path {
+        "django.core.mail.backends.smtp.EmailBackend" => .Smtp,
+        "django.core.mail.backends.locmem.EmailBackend" => .LocalMemory,
+        "django.core.mail.backends.dummy.EmailBackend" => .Dummy,
+        "django.core.mail.backends.console.EmailBackend" => .Console,
+        "django.core.mail.backends.filebased.EmailBackend" => {
+            let item = file_path ?? fail MailConfigError.BadPath("file_path is required.")
+            if item.is_object() { fail MailConfigError.BadPath("expected a string path, not object") }
+            let directory = item.as_str() ?? fail MailConfigError.BadPath("expected a string path")
+            let store = FileStorage.new(directory) ?? fail MailConfigError.BadPath("Invalid output directory.")
+            MailProvider.File(move store)
+        },
+        _ => {
+            let item = for entry in providers.custom {
+                if entry.name == path { break entry.clone() }
+            } else { fail MailConfigError.Unknown(path.clone()) }
+            MailProvider.Custom(move item)
+        },
+    }
+    if stream.is_some() && !(backend is .Console) { fail MailConfigError.BadPath("stream requires a console backend.") }
+    let buffer = stream.clone() ?? (ContentFile.text("") ?? fail EmailError.Storage)
+    let token = random_token() ?? fail EmailError.Random
+    let state = if backend is .Custom(custom) { custom.initial.clone() } else { MailState {} }
+    MailChannel { state: move state,provider: move backend, stream: move buffer,token: move token,timezone: providers.local_timezone.clone() }
+}
+
+/// A caller with no SMTP transport may supply this fail-closed layer for
+/// local channels. It never silently accepts network delivery.
+pub layer LocalMailOnly: EnvelopeMail {
+    fn submit(_delivery: MailDelivery) fails { EmailError } { fail EmailError.Storage }
+}
+
+pub fn MailChannel.open(mut channel: MailChannel) -> bool {
+    if channel.active { return false }
+    channel.active = true
+    true
+}
+
+pub fn MailChannel.close(mut channel: MailChannel) { channel.active = false }
+pub fn MailChannel.is_open(channel: MailChannel) -> bool { channel.active }
+
+/// Explicit Date headers take precedence over EMAIL_USE_LOCALTIME.
+pub fn EmailMessage.with_localtime(email: EmailMessage,zone: TimeZone) -> EmailMessage
+    needs { std.sys.Clock } fails { EmailError } {
+    let copy = email.clone()
+    for header in copy.headers { if std.text.eq_ignore_ascii_case(header.name,"Date") { return copy } }
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let local = zone.from_unix(now) ?? fail EmailError.InvalidContent
+    let text = format_datetime(local,"r") ?? fail EmailError.InvalidContent
+    copy.set_header("Date",text)
+    move copy
+}
+
+priv fn mail_channel_file(mut channel: MailChannel,store: FileStorage,wire: str)
+    needs { std.sys.Fs, std.sys.Random } fails { EmailError } {
+    // Update only a generated file owned by this connection. Bound the total
+    // session size and never append through an untrusted, user-selected link.
+    let next = channel.stream.clone()
+    next.write(std.bytes.of_str(wire)) ?? fail EmailError.Storage
+    if channel.filename is .Some(name) {
+        let path = store.path(name) ?? fail EmailError.Storage
+        next.seek(0) ?? fail EmailError.Storage
+        let data = next.read_bytes() ?? fail EmailError.Storage
+        std.sys.Fs.write_atomic(path,data) ?? fail EmailError.Storage
+    } else {
+        let key = random_token() ?? fail EmailError.Random
+        let saved = store.save(.Some("$key.log"),next) ?? fail EmailError.Storage
+        channel.filename = .Some(move saved)
+    }
+    channel.stream = move next
+}
+
+priv fn mail_channel_deliver(mut channel: MailChannel,emails: [EmailMessage]) -> u64
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, EnvelopeMail } fails { EmailError } {
+    if channel.provider is .Custom(backend) {
+        let receive = backend.receive
+        let result = receive(mut channel.state,emails)
+        return match result { .Ok(n) => n, .Err(error) => fail error.clone() }
+    }
+    let count = 0u64
+    let lines = ""
+    for email in emails {
+        if channel.provider is .Dummy { count += 1; continue }
+        if email.recipients().is_empty() { continue }
+        let message = if channel.timezone is .Some(zone) { email.with_localtime(zone)? } else { email.clone() }
+        match channel.provider {
+            .Smtp => { EnvelopeMail.submit(message.prepare()?)? },
+            .LocalMemory => { let _ = channel.outbox.send(message)? },
+            .File(_) | .Console => {
+                let wire = message.prepare()?.mime.as_string().replace("\r\n","\n")
+                if wire.len() > 8388608 || lines.len()+wire.len()+81 > 8388608 { fail EmailError.TooLarge }
+                lines.push(wire)
+                lines.push("\n")
+                lines.push("-".repeat(79))
+                lines.push("\n")
+            },
+            _ => fail EmailError.InvalidContent,
+        }
+        count += 1
+    }
+    if !lines.is_empty() {
+        if channel.provider is .File(store) {
+            let destination = store.clone()
+            mail_channel_file(mut channel,destination,lines)?
+        } else { channel.stream.write(std.bytes.of_str(lines)) ?? fail EmailError.Storage }
+    }
+    count
+}
+
+pub fn MailChannel.send_messages(mut channel: MailChannel,emails: [EmailMessage]) -> u64
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, EnvelopeMail } fails { EmailError } {
+    let opened = channel.open()
+    let result = try mail_channel_deliver(mut channel,emails)
+    if opened { channel.close() }
+    match result { .Ok(n) => n, .Err(error) => fail error.clone() }
+}
+
+pub fn MailChannel.send_mail(mut channel: MailChannel,subject: str,body: str,sender: str,to: [str]) -> u64
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, EnvelopeMail } fails { EmailError } {
+    channel.send_messages([EmailMessage.new(subject,.Some(body.clone()),sender,to)])?
+}
+
+pub fn MailChannel.notify(mut channel: MailChannel,settings: MailSettings,group: MailGroup,subject: str,body: str)
+    -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, EnvelopeMail } fails { EmailError } {
+    let contacts = if group == .Managers { settings.managers.clone() } else { settings.admins.clone() }
+    let recipients: Vec<str> = []
+    for (_,address) in contacts { recipients.push(address.clone()) }
+    if recipients.is_empty() { return 0 }
+    channel.send_mail("${settings.prefix}$subject",body,settings.server_email,recipients)?
+}
+
+/// A connection-bound message keeps only an opaque reference. Transport
+/// details are excluded from the serializable EmailMessage and MIME tree.
+pub struct OutgoingEmail {
+    pub email: EmailMessage,
+    priv token: str,
+}
+
+pub fn OutgoingEmail.new(subject: str,body: str,sender: str,to: [str],bcc: [str],connection: MailChannel,
+    attachments: [EmailAttachment] = [],headers: [EmailHeader] = [],cc: [str] = [],reply_to: [str] = []) -> OutgoingEmail {
+    let email = EmailMessage.new(subject,.Some(body.clone()),sender,to,cc,bcc)
+    email.attachments = attachments.to_vec()
+    email.headers = headers.to_vec()
+    email.reply_to = reply_to.to_vec()
+    OutgoingEmail { email: move email,token: connection.token.clone() }
+}
+
+pub fn OutgoingEmail.uses(message: OutgoingEmail,connection: MailChannel) -> bool { message.token == connection.token }
+
+pub fn OutgoingEmail.send(message: OutgoingEmail,mut connection: MailChannel)
+    -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, EnvelopeMail } fails { EmailError } {
+    if !message.uses(connection) { fail EmailError.InvalidContent }
+    connection.send_messages([message.email.clone()])?
+}

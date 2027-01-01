@@ -1,0 +1,173 @@
+namespace briar
+
+// Adapted from tests/mail in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn custom_review_receive(mut state: MailState,emails: [EmailMessage]) -> Result<u64,EmailError> {
+    let queue = state.queues.get_cloned("test_outbox") ?? []
+    for email in emails { queue.push(email.clone()) }
+    state.queues.insert("test_outbox",move queue)
+    .Ok(emails.len())
+}
+
+priv fn web_review_providers() -> MailProviders {
+    let initial = MailState {}
+    initial.queues.insert("test_outbox",[])
+    MailProviders { custom: [CustomMailer { initial: move initial,name: "mail.custombackend.EmailBackend",receive: custom_review_receive }] }
+}
+
+priv fn web_review_outbox(channel: MailChannel) -> Vec<EmailMessage> fails { EmailError } {
+    channel.state.queues.get_cloned("test_outbox") ?? fail EmailError.Missing("test_outbox")
+}
+
+test "django mail.tests.ConsoleBackendTests.test_console_stream_kwarg" {
+    provide { std.sys.Host,LocalMailOnly } {
+        let stream = ContentFile.text("",.Some("sink"))?
+        let conn = web_review_providers().get_connection("django.core.mail.backends.console.EmailBackend",.None,.Some(move stream))?
+        assert conn.send_mail("Subject","Content","from@example.com",["to@example.com"])? == 1
+        assert conn.stream.name == .Some("sink")
+        conn.stream.seek(0)?
+        let boundary = "-".repeat(79)
+        let parts = conn.stream.read_text()?.split("\n$boundary\n")
+        let message = parts[0].clone()
+        let wire = message.replace("\n","\r\n")
+        for (key,value) in [("MIME-Version","1.0"),("Content-Type","text/plain; charset=\"utf-8\""),
+            ("Content-Transfer-Encoding","7bit"),("Subject","Subject"),("From","from@example.com"),("To","to@example.com")] {
+            assert wire_mail_header(wire,key) == value
+        }
+        assert message.contains("\nDate: ")
+        assert wire_mail_body(wire) == "Content"
+    }
+}
+
+test "django mail.tests.MailTests.test_backend_arg" {
+    provide { std.sys.Host } {
+        let providers = web_review_providers()
+        assert providers.get_connection("django.core.mail.backends.smtp.EmailBackend")?.provider is .Smtp
+        assert providers.get_connection("django.core.mail.backends.locmem.EmailBackend")?.provider is .LocalMemory
+        assert providers.get_connection("django.core.mail.backends.dummy.EmailBackend")?.provider is .Dummy
+        assert providers.get_connection("django.core.mail.backends.console.EmailBackend")?.provider is .Console
+        let tmp = std.r#test.TempDir.with_prefix("mail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let directory = tmp.join("messages")?
+        let path = std.json.Value.parse(std.json.encode(directory)) ?? fail EmailError.Storage
+        let name = "django.core.mail.backends.filebased.EmailBackend"
+        assert providers.get_connection(name,.Some(path.clone()))?.provider is .File(_)
+        let object = std.json.Value.parse("{}") ?? fail EmailError.InvalidContent
+        let rejected = false
+        let _ = providers.get_connection(name,.Some(move object)) catch {
+            MailConfigError.BadPath(message) => {
+                rejected = message.contains(" not object")
+                providers.get_connection()?
+            },
+            _ => fail EmailError.InvalidContent,
+        }
+        assert rejected
+        assert providers.get_connection()?.provider is .LocalMemory
+    }
+}
+
+test "django mail.tests.MailTests.test_custom_backend" {
+    provide { std.sys.Host,LocalMailOnly } {
+        let channel = web_review_providers().get_connection("mail.custombackend.EmailBackend")?
+        assert channel.provider is .Custom(_)
+        assert channel.state.queues.contains("test_outbox") && web_review_outbox(channel)?.is_empty()
+        let email = EmailMessage { to: ["to@example.com"] }
+        assert channel.send_messages([move email])? == 1
+        let sent = web_review_outbox(channel)?
+        assert sent.len() == 1 && sent[0].to == ["to@example.com"]
+    }
+}
+
+test "django mail.tests.MailTests.test_connection_arg" {
+    provide { std.sys.Host,LocalMailOnly } {
+        let providers = web_review_providers()
+        let name = "mail.custombackend.EmailBackend"
+        let one = providers.get_connection(name)?
+        assert one.send_mail("Subject","Content","from@example.com",["to@example.com"])? == 1
+        assert one.outbox.messages.is_empty()
+        let first = web_review_outbox(one)?
+        assert first.len() == 1 && first[0].subject == "Subject"
+        let two = providers.get_connection(name)?
+        assert two.send_messages([
+            EmailMessage.new("Subject1",.Some("Content1"),"from1@example.com",["to1@example.com"]),
+            EmailMessage.new("Subject2",.Some("Content2"),"from2@example.com",["to2@example.com"])])? == 2
+        assert two.outbox.messages.is_empty()
+        let sent = web_review_outbox(two)?
+        assert sent.len() == 2 && sent[0].subject == "Subject1" && sent[1].subject == "Subject2"
+        let settings = MailSettings { admins: [("nobody","nobody@example.com")],managers: [("nobody","nobody@example.com")] }
+        for (group,subject) in [(MailGroup.Admins,"Admin message"),(MailGroup.Managers,"Manager message")] {
+            let channel = providers.get_connection(name)?
+            assert channel.notify(settings,group,subject,"Content")? == 1
+            assert channel.outbox.messages.is_empty()
+            let messages = web_review_outbox(channel)?
+            assert messages.len() == 1 && messages[0].subject == "[Django] $subject"
+        }
+    }
+}
+
+test "django mail.tests.MailTests.test_positional_arguments_order" {
+    provide { std.sys.Host,LocalMailOnly } {
+        let providers = web_review_providers()
+        let connection = providers.get_connection()?
+        let file = EmailAttachment { filename: "file.txt",content: .Text("attachment"),mimetype: "text/plain" }
+        let bound = OutgoingEmail.new("subject","body","from@example.com",["to@example.com"],["bcc@example.com"],
+            connection,[file.clone()],[EmailHeader { name: "X-Header",value: "custom header" }],["cc@example.com"],["reply-to@example.com"])
+        let message = bound.email.message()?
+        for (key,value) in [("Subject","subject"),("From","from@example.com"),("To","to@example.com"),
+            ("X-Header","custom header"),("Cc","cc@example.com"),("Reply-To","reply-to@example.com")] {
+            assert message.get_all(key) == [value.clone()]
+        }
+        assert message.parts.len() == 2 && message.parts[0].payload == "body"
+        assert wire_attachment_at(bound.email,1)? == file
+        assert bound.email.recipients() == ["to@example.com","cc@example.com","bcc@example.com"]
+        assert bound.uses(connection)
+        assert !bound.uses(providers.get_connection()?)
+        assert bound.send(mut connection)? == 1 && connection.outbox.messages.len() == 1
+    }
+}
+
+test "django mail.tests.MailTimeZoneTests.test_date_header_localtime" {
+    provide { std.sys.Host } {
+        let zone = zoneinfo("Africa/Algiers")?
+        let email = EmailMessage {}.with_localtime(zone)?
+        let value = email.message()?.header("Date") ?? fail EmailError.InvalidContent
+        assert value.ends_with("+0100")
+    }
+}
+
+test "django mail.tests.FileBackendTests.test_file_sessions" {
+    provide { std.sys.Host,LocalMailOnly } {
+        let tmp = std.r#test.TempDir.with_prefix("mail-session")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let directory = tmp.join("messages")?
+        let path = std.json.Value.parse(std.json.encode(directory)) ?? fail EmailError.Storage
+        let providers = MailProviders { default_backend: "django.core.mail.backends.filebased.EmailBackend" }
+        let first = providers.get_connection("",.Some(path.clone()))?
+        let store = FileStorage.new(directory)?
+        let message = EmailMessage.new("Subject",.Some("Content"),"bounce@example.com",["to@example.com"])
+        message.set_header("From","from@example.com")
+        assert first.send_messages([message.clone()])? == 1
+        let (_,names) = store.listdir()?
+        assert names.len() == 1
+        let contents = store.open(names[0],true)?
+        let wire = contents.read_text()?.replace("\n","\r\n")
+        assert wire_mail_header(wire,"Content-Type").split(";")[0] == "text/plain"
+        assert wire_mail_header(wire,"Subject") == "Subject"
+        assert wire_mail_header(wire,"From") == "from@example.com"
+        assert wire_mail_header(wire,"To") == "to@example.com"
+        let second = providers.get_connection("",.Some(path.clone()))?
+        assert second.send_messages([message.clone()])? == 1
+        assert store.listdir()?.1.len() == 2
+        assert first.send_messages([message.clone()])? == 1
+        assert store.listdir()?.1.len() == 2
+        let third = providers.get_connection("",.Some(path.clone()))?
+        let bound = OutgoingEmail { email: move message,token: third.token.clone() }
+        assert first.open()
+        assert bound.send(mut third)? == 1
+        assert store.listdir()?.1.len() == 3
+        assert bound.send(mut third)? == 1
+        assert store.listdir()?.1.len() == 3
+        first.close()
+    }
+}
