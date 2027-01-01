@@ -115,6 +115,8 @@ def native_labels(index):
 
 def evidence_hash(framework=FRAMEWORK):
     digest = hashlib.sha256()
+    linker = framework / "native/libbriar_crypto.so"
+    digest.update(linker.name.encode() + b"\0" + linker.read_bytes().replace(b"\r\n", b"\n") + b"\0")
     for path in sorted([*framework.glob("*.blood"), framework / "package.lock", framework / "native/libsodium.so"]):
         digest.update(path.name.encode() + b"\0" + path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
     return digest.hexdigest()

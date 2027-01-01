@@ -41,7 +41,7 @@ def sandbox():
                      "compatibility/reports/django-runtime.csv", "compatibility/reports/django-tests.csv",
                      "compatibility/smtp_ports.py", "compatibility/runtime_sqlite.py", "scripts/replay_skips.py",
                      "scripts/replay_settings.py", "framework/package.blood", "framework/package.lock",
-                     "framework/native/libsodium.so", "framework/blood-lint.json", "framework/mail.blood", "framework/core_tests.blood",
+                     "framework/native/libsodium.so", "framework/native/libbriar_crypto.so", "framework/blood-lint.json", "framework/mail.blood", "framework/core_tests.blood",
                      "smtp/smtp_backend.blood"):
             (root / path).write_text(path)
         (tools / PATH).write_text(TEST)
@@ -92,7 +92,7 @@ class SmtpVerification(unittest.TestCase):
         with sandbox() as root:
             target = root / "run"
             smtp.prepare(target)
-            expected = {"package.blood", "package.lock", "blood-lint.json", "native/libsodium.so", "mail.blood",
+            expected = {"package.blood", "package.lock", "blood-lint.json", "native/libsodium.so", "native/libbriar_crypto.so", "mail.blood",
                         "smtp_backend.blood", PATH.name}
             self.assertEqual({f.relative_to(target).as_posix() for f in target.rglob("*") if f.is_file()},
                              expected)

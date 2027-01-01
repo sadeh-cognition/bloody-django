@@ -18,7 +18,7 @@ SCRIPT = "/static/admin/js/popup_response.js"
 def build(work):
     framework = work / "framework"
     framework.mkdir()
-    for pattern in ("*.blood", "package.lock", "blood-lint.json", "native/libsodium.so"):
+    for pattern in ("*.blood", "package.lock", "blood-lint.json", "native/libsodium.so", "native/libbriar_crypto.so"):
         for path in (ROOT / "framework").glob(pattern):
             if path.name.endswith("_tests.blood"):
                 continue

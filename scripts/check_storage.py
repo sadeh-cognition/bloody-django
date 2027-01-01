@@ -53,7 +53,8 @@ test "named storage confines reads writes replacements and deletes to the select
 def copy_framework(destination: Path) -> None:
     """Copy only compiler inputs. Leave binaries, databases and local data behind."""
     destination.mkdir()
-    for source in [*FRAMEWORK.glob("*.blood"), FRAMEWORK / "package.lock", FRAMEWORK / "native/libsodium.so"]:
+    for source in [*FRAMEWORK.glob("*.blood"), FRAMEWORK / "package.lock", FRAMEWORK / "native/libsodium.so",
+                   FRAMEWORK / "native/libbriar_crypto.so"]:
         if source.is_symlink() or source.resolve().parent not in (FRAMEWORK, FRAMEWORK / "native"):
             raise RuntimeError("Unexpected source link or file outside the framework")
         target = destination / source.relative_to(FRAMEWORK)

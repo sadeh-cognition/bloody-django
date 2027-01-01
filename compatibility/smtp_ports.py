@@ -40,7 +40,7 @@ def source_hash():
     # Include the core tests as well. They carry the pending-related ownership
     # markers checked by plan(), even though we don't compile those tests here.
     paths = [*overlay(), TOOLS / "manifest/package.blood", TOOLS / "manifest/package.lock", *sorted(ports.FRAMEWORK.glob("*.blood")),
-             ports.FRAMEWORK / "package.lock", ports.FRAMEWORK / "native/libsodium.so",
+             ports.FRAMEWORK / "package.lock", ports.FRAMEWORK / "native/libsodium.so", ports.FRAMEWORK / "native/libbriar_crypto.so",
              ports.FRAMEWORK / "blood-lint.json",
              Path(__file__).resolve(), ports.HOME / "port_status.py", ports.HOME / "runtime_sqlite.py",
              ports.HOME / "uv.lock", ports.HOME / "pyproject.toml", ROOT / "scripts/replay_skips.py",
@@ -148,7 +148,8 @@ def prepare(target):
     # Apply the same exported-library policy as the primary framework.
     shutil.copyfile(ports.FRAMEWORK / "blood-lint.json", target / "blood-lint.json")
     (target / "native").mkdir()
-    shutil.copyfile(ports.FRAMEWORK / "native/libsodium.so", target / "native/libsodium.so")
+    for path in ("native/libsodium.so", "native/libbriar_crypto.so"):
+        shutil.copyfile(ports.FRAMEWORK / path, target / path)
     for path in sources:
         shutil.copyfile(path, target / path.name)
 

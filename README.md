@@ -43,7 +43,7 @@ The example uses Unix seconds for publication times. Newer published questions a
 
 ## Build and create an application
 
-Run these commands in Linux or WSL from the project root. Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang 18 and Ubuntu's `libsodium23` and `tzdata` packages. The first-party Blood packages are pinned in [package.lock](framework/package.lock). The tiny [libsodium.so](framework/native/libsodium.so) file is a text linker script that locates the system library. Keep it with the source. The system supplies libsodium separately.
+Run these commands in Linux or WSL from the project root. Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang 18 and Ubuntu's `libsodium23`, `libssl3t64` and `tzdata` packages. The first-party Blood packages are pinned in [package.lock](framework/package.lock). Keep both [libsodium.so](framework/native/libsodium.so) and [libbriar_crypto.so](framework/native/libbriar_crypto.so) with the source. These text linker scripts locate the system libraries for libsodium and OpenSSL 3.
 
 ```sh
 cd framework

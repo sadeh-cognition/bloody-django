@@ -18,7 +18,7 @@ OUT = ROOT / "dist"
 PATTERNS = (
     "README.md", "PROPOSAL.md", ".gitignore", ".gitattributes", ".github/workflows/verify.yml",
     "framework/*.blood", "framework/package.lock", "framework/blood-lint.json",
-    "framework/native/libsodium.so", "framework/starter/*.in", "framework/polls",
+    "framework/native/libsodium.so", "framework/native/libbriar_crypto.so", "framework/starter/*.in", "framework/polls",
     "framework/fixtures/common-passwords.txt.gz",
     "gis/*.blood", "gis/fixtures/raster.tif", "gis/fixtures/raster.u8",
     "gis/fixtures/geoapp.json", "gis/fixtures/distapp.json", "gis/fixtures/geogapp.json", "gis/fixtures/relatedapp.json",
