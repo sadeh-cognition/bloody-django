@@ -18,6 +18,7 @@ python3 ../scripts/test_native_reports.py
 uv run --locked python port_status.py "${native_flags[@]}"
 python3 ../scripts/port_report.py --csv reports/port-areas.csv --check-doc
 python3 ../scripts/test_port_document.py
+python3 ../scripts/outstanding.py
 python3 ../scripts/test_runtime_report.py
 python3 ../scripts/runtime_report.py --csv reports/runtime-areas.csv
 python3 ../scripts/runtime_report.py --check

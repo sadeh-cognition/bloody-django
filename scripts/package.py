@@ -30,6 +30,7 @@ PATTERNS = (
     "deploy/nginx.conf.in", "deploy/briar.service",
     "compatibility/reports/django-tests.csv", "compatibility/reports/django-ports.json",
     "compatibility/reports/django-runtime.csv", "compatibility/reports/postgres-changes.csv", "compatibility/reports/runtime-areas.csv",
+    "compatibility/reports/outstanding.csv",
     "compatibility/reports/port-areas.csv", "compatibility/reports/port-status.csv", "compatibility/reports/template-audit.csv",
     "compatibility/reports/native.json", "compatibility/reports/load.json", "compatibility/reports/recovery.json",
     "compatibility/reports/comparison.querydict.json", "compatibility/reports/comparison.admin.json",
@@ -185,6 +186,7 @@ def main():
     version = re.search(r'version: "([0-9]+\.[0-9]+\.[0-9]+)"', source)[1]
     prefix = f"briar-{version}"
     files = inputs()
+    subprocess.run([sys.executable, ROOT / "scripts/outstanding.py"], check=True)
     check_reports(check_binary())
     subprocess.run([sys.executable, ROOT / "scripts/runtime_report.py", "--check"], check=True)
     if args.verify_only:

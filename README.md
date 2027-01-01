@@ -2,7 +2,7 @@
 
 Briar is an experimental web framework written in Blood. It comes with a local Polls application, a generator for a second app called Notebook and an executable comparison suite against Django 5.2.20 LTS. The application server runs independently of Python. The test tools use Python to run Django, drive both servers and inspect their databases.
 
-**Briar 0.4.0 is for local test data only.** This is an early development release with selected Django behaviors. See [coverage and limitations](docs/coverage.md) and [operating notes](docs/operations.md) · [Offline snapshots](docs/snapshots.md) before using it. Existing Python apps and extensions need to be rewritten or integrated separately.
+**Briar 0.4.0 is for local test data only.** This is an early development release with selected Django behaviors. See [coverage and limitations](docs/coverage.md), [outstanding Django methods](compatibility/reports/outstanding.csv) and [operating notes](docs/operations.md) · [Offline snapshots](docs/snapshots.md) before using it. Existing Python apps and extensions need to be rewritten or integrated separately.
 
 ## Try Polls on this computer
 

@@ -2,6 +2,17 @@
 
 Briar 0.4.0 targets the behavior of Django 5.2.20 LTS. It remains a development build. The [coverage table](coverage.md) describes the implemented APIs. The [method report](../compatibility/reports/port-status.csv) lists every inventoried source definition with a direct link to Django, the matching Blood file and line if present, and separate Python, release and sanitizer outcomes. The [area summary](../compatibility/reports/port-areas.csv) groups the records by Django test directory.
 
+## Finding the remaining work
+
+The [outstanding method list](../compatibility/reports/outstanding.csv) is generated from the current source labels, independently of native build results. Each row identifies the Blood test and its location, links to the original Django definition and shows the strongest recorded Python outcome for SQLite and PostgreSQL. Start with unreviewed cases that passed in Django. A skipped or unobserved method still needs an applicability decision.
+
+```sh
+python3 scripts/outstanding.py
+python3 scripts/outstanding.py --require-complete
+```
+
+After changing a label or moving a test, run `python3 scripts/outstanding.py --write` to regenerate the list and the table below. This command never creates pass records. The method report and native summary are historical until `python3 scripts/port_report.py --check-doc` validates their source fingerprint against the checkout.
+
 ## Reading the evidence
 
 The table below counts named adaptations separately from partial and unreviewed methods. A green build establishes that selected tests pass. It cannot certify that each Blood test exercises the same inputs, code paths and assertions as its Django counterpart.
