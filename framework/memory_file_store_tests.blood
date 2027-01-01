@@ -1,5 +1,10 @@
 namespace briar
 
+priv fn memory_file_text(mut store: InMemoryStorage,name: str) -> str needs { std.sys.Clock } fails { FileError } {
+    let file = store.open(name)?
+    file.read_text()?
+}
+
 // From Django 5.2.20 tests/file_storage/test_inmemory_storage.py.
 // Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
 
@@ -14,26 +19,28 @@ test "django file_storage.test_inmemory_storage.InMemoryStorageTests.test_decons
 }
 
 test "django file_storage.test_inmemory_storage.MemoryStorageTimesTests.test_file_accessed_time" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
         let store = InMemoryStorage.new()
         let name = store.save("file.txt",ContentFile.text("test")?)?
         let old = store.timestamp(name,.Accessed)?
         std.sys.Clock.TestControl.advance(std.time.millis(100))
-        let _ = store.open(name)?
+        let _ = store.open_handle(name,.Text)?
         assert store.timestamp(name,.Accessed)?.ns > old.ns
     }
 }
 
 test "django file_storage.test_inmemory_storage.MemoryStorageTimesTests.test_file_created_time" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
         let store = InMemoryStorage.new()
         let name = store.save("file.txt",ContentFile.text("test")?)?
         let made = store.timestamp(name,.Created)?
         std.sys.Clock.TestControl.advance(std.time.millis(100))
-        let file = store.open(name)?
+        let file = store.open_handle(name,.Text)?
         assert store.timestamp(name,.Created)? == made
-        file.write("New test")?
-        let _ = store.save(name,file)?
+        file.write(mut store,"New test")?
+        let snapshot = store.open(name)?
+        let copy = store.save(name,snapshot)?
+        assert copy != name && memory_file_text(mut store,copy)? == "New test"
         assert store.timestamp(name,.Created)? == made
         let saved = store.open(name)?
         assert saved.read_text()? == "New test"
@@ -41,21 +48,22 @@ test "django file_storage.test_inmemory_storage.MemoryStorageTimesTests.test_fil
 }
 
 test "django file_storage.test_inmemory_storage.MemoryStorageTimesTests.test_file_modified_time" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
         let store = InMemoryStorage.new()
         let name = store.save("file.txt",ContentFile.text("test")?)?
         let old = store.timestamp(name,.Modified)?
         std.sys.Clock.TestControl.advance(std.time.millis(100))
-        let file = store.open(name)?
+        let file = store.open_handle(name,.CreateText)?
         assert store.timestamp(name,.Modified)? == old
-        file.write("new content")?
-        let _ = store.save(name,file)?
+        file.write(mut store,"new content")?
+        file.close()
+        assert memory_file_text(mut store,name)? == "new content"
         assert store.timestamp(name,.Modified)?.ns > old.ns
     }
 }
 
 test "django file_storage.test_inmemory_storage.MemoryStorageTimesTests.test_directory_times_changing_after_file_creation" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
         let store = InMemoryStorage.new()
         let name = store.save("dir/file1.txt",ContentFile.text("test")?)?
         let created = store.timestamp("dir",.Created)?
@@ -71,7 +79,7 @@ test "django file_storage.test_inmemory_storage.MemoryStorageTimesTests.test_dir
 }
 
 test "django file_storage.test_inmemory_storage.MemoryStorageTimesTests.test_directory_times_changing_after_file_deletion" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
         let store = InMemoryStorage.new()
         let name = store.save("dir/file1.txt",ContentFile.text("test")?)?
         let created = store.timestamp("dir",.Created)?
@@ -87,7 +95,7 @@ test "django file_storage.test_inmemory_storage.MemoryStorageTimesTests.test_dir
 }
 
 test "memory storage capacity and directory conflicts preserve the previous file" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
         let store = InMemoryStorage.new(StorageOptions {},4)
         let key = store.save("dir/a",ContentFile.text("abcd")?)?
         let time = store.timestamp("dir",.Modified)?
@@ -98,5 +106,105 @@ test "memory storage capacity and directory conflicts preserve the previous file
         assert store.timestamp("dir",.Modified)? == time
         store.delete(key)?
         assert store.save("dir/b",ContentFile.text("1234")?)? == "dir/b"
+    }
+}
+
+test "memory storage avoids collisions and preserves all suffixes without losing either upload" {
+    provide { std.sys.Clock.Test,std.sys.Random.Live } {
+        let store = InMemoryStorage.new()
+        let first = store.save("dir/report.tar.gz",ContentFile.text("old")?)?
+        let second = store.save("dir/./report.tar.gz",ContentFile.text("new")?)?
+        assert first == "dir/report.tar.gz" && second != first
+        assert second.starts_with("dir/report_") && second.ends_with(".tar.gz") && second.len() == first.len()+8
+        let short = store.save("dir/report.tar.gz",ContentFile.text("short")?,20)?
+        assert short.starts_with("dir/r_") && short.len() == 20 && short.ends_with(".tar.gz")
+        assert memory_file_text(mut store,first)? == "old"
+        assert memory_file_text(mut store,second)? == "new"
+        assert memory_file_text(mut store,short)? == "short"
+        assert (try store.save("dir/report.tar.gz",ContentFile.text("")?,19)) is .Err(.TooLong)
+        assert (try store.save("dir/../report.tar.gz",ContentFile.text("")?)) is .Err(.Traversal(_))
+        assert store.listdir("dir")?.1.len() == 3
+    }
+}
+
+test "memory cursors observe committed writes and refuse stale or closed handles" {
+    provide { std.sys.Clock.Test,std.sys.Random.Live } {
+        let store = InMemoryStorage.new()
+        let key = store.save("dir/a",ContentFile.text("abc")?)?
+        let writer = store.open_handle(key,.CreateText)?
+        let reader = store.open_handle(key,.Text)?
+        writer.write(mut store,"A")?
+        assert reader.read(store)? == .Text("Abc")
+        reader.write(mut store,"d")?
+        writer.write(mut store,"B")?
+        assert memory_file_text(mut store,key)? == "ABcd"
+        let other = InMemoryStorage.new()
+        let _ = other.save(key,ContentFile.text("unrelated")?)?
+        assert (try writer.write(mut other,"x")) is .Err(.NotFound)
+        assert memory_file_text(mut other,key)? == "unrelated"
+        reader.close()
+        assert (try reader.read(store)) is .Err(.Closed)
+        store.delete("dir")?
+        let _ = store.save(key,ContentFile.text("recreated")?)?
+        assert (try writer.write(mut store,"x")) is .Err(.NotFound)
+        assert memory_file_text(mut store,key)? == "recreated"
+    }
+}
+
+test "memory cursor failures preserve data, cursor position, byte budget and timestamps" {
+    provide { std.sys.Clock.Test,std.sys.Random.Fixed } {
+        let store = InMemoryStorage.new(StorageOptions {},5)
+        let key = store.save("a",ContentFile.text("è")?)?
+        let _ = store.save("b",ContentFile.text("12")?)?
+        let before = store.timestamp(key,.Modified)?
+        let writer = store.open_handle(key,.Text)?
+        std.sys.Clock.TestControl.advance(std.time.millis(10))
+        assert (try writer.seek(store,1)) is .Err(.Position)
+        assert (try writer.write(mut store,"x")) is .Err(.Position)
+        assert (try writer.write(mut store,[255])) is .Err(.Encoding)
+        assert writer.tell() == 0
+        writer.seek(store,2)?
+        assert (try writer.write(mut store,"xx")) is .Err(.Limit)
+        assert writer.tell() == 2 && store.timestamp(key,.Modified)? == before
+        assert memory_file_text(mut store,key)? == "è"
+        writer.write(mut store,"!")?
+        assert memory_file_text(mut store,key)? == "è!"
+        assert store.timestamp(key,.Modified)?.ns > before.ns
+        let binary = store.open_handle(key,.Binary)?
+        binary.write(mut store,[255])?
+        assert (try store.open_handle(key,.Text)) is .Err(.Encoding)
+    }
+}
+
+test "memory staging keeps the source on failure and consumes it on successful publish" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("memory-stage-full")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let staging = FileStorage.new(tmp.join("uploads")?)?
+        let file = staging.stage(ContentFile.text("new")?)?
+        let path = file.path()
+        let store = InMemoryStorage.new(StorageOptions {},6)
+        let first = store.save("item",ContentFile.text("old")?)?
+        let _ = store.save("extra",ContentFile.text("x")?)?
+        assert (try store.save_staged("item",mut file)) is .Err(.Limit)
+        assert path.exists()? && memory_file_text(mut store,first)? == "old"
+        store.delete("extra")?
+        let second = store.save_staged("item",mut file)?
+        assert first != second && !path.exists()?
+        assert memory_file_text(mut store,second)? == "new"
+        assert memory_file_text(mut store,first)? == "old"
+        file.close()?
+    }
+}
+
+test "memory cursor ahead of an earlier storage snapshot cannot write out of bounds" {
+    provide { std.sys.Clock.Test,std.sys.Random.Fixed } {
+        let store = InMemoryStorage.new(StorageOptions {},4)
+        let writer = store.open_handle("one",.CreateBinary)?
+        let previous = store.clone()
+        writer.write(mut store,"abcd")?
+        let _ = previous.save("two",ContentFile.text("xy")?)?
+        assert (try writer.write(mut previous,"x")) is .Err(.Position)
+        assert previous.size("one")? == 0 && store.size("one")? == 4
     }
 }

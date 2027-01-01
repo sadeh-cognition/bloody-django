@@ -6,20 +6,19 @@ namespace briar
 @derive(Copy)
 priv struct FileClocks {
     created: std.time.Timestamp, modified: std.time.Timestamp, accessed: std.time.Timestamp,
+    generation: u64,
 }
 
-priv fn file_clocks(now: std.time.Timestamp) -> FileClocks {
-    FileClocks { created: now, modified: now, accessed: now }
-}
-
-/// Bounded in-memory storage with per-entry clocks. Opening returns a
-/// detached, editable file. Publish the contents by saving it back.
+/// Bounded, process-local storage. save() chooses a free name. For in-place
+/// edits use open_handle(), passing the same store to each handle operation.
 pub struct InMemoryStorage {
     priv options: StorageOptions,
     priv files: Map<str,ContentFile> = Map.new(),
     priv clocks: Map<str,FileClocks> = Map.new(),
     priv bytes: u64 = 0,
     priv limit: u64,
+    priv identity: str = "",
+    priv serial: u64 = 0,
 }
 
 pub fn InMemoryStorage.new(options: StorageOptions = StorageOptions {},max_bytes: u64 = 8388608)
@@ -31,8 +30,20 @@ pub fn InMemoryStorage.deconstruct(store: InMemoryStorage) -> (str,Vec<str>,Stor
     ("django.core.files.storage.InMemoryStorage",[],store.options.clone())
 }
 
+pub fn InMemoryStorage.resolve(store: InMemoryStorage,defaults: StorageDefaults,cwd: str) -> StorageLocation
+    fails { FileError } {
+    store.options.resolve(defaults,cwd)?
+}
+
+pub fn InMemoryStorage.url(store: InMemoryStorage,name: Option<str>,defaults: StorageDefaults = StorageDefaults {},
+    routes: [Route] = []) -> str fails { FileError } {
+    store.resolve(defaults,"/")?.url(name,routes)?
+}
+
 priv fn memory_touch(mut store: InMemoryStorage, path: str, now: std.time.Timestamp, write: bool) {
-    let times = store.clocks.get_cloned(path) ?? file_clocks(now)
+    let times = store.clocks.get_cloned(path) ?? FileClocks {
+        created: now,accessed: now,modified: now,generation: store.serial,
+    }
     times.accessed = now
     if write { times.modified = now }
     store.clocks.insert(path.clone(),move times)
@@ -46,51 +57,114 @@ priv fn memory_ancestors(path: str) -> Vec<str> {
     parents
 }
 
-pub fn InMemoryStorage.save(mut store: InMemoryStorage,name: str,file: ContentFile)
-    -> str needs { std.sys.Clock } fails { FileError } {
-    let path = storage_key(name)?
-    if !file.readable() { fail FileError.Closed }
-    let parents = memory_ancestors(path)
-    let extra = 0u64
-    for parent in parents {
+priv fn memory_check_parents(store: InMemoryStorage,path: str) fails { FileError } {
+    for parent in memory_ancestors(path) {
         if store.files.contains(parent) { fail FileError.FileExists }
+    }
+}
+
+/// Name lookup is only a preview. save() returns the actual reserved name.
+pub fn InMemoryStorage.available_name(store: InMemoryStorage,name: str,max_length: u64 = 4096)
+    -> str needs { std.sys.Random } fails { FileError } {
+    let path = storage_key(name)?
+    memory_check_parents(store,path)?
+    if std.text.char_count(path) <= max_length && !store.clocks.contains(path) { return path }
+    if store.clocks.contains(path) && !store.files.contains(path) { fail FileError.Directory }
+    for _ in 0..16 {
+        let nonce = random_token() ?? fail FileError.Io
+        let suffix = nonce[0..7].clone()
+        let candidate = storage_candidate(path,max_length,"_$suffix")?
+        if !store.clocks.contains(candidate) { return candidate }
+    }
+    fail FileError.FileExists
+}
+
+pub fn InMemoryStorage.save(mut store: InMemoryStorage,name: str,file: ContentFile,max_length: u64 = 4096)
+    -> str needs { std.sys.Clock,std.sys.Random } fails { FileError } {
+    if !file.readable() { fail FileError.Closed }
+    let path = store.available_name(name,max_length)?
+    if file.size() > store.limit-store.bytes || store.serial == std.u64.MAX { fail FileError.Limit }
+    let parents = memory_ancestors(path)
+    let extra = 1u64
+    for parent in parents {
         if !store.clocks.contains(parent) { extra += 1 }
     }
-    let size = store.bytes
-    let fresh = !store.files.contains(path)
-    if fresh {
-        if store.clocks.contains(path) { fail FileError.Directory }
-        extra += 1
-    } else if store.files.get_view(path) is .Some(old) {
-        size -= old.size()
-    }
-    if store.clocks.len()+extra > 16384 || file.size() > store.limit-size { fail FileError.Limit }
+    if store.clocks.len()+extra > 16384 { fail FileError.Limit }
     let data = ContentFile.new(file.data,.Some(path.clone()),store.limit)?
     data.text = file.text
+    if store.identity.is_empty() { store.identity = random_token() ?? fail FileError.Io }
     let now = std.sys.Clock.wall()
-    if fresh {
-        for parent in parents { memory_touch(mut store,parent,now,true) }
-    }
+    store.serial += 1
+    for parent in parents { memory_touch(mut store,parent,now,true) }
     memory_touch(mut store,path,now,true)
     store.files.insert(path.clone(),move data)
-    store.bytes = size+file.size()
+    store.bytes += file.size()
     path
 }
 
+/// Detached snapshot for callers that need a ContentFile. Use open_handle()
+/// for write-through access. Saving a snapshot never overwrites its source.
 pub fn InMemoryStorage.open(mut store: InMemoryStorage,name: str) -> ContentFile
     needs { std.sys.Clock } fails { FileError } {
     let path = storage_key(name)?
+    memory_check_parents(store,path)?
+    if store.clocks.contains(path) && !store.files.contains(path) { fail FileError.Directory }
     let data = store.files.get_cloned(path) ?? fail FileError.NotFound
     memory_touch(mut store,path,std.sys.Clock.wall(),false)
     move data
 }
 
+pub fn InMemoryStorage.size(mut store: InMemoryStorage,name: str) -> u64
+    needs { std.sys.Clock } fails { FileError } {
+    let path = storage_key(name)?
+    memory_check_parents(store,path)?
+    if store.clocks.contains(path) && !store.files.contains(path) { fail FileError.Directory }
+    let .Some(data) = store.files.get_view(path) else { fail FileError.NotFound }
+    let length = data.size()
+    memory_touch(mut store,path,std.sys.Clock.wall(),false)
+    length
+}
+
+pub fn InMemoryStorage.exists(store: InMemoryStorage,name: str) -> bool fails { FileError } {
+    let key = storage_key(name,true)?
+    memory_check_parents(store,key)?
+    key.is_empty() || store.clocks.contains(key)
+}
+
+pub fn InMemoryStorage.listdir(store: InMemoryStorage,name: str = "") -> (Vec<str>,Vec<str>) fails { FileError } {
+    let path = storage_key(name,true)?
+    if !store.exists(path)? { fail FileError.NotFound }
+    if store.files.contains(path) { fail FileError.FileExists }
+    let prefix = if path.is_empty() { "" } else { "$path/" }
+    let dirs: Vec<str> = []
+    let files: Vec<str> = []
+    for key in store.clocks.keys() {
+        if !key.starts_with(prefix) || key.len() <= prefix.len() { continue }
+        let leaf = key[prefix.len()..key.len()].clone()
+        if leaf.contains("/") { continue }
+        if store.files.contains(key) { files.push(move leaf) } else { dirs.push(move leaf) }
+    }
+    dirs.sort()
+    files.sort()
+    (move dirs,move files)
+}
+
 pub fn InMemoryStorage.delete(mut store: InMemoryStorage,name: str)
     needs { std.sys.Clock } fails { FileError } {
     let path = storage_key(name)?
-    let .Some(data) = store.files.remove(path) else { return }
-    store.bytes -= data.size()
-    let _ = store.clocks.remove(path)
+    memory_check_parents(store,path)?
+    if !store.clocks.contains(path) { return }
+    let remove: Vec<str> = [path.clone()]
+    if !store.files.contains(path) {
+        let prefix = "$path/"
+        for key in store.clocks.keys() {
+            if key.starts_with(prefix) { remove.push(key.clone()) }
+        }
+    }
+    for key in remove {
+        if store.files.remove(key) is .Some(data) { store.bytes -= data.size() }
+        let _ = store.clocks.remove(key)
+    }
     let now = std.sys.Clock.wall()
     for parent in memory_ancestors(path) { memory_touch(mut store,parent,now,true) }
 }
