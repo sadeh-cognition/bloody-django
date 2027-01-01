@@ -1,0 +1,145 @@
+namespace briar
+
+/// Trusted search roots. Fixture names are literal basenames and never
+/// contain directory components. A blank app denotes settings.FIXTURE_DIRS.
+pub struct FixtureDirectory {
+    pub root: str,
+    pub app: str = "",
+}
+
+pub struct FixtureCommand {
+    pub codec: FixtureCodec,
+    pub directories: Vec<FixtureDirectory>,
+    pub database: str = "default",
+    pub app_label: str = "",
+    pub exclude: Vec<str> = [],
+    pub verbosity: u64 = 1,
+}
+
+pub struct FixtureInstall {
+    pub records: Vec<FixtureRecord> = [],
+    pub warnings: Vec<str> = [],
+    pub output: str = "",
+}
+
+priv fn fixture_check_dirs(command: FixtureCommand) fails { FixtureError } {
+    let custom: Vec<str> = []
+    for dir in command.directories {
+        if dir.root.is_empty() { fail FixtureError.Schema("Expected a fixture directory.") }
+        if !dir.app.is_empty() { continue }
+        if custom.contains(dir.root) { fail FixtureError.Schema("settings.FIXTURE_DIRS contains duplicates.") }
+        for other in command.directories {
+            if other.root == dir.root && !other.app.is_empty() {
+                fail FixtureError.Schema("'${dir.root}' is a default fixture directory for the '${other.app}' app and cannot be listed in settings.FIXTURE_DIRS.")
+            }
+        }
+        custom.push(dir.root.clone())
+    }
+    for name in command.exclude {
+        let known = false
+        for model in command.codec.models {
+            if std.text.eq_ignore_ascii_case(name,model.label) || name == model.label.split(".")[0] {
+                known = true
+                break
+            }
+        }
+        if !known {
+            if name.contains(".") { fail FixtureError.Invalid("Unknown model: $name") }
+            fail FixtureError.Invalid("No installed app with label '$name'.")
+        }
+    }
+}
+
+priv fn fixture_candidate(command: FixtureCommand,dir: FixtureDirectory,requested: str)
+    -> Option<str> needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    if !dir.app.is_empty() && !command.app_label.is_empty() && command.app_label != dir.app { return .None }
+    let base = requested.clone()
+    let archive = ""
+    for ext in [".gz",".zip"] {
+        if base.ends_with(ext) { archive = ext.clone(); base = base[0..base.len()-ext.len()].clone(); break }
+    }
+    let format = ""
+    for ext in [".json",".jsonl"] {
+        if base.ends_with(ext) { format = ext.clone(); base = base[0..base.len()-ext.len()].clone(); break }
+    }
+    let found: Option<str> = .None
+    let db_suffix = ".${command.database}"
+    for suffix in [db_suffix,""] {
+        for ext in [".json",".jsonl"] {
+            if !format.is_empty() && format != ext { continue }
+            for compression in ["",".gz",".zip"] {
+                if !archive.is_empty() && archive != compression { continue }
+                let path = "${dir.root}/$base$suffix$ext$compression"
+                if !(std.sys.Fs.exists(path) ?? fail bsqlite.Error.Io) { continue }
+                if found.is_some() { fail FixtureError.Invalid("Multiple fixtures named '$base' in '${dir.root}'.") }
+                found = .Some(move path)
+            }
+        }
+    }
+    move found
+}
+
+priv fn fixture_install_read(command: FixtureCommand,mut install: FixtureInstall,path: str,limit: u64)
+    -> u64 needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path,command.codec.max_bytes) ?? fail bsqlite.Error.Io
+    let data = if path.ends_with(".zip") { fixture_unzip(raw.view_of(),limit)? }
+        else if path.ends_with(".gz") { std.compress.gzip.decompress(raw.view_of(),limit) ?? fail FixtureError.Invalid("Invalid gzip fixture.") }
+        else { raw.view_of().to_vec() }
+    if data.len() > limit { fail FixtureError.Limit }
+    let format: FixtureFormat = if strip_compression_ext(path).ends_with(".jsonl") { .JsonLines } else { .Json }
+    let reader = command.codec.deserialize_bytes(data,format)?
+    let seen = false
+    loop {
+        let row = reader.next()? ?? break
+        seen = true
+        let excluded = for name in command.exclude {
+            if std.text.eq_ignore_ascii_case(row.model,name) || row.model.split(".")[0] == name { break true }
+        } else { false }
+        if excluded { continue }
+        if install.records.len() >= command.codec.max_objects { fail FixtureError.Limit }
+        install.records.push(move row)
+        if command.verbosity >= 3 { install.output.push("\rProcessed ${install.records.len()} object(s).") }
+    }
+    if command.verbosity >= 3 && seen { install.output.push("\n") }
+    if !seen {
+        let parts = path.split("/")
+        let name = parts[parts.len()-1].split(".")[0]
+        install.warnings.push("No fixture data found for '$name'. (File format may be invalid.)")
+    }
+    data.len()
+}
+
+pub fn FixtureCommand.loaddata(command: FixtureCommand,mut db: bsqlite.Database,names: [str])
+    -> FixtureInstall needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    if names.len == 0 { fail FixtureError.Invalid("No database fixture specified. Please provide the path of at least one fixture in the command line.") }
+    if names.len > 1024 || command.directories.len() > 256 { fail FixtureError.Limit }
+    fixture_check_dirs(command)?
+    let _ = db_name(command.database)?
+    let install = FixtureInstall {}
+    let budget = command.codec.max_bytes
+    for name in names {
+        if name == "-" { fail FixtureError.Invalid("--format must be specified when reading from stdin.") }
+        if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("\0") || name.len() > 255 {
+            fail FixtureError.Invalid("Expected a fixture basename.")
+        }
+        let loaded = false
+        for dir in command.directories {
+            if fixture_candidate(command,dir,name)? is .Some(path) {
+                budget -= fixture_install_read(command,mut install,path,budget)?
+                loaded = true
+            }
+        }
+        if !loaded { fail FixtureError.Invalid("No fixture named '$name' found.") }
+    }
+    install.records = command.codec.save(mut db,install.records) catch {
+        bsqlite.Error.Constraint => {
+            if install.records.len() == 1 {
+                let row = fixture_record_label(install.records[0])
+                fail FixtureError.Invalid("Problem installing fixture: Could not load $row: integrity error.")
+            }
+            fail FixtureError.Invalid("Problem installing fixture: integrity error.")
+        },
+        e => fail e,
+    }
+    move install
+}
