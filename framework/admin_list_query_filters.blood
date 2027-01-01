@@ -1,0 +1,173 @@
+namespace briar
+
+// Field list filters for the admin changelist. An override may customize a
+// registered field but cannot make an unregistered column filterable.
+@derive(Copy, std.Eq)
+pub enum AdminListFilterKind {
+    Auto, AllValues, Boolean, Choices, Empty, Date(std.time.Date), Related, RelatedOnly,
+}
+
+pub struct AdminListFilter {
+    pub field: str,
+    pub kind: AdminListFilterKind = .Auto,
+    pub title: str = "",
+    // None means SQL NULL and is separate from the empty string.
+    pub labels: Vec<(Option<str>,str)> = [],
+    pub separator: str = ",",
+    pub empty_label: str = "-",
+}
+
+@derive(std.Eq, std.Show)
+pub enum AdminFilterError { IncorrectLookupParameters, ImproperlyConfigured(str) }
+
+pub struct AdminFilterChoice {
+    pub display: str,
+    pub selected: bool,
+    pub query_string: str,
+}
+
+pub struct AdminFilterMenu {
+    pub field: str,
+    pub title: str,
+    pub lookup_choices: Vec<(str,str)> = [],
+    pub choices: Vec<AdminFilterChoice> = [],
+    pub truncated: bool = false,
+}
+
+priv fn admin_field_filter(field: Field, specs: [AdminListFilter]) -> AdminListFilter {
+    let spec = for item in specs {
+        if item.field == field.name { break item.clone() }
+    } else { AdminListFilter { field: field.name.clone() } }
+    if spec.title.is_empty() { spec.title = field.name.replace("_"," ") }
+    if spec.kind == .Auto {
+        spec.kind = match field.kind {
+            .Boolean => .Boolean,
+            .Foreign(_) => .Related,
+            _ => if spec.labels.is_empty() { .AllValues } else { .Choices },
+        }
+    }
+    spec
+}
+
+priv fn admin_filter_keys(field: Field) -> Vec<str> {
+    let name = field.name.clone()
+    let keys: Vec<str> = ["${name}__exact","filter_$name","${name}__isnull","${name}__in",
+        "${name}__gt","${name}__gte","${name}__lt","${name}__lte"]
+    if field.nullable || field.kind == .Text { keys.push("${name}__isempty") }
+    if field.kind is .Foreign(_) { keys.push("${name}__id__exact") }
+    // Changelist controls take priority over a homonymous bare lookup.
+    if name != "q" && name != "o" && name != "p" && name != "page" && name != "all" &&
+        name != "_popup" && name != "_facets" && name != "_to_field" {
+        keys.push(name.clone())
+    }
+    keys
+}
+
+priv fn admin_filter_operand(field: Field, spec: AdminListFilter, item: str) -> str fails { bsqlite.Error } {
+    let value = item.clone()
+    if spec.kind is .Date(_) {
+        let parsed = parse_date(item) ?? fail bsqlite.Error.Mismatch
+        value = std.time.format_date(parsed ?? fail bsqlite.Error.Mismatch)
+    } else if field.kind == .Boolean {
+        if item == "True" || item == "t" { value = "1" }
+        if item == "False" || item == "f" { value = "0" }
+    }
+    let _ = db_bound(field.kind,value)?
+    value
+}
+
+priv fn admin_filter_predicate(field: Field, spec: AdminListFilter, key: str, item: str) -> Q fails { bsqlite.Error } {
+    let name = field.name.clone()
+    if key == "${name}__isnull" {
+        let empty = !item.is_empty() && std.text.lower(item) != "false" && item != "0"
+        return Q.compare(name,.IsNull,if empty { "1" } else { "0" })
+    }
+    if key == "${name}__isempty" {
+        if item != "0" && item != "1" { fail bsqlite.Error.Mismatch }
+        let empty = Q.empty()
+        if field.nullable { empty.extend(.Or,Q.compare(name,.IsNull,"1")) }
+        if field.kind == .Text { empty.extend(.Or,Q.compare(name,.Eq,"")) }
+        return if item == "1" { empty } else { empty.negate() }
+    }
+    if key == "${name}__in" {
+        if spec.separator.is_empty() { fail bsqlite.Error.Usage }
+        let values: Vec<str> = []
+        for part in item.split(spec.separator) {
+            if values.len() == 100 { fail bsqlite.Error.ResourceLimit }
+            values.push(admin_filter_operand(field,spec,part)?)
+        }
+        return Q.one_of(name,values)
+    }
+    let op: Lookup = if key == "${name}__gt" { .Gt }
+        else if key == "${name}__gte" { .Gte }
+        else if key == "${name}__lt" { .Lt }
+        else if key == "${name}__lte" { .Lte }
+        else { .Eq }
+    Q.compare(name,op,admin_filter_operand(field,spec,item)?)
+}
+
+// Repeated values on the same key are alternatives. Independent parameters
+// narrow the existing scope, including searches and custom querysets.
+priv fn admin_apply_filters(mut q: QuerySet, fields: [str], params: QueryDict, specs: [AdminListFilter] = [])
+    -> Vec<str> fails { bsqlite.Error } {
+    let active: Vec<str> = []
+    for name in fields {
+        let field = q.model.field(name) ?? fail bsqlite.Error.Usage
+        let spec = admin_field_filter(field,specs)
+        for key in admin_filter_keys(field) {
+            if !params.contains(key) { continue }
+            let legacy = key == "filter_$name"
+            if legacy && params.contains("${name}__exact") { continue }
+            let values = params.getlist(key)
+            if values.len() > 100 { fail bsqlite.Error.ResourceLimit }
+            let branch = Q.empty()
+            for item in values {
+                if legacy && item.is_empty() { continue }
+                branch.extend(.Or,admin_filter_predicate(field,spec,key,item)?)
+            }
+            if !branch.is_empty() {
+                q.where_q(branch)
+                active.push(key.clone())
+            }
+        }
+    }
+    active
+}
+
+/// Build a changelist with explicit list-filter classes or per-field labels.
+/// The generated admin uses the same lookup compiler with automatic classes.
+pub fn AdminSite.filtered_change_list(site: AdminSite, mut db: bsqlite.Database, user: User, base: QuerySet,
+    params: QueryDict = QueryDict {}, filters: [AdminListFilter] = [])
+    -> Option<AdminChangeList> needs { std.sys.Fs } fails { bsqlite.Error, AdminFilterError } {
+    let entry = admin_authorized_list(site,mut db,user,base)? ?? return .None
+    let seen: Vec<str> = []
+    for spec in filters {
+        let name = spec.field.clone()
+        if seen.contains(name) || !entry.options.list_filter.contains(name) || spec.separator.is_empty() {
+            fail AdminFilterError.ImproperlyConfigured("Invalid or duplicate list filter '$name'.")
+        }
+        seen.push(name.clone())
+        let field = entry.model.field(name) ?? fail bsqlite.Error.Usage
+        if spec.kind == .Empty && !field.nullable && field.kind != .Text {
+            fail AdminFilterError.ImproperlyConfigured("The list filter 'EmptyFieldListFilter' cannot be used with field '$name' which doesn't allow empty strings and nulls.")
+        }
+        if (spec.kind == .Boolean && field.kind != .Boolean) ||
+            ((spec.kind == .Related || spec.kind == .RelatedOnly) && !(field.kind is .Foreign(_))) ||
+            (spec.kind is .Date(_) && field.kind != .Text) {
+            fail AdminFilterError.ImproperlyConfigured("The list filter does not match '$name'.")
+        }
+    }
+    let result = admin_list_results(site,mut db,user,entry,base,params,filters) catch {
+        bsqlite.Error.Mismatch => fail AdminFilterError.IncorrectLookupParameters,
+        e => fail e,
+    }
+    .Some(move result)
+}
+
+/// Resolve a date-only filter's calendar boundaries in the request's time zone.
+pub fn AdminListFilter.for_date(field: str, scope: ZoneContext)
+    -> AdminListFilter needs { std.sys.Clock } fails { ZoneError } {
+    let now = scope.now()?
+    let today = if scope.use_tz { scope.localdate(now)? } else { now.civil.date }
+    AdminListFilter { field: field.clone(), kind: .Date(today) }
+}

@@ -1,0 +1,205 @@
+namespace briar
+
+// Keep links as raw query strings until the HTML boundary. Encode retained
+// parameters once per menu and keep the values of each repeated key together.
+priv struct AdminMenuState {
+    active: QueryDict,
+    names: Vec<str>,
+    retained: Map<str,str>,
+}
+
+priv fn admin_menu_state(params: QueryDict, field: Field) -> AdminMenuState {
+    let keys = admin_filter_keys(field)
+    let names: Vec<str> = []
+    let active: Vec<(str,str)> = []
+    let retained: Map<str,str> = Map.new()
+    for (name,values) in params.lists() {
+        if name == "p" || name == "page" || name == "all" { continue }
+        if keys.contains(name) {
+            for value in values {
+                if name != "filter_${field.name}" || !value.is_empty() { active.push((name.clone(),value.clone())) }
+            }
+        } else {
+            let encoded = ""
+            for value in values {
+                if !encoded.is_empty() { encoded.push("&") }
+                encode_query_part(mut encoded,name,"")
+                encoded.push("=")
+                encode_query_part(mut encoded,value,"")
+            }
+            names.push(name.clone())
+            let _ = retained.insert(name.clone(),move encoded)
+        }
+    }
+    AdminMenuState { active: QueryDict.from_pairs(active), names, retained }
+}
+
+priv fn admin_menu_choice(state: AdminMenuState, display: str, values: [(str,str)] = [])
+    -> AdminFilterChoice {
+    let names = state.names.clone()
+    let selected = !values.is_empty() || state.active.pairs.is_empty()
+    for (name,value) in values {
+        if !state.active.getlist(name).contains(value) { selected = false }
+        names.push(name.clone())
+    }
+    names.sort()
+    let url = "?"
+    for key in names {
+        if url.len() > 1 { url.push("&") }
+        if state.retained.get_view(key) is .Some(group) { url.push(group); continue }
+        for (name,value) in values {
+            if name != key { continue }
+            encode_query_part(mut url,name,"")
+            url.push("=")
+            encode_query_part(mut url,value,"")
+        }
+    }
+    AdminFilterChoice { display: display.clone(), selected, query_string: move url }
+}
+
+priv fn admin_filter_label(spec: AdminListFilter, key: Option<str>, fallback: str) -> str {
+    for (value,label) in spec.labels {
+        if key == value { return label.clone() }
+    }
+    fallback.clone()
+}
+
+priv fn admin_date_choices(mut menu: AdminFilterMenu, field: Field, state: AdminMenuState,
+    today: std.time.Date) {
+    let name = field.name.clone()
+    let tomorrow = std.time.add_days(today,1)
+    let month = std.time.add_days(today,1-today.day.to_i64())
+    let year = std.time.add_months(month,1-today.month.to_i64())
+    menu.choices.push(admin_menu_choice(state,"Any date"))
+    for (title,start,end) in [
+        ("Today",today,tomorrow),
+        ("Past 7 days",std.time.add_days(today,-7),tomorrow),
+        ("This month",month,std.time.add_months(month,1)),
+        ("This year",year,std.time.add_months(year,12)),
+    ] {
+        menu.choices.push(admin_menu_choice(state,title,[
+            ("${name}__gte",std.time.format_date(start)),("${name}__lt",std.time.format_date(end)),
+        ]))
+    }
+    if field.nullable {
+        menu.choices.push(admin_menu_choice(state,"No date",[("${name}__isnull","True")]))
+        menu.choices.push(admin_menu_choice(state,"Has date",[("${name}__isnull","False")]))
+    }
+}
+
+// Bound the number of links per field, without truncating the row filter.
+priv fn admin_distinct_choices(mut db: bsqlite.Database, base: QuerySet, mut menu: AdminFilterMenu)
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let q = base.clone()
+    q.ordering = []
+    q.order_by(menu.field,false)
+    q.distinct()
+    q.limit(202)
+    let rows = q.select(mut db,[menu.field.clone()])?
+    let values = db_strings(rows)?
+    let nulls = false
+    for i in 0..rows.rows.len() {
+        if rows.rows[i].vals[0] is .Null { nulls = true; continue }
+        if menu.lookup_choices.len() == 200 { menu.truncated = true; break }
+        let value = values[i][0].clone()
+        menu.lookup_choices.push((value.clone(),move value))
+    }
+    nulls
+}
+
+priv fn admin_related_choices(site: AdminSite, mut db: bsqlite.Database, user: User, base: QuerySet,
+    field: Field, spec: AdminListFilter, mut menu: AdminFilterMenu)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Foreign(table) = field.kind else { fail bsqlite.Error.Usage }
+    let target = admin_lookup(site,table) ?? return
+    if !admin_allowed(mut db,user,target.model,.View)? { return }
+    let q = admin_ordered_scope(target,user,target.model.objects())?
+    if spec.kind == .RelatedOnly { q.filter_query("id",.In,base,field.name)? }
+    if q.ordering.is_empty() { q.order_by("id",false) }
+    q.limit(201)
+    let key = target.options.object_label.clone()
+    if key.is_empty() { key = "__str__" }
+    for row in q.all(mut db)? {
+        if menu.lookup_choices.len() == 200 { menu.truncated = true; break }
+        menu.lookup_choices.push((row[0].clone(),admin_value(target.model,row,key)))
+    }
+}
+
+priv fn admin_filter_menu(site: AdminSite, mut db: bsqlite.Database, user: User, base: QuerySet,
+    field: Field, params: QueryDict, spec: AdminListFilter)
+    -> AdminFilterMenu needs { std.sys.Fs } fails { bsqlite.Error } {
+    let name = field.name.clone()
+    let state = admin_menu_state(params,field)
+    let menu = AdminFilterMenu { field: name.clone(), title: spec.title.clone() }
+    if spec.kind is .Date(today) {
+        admin_date_choices(mut menu,field,state,today)
+        return menu
+    }
+    menu.choices.push(admin_menu_choice(state,"All"))
+    let nulls = false
+    let empty = spec.empty_label.clone()
+    let key = "${name}__exact"
+    match spec.kind {
+        .Empty => {
+            key = "${name}__isempty"
+            menu.lookup_choices = [("1","Empty"),("0","Not empty")]
+        },
+        .Boolean => {
+            menu.lookup_choices = [("1","Yes"),("0","No")]
+            nulls = field.nullable
+            empty = "Unknown"
+        },
+        .Choices => {
+            for (value,label) in spec.labels {
+                if value is .Some(item) { menu.lookup_choices.push((item.clone(),label.clone())) }
+                else { nulls = true }
+            }
+        },
+        .Related | .RelatedOnly => {
+            key = "${name}__id__exact"
+            admin_related_choices(site,mut db,user,base,field,spec,mut menu)?
+            nulls = field.nullable
+        },
+        .AllValues => {
+            if admin_filter_keys(field).contains(name) { key = name.clone() }
+            nulls = admin_distinct_choices(mut db,base,mut menu)?
+        },
+        _ => fail bsqlite.Error.Usage,
+    }
+    for (value,label) in menu.lookup_choices {
+        let display = admin_filter_label(spec,.Some(value.clone()),label)
+        menu.choices.push(admin_menu_choice(state,display,[(key.clone(),value.clone())]))
+    }
+    if nulls {
+        let display = admin_filter_label(spec,.None,empty)
+        menu.choices.push(admin_menu_choice(state,display,[("${name}__isnull","True")]))
+    }
+    menu
+}
+
+priv fn admin_filter_menus(site: AdminSite, mut db: bsqlite.Database, user: User, base: QuerySet,
+    fields: [str], params: QueryDict, specs: [AdminListFilter])
+    -> Vec<AdminFilterMenu> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let menus: Vec<AdminFilterMenu> = []
+    for name in fields {
+        let field = base.model.field(name) ?? fail bsqlite.Error.Usage
+        let spec = admin_field_filter(field,specs)
+        menus.push(admin_filter_menu(site,mut db,user,base,field,params,spec)?)
+    }
+    menus
+}
+
+pub fn AdminFilterMenu.render(menu: AdminFilterMenu) -> str {
+    let title = html_escape(menu.title)
+    let out = "<details open><summary>By $title</summary><ul>"
+    for item in menu.choices {
+        let url = html_escape(item.query_string)
+        let text = html_escape(item.display)
+        let current = if item.selected { " aria-current=\"true\"" } else { "" }
+        out.push("<li><a href=\"$url\"$current>$text</a></li>")
+    }
+    out.push("</ul>")
+    if menu.truncated { out.push("<p>Showing the first 200 options.</p>") }
+    out.push("</details>")
+    out
+}
