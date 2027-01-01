@@ -1,0 +1,268 @@
+namespace briar
+
+// Adapted from django/dispatch/dispatcher.py and django/db/models/signals.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq, std.Show)
+pub enum DispatchError {
+    ValueError(str),
+    TypeError(str),
+    ReceiverError(str),
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ReceiverKind {
+    Sync,
+    Async,
+}
+
+pub struct ReceiverSpec {
+    pub id: str,
+    pub uid: str = "",
+    pub sender: Option<str> = .None,
+    pub kind: ReceiverKind = .Sync,
+    pub weak: bool = true,
+    pub alive: bool = true,
+    pub callable: bool = true,
+    pub accepts_kwargs: bool = true,
+    pub disconnect_on_call: bool = false,
+    pub fail_with: Option<str> = .None,
+    pub return_val: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct DispatchEntry {
+    pub receiver_id: str,
+    pub value: str,
+    pub error: Option<str> = .None,
+    pub log_message: Option<str> = .None,
+}
+
+pub struct DispatcherSignal {
+    pub name: str = "signal",
+    pub use_caching: bool = false,
+    pub receivers: Vec<ReceiverSpec> = [],
+    pub pending_lazy: Vec<(str,ReceiverSpec)> = [],
+    pub loaded_models: Vec<str> = [],
+    pub weakref_calls: u64 = 0,
+    pub sender_cache: Vec<str> = [],
+}
+
+priv fn valid_model_ref(ref_str: str) -> bool {
+    let parts = ref_str.split(".")
+    parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty()
+}
+
+pub fn DispatcherSignal.connect(mut sig: DispatcherSignal, spec: ReceiverSpec) fails { DispatchError } {
+    if !spec.callable {
+        fail DispatchError.TypeError("Signal receivers must be callable.")
+    }
+    if !spec.accepts_kwargs {
+        fail DispatchError.ValueError("Signal receivers must accept keyword arguments (**kwargs).")
+    }
+    if spec.weak { sig.weakref_calls += 1 }
+    let key = if spec.uid.is_empty() { spec.id.clone() } else { spec.uid.clone() }
+    for existing in sig.receivers {
+        let ekey = if existing.uid.is_empty() { existing.id.clone() } else { existing.uid.clone() }
+        if ekey == key && existing.sender == spec.sender { return }
+    }
+    sig.receivers.push(spec.clone())
+    sig.sender_cache = []
+}
+
+/// Connect to a model signal with an optional lazy 'app_label.ModelName' string sender.
+pub fn DispatcherSignal.connect_model(mut sig: DispatcherSignal, spec: ReceiverSpec,
+        sender_ref: Option<str>, is_string_ref: bool = false) fails { DispatchError } {
+    if is_string_ref {
+        let label = sender_ref ?? ""
+        if !valid_model_ref(label) {
+            fail DispatchError.ValueError(
+                "Invalid model reference '$label'. String model references must be of the form 'app_label.ModelName'."
+            )
+        }
+        let s = spec.clone()
+        s.sender = .Some(label.clone())
+        if sig.loaded_models.contains(label) {
+            sig.connect(s)?
+        } else {
+            sig.pending_lazy.push((label.clone(),move s))
+        }
+        return
+    }
+    let s = spec.clone()
+    s.sender = sender_ref.clone()
+    sig.connect(s)?
+}
+
+pub fn DispatcherSignal.register_loaded_model(mut sig: DispatcherSignal, label: str) fails { DispatchError } {
+    if !sig.loaded_models.contains(label) { sig.loaded_models.push(label.clone()) }
+    let remaining: Vec<(str,ReceiverSpec)> = []
+    for (pending_label, spec) in sig.pending_lazy {
+        if pending_label == label {
+            sig.connect(spec)?
+        } else {
+            remaining.push((pending_label.clone(),spec.clone()))
+        }
+    }
+    sig.pending_lazy = move remaining
+}
+
+pub fn DispatcherSignal.disconnect(mut sig: DispatcherSignal, id_or_uid: str,
+        sender: Option<str> = .None) -> bool {
+    let removed = false
+    let keep: Vec<ReceiverSpec> = []
+    for r in sig.receivers {
+        let matches_id = r.id == id_or_uid || (!r.uid.is_empty() && r.uid == id_or_uid)
+        if !removed && matches_id && r.sender == sender {
+            removed = true
+        } else {
+            keep.push(r.clone())
+        }
+    }
+    sig.receivers = move keep
+    let keep_lazy: Vec<(str,ReceiverSpec)> = []
+    for (lbl, r) in sig.pending_lazy {
+        let matches_id = r.id == id_or_uid || (!r.uid.is_empty() && r.uid == id_or_uid)
+        if matches_id && sender == .Some(lbl.clone()) {
+            removed = true
+        } else {
+            keep_lazy.push((lbl.clone(),r.clone()))
+        }
+    }
+    sig.pending_lazy = move keep_lazy
+    sig.sender_cache = []
+    removed
+}
+
+pub fn DispatcherSignal.gc_collect(mut sig: DispatcherSignal, dead_ids: [str]) {
+    let dead = dead_ids.to_vec()
+    let keep: Vec<ReceiverSpec> = []
+    for r in sig.receivers {
+        if r.weak && dead.contains(r.id) { continue }
+        keep.push(r.clone())
+    }
+    sig.receivers = move keep
+    sig.sender_cache = []
+}
+
+pub fn DispatcherSignal.has_listeners(sig: DispatcherSignal, sender: Option<str> = .None) -> bool {
+    for r in sig.receivers {
+        if !r.alive { continue }
+        if r.sender.is_none() || r.sender == sender || sender.is_none() { return true }
+    }
+    false
+}
+
+priv fn dispatch_matches(r: ReceiverSpec, sender: str) -> bool {
+    if !r.alive { return false }
+    if r.sender is .Some(expected) { return expected == sender }
+    true
+}
+
+/// Dispatch signal to all matching receivers (sync receivers first, then async
+/// receivers, matching Django 5.2's Signal.send / Signal.asend ordering).
+pub fn DispatcherSignal.send(mut sig: DispatcherSignal, sender: str, payload: str = "",
+        robust: bool = false) -> Vec<DispatchEntry> fails { DispatchError } {
+    if sig.use_caching && !sig.sender_cache.contains(sender) {
+        sig.sender_cache.push(sender.clone())
+    }
+    let snapshot = sig.receivers.clone()
+    let sync_list: Vec<ReceiverSpec> = []
+    let async_list: Vec<ReceiverSpec> = []
+    for r in snapshot {
+        if !dispatch_matches(r,sender) { continue }
+        if r.kind == .Sync { sync_list.push(r.clone()) } else { async_list.push(r.clone()) }
+    }
+    let ordered: Vec<ReceiverSpec> = []
+    for r in sync_list { ordered.push(r.clone()) }
+    for r in async_list { ordered.push(r.clone()) }
+
+    let out: Vec<DispatchEntry> = []
+    for r in ordered {
+        if r.disconnect_on_call {
+            let _ = sig.disconnect(r.id,r.sender)
+        }
+        if r.fail_with is .Some(err_msg) {
+            if !robust { fail DispatchError.ReceiverError(err_msg.clone()) }
+            let log = "Error calling ${r.id} in Signal.send_robust() ($err_msg)"
+            out.push(DispatchEntry {
+                receiver_id: r.id.clone(), value: "", error: .Some(err_msg.clone()), log_message: .Some(move log),
+            })
+        } else {
+            let val = if r.return_val.is_empty() { payload.clone() } else { r.return_val.clone() }
+            out.push(DispatchEntry { receiver_id: r.id.clone(), value: move val })
+        }
+    }
+    out
+}
+
+pub fn DispatcherSignal.send_robust(mut sig: DispatcherSignal, sender: str, payload: str = "")
+        -> Vec<DispatchEntry> {
+    if sig.use_caching && !sig.sender_cache.contains(sender) {
+        sig.sender_cache.push(sender.clone())
+    }
+    let snapshot = sig.receivers.clone()
+    let sync_list: Vec<ReceiverSpec> = []
+    let async_list: Vec<ReceiverSpec> = []
+    for r in snapshot {
+        if !dispatch_matches(r,sender) { continue }
+        if r.kind == .Sync { sync_list.push(r.clone()) } else { async_list.push(r.clone()) }
+    }
+    let ordered: Vec<ReceiverSpec> = []
+    for r in sync_list { ordered.push(r.clone()) }
+    for r in async_list { ordered.push(r.clone()) }
+
+    let out: Vec<DispatchEntry> = []
+    for r in ordered {
+        if r.disconnect_on_call {
+            let _ = sig.disconnect(r.id,r.sender)
+        }
+        if r.fail_with is .Some(err_msg) {
+            let log = "Error calling ${r.id} in Signal.send_robust() ($err_msg)"
+            out.push(DispatchEntry {
+                receiver_id: r.id.clone(), value: "", error: .Some(err_msg.clone()), log_message: .Some(move log),
+            })
+        } else {
+            let val = if r.return_val.is_empty() { payload.clone() } else { r.return_val.clone() }
+            out.push(DispatchEntry { receiver_id: r.id.clone(), value: move val })
+        }
+    }
+    out
+}
+
+pub struct MigrateSignalPayload {
+    pub app_config: str,
+    pub verbosity: u64 = 1,
+    pub interactive: bool = true,
+    pub using: str = "default",
+    pub stdout: str = "",
+    pub plan: Vec<(str,bool)> = [],
+    pub apps_models: Vec<str> = [],
+}
+
+pub struct MigrateSignalSpec {
+    pub app_config: str,
+    pub verbosity: u64 = 0,
+    pub interactive: bool = false,
+    pub using: str = "default",
+    pub stdout: str = "",
+    pub plan: Vec<(str,bool)> = [],
+    pub before_models: Vec<str> = [],
+    pub after_models: Vec<str> = [],
+    pub check_unapplied: bool = false,
+}
+
+pub fn run_migrate_signals(spec: MigrateSignalSpec) -> Vec<(str,MigrateSignalPayload)> {
+    if spec.check_unapplied { return [] }
+    let pre = MigrateSignalPayload {
+        app_config: spec.app_config.clone(), verbosity: spec.verbosity, interactive: spec.interactive,
+        using: spec.using.clone(), stdout: spec.stdout.clone(),
+        plan: spec.plan.clone(), apps_models: spec.before_models.clone(),
+    }
+    let post = MigrateSignalPayload {
+        app_config: spec.app_config.clone(), verbosity: spec.verbosity, interactive: spec.interactive,
+        using: spec.using.clone(), stdout: spec.stdout.clone(),
+        plan: spec.plan.clone(), apps_models: spec.after_models.clone(),
+    }
+    [("pre_migrate",move pre),("post_migrate",move post)]
+}
