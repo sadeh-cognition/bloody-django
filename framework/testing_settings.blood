@@ -1,0 +1,191 @@
+namespace briar
+
+/// Store the setup token on the test owner. An override preserves the
+/// complete previous configuration for teardown, including a tuple of hosts.
+@derive(Copy)
+pub struct TestingEnvironment { priv token: Option<u64> = .None }
+
+pub fn TestingEnvironment.setup(mut environment: TestingEnvironment,mut s: LazySettings)
+    needs { std.sys.Fs } fails { SettingsError,TestingIssue } {
+    if environment.token.is_some() { fail TestingIssue.Invalid("setup_test_environment() was already called") }
+    let hosts = match s.get("ALLOWED_HOSTS")? {
+        .List(values) | .Tuple(values) => values.clone(),
+        _ => fail TestingIssue.Invalid("Expected a sequence of hosts"),
+    }
+    hosts.push(.Text("testserver"))
+    environment.token = .Some(s.enable(SettingsOverride { values: [("ALLOWED_HOSTS",.List(move hosts))] })?)
+}
+
+pub fn TestingEnvironment.teardown(mut environment: TestingEnvironment,mut s: LazySettings)
+    fails { SettingsError,TestingIssue } {
+    let token = environment.token ?? fail TestingIssue.Invalid("setup_test_environment() hasn't been called")
+    s.disable(token)?
+    environment.token = .None
+}
+
+/// Derive storage configuration from the currently active settings frame.
+/// Modes describe the configured defaults. Creation still follows FileStorage
+/// and the host's permissions. No test changes the host umask.
+pub struct TestingStorage {
+    pub base_location: str,
+    pub base_url: str,
+    pub file_permissions_mode: Option<i64>,
+    pub directory_permissions_mode: Option<i64>,
+    pub manifest: Option<StaticManifest> = .None,
+}
+
+pub fn testing_settings() -> LazySettings {
+    LazySettings.from_module(SettingsSource { name: "test_utils",values: [
+        ("MEDIA_ROOT",.Text("")),("MEDIA_URL",.Text("")),("STATIC_ROOT",.Text("")),("STATIC_URL",.Text("/static/")),
+        ("FILE_UPLOAD_PERMISSIONS",.Integer(420)),("FILE_UPLOAD_DIRECTORY_PERMISSIONS",.Null),
+        ("STATICFILES_FINDERS",.List([.Text("django.contrib.staticfiles.finders.FileSystemFinder"),.Text("django.contrib.staticfiles.finders.AppDirectoriesFinder")])),
+        ("STATICFILES_DIRS",.List([])),("DATABASE_ROUTERS",.List([])),("STORAGES",.Mapping([])),
+        ("ROOT_URLCONF",.Text("")),
+    ] })
+}
+
+priv fn testing_mode(value: DataValue) -> Option<i64> fails { SettingsError } {
+    if value is .Null { return .None }
+    if value is .Integer(mode) && mode >= 0 && mode <= 4095 { return .Some(mode) }
+    fail SettingsError.Value("Invalid file mode")
+}
+
+pub fn LazySettings.test_storage(mut s: LazySettings,statics: bool = false) -> TestingStorage
+    needs { std.sys.Fs } fails { SettingsError } {
+    let prefix = if statics { "STATIC" } else { "MEDIA" }
+    let .Text(root) = s.get("${prefix}_ROOT")? else { fail SettingsError.Value("Invalid storage location") }
+    let .Text(url) = s.get("${prefix}_URL")? else { fail SettingsError.Value("Invalid storage URL") }
+    let result = TestingStorage {
+        base_location: root.clone(),base_url: url.clone(),
+        file_permissions_mode: testing_mode(s.get("FILE_UPLOAD_PERMISSIONS")?)?,
+        directory_permissions_mode: testing_mode(s.get("FILE_UPLOAD_DIRECTORY_PERMISSIONS")?)?,
+    }
+    if statics && s.get("STORAGES")? is .Mapping(stores) {
+        for (alias,options) in stores {
+            if alias == "staticfiles" && options is .Mapping(config) {
+                for (key,value) in config {
+                    if key == "BACKEND" && value is .Text(backend) {
+                        if backend == "django.contrib.staticfiles.storage.ManifestStaticFilesStorage" {
+                            result.manifest = .Some(StaticManifest.new())
+                        } else if backend != "django.contrib.staticfiles.storage.StaticFilesStorage" {
+                            fail SettingsError.Value("Unknown staticfiles backend")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+pub fn TestingStorage.urls(storage: TestingStorage) -> StaticUrls {
+    StaticUrls { base: storage.base_url.clone(),manifest: storage.manifest.clone() }
+}
+
+pub fn TestingStorage.open(storage: TestingStorage) -> FileStorage needs { std.sys.Fs } fails { FileError } {
+    FileStorage.new(storage.base_location,storage.base_url)?
+}
+
+pub fn LazySettings.test_router(mut s: LazySettings,registered: [(str,RouterKind)]) -> ConnectionRouter
+    needs { std.sys.Fs } fails { SettingsError } {
+    let router = ConnectionRouter {}
+    let .List(items) = s.get("DATABASE_ROUTERS")? else { fail SettingsError.Value("Invalid DATABASE_ROUTERS") }
+    for item in items {
+        let .Text(name) = item else { fail SettingsError.Value("Invalid database router") }
+        let selected = for (key,kind) in registered {
+            if key == name { break kind }
+        } else { fail SettingsError.Value("Unknown router $name") }
+        router.routers.push(selected)
+    }
+    router
+}
+
+pub fn LazySettings.test_finders(mut s: LazySettings) -> Vec<StaticFinder>
+    needs { std.sys.Fs } fails { SettingsError,StaticProblem } {
+    let config = StaticSettings {}
+    let .List(dirs) = s.get("STATICFILES_DIRS")? else { fail SettingsError.Value("Invalid STATICFILES_DIRS") }
+    for item in dirs {
+        let .Text(root) = item else { fail SettingsError.Value("Expected directory path") }
+        config.dirs.push(StaticLocation { root: root.clone() })
+    }
+    let .List(names) = s.get("STATICFILES_FINDERS")? else { fail SettingsError.Value("Invalid STATICFILES_FINDERS") }
+    let registry = StaticFinderRegistry.new(config)
+    let result: Vec<StaticFinder> = []
+    for item in names {
+        let .Text(name) = item else { fail SettingsError.Value("Invalid finder") }
+        result.push(registry.get_finder(name)?)
+    }
+    result
+}
+
+pub struct TestingUrls {
+    pub modules: Vec<(str,Vec<Route>)>,
+    priv active: Option<str> = .None,
+    priv routes: Vec<Route> = [],
+}
+
+/// Cache only the active module. Re-evaluate the override on every use so
+/// exiting a nested override immediately reinstates its parent's URL set.
+pub fn TestingUrls.current(mut urls: TestingUrls,mut s: LazySettings) -> Vec<Route>
+    needs { std.sys.Fs } fails { SettingsError } {
+    let .Text(name) = s.get("ROOT_URLCONF")? else { fail SettingsError.Value("Invalid ROOT_URLCONF") }
+    if urls.active != .Some(name.clone()) {
+        urls.routes.clear()
+        for (module,items) in urls.modules {
+            if module == name { urls.routes = items.clone()
+                break
+            }
+        }
+        if !name.is_empty() && urls.routes.is_empty() { fail SettingsError.Value("Unknown ROOT_URLCONF: $name") }
+        urls.active = .Some(name.clone())
+    }
+    urls.routes.clone()
+}
+
+/// A small GET-only site for exercising literal patterns selected by
+/// the current URL configuration. It does not expose application views.
+pub layer TestingUrlSite(move name: str,move pattern: str): Site {
+    fn patterns() -> Vec<Route> { [route(name,pattern,[.Get])] }
+    fn respond(_req: WebRequest) -> http.Response { http.Response.ok("") }
+}
+
+/// Identities are local to this registry owner. Handles remain meaningful
+/// after a nested scope closes, even when app names are identical.
+pub struct TestingApps {
+    priv registries: Vec<AppRegistryState> = [],
+    priv stack: Vec<u64> = [],
+}
+
+pub struct TestingModel {
+    pub app: str,
+    pub name: str,
+    pub registry: u64,
+    pub model: Model,
+}
+
+pub fn TestingApps.isolate(mut owner: TestingApps,labels: [str],
+    body: |mut TestingApps,u64| from { body } fails E) fails { Batch14Error,E } {
+    let apps = AppRegistryState {}
+    for label in labels { apps.register_config(AppConfigEntry { label: label.clone(),name: label.clone() })? }
+    apps.ready = true
+    apps.models_ready = true
+    let index = owner.registries.len()
+    owner.registries.push(move apps)
+    owner.stack.push(index)
+    defer { let _ = try owner.stack.pop() }
+    body(mut owner,index)?
+}
+
+pub fn TestingApps.registry(owner: TestingApps,index: u64) -> AppRegistryState fails { Batch14Error } {
+    if index >= owner.registries.len() { fail Batch14Error.LookupError("Unknown app registry") }
+    owner.registries[index].clone()
+}
+
+pub fn TestingApps.register(mut owner: TestingApps,app: str,name: str,model: Model) -> TestingModel
+    fails { Batch14Error } {
+    if owner.stack.is_empty() { fail Batch14Error.AppRegistryNotReady("No active apps") }
+    let index = owner.stack[owner.stack.len()-1]
+    let _ = owner.registries[index].get_app_config(app)?
+    owner.registries[index].register_model(app,name)?
+    TestingModel { app: app.clone(),name: name.clone(),registry: index,model: model.clone() }
+}

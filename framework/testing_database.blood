@@ -1,0 +1,204 @@
+namespace briar
+
+/// A stack per sequential test. A request dispatched by TestClient can
+/// contribute to its enclosing test's capture, including nested captures.
+pub shareable service TestingQueries {
+    fn begin(alias: str)
+    fn record(entry: QueryLog)
+    fn current() -> Vec<QueryLog>
+    fn finish() -> Vec<QueryLog>
+}
+
+priv struct TestingQueryFrame { alias: str, entries: Vec<QueryLog> = [] }
+
+priv fn testing_query_state() -> std.sync.Mutex<Vec<TestingQueryFrame>> {
+    std.sync.Mutex.new<Vec<TestingQueryFrame>>([])
+}
+
+pub layer TestingRecorder: TestingQueries {
+    let state: std.sync.Mutex<Vec<TestingQueryFrame>> = testing_query_state()
+    fn begin(alias: str) {
+        state.with(|mut frames: Vec<TestingQueryFrame>| {
+            frames.push(TestingQueryFrame { alias: alias.clone() })
+        })
+    }
+    fn record(entry: QueryLog) {
+        state.with(|mut frames: Vec<TestingQueryFrame>| {
+            for i in 0..frames.len() {
+                if frames[i].alias == entry.alias { frames[i].entries.push(entry.clone()) }
+            }
+        })
+    }
+    fn current() -> Vec<QueryLog> {
+        state.with(|mut frames: Vec<TestingQueryFrame>| -> Vec<QueryLog> {
+            if frames.is_empty() { return [] }
+            frames[frames.len()-1].entries.clone()
+        })
+    }
+    fn finish() -> Vec<QueryLog> {
+        state.with(|mut frames: Vec<TestingQueryFrame>| -> Vec<QueryLog> {
+            let frame = frames.pop() ?? return []
+            frame.entries.clone()
+        })
+    }
+}
+
+/// Record the SQL dispatched by the real execution wrapper. Bound parameter
+/// values remain redacted. Keep debugging enabled only during the query.
+pub fn DatabaseWrapper.observed_query(mut conn: DatabaseWrapper,mut db: bsqlite.Database,sql: str,
+    params: [bsqlite.OwnedVal] = []) -> Vec<Vec<str>> needs { TestingQueries,std.sys.Fs,std.sys.Clock }
+    fails { bsqlite.Error } {
+    let debug = conn.debug
+    let limit = conn.log_limit
+    conn.debug = true
+    if limit == 0 { conn.log_limit = 1 }
+    defer { conn.debug = debug
+        conn.log_limit = limit
+        if limit == 0 { conn.queries_log.clear() }
+    }
+    let rows = conn.query(mut db,sql,params)?
+    if !conn.queries_log.is_empty() { TestingQueries.record(conn.queries_log[conn.queries_log.len()-1]) }
+    rows
+}
+
+pub fn capture_queries(body: || -> () from { body } fails E)
+    -> Vec<QueryLog> needs { TestingQueries } fails { E } {
+    TestingQueries.begin("default")
+    errdefer { let _ = TestingQueries.finish() }
+    body()?
+    TestingQueries.finish()
+}
+
+pub fn assert_num_queries(expected: u64,body: || -> () from { body } fails E)
+    needs { TestingQueries } fails { E,TestingIssue } {
+    let rows = capture_queries(body)?
+    let actual = rows.len()
+    if actual == expected { return }
+    let message = "$actual != $expected : $actual queries executed, $expected expected\nCaptured queries were:"
+    for i in 0..rows.len() { message.push("\n${i+1}. ${rows[i].sql}") }
+    fail TestingIssue.Assertion(move message)
+}
+
+@derive(Copy,std.Eq)
+pub enum TestingDatabaseKind { Simple, Transactional, Atomic }
+
+pub struct TestingDatabases {
+    pub name: str,
+    pub kind: TestingDatabaseKind = .Simple,
+    pub aliases: Vec<str> = [],
+}
+
+/// Bounded edit distance for misspelled database aliases.
+priv fn testing_alias_distance(left: str,right: str) -> u64 {
+    if left.len() > 128 || right.len() > 128 { return 129 }
+    let row: Vec<u64> = []
+    for j in 0..right.len()+1 { row.push(j) }
+    for i in 0..left.len() {
+        let diagonal = row[0]
+        row[0] = i+1
+        for j in 0..right.len() {
+            let up = row[j+1]
+            let replace = if left.byte(i) == right.byte(j) { diagonal } else { diagonal+1 }
+            row[j+1] = std.num.min<u64>(replace,1+std.num.min<u64>(up,row[j]))
+            diagonal = up
+        }
+    }
+    row[right.len()]
+}
+
+pub fn TestingDatabases.new(name: str,kind: TestingDatabaseKind,requested: [str],configured: [str])
+    -> TestingDatabases fails { TestingIssue } {
+    let aliases: Vec<str> = []
+    if requested.len == 1 && requested[0] == "__all__" { aliases = configured.to_vec() }
+    else {
+        for alias in requested {
+            if !configured.to_vec().contains(alias) {
+                let message = "$name.databases refers to '$alias' which is not defined in settings.DATABASES."
+                let suggestion = ""
+                let best: u64 = 3
+                for candidate in configured {
+                    let distance = testing_alias_distance(alias,candidate)
+                    if distance < best && distance*3 <= candidate.len() {
+                        suggestion = candidate.clone()
+                        best = distance
+                    }
+                }
+                if !suggestion.is_empty() { message.push(" Did you mean '$suggestion'?") }
+                fail TestingIssue.Invalid(move message)
+            }
+            if !aliases.contains(alias) { aliases.push(alias.clone()) }
+        }
+    }
+    TestingDatabases { name: name.clone(),kind,aliases: move aliases }
+}
+
+priv fn TestingDatabases.permit(policy: TestingDatabases,alias: str,operation: str)
+    fails { TestingIssue } {
+    if policy.aliases.contains(alias) { return }
+    let start = "Database $operation to '$alias' are not allowed in"
+    let target = "${policy.name}.databases"
+    if policy.kind == .Simple {
+        fail TestingIssue.Forbidden("$start SimpleTestCase subclasses. Either subclass TestCase or TransactionTestCase to ensure proper test isolation or add '$alias' to $target to silence this failure.")
+    }
+    fail TestingIssue.Forbidden("$start this test. Add '$alias' to $target to ensure proper test isolation and silence this failure.")
+}
+
+/// These access guards are scoped to this test adapter. They don't intercept
+/// direct calls to the underlying driver or act as a security boundary.
+pub fn TestingDatabases.connect(policy: TestingDatabases,alias: str,path: str) -> bsqlite.Database
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { bsqlite.Error,TestingIssue } {
+    policy.permit(alias,"connections")?
+    open_database(path)?
+}
+
+pub fn TestingDatabases.temporary_connection(policy: TestingDatabases,alias: str,path: str,
+    body: |mut bsqlite.Database| from { body } fails E)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { bsqlite.Error,TestingIssue,E } {
+    let db = policy.connect(alias,path)?
+    defer bsqlite.Database.close(move db)
+    body(mut db)?
+}
+
+pub fn TestingDatabases.copy_connection(policy: TestingDatabases,alias: str,target: str) -> DatabaseWrapper
+    fails { TestingIssue } {
+    policy.permit(alias,"connections")?
+    DatabaseWrapper.sqlite(target)
+}
+
+pub fn TestingDatabases.first(policy: TestingDatabases,alias: str,mut db: bsqlite.Database,q: QuerySet)
+    -> Option<Vec<str>> needs { std.sys.Fs } fails { TestingIssue,bsqlite.Error } {
+    policy.permit(alias,"queries")?
+    q.first(mut db)?
+}
+
+/// Open a cursor lazily for exactly the requested first row.
+pub fn TestingDatabases.next_row(policy: TestingDatabases,alias: str,mut db: bsqlite.Database,q: QuerySet)
+    -> Option<FetchedRow> needs { std.sys.Fs } fails { TestingIssue,bsqlite.Error } {
+    policy.permit(alias,"queries")?
+    let cursor = q.iterator()?
+    let result: Option<FetchedRow> = .None
+    let _ = cursor.each(mut db,mut result,|mut first: Option<FetchedRow>,move row: FetchedRow| -> Result<bool,bsqlite.Error> {
+        first = .Some(move row)
+        .Ok(false)
+    })?
+    result
+}
+
+priv fn testing_worker(policy: TestingDatabases,alias: str,path: str,q: QuerySet)
+    -> Option<FetchedRow> needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { TestingIssue } {
+    policy.permit(alias,"threaded connections")?
+    let db = open_database(path) ?? fail TestingIssue.Invalid("Could not open test database")
+    defer bsqlite.Database.close(move db)
+    policy.next_row(alias,mut db,q) ?? fail TestingIssue.Invalid("Could not read test database")
+}
+
+/// Connections belong to their worker. Every exit path closes the handle
+/// there, before returning an owned row to the caller.
+pub fn TestingDatabases.worker_row(policy: TestingDatabases,alias: str,path: str,q: QuerySet)
+    -> Option<FetchedRow> needs { std.tasks.Tasks,std.sys.Fs,std.sys.Random,std.sys.Clock } fails { TestingIssue } {
+    let result = scope {
+        let job = fork { try testing_worker(policy,alias,path,q) }
+        job.join_ok()
+    }
+    result?
+}
