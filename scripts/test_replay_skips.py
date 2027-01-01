@@ -29,6 +29,19 @@ class ReplayTests(unittest.TestCase):
             self.assertIn("Another 1 passed", html)
             self.assertIn("The strict gate fails", html)
 
+    def test_browser_subset_must_match_remaining_skips(self):
+        browser = dict(self.runtime[1], python="passed")
+        updated = probe.supplement(self.extra, [browser], "Chrome", "requires dependency")
+        self.assertEqual(self.extra[1]["replay"], "skipped")
+        data = probe.review(self.base, updated, self.runtime, [self.open])
+        self.assertEqual(data[self.open["method"]], ("passed", "requires dependency", "Chrome"))
+        for bad in ([], [browser, browser], [self.runtime[1]], [dict(browser, defining_method="other")],
+                    [dict(browser, runtime_name="app.A.test")], [dict(browser, python="expected failure")]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                probe.supplement(self.extra, bad, "Chrome", "requires dependency")
+        with self.assertRaises(ValueError):
+            probe.supplement(updated, [browser], "duplicate")
+
     def test_only_still_skipped_methods_are_reported(self):
         self.assertEqual(probe.review(self.base, self.extra, self.runtime, []), {})
         self.assertEqual(probe.review(self.base, self.extra, self.runtime,

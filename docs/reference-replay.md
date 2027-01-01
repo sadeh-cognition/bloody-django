@@ -7,7 +7,20 @@ The pinned SQLite and PostgreSQL inventories skipped 518 of the definitions stil
 | [Original dependencies](../compatibility/audits/skips-42e6c3b.csv) | 0 | 570 | 0 |
 | [Additional dependencies](../compatibility/audits/expanded-42e6c3b.csv) | 307 | 263 | 264 |
 
-The second run used GNU gettext 0.21, Python 3.12 and [this package set](../compatibility/audits/expanded-42e6c3b.txt). It confirmed 88 internationalization methods, 49 admin documentation methods, 34 mail methods, 21 model field methods and 72 others. Each method still needs a Blood implementation and passing native tests. Of the 254 definitions still skipped, 85 need a configured Selenium browser. Other examples include Oracle, MySQL, optional cache services and Python 3.14 behavior.
+The second run used GNU gettext 0.21, Python 3.12 and [this package set](../compatibility/audits/expanded-42e6c3b.txt). It confirmed 88 internationalization methods, 49 admin documentation methods, 34 mail methods, 21 model field methods and 72 others. Each method still needs a Blood implementation and passing native tests.
+
+We selected additional cases that the second environment still skipped.
+
+| Additional run | Passed executions | Further definitions |
+| --- | ---: | ---: |
+| [Selenium and Pillow](../compatibility/audits/selenium-42e6c3b.csv) | 89 | 88 |
+| [Python 3.14 and optional libraries](../compatibility/audits/py314-42e6c3b.csv) | 21 | 20 |
+
+The original run reported three image widget cases as missing Pillow and 86 others as missing a browser. The second run identified all 89 as browser tests. Five independent runs with Chrome Headless Shell and ChromeDriver 153.0.8010.12, Selenium 4.55.0, Pillow 13.0.0 and time zone data confirmed the expected results. The full Chrome build had failed admin interactions after login.
+
+Python 3.14.2 covered 12 deferred annotation cases, four command-line color cases and two NumPy 2.6.0 cases on SQLite. The three Oracle command tests used oracledb 26.2.0 with no database setup or network access. They cover client argument construction only. No live Oracle server was tested.
+
+Together, the optional runs established 372 additional definitions with passing Django behavior. That leaves 146 of the original 518 without a passing result in those runs.
 
 The [probe](../scripts/replay_skips.py) validates Django and the source archive against `compatibility/uv.lock`, selects concrete cases by the recorded defining method and requires exactly one result per case. A skipped case can contain multiple skipped subtests. The CSV joins their reasons and counts the case once. All outcomes are supplemental. They never change the original inventory, grant native credit or remove a method from the strict gate.
 
@@ -26,3 +39,9 @@ uv pip install --python /tmp/briar-extra/bin/python -r compatibility/audits/expa
 ~~~
 
 The probe selects the current open methods skipped in both original inventories. Later revisions can have fewer cases. Check the installed tools and backend configuration before comparing skip reasons across machines.
+
+## Repeat the additional runs
+
+Use the concrete labels from the `runtime_name` column of the additional run CSVs. In a fresh directory, extract the hash-verified Django archive and copy `scripts/replay_settings.py` and `compatibility/runtime_sqlite.py` from this repository into that directory. Set `PYTHONPATH` to include both the directory and its extracted `django-5.2.20` child. Start each invocation in `django-5.2.20/tests` so Django can find its image fixtures. Supply separate, unused absolute output paths in `BRIAR_RUNTIME_CSV` and `BRIAR_REASONS` for each run.
+
+Run `python runtests.py --parallel=1 --settings=replay_settings --selenium=chrome --headless` followed by the browser labels with the matching browser and driver installed. Include US/Eastern in the system and Python time zone paths. Use the same command without the Selenium and headless flags for the Python 3.14 SQLite labels. Run the three `dbshell.test_oracle` labels separately with a settings module importing the replay settings and replacing `DATABASES["default"]` with `{"ENGINE": "django.db.backends.oracle", "NAME": "unused_local_alias"}`. Keep this last run isolated from the network and verify Django reports both connections unused.

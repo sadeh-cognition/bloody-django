@@ -96,18 +96,28 @@ def main():
     out = args.destination
     out.mkdir(parents=True, exist_ok=False)
     baseline, extended = ("skips-42e6c3b", "expanded-42e6c3b")
+    py314 = "py314-42e6c3b"
+    selenium = "selenium-42e6c3b"
     audits = src.parent / "audits"
     for name, digest in (
+        (py314, "acb71218a6f98c2abd2c0b0b48202f85ee7175f47bae8c5a95ce3e4d135cd564"),
+        (selenium, "ccefedd5c59aaad548dd30306d550e933148d7e5fe8f0d01804ac0ed30716caf"),
         (baseline, "0c34916986f8433d39aea3bf1462f46b6503461595ccbfef2b275918df44dd34"),
         (extended, "a353cf27bfa071b2deb645b6a3313c029dc9464e1e3cccd5d93bdfb3c22dea33"),
     ):
         data = (audits / (name + ".csv")).read_bytes().replace(b"\r\n", b"\n")
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"Historical Django skip data changed for {name}")
-    probes = replay_skips.review(records(audits, baseline), records(audits, extended),
+    results = replay_skips.supplement(records(audits, extended), records(audits, selenium),
+                                      "Selenium with Chrome", "No browsers specified.")
+    for row in records(audits, py314):
+        environment = ("Python 3.14 · Oracle client arguments only"
+                       if row["defining_method"].startswith("dbshell.test_oracle.") else "Python 3.14")
+        results = replay_skips.supplement(results, [row], environment)
+    probes = replay_skips.review(records(audits, baseline), results,
                                  records(src, "django-runtime"), remaining)
     render(out, rev, remaining, historical, repeated, names, probes)
-    for name in (baseline, extended):
+    for name in (baseline, extended, selenium, py314):
         shutil.copyfile(audits / (name + ".csv"), out / (name + ".csv"))
     for name in [*(t + ".csv" for t in TABLES), *(s + ".json" for s in SUMMARIES)]:
         shutil.copyfile(src / name, out / name)
@@ -135,7 +145,7 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:10px 
 <h1>Remaining Django work</h1>
 <p>COUNTS. A named adaptation links a passing Blood test to a Django method. It does not establish full behavior or production readiness.</p>
 <p>OPENDETAILS <b>STRICTSTATUS</b></p>
-<p><a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="skips-42e6c3b.csv">Original skips</a> · <a href="expanded-42e6c3b.csv">Expanded replay</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
+<p><a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="skips-42e6c3b.csv">Original skips</a> · <a href="expanded-42e6c3b.csv">Expanded replay</a> · <a href="selenium-42e6c3b.csv">Selenium</a> · <a href="py314-42e6c3b.csv">Python 3.14</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
 <nav aria-label="Report"><button>Open methods</button><button>Original placeholders</button><button>Repeated helpers</button><button>Current body review</button><button>Named adaptations</button><button>Literal checks</button><button>Fixture checks</button><button>Rechecked methods</button></nav>
 <p id="info"></p>
 <div class="line"><input type="search" id="search" aria-label="Search methods" placeholder="Search a test name or Blood file">
@@ -161,7 +171,7 @@ function show(){
      const reason=document.createElement('p');
      reason.textContent='Original skip · '+r[9];
      const result=document.createElement('p');
-     result.textContent='Expanded SQLite · '+r[8]+(r[10]?' ('+r[10]+')':'');
+     result.textContent='Extra run · '+r[8]+(r[10]?' ('+r[10]+')':'');
      a.append(reason,result);
    }
    c.textContent=r[7]||(which?'Pending':'Unobserved');
@@ -183,7 +193,7 @@ function choose(index){
  q('col1').textContent=index===4?'Implementation':index===3?'Body digest':index?'Previous check':'SQLite';q('col2').textContent=index===4?'Body review':index===3?'Uses':index?'Implementation':'PostgreSQL';
  q('download').href=index===4?'named-adaptations.csv':index===3?'repeated-bodies.csv':index?'replacement-status.csv':'combined-outstanding.csv';
  q('download').textContent=index===4?'Download named tests':index===3?'Download review CSV':index?'Download audits':'Download open methods';
- q('info').textContent=index===4?'Follow the Django method and Blood source links to compare individual assertions. The body review only detects repeated text.':index===3?'Credited cases that share a test body. Search for a digest to compare its uses. These methods are separate from the open list.':index?'Historical audit with current results. Follow a previous check to its original source. Audit findings can overlap each other and the open list.':'The database columns show the original Django results. Search a method, source file or skip reason. The expanded SQLite replay adds dependencies and gives no Blood credit.';
+ q('info').textContent=index===4?'Follow the Django method and Blood source links to compare individual assertions. The body review only detects repeated text.':index===3?'Credited cases that share a test body. Search for a digest to compare its uses. These methods are separate from the open list.':index?'Historical audit with current results. Follow a previous check to its original source. Audit findings can overlap each other and the open list.':'The database columns show the original Django results. Search a method, source file or skip reason. Extra runs use optional tools and Python versions. They give no Blood credit.';
  filter()
 }
 tabs.forEach((b,i)=>b.onclick=()=>choose(i));q('reset').onclick=()=>choose(which);

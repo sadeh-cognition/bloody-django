@@ -84,6 +84,8 @@ def review(baseline, extended, runtime, remaining):
                 observed[kind].add(item["reason"])
             if kind == "extended":
                 observed["statuses"].add(status)
+                if item.get("environment"):
+                    observed["extended"].add(item["environment"])
     current = {}
     for target in remaining:
         name = target["method"]
@@ -96,6 +98,21 @@ def review(baseline, extended, runtime, remaining):
         current[name] = (outcome, " | ".join(sorted(observed["baseline"])),
                          " | ".join(sorted(observed["extended"])))
     return current
+
+
+def supplement(extended, results, environment, reason=None):
+    """Apply a disjoint passing subset only to cases still skipped by the dependency run."""
+    available = {r["runtime_name"]: r["method"] for r in extended
+                 if r["replay"] == "skipped" and (reason is None or r["reason"] == reason)}
+    received = {r["runtime_name"] for r in results}
+    if not received or (reason is not None and received != available.keys()):
+        raise ValueError(f"Missing or unexpected cases from {environment}")
+    cases = {label: name for label, name in available.items() if label in received}
+    reconcile(cases, results, [])
+    if any(row["python"] != "passed" for row in results):
+        raise ValueError(f"Expected a pass for each case in {environment}")
+    return [dict(row, replay="passed", reason="", environment=environment)
+            if row["runtime_name"] in received else row for row in extended]
 
 
 def run(archive, work, labels):
