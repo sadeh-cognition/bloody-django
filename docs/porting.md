@@ -23,23 +23,23 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 
 ### Areas with native adaptations
 
-**4,089 unresolved** across 208 areas. The inventory includes 12,713 named ports, 2,128 partial, 1,961 unreviewed and 0 known gaps. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
+**4,184 unresolved** across 208 areas. The inventory includes 12,618 named ports, 2,128 partial, 2,056 unreviewed and 0 known gaps. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
 
 | Django area | Named ports | Partial | Remaining | Source definitions |
 | --- | ---: | ---: | ---: | ---: |
 | `absolute_url_overrides` | 3 | 0 | 0 | 3 |
 | `admin_autodiscover` | 1 | 0 | 0 | 1 |
-| `admin_changelist` | 33 | 10 | 59 | 92 |
-| `admin_checks` | 12 | 0 | 46 | 58 |
+| `admin_changelist` | 24 | 10 | 68 | 92 |
+| `admin_checks` | 10 | 0 | 48 | 58 |
 | `admin_custom_urls` | 7 | 0 | 0 | 7 |
 | `admin_default_site` | 4 | 0 | 0 | 4 |
 | `admin_docs` | 1 | 49 | 57 | 58 |
-| `admin_inlines` | 10 | 15 | 78 | 88 |
+| `admin_inlines` | 9 | 15 | 79 | 88 |
 | `admin_ordering` | 10 | 0 | 0 | 10 |
 | `admin_registration` | 19 | 0 | 0 | 19 |
-| `admin_scripts` | 74 | 0 | 144 | 218 |
-| `admin_utils` | 23 | 5 | 29 | 52 |
-| `admin_views` | 57 | 47 | 414 | 471 |
+| `admin_scripts` | 44 | 0 | 174 | 218 |
+| `admin_utils` | 7 | 5 | 45 | 52 |
+| `admin_views` | 41 | 47 | 430 | 471 |
 | `admin_widgets` | 64 | 17 | 30 | 94 |
 | `aggregation` | 140 | 0 | 0 | 140 |
 | `aggregation_regress` | 68 | 5 | 5 | 73 |
@@ -157,7 +157,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `model_package` | 3 | 0 | 0 | 3 |
 | `model_regress` | 21 | 1 | 1 | 22 |
 | `model_utils` | 1 | 0 | 0 | 1 |
-| `modeladmin` | 88 | 0 | 99 | 187 |
+| `modeladmin` | 70 | 0 | 117 | 187 |
 | `multiple_database` | 78 | 0 | 0 | 78 |
 | `mutually_referential` | 1 | 0 | 0 | 1 |
 | `nested_foreign_keys` | 7 | 0 | 0 | 7 |
@@ -187,7 +187,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `reverse_lookup` | 3 | 0 | 0 | 3 |
 | `save_delete_hooks` | 1 | 0 | 0 | 1 |
 | `schema` | 174 | 45 | 46 | 220 |
-| `select_for_update` | 3 | 35 | 35 | 38 |
+| `select_for_update` | 0 | 35 | 38 | 38 |
 | `select_related` | 20 | 0 | 0 | 20 |
 | `select_related_onetoone` | 22 | 0 | 0 | 22 |
 | `select_related_regress` | 9 | 0 | 0 | 9 |
