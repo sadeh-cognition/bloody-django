@@ -1,0 +1,152 @@
+namespace briar
+
+/// Local, private application-owned directory. Only files with the configured
+/// prefix, exact key shape and recognized envelope participate in cleanup.
+pub struct SessionFiles {
+    priv files: FileStorage,
+    priv prefix: str,
+}
+
+pub enum SessionFileIssue { InvalidDirectory, InvalidKey, InvalidPrefix, Corrupt, Stale, Io }
+
+@derive(std.Json)
+priv struct FileSessionRecord {
+    format: str = "briar.session.file.v1",
+    expires: i64,
+    data: SessionData,
+}
+
+pub fn SessionFiles.new(root: str, prefix: str = "sessionid") -> SessionFiles
+    needs { std.sys.Fs } fails { SessionFileIssue } {
+    if prefix.len() > 80 || !session_options_valid(SessionOptions { name: prefix.clone() }) {
+        fail SessionFileIssue.InvalidPrefix
+    }
+    let valid = storage_dir(root,false) ?? fail SessionFileIssue.InvalidDirectory
+    if !valid { fail SessionFileIssue.InvalidDirectory }
+    let files = FileStorage.new(root,"",false,1048576) ?? fail SessionFileIssue.InvalidDirectory
+    SessionFiles { files: move files,prefix: prefix.clone() }
+}
+
+pub fn SessionFiles.filename(store: SessionFiles, key: str) -> str fails { SessionFileIssue } {
+    if key.len() != 32 || session_key_candidate(key).is_none() { fail SessionFileIssue.InvalidKey }
+    "${store.prefix}$key"
+}
+
+priv fn SessionFiles.read(store: SessionFiles, name: str) -> Option<FileSessionRecord>
+    needs { std.sys.Fs } fails { SessionFileIssue } {
+    let file = store.files.open(name,true) catch {
+        FileError.NotFound => return .None,
+        _ => fail SessionFileIssue.Io,
+    }
+    let raw = file.read_text() ?? fail SessionFileIssue.Corrupt
+    let record = std.json.decode<FileSessionRecord>(raw) ?? fail SessionFileIssue.Corrupt
+    if record.format != "briar.session.file.v1" { fail SessionFileIssue.Corrupt }
+    .Some(move record)
+}
+
+priv fn SessionFiles.write(store: SessionFiles, state: Session, create: bool) -> Session
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { SessionFileIssue } {
+    let now = now_seconds()
+    let record = FileSessionRecord { expires: state.expiry_date(now),data: state.data.clone() }
+    let body = std.json.encode(record)
+    if body.len() > 1048576 { fail SessionFileIssue.Io }
+    let next = state.clone()
+    if state.id is .Some(key) {
+        if create { fail SessionFileIssue.Stale }
+        let name = store.filename(key)?
+        let prior = store.read(name)? ?? fail SessionFileIssue.Stale
+        if prior.expires <= now { fail SessionFileIssue.Stale }
+        let path = store.files.path(name) ?? fail SessionFileIssue.Io
+        std.sys.Fs.write_atomic(path,std.bytes.of_str(body)) ?? fail SessionFileIssue.Io
+    } else {
+        for _ in 0..8 {
+            let key = random_token() ?? fail SessionFileIssue.Io
+            let path = store.files.path(store.filename(key)?) ?? fail SessionFileIssue.Io
+            let outcome = try upload_create(path,std.bytes.of_str(body))
+            if outcome is .Err(err) {
+                if err.kind == .Exists { continue }
+                fail SessionFileIssue.Io
+            }
+            next.id = .Some(move key)
+            break
+        }
+        if next.id.is_none() { fail SessionFileIssue.Io }
+    }
+    next.modified = true
+    next
+}
+
+priv fn SessionFiles.clear(store: SessionFiles) -> i64 needs { std.sys.Fs,std.sys.Clock } fails { SessionFileIssue } {
+    let (_,names) = store.files.listdir() ?? fail SessionFileIssue.Io
+    let now = now_seconds()
+    let count: i64 = 0
+    for name in names {
+        if !name.starts_with(store.prefix) || name.len() != store.prefix.len()+32 { continue }
+        if session_key_candidate(name[store.prefix.len()..name.len()].clone()).is_none() { continue }
+        let current = store.read(name) catch {
+            SessionFileIssue.Corrupt => continue,
+            _ => ?
+        }
+        if current is .Some(item) && item.expires <= now {
+            store.files.delete(.Some(name.clone())) ?? fail SessionFileIssue.Io
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn SessionFiles.perform(store: SessionFiles, action: SessionAction) -> SessionOutcome
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { SessionFileIssue } {
+    match action {
+        .Create(s) => .State(store.write(s,true)?),
+        .Save(s,must_create) => .State(store.write(s,must_create)?),
+        .Load(key,options) => {
+            let state = Session.new(options)
+            if key is .Some(id) {
+                state.received_cookie = true
+                let .Ok(name) = try store.filename(id) else { return .State(move state) }
+                if store.read(name)? is .Some(record) && record.expires > now_seconds() {
+                    state.id = .Some(id.clone())
+                    state.data = record.data.clone()
+                }
+            }
+            .State(move state)
+        },
+        .Exists(key) => {
+            let .Some(id) = key else { return .Flag(false) }
+            let .Ok(name) = try store.filename(id) else { return .Flag(false) }
+            let .Some(record) = store.read(name)? else { return .Flag(false) }
+            .Flag(record.expires > now_seconds())
+        },
+        .Delete(key) => {
+            let .Some(id) = key else { return .Flag(false) }
+            let name = store.filename(id)?
+            if store.read(name)?.is_none() { return .Flag(false) }
+            store.files.delete(.Some(name.clone())) ?? fail SessionFileIssue.Io
+            .Flag(true)
+        },
+        .ClearExpired => .Count(store.clear()?),
+    }
+}
+
+pub fn SessionFiles.run(store: SessionFiles, action: SessionAction) -> SessionOutcome
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { SessionFileIssue } {
+    let lock = store.files.path(".briar-session-lock") ?? fail SessionFileIssue.Io
+    let result = std.sys.Fs.with_lock(lock,.Exclusive,|| -> Result<SessionOutcome,SessionFileIssue> {
+        try store.perform(action)
+    }) ?? fail SessionFileIssue.Io
+    result?
+}
+
+pub layer FileSessions(move files: SessionFiles): SessionStorage needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    fn name() -> str { "briar.session.file" }
+    fn run(action: SessionAction) -> Result<SessionOutcome,SessionStorageError> {
+        match (try files.run(action)) {
+            .Ok(result) => .Ok(result.clone()),
+            .Err(.InvalidKey) | .Err(.InvalidPrefix) | .Err(.InvalidDirectory) => .Err(.Database(.Usage)),
+            .Err(.Corrupt) => .Err(.Database(.Corrupt)),
+            .Err(.Stale) => .Err(.Database(.Constraint)),
+            .Err(.Io) => .Err(.Database(.Io)),
+        }
+    }
+}

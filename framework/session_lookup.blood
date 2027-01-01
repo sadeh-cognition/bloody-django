@@ -1,0 +1,134 @@
+namespace briar
+
+/// Cache only a positive existence hint. Always load session state and
+/// enforce expiry at the database, including after a cache hit.
+pub shareable service SessionIndex {
+    fn alias() -> str
+    fn contains(key: str) -> bool
+    fn remember(key: str, seconds: u64) -> Result<bool,str>
+    fn forget(key: str)
+}
+
+priv fn new_lookup_memory() -> std.sync.Mutex<LocMemCache> {
+    std.sync.Mutex.new<LocMemCache>(LocMemCache.new())
+}
+
+pub layer LocalSessionIndex(move name: str): SessionIndex
+    needs { std.sys.Clock } {
+    let memory: std.sync.Mutex<LocMemCache> = new_lookup_memory()
+    fn alias() -> str { name.clone() }
+    fn contains(key: str) -> bool {
+        memory.with(|mut store: LocMemCache| -> bool { store.has_key(key) })
+    }
+    fn remember(key: str, seconds: u64) -> Result<bool,str> {
+        let saved = memory.with(|mut store: LocMemCache| -> bool {
+            store.set(key,.Json("true"),.Seconds(seconds))
+            store.has_key(key)
+        })
+        if saved { .Ok(true) } else { .Err("Session cache declined the write") }
+    }
+    fn forget(key: str) {
+        memory.with(|mut store: LocMemCache| { let _ = store.delete(key) })
+    }
+}
+
+pub struct SessionCacheFailure {
+    pub category: str = "django.contrib.sessions",
+    pub level: str = "ERROR",
+    pub message: str,
+    pub cause: str,
+}
+
+pub enum SessionLookupError { InvalidCacheBackend(str), Database(bsqlite.Error) }
+
+pub struct IndexedSessions {
+    priv database: SessionDatabase,
+    priv alias: str,
+}
+
+pub fn IndexedSessions.new(database: SessionDatabase, alias: str = "default") -> IndexedSessions
+    needs { SessionIndex } fails { SessionLookupError } {
+    if alias.is_empty() || alias != SessionIndex.alias() { fail SessionLookupError.InvalidCacheBackend(alias.clone()) }
+    IndexedSessions { database: database.clone(),alias: alias.clone() }
+}
+
+priv fn IndexedSessions.verify(store: IndexedSessions) needs { SessionIndex } fails { SessionLookupError } {
+    if store.alias != SessionIndex.alias() { fail SessionLookupError.InvalidCacheBackend(store.alias.clone()) }
+}
+
+priv fn IndexedSessions.cache_key(store: IndexedSessions, id: str) -> str {
+    "briar.exists.${store.alias}.${store.database.path.len()}.${store.database.path}.$id"
+}
+
+pub fn IndexedSessions.save(store: IndexedSessions, mut session: Session)
+    -> Option<SessionCacheFailure> needs { SessionIndex,std.sys.Fs,std.sys.Random,std.sys.Clock } fails { SessionLookupError } {
+    store.verify()?
+    let expires = session.expiry_date(now_seconds())
+    let saved = session_database_job(store.database,session,.Save(false)) catch { e => fail SessionLookupError.Database(e) }
+    session = move saved
+    let .Some(id) = session.key() else { return .None }
+    let key = store.cache_key(id)
+    let now = now_seconds()
+    SessionIndex.forget(key)
+    if expires <= now { return .None }
+    let reply = SessionIndex.remember(key,(expires-now).to_u64())
+    if reply is .Ok(true) { return .None }
+    let cause = match reply { .Err(text) => text.clone(), .Ok(_) => "Session cache declined the write" }
+    .Some(SessionCacheFailure { message: "Error saving to cache (${store.alias})",cause: move cause })
+}
+
+priv fn indexed_session_save(store: IndexedSessions, state: Session)
+    -> (Session,Option<SessionCacheFailure>) needs { SessionIndex,std.sys.Fs,std.sys.Random,std.sys.Clock }
+    fails { SessionLookupError } {
+    let next = state.clone()
+    let warning = store.save(mut next)?
+    (move next,move warning)
+}
+
+pub fn IndexedSessions.asave(store: IndexedSessions, mut session: Session)
+    -> Option<SessionCacheFailure> needs { SessionIndex,std.tasks.Tasks,std.sys.Fs,std.sys.Random,std.sys.Clock }
+    fails { SessionLookupError } {
+    let state = session.clone()
+    let result = scope {
+        let task = fork { try indexed_session_save(store,state) }
+        task.join_ok()
+    }
+    let (fresh,warning) = result?
+    session = move fresh
+    warning
+}
+
+pub fn IndexedSessions.exists(store: IndexedSessions, candidate: Option<str>) -> bool
+    needs { SessionIndex,std.sys.Fs,std.sys.Random,std.sys.Clock } fails { SessionLookupError } {
+    store.verify()?
+    let .Some(raw) = candidate else { return false }
+    let .Some(id) = session_key_candidate(raw) else { return false }
+    if SessionIndex.contains(store.cache_key(id)) { return true }
+    let fresh = store.open(candidate)?
+    fresh.key().is_some()
+}
+
+pub fn IndexedSessions.open(store: IndexedSessions, candidate: Option<str>, options: SessionOptions = SessionOptions {})
+    -> Session needs { SessionIndex,std.sys.Fs,std.sys.Random,std.sys.Clock } fails { SessionLookupError } {
+    store.verify()?
+    let fresh = Session.new(options)
+    let .Some(raw) = candidate else { return fresh }
+    if session_key_candidate(raw).is_none() {
+        fresh.received_cookie = true
+        return fresh
+    }
+    let saved = session_database_job(store.database,fresh,.Open(candidate.clone())) catch {
+        e => fail SessionLookupError.Database(e)
+    }
+    if saved.key().is_none() { SessionIndex.forget(store.cache_key(raw)) }
+    saved
+}
+
+pub fn IndexedSessions.flush(store: IndexedSessions, mut session: Session)
+    needs { SessionIndex,std.sys.Fs,std.sys.Random,std.sys.Clock } fails { SessionLookupError } {
+    store.verify()?
+    let previous = session.key()
+    let fresh = session_database_job(store.database,session,.Flush) catch { e => fail SessionLookupError.Database(e) }
+    session = move fresh
+    if previous is .Some(id) { SessionIndex.forget(store.cache_key(id)) }
+}

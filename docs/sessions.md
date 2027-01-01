@@ -55,6 +55,16 @@ next.flush_cached(mut store)
 
 For HTTP use `Session.from_cache_request(req,mut store)?` and `session.finish_cached(mut store,move response)?`. A stale write after eviction, logout or rotation fails. A disabled cache cannot persist sessions. Server errors do not save pending changes. Synchronize shared access to the cache. Overlapping transactions that write the same live session still use the last saved value.
 
-The SQLite and cache backends load eagerly. Their persistence envelope is private to the server and has no signature. Never decode client-provided strings as session data. File-based sessions and combined database/cache storage remain unsupported. See [Session tasks, storage and maintenance](session-tasks.md) for deferred loads, scoped worker tasks, custom stores and expiration cleanup.
+The SQLite and cache backends load eagerly. Their persistence envelope is private to the server and has no signature. Never decode client-provided strings as session data. See [Session tasks, storage and maintenance](session-tasks.md) for deferred loads, scoped worker tasks, custom stores and expiration cleanup.
 
 Run `blood test --frozen --engine native session*_tests.blood` from `framework/`.
+
+## File sessions
+
+Create a private directory owned by the application before calling `SessionFiles.new(root,prefix)?`. Keep it outside the upload and static roots. The directory must support local file locking, exclusive creation and atomic replacement. Other writers must use the same lock. Do not share it with untrusted writers. Provide `FileSessions(store.clone())` to use the session storage and cleanup commands. The prefix defaults to `sessionid`. Keys have exactly 32 characters. Records have a 1 MiB limit. Cleanup ignores other filenames and unrecognized records. A corrupt record requested directly causes a storage error. This format is private to Briar.
+
+## Database sessions with a cache index
+
+Provide `LocalSessionIndex("default")` and construct `IndexedSessions.new(database)?` inside the provider. Use the same alias throughout and reuse the provider to share the cache. SQLite owns the data and expiration checks. Only positive existence hints are cached. An `exists` result can be stale and must never authorize a request. Call `open` to read valid state. Handle the optional `SessionCacheFailure` returned from `save` or `asave` by recording its category, level, message and cause. The database commit has already succeeded. A cache miss reads from SQLite. `flush` removes the record and invalidates the hint.
+
+Signed cookies can also use `aload_at` and `asave_at` in worker tasks. The latter produces a headers-only response with the supplied status. Renewal cannot revoke previous tokens. The five empty save, cycle and expiration overrides in Django's cookie tests are exercised here with signed round trips and expiry checks.
