@@ -1,0 +1,122 @@
+namespace briar
+
+/// A trusted, application-defined boolean SQL expression with positional
+/// integer parameters. Never pass request data as SQL. Like Django, model
+/// validation defers raw expressions to the database.
+pub struct RawModelCheck {
+    pub name: str,
+    pub sql: str,
+    pub arguments: Vec<i64> = [],
+}
+
+priv fn raw_model_expression(check: RawModelCheck) -> str fails { ConstraintError } {
+    let parts = check.sql.split("%s")
+    if check.name.is_empty() || check.sql.trim().is_empty() || check.sql.contains(";") ||
+        check.sql.contains("?") || parts.len() != check.arguments.len()+1 {
+        fail ConstraintError.Invalid("A raw check requires a name and a single expression with matching parameters.")
+    }
+    check.sql.replace("%s","?")
+}
+
+/// Explicit database probe. This is separate from application-side
+/// validation and does not install a database constraint.
+pub fn RawModelCheck.accepts(check: RawModelCheck,mut db: bsqlite.Database,model: Model,row: ConstraintRow)
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error,ConstraintError } {
+    let expression = raw_model_expression(check)?
+    let args: Vec<bsqlite.OwnedVal> = []
+    let input = constraint_input(model.constraints(),mut db,row,mut args)?
+    let bound: Vec<bsqlite.OwnedVal> = []
+    for value in check.arguments { bound.push(.Int(value)) }
+    bound.append_cloned(args)
+    let query = "SELECT CASE WHEN NOT ($expression) THEN 0 ELSE 1 END FROM $input AS candidate"
+    let matches = db_strings(db.query_params(query,bound)?)?
+    if matches.len() != 1 { fail bsqlite.Error.Usage }
+    matches[0][0] == "1"
+}
+
+pub struct ConstraintValidator {
+    pub name: str,
+    pub validate: fn(Model,ConstraintRow) -> Vec<(str,FormIssue)>,
+}
+
+pub struct ModelConstraintPlan {
+    pub schema: ConstraintSchema,
+    pub overrides: Vec<ConstraintValidator> = [],
+    pub raw: Vec<RawModelCheck> = [],
+}
+
+pub struct ModelConstraintResult {
+    pub issues: Vec<(str,FormIssue)> = [],
+    pub deferred: Vec<str> = [],
+}
+
+/// Keep field errors grouped and preserve missing codes. An override replaces
+/// only the named rule's advisory validation. Its database rule still applies.
+pub fn ModelConstraintPlan.validate_constraints(plan: ModelConstraintPlan,mut db: bsqlite.Database,row: ConstraintRow,
+    exclude: [str] = []) -> ModelConstraintResult needs { std.sys.Fs } fails { bsqlite.Error,ConstraintError } {
+    let report = ModelConstraintResult {}
+    let schema = plan.schema.clone()
+    let _ = schema.create_sql()?
+    schema.rules = []
+    let names: Vec<str> = []
+    for handler in plan.overrides {
+        if names.contains(handler.name) { fail ConstraintError.Invalid("Duplicate constraint validator.") }
+        names.push(handler.name.clone())
+    }
+    for rule in plan.schema.rules {
+        if !names.contains(rule.name) { schema.rules.push(rule.clone()); continue }
+        if constraint_excluded(plan.schema,rule,exclude) { continue }
+        for handler in plan.overrides {
+            if handler.name == rule.name {
+                let callback = handler.validate
+                for (field,issue) in callback(plan.schema.model,row) {
+                    if field != "__all__" && plan.schema.model.field(field).is_none() {
+                        fail ConstraintError.Invalid("Unknown error field '$field'.")
+                    }
+                    report.issues.push((field.clone(),issue.clone()))
+                }
+            }
+        }
+    }
+    for name in names {
+        let known = false
+        for rule in plan.schema.rules { if rule.name == name { known = true } }
+        if !known { fail ConstraintError.Invalid("Unknown constraint '$name'.") }
+    }
+    if !schema.rules.is_empty() {
+        for failure in schema.validate(mut db,row,exclude)? {
+            let field = "__all__"
+            if failure.code == "unique" {
+                for rule in schema.rules {
+                    if rule.fields.len() == 1 && constraint_name(schema,rule)? == failure.name {
+                        field = rule.fields[0].clone()
+                    }
+                }
+            }
+            report.issues.push((move field,FormIssue { code: failure.code.clone(),message: failure.message.clone() }))
+        }
+    }
+    for raw in plan.raw {
+        let _ = raw_model_expression(raw)?
+        report.deferred.push(raw.name.clone())
+    }
+    report
+}
+
+pub fn ModelConstraintResult.message(report: ModelConstraintResult) -> str {
+    let names: Vec<str> = []
+    let entries: Vec<str> = []
+    for (field,_) in report.issues {
+        if names.contains(field) { continue }
+        names.push(field.clone())
+        let messages: Vec<str> = []
+        for (key,issue) in report.issues {
+            if key == field { messages.push(mapping_quote(issue.message)) }
+        }
+        let text = std.text.join(messages,", ")
+        let name = mapping_quote(field)
+        entries.push("$name: [$text]")
+    }
+    let body = std.text.join(entries,", ")
+    "{$body}"
+}

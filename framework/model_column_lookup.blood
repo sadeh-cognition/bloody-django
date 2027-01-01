@@ -1,0 +1,148 @@
+namespace briar
+
+/// Read models whose physical columns differ from the application attributes.
+/// Explicit column maps can include a nonstandard primary key, including a
+/// quoted column containing spaces.
+pub struct ColumnMap {
+    pub model: str,
+    pub table: str,
+    pub primary: str,
+    pub fields: Vec<(str,str)>,
+}
+
+pub struct MappedRecord {
+    priv model: str,
+    priv fields: Vec<(str,Option<str>)> = [],
+}
+
+pub fn MappedRecord.attribute(row: MappedRecord,name: str) -> Option<str> fails { OrmValidationError } {
+    for (field,value) in row.fields {
+        if field == name { return value.clone() }
+    }
+    fail OrmValidationError.AttributeError("'${row.model}' object has no attribute '$name'")
+}
+
+priv fn mapped_column_name(name: str) -> str fails { bsqlite.Error } {
+    if name.trim().is_empty() || name.len() > 128 { fail bsqlite.Error.Usage }
+    for byte in std.bytes.of_str(name) {
+        if byte < 32 || byte == 127 { fail bsqlite.Error.Usage }
+    }
+    let quoted = name.replace("\"","\"\"")
+    "\"$quoted\""
+}
+
+pub fn ColumnMap.get(spec: ColumnMap,mut db: bsqlite.Database,pk: i64) -> Option<MappedRecord>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db_name(spec.table)?
+    let columns: Vec<str> = []
+    let names: Vec<str> = []
+    let key = ""
+    for (name,column) in spec.fields {
+        let logical = db_name(name)?
+        if names.contains(name) { fail bsqlite.Error.Usage }
+        names.push(name.clone())
+        let source = mapped_column_name(column)?
+        if name == spec.primary { key = source.clone() }
+        columns.push("r.$source AS $logical")
+    }
+    if key.is_empty() { fail bsqlite.Error.Usage }
+    let fields = std.text.join(columns,", ")
+    let rows = db.query_params("SELECT $fields FROM $table AS r WHERE r.$key=? LIMIT 2",[.Int(pk)])?
+    if rows.rows.is_empty() { return .None }
+    if rows.rows.len() != 1 { fail bsqlite.Error.Usage }
+    let text = db_strings(rows)?
+    let row = MappedRecord { model: spec.model.clone() }
+    for i in 0..names.len() {
+        row.fields.push((names[i].clone(),instance_decode(rows,text[0],0,i)))
+    }
+    .Some(move row)
+}
+
+/// Resolution traces are collected at the registry lookup, even for an
+/// unsupported path. The receiver identifies the current field or transform.
+pub struct LookupAttempt { pub receiver: str,pub operation: str,pub name: str }
+pub struct LookupPipeline {
+    pub registry: LookupRegistry = LookupRegistry {},
+    pub fields: Vec<(str,str)> = [],
+    pub attempts: Vec<LookupAttempt> = [],
+}
+
+pub fn LookupPipeline.trace(plan: LookupPipeline,receiver: str) -> Vec<str> {
+    let actions: Vec<str> = []
+    for item in plan.attempts {
+        if item.receiver == receiver { actions.push(item.operation.clone()) }
+    }
+    actions
+}
+
+priv struct LookupStage { receiver: str,kind: str,expression: str }
+
+priv fn lookup_attempt(mut plan: LookupPipeline,input: LookupStage,name: str,transform: bool) -> Option<str> {
+    plan.attempts.push(LookupAttempt { receiver: input.receiver.clone(),name: name.clone(),
+        operation: if transform { "transform" } else { "lookup" } })
+    let registered = plan.registry.get(input.receiver,[input.kind.clone(),"Field"],name,transform)
+    if registered.is_some() || transform { return registered }
+    let builtins: Vec<str> = ["exact","gt","lt","gte","lte"]
+    if builtins.contains(name) { return .Some(name.clone()) }
+    .None
+}
+
+priv fn lookup_stage(mut plan: LookupPipeline,input: LookupStage,name: str,remaining: str)
+    -> LookupStage fails { OrmValidationError } {
+    let kind = input.kind
+    let handler = lookup_attempt(mut plan,input,name,true) ?? fail OrmValidationError.FieldError(
+        "Unsupported lookup '$remaining' for $kind or join on the field not permitted.")
+    let inner = input.expression
+    let (expr,output) = match handler {
+        "ExtractYear" => ("CAST(strftime('%Y', $inner) AS INTEGER)","IntegerField"),
+        "Lower" => ("lower($inner)","CharField"),
+        "Length" => ("length($inner)","IntegerField"),
+        _ => fail OrmValidationError.NotSupportedError("Unknown transform '$handler'."),
+    }
+    LookupStage { receiver: handler.clone(),kind: output.clone(),expression: expr.clone() }
+}
+
+pub struct ResolvedFilter { priv statement: str,priv argument: str }
+
+/// Resolve transforms from left to right. The final component is tried as
+/// a lookup first. A trailing transform supplies an implicit exact lookup.
+pub fn LookupPipeline.filter(mut plan: LookupPipeline,model: Model,path: str,value: str)
+    -> ResolvedFilter fails { OrmValidationError,bsqlite.Error } {
+    plan.attempts = []
+    let parts = path.split("__")
+    if parts.is_empty() || parts.len() > 32 { fail bsqlite.Error.Usage }
+    let name = parts[0]
+    let column = model.column(name)?
+    let field = model.field(name) ?? fail bsqlite.Error.Usage
+    let kind = if field.kind == .Text { "CharField" } else { "IntegerField" }
+    for (key,declared) in plan.fields { if key == name { kind = declared.clone() } }
+    let current = LookupStage { receiver: "${model.table}.$name",kind: move kind,expression: column.clone() }
+    let last = parts.len()-1
+    for i in 1..last {
+        current = lookup_stage(mut plan,current,parts[i],std.text.join(parts[i..parts.len()].to_vec(),"__"))?
+    }
+    let op = if last == 0 { "exact" } else { parts[last].clone() }
+    let initial = lookup_attempt(mut plan,current,op,false)
+    let handler = if initial is .Some(found) { found.clone() } else {
+        current = lookup_stage(mut plan,current,op,op)?
+        lookup_attempt(mut plan,current,"exact",false) ?? fail OrmValidationError.FieldError("Missing exact lookup.")
+    }
+    let symbol = match handler {
+        "exact" => "=", "gt" => ">", "lt" => "<", "gte" => ">=", "lte" => "<=",
+        _ => fail OrmValidationError.NotSupportedError("Unknown lookup '$handler'."),
+    }
+    let table = db_name(model.table)?
+    let argument = if current.kind == "IntegerField" {
+        let _ = std.num.parse_i64(value) ?? fail OrmValidationError.ValueError("Expected an integer.")
+        "CAST(? AS INTEGER)"
+    } else { "?" }
+    ResolvedFilter { statement: "SELECT id FROM $table WHERE ${current.expression} $symbol $argument ORDER BY id",
+        argument: value.clone() }
+}
+
+pub fn ResolvedFilter.ids(filter: ResolvedFilter,mut db: bsqlite.Database)
+    -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids: Vec<i64> = []
+    for row in db_rows(mut db,filter.statement,[filter.argument.clone()])? { ids.push(db_integer(row[0])?) }
+    ids
+}
