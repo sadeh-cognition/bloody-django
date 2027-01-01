@@ -1,0 +1,152 @@
+namespace briar
+
+/// User and group manager operations dispatched to the application's task
+/// pool. Every operation opens its own connection to the configured store.
+pub struct AccountTasks {
+    pub store: SessionDatabase,
+    pub minimum_password_bytes: u64 = 12,
+}
+
+@derive(std.Eq)
+pub struct ManagedGroup {
+    pub id: i64,
+    pub name: str,
+}
+
+pub fn ManagedGroup.natural_key(group: ManagedGroup) -> Vec<str> { [group.name.clone()] }
+pub fn ManagedGroup.as_str(group: ManagedGroup) -> str { group.name.clone() }
+
+pub enum AccountTaskError {
+    Database(bsqlite.Error),Invalid(UserManagerError),Missing,
+}
+
+priv enum AccountOperation {
+    Create(str,Option<str>,Option<str>,Option<SuperuserFlags>),
+    Find(str), Verify(ManagedUser,str), NewGroup(str), FindGroup(str),
+}
+
+priv enum AccountOutcome { Account(ManagedUser),Group(ManagedGroup),Verified(bool) }
+
+priv fn account_operation(state: AccountTasks,action: AccountOperation) -> AccountOutcome
+    needs { std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { bsqlite.Error,UserManagerError } {
+    let db = open_database(state.store.path)?
+    defer bsqlite.Database.close(move db)
+    let minimum = state.minimum_password_bytes
+    let manager = UserManager { minimum_password_bytes: minimum,rules: [PasswordRule.minimum(minimum),PasswordRule.numeric()] }
+    match action {
+        .Create(name,email,password,role) => {
+            if role is .Some(flags) {
+                return .Account(manager.create_superuser(mut db,name,email,password,flags)?)
+            }
+            .Account(manager.create_user(mut db,name,email,password)?)
+        },
+        .Find(name) => .Account(managed_user(mut db,name)? ?? fail bsqlite.Error.NotFound),
+        .Verify(account,password) => .Verified(account.check_password(mut db,password)?),
+        .NewGroup(name) => .Group(ManagedGroup { id: create_group(mut db,name)?,name: name.clone() }),
+        .FindGroup(name) => {
+            let rows = db_rows(mut db,"SELECT id,name FROM auth_group WHERE name=?",[name.clone()])?
+            if rows.is_empty() { fail bsqlite.Error.NotFound }
+            .Group(ManagedGroup { id: std.num.parse_i64(rows[0][0]) ?? fail bsqlite.Error.Corrupt,name: rows[0][1].clone() })
+        },
+    }
+}
+
+priv fn account_run(state: AccountTasks,action: AccountOperation) -> AccountOutcome
+    needs { std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AccountTaskError } {
+    account_operation(state,action) catch {
+        UserManagerError.Invalid(value) => fail AccountTaskError.Invalid(.Invalid(value.clone())),
+        UserManagerError.Stale => fail AccountTaskError.Invalid(.Stale),
+        UserManagerError.NestedTransaction => fail AccountTaskError.Invalid(.NestedTransaction),
+        e => fail AccountTaskError.Database(e),
+    }
+}
+
+priv fn account_schedule(state: AccountTasks,action: AccountOperation) -> AccountOutcome
+    needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AccountTaskError } {
+    let result = scope {
+        let task = fork { try account_run(state,action) }
+        task.join_ok()
+    }
+    result?
+}
+
+pub fn AccountTasks.acreate_user(state: AccountTasks,name: str,email: Option<str> = .None,password: Option<str> = .None)
+    -> ManagedUser needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AccountTaskError } {
+    let outcome = account_schedule(state,.Create(name.clone(),email.clone(),password.clone(),.None))?
+    let .Account(value) = outcome else { fail AccountTaskError.Missing }
+    value.clone()
+}
+
+pub fn AccountTasks.acreate_superuser(state: AccountTasks,name: str,email: Option<str> = .None,password: Option<str> = .None,
+    flags: SuperuserFlags = SuperuserFlags {})
+    -> ManagedUser needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AccountTaskError } {
+    let outcome = account_schedule(state,.Create(name.clone(),email.clone(),password.clone(),.Some(flags.clone())))?
+    let .Account(value) = outcome else { fail AccountTaskError.Missing }
+    value.clone()
+}
+
+pub fn AccountTasks.aget_by_natural_key(state: AccountTasks,name: str)
+    -> ManagedUser needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AccountTaskError } {
+    let outcome = account_schedule(state,.Find(name.clone()))?
+    let .Account(value) = outcome else { fail AccountTaskError.Missing }
+    value.clone()
+}
+
+pub fn AccountTasks.acheck_password(state: AccountTasks,account: ManagedUser,password: str)
+    -> bool needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AccountTaskError } {
+    let outcome = account_schedule(state,.Verify(account.clone(),password.clone()))?
+    let .Verified(value) = outcome else { fail AccountTaskError.Missing }
+    value
+}
+
+pub fn AccountTasks.acreate_group(state: AccountTasks,name: str)
+    -> ManagedGroup needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AccountTaskError } {
+    let outcome = account_schedule(state,.NewGroup(name.clone()))?
+    let .Group(value) = outcome else { fail AccountTaskError.Missing }
+    value.clone()
+}
+
+pub fn AccountTasks.aget_group_by_natural_key(state: AccountTasks,name: str)
+    -> ManagedGroup needs { std.tasks.Tasks,std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AccountTaskError } {
+    let outcome = account_schedule(state,.FindGroup(name.clone()))?
+    let .Group(value) = outcome else { fail AccountTaskError.Missing }
+    value.clone()
+}
+
+pub fn ManagedUser.email_user(account: ManagedUser,mut outbox: MailOutbox,subject: str,message: str,sender: str,
+    html: Option<str> = .None,fail_silently: bool = false)
+    -> u64 needs { std.sys.Random,std.sys.Clock } fails { EmailError } {
+    outbox.send_mail(subject,message,sender,[account.email.clone()],html) catch {
+        problem => { if fail_silently { return 0 }
+            fail problem },
+    }
+}
+
+@derive(std.Eq)
+pub enum LoginName { Text(str), Integer(i64) }
+
+pub fn AuthUserSchema.normalize_username(schema: AuthUserSchema,value: LoginName)
+    -> LoginName fails { UserManagerError } {
+    let field = schema.schema.model.field(schema.username_field) ?? fail UserManagerError.Invalid("Unknown username field.")
+    match value {
+        .Integer(number) => {
+            if field.kind != .Integer { fail UserManagerError.Invalid("Expected a text login.") }
+            .Integer(number)
+        },
+        .Text(text) => .Text(normalize_nfkc(text)),
+    }
+}
+
+pub fn AuthUserSchema.clean_identity(schema: AuthUserSchema,mut fields: Record) fails { UserManagerError } {
+    let field = schema.username_field.clone()
+    let value = schema.normalize_username(.Text(fields.get(field)))?
+    if value is .Text(normalized) { fields.set(field,normalized) }
+}
+
+pub fn User.last_login(user: User,mut db: bsqlite.Database) -> Option<i64>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db_rows(mut db,"SELECT last_login IS NULL, last_login FROM auth_user WHERE id=?",[user.id.clone()])?
+    if rows.len() != 1 { fail bsqlite.Error.NotFound }
+    if rows[0][0] == "1" { return .None }
+    .Some(std.num.parse_i64(rows[0][1]) ?? fail bsqlite.Error.Corrupt)
+}
