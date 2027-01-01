@@ -28,6 +28,8 @@ class CoverageDocumentTests(unittest.TestCase):
         self.assertEqual(self.text.count("| `test_client_regress` | 1 | 0 | 0 | 1 |"), 1)
         self.assertIn("| `utilities` | 0 | 4 | 4 | 4 |", self.text)
         self.assertNotIn("pending", self.text)
+        self.assertIn("16 unresolved in the core suite", self.text)
+        self.assertNotIn("0 known gaps", self.text)
 
     def test_check_and_repair(self):
         with tempfile.TemporaryDirectory() as work:

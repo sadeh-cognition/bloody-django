@@ -86,9 +86,9 @@ def coverage_markdown(areas):
     lines = [
         "### Areas with native adaptations",
         "",
-        f"**{remaining:,} unresolved** across {len(areas):,} areas. The inventory includes "
-        f"{totals['ported']:,} named ports, {totals['partial']:,} partial, "
-        f"{totals['unreviewed']:,} unreviewed and {totals['known gap']:,} known gaps. "
+        f"**{remaining:,} unresolved in the core suite** across {len(areas):,} areas. The core inventory includes "
+        f"{totals['ported']:,} named ports, {totals['partial']:,} partial and "
+        f"{totals['unreviewed']:,} unreviewed methods. See the [combined list](../compatibility/reports/combined-outstanding.csv) after adapter checks. "
         "The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.",
         "",
         "| Django area | Named ports | Partial | Remaining | Source definitions |",
@@ -145,7 +145,7 @@ def main():
     counts = sum(areas.values(), Counter())
     total = sum(counts.values())
     print(f"{len(areas)} areas, {total} source definitions, {counts['ported']} named ports, "
-          f"{counts['partial']} partial, {counts['known gap']} known gaps, {counts['unreviewed']} unreviewed")
+          f"{total - counts['ported']} unresolved in the core suite ({counts['partial']} partial, {counts['unreviewed']} unreviewed)")
     if args.require_complete and counts["ported"] != total:
         raise SystemExit(f"Incomplete Django coverage. {total-counts['ported']} definitions remain unresolved.")
 

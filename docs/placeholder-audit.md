@@ -6,23 +6,27 @@ and verification outcomes. The audit lists describe different reviews.
 Use the [combined open list](../compatibility/reports/combined-outstanding.csv)
 for the number of unresolved methods across the whole project.
 
-The verified checkpoint with 14,153 core, 852 PostgreSQL and 557 GIS
-methods has **15,562 named adaptations out of 16,802**. Of the 1,240
-outstanding definitions, 526 passed in at least one original database run.
-For the remaining 714, the two database inventories show 518 skipped on both,
-189 unobserved, four expected failures on both and three with a skip and an
+The verified checkpoint with 14,201 core, 852 PostgreSQL and 567 GIS
+methods has **15,620 named adaptations out of 16,802**. Of the 1,182
+outstanding definitions, 478 passed in at least one original database run.
+For the remaining 704, the two database inventories show 518 skipped on both,
+179 unobserved, four expected failures on both and three with a skip and an
 expected failure. These categories alone cannot determine applicability.
-The strict gate fails while any definition is unresolved.
+The [supplemental Django replay](reference-replay.md) established passes for
+another 372 of those 518 skipped definitions. Across the original runs and
+the replay, **850 open methods passed in Django**. The other 332 still
+lack a passing reference run. The strict gate fails while any definition
+is unresolved.
 
 | Review | Adapted | Open |
 | --- | ---: | ---: |
-| 1,929 original placeholders | 1,609 | 320 |
-| 1,843 repeated checks | 1,609 | 234 |
+| 1,929 original placeholders | 1,621 | 308 |
+| 1,843 repeated checks | 1,626 | 217 |
 | 176 literal-only checks | 168 | 8 |
 | 129 fixture checks | 125 | 4 |
-| 387 rechecked methods | 300 | 87 |
+| 387 rechecked methods | 309 | 78 |
 
-The 653 distinct open audit findings already contribute to the combined
+The 615 distinct open audit findings already contribute to the combined
 list. A replacement means the framework has a named test and paired results.
 Review the source and linked Django assertions before inferring behavioral
 equivalence.
@@ -30,10 +34,10 @@ equivalence.
 ## New coverage and withdrawn credit
 
 Compared with [e977d0a](https://github.com/sadeh-cognition/bloody-django/commit/e977d0a),
-2,255 of the 3,386 open methods acquired named adaptations. Another 109 lost
-credit after review, leaving 1,240 open. The largest groups of newly linked
-cases were GIS (557), admin views (229), authentication (198), admin
-commands (129) and utilities (118).
+2,304 of the 3,386 open methods acquired named adaptations. Another 100 lost
+credit after review, leaving 1,182 open. The largest groups of newly linked
+cases were GIS (567), admin views (229), authentication (198), admin
+commands (133) and utilities (118).
 
 The [third audit](../compatibility/audits/literals-3faacd3.csv)
 identified 176 methods using only constants, simple string and collection
@@ -53,7 +57,7 @@ assertion.
 
 The [fifth audit](../compatibility/audits/rechecks-ecff000.csv) follows
 387 methods including the previous 190 repeated bodies and a review of
-fixture and serializer checks. Of those 190, 33 lost credit and 157 now
+fixture and serializer checks. Of those 190, 24 lost credit and 166 now
 have a named adaptation. The guard checks for a return to a retired
 assertion under the original label. Rewriting the code can change its
 digest without exercising the correct behavior. Compare these methods
@@ -82,7 +86,7 @@ file and line, Django source link, number of uses and digest of the body
 after trimming indentation and trailing whitespace on each line. Sort by
 digest to compare the cases side by side.
 
-There are 30 named methods in 15 groups at this checkpoint. They are
+There are 14 named methods in seven groups at this checkpoint. They are
 already in the named total and separate from the open list. Equal text
 can be legitimate, especially if two names describe the same behavior.
 Other groups reuse a check where Django expects distinct actions or state
@@ -90,13 +94,23 @@ changes. A different body can also be insufficient. Compare the upstream
 inputs, assertions and observable effects before accepting a port. The
 strict gate requires resolution of this queue as well as the open list.
 
-The [source comparison](../scripts/review_matches.py) found six methods
-in three groups with different Django functions. Another 24 in 12 groups
-had matching functions after removing names and docstrings. Even matching
-functions can inherit different setup, settings or input data. All 30 remain
-in the review queue. Examples requiring review include the distinction
-between omitted and null model options and the callback and context
-manager forms of a query-count check.
+The [source comparison](../scripts/review_matches.py) found matching
+functions in all seven remaining pairs after removing names and docstrings.
+The following source details explain why they match. They remain visible
+in the review queue for independent inspection.
+
+| Django cases | What the original methods do |
+| --- | --- |
+| [Simple input formats](https://github.com/django/django/blob/5.2.20/tests/forms_tests/tests/test_input_formats.py) | Three pairs cover time, date and date-time. In each simple format class, both methods construct a field without enabling localization. The Blood generator preserves the inputs. |
+| [Renderer keyword](https://github.com/django/django/blob/5.2.20/tests/forms_tests/tests/test_forms.py#L4938) | Both methods pass an instance of the same renderer, including the method whose name ends in `class`. Blood compares the configured template names and renders the selected template. |
+| [Robust dispatch](https://github.com/django/django/blob/5.2.20/tests/dispatch/tests.py#L136) | Both methods connect the same receiver, send the same value with the same sender, and check successful delivery and cleanup. |
+| [Duplicate manual keys](https://github.com/django/django/blob/5.2.20/tests/get_or_create/tests.py#L348) | Two classes create the same original row, require an integrity error during update-or-create and reload the unchanged value. |
+| [Language list](https://github.com/django/django/tree/5.2.20/tests/template_tests/syntax_tests/i18n) | Two template modules exercise the same `i18n38_2` template with the same language data. |
+
+The previous checkpoint also flagged repeated flatpage, model setting,
+query-count and lazy default tests. The new cases check tokenless POSTs,
+distinguish null overrides from omitted settings, invoke a callback with an
+argument, and check a newly created person's primary key.
 
 To repeat the comparison, use the Django source archive pinned in
 `compatibility/uv.lock` and a new output file.

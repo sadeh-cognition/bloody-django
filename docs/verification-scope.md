@@ -5,7 +5,7 @@ This is a development build. Keep the release decision separate from the number 
 ## How to read the counts
 
 * The denominator is 16,802 distinct test method definitions in Django 5.2.20. A method inherited by several classes counts once. A named port maps one of these definitions to Blood source.
-* The SQLite reference suite includes successful Python executions even where the Blood method is pending. A passing Python test alone gives no Blood credit.
+* The [supplemental Django replay](reference-replay.md) identifies methods that require extra tools. The SQLite reference suite includes successful Python executions even where the Blood method is pending. A passing Python test alone gives no Blood credit.
 * The PostgreSQL runner verifies additional methods on both supported major versions. Only the PostgreSQL-only names that pass the two native modes and their Python comparisons are deducted from the core backlog. The two database versions do not multiply the count.
 * The [GIS runner](gis.md) loads the pinned original modules with GDAL and GEOS present. Adapter credit requires the complete native workspace in both modes. Inherited methods exercise both storage strategies but contribute only one definition.
 * The [replacement audit](../compatibility/reports/replacement-status.csv) starts from five historical lists of tests flagged for review. Those findings overlap the combined backlog. The audit cannot detect every weak assertion in other files. Review each new port against its upstream fixture, action, result and side effects.
@@ -20,6 +20,11 @@ The previous [secret key helper](../framework/web_http_services_ext.blood) used 
 
 | Area | Behavior checked | Limit that still matters |
 | --- | --- | --- |
+| [Mail](mail.md) | Scoped local sessions, iterator delivery, MIME encodings, visible headers and envelope validation | Standard MIME defaults are checked through a shared Blood encoder. This does not reproduce Python global state. SMTP delivery needs an application transport. |
+| [File storage](../framework/files_posix.blood) | POSIX permissions, overwrite behavior, [upload cleanup](../framework/files_request.blood), interruption and request closure | Opt-in Linux implementation for application-owned paths. The per-store mask is explicit. Multipart POST buffers are bounded. |
+| [Generic relations](../framework/generic_content_forms.blood) | Concrete and proxy targets, [tags](../framework/generic_content_tags.blood), asynchronous removal and initial counts | The inline formsets create new rows. Single-owner prefetch and typed proxy hooks are covered. Use the typed target APIs when proxy types share a model. |
+| [Command output](../framework/management_stream.blood) | Explicit flush, failed sinks and check output ordering | Application handlers use typed sinks. Automatic Python destructor behavior and host terminal buffering are unverified. |
+| [Test server](../framework/management_testserver.blood) | Database construction, loading and server options through a test host | The host supplies the database and development server. Test-server dispatch never demonstrates production network behavior. |
 | [Fixture commands](../framework/fixture_loader.blood) | SQLite rollback, exclusion, natural keys, search paths, [exports](../framework/fixture_export.blood), progress and corrupt archives | Use trusted fixture roots. [Archive input](../framework/fixture_archive.blood) supports bounded gzip and single-member ZIP data. Command and application fixtures have explicit model metadata. |
 | [Serializers](../framework/serializer_graph.blood) | Deferred natural keys, dependencies, forward references, round trips and missing format diagnostics | Deferred resolution is opt-in. The [XML reader](../framework/serializer_xml.blood) covers a canonical subset. Arbitrary XML, external libraries and Python object reconstruction are outside this comparison. |
 | [Queries](../framework/orm_query_recipe.blood) | Ordering, unique text keys, persisted files and query reconstruction | The application provides trusted typed recipes. A JSON round trip cannot read Python pickle data. |
