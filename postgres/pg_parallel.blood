@@ -1,0 +1,255 @@
+namespace briar
+
+/// Portable diagnostics for test workers. Frames are supplied by the
+/// application or by the runner at real call boundaries. Serialized results
+/// contain no executable callbacks or process-local handles.
+@derive(std.Eq,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PgTestException {
+    pub kind: str,
+    pub message: str,
+    pub frames: Vec<str> = [],
+}
+
+pub fn PgTestException.repr(issue: PgTestException) -> str {
+    let escaped = issue.message.replace("\\","\\\\").replace("'","\\'").replace("\n","\\n").replace("\r","\\r")
+    "${issue.kind}('$escaped')"
+}
+
+pub fn PgTestException.traceback(issue: PgTestException) -> str {
+    let text = "Traceback (most recent call last):\n"
+    for frame in issue.frames { text.push("  in $frame\n") }
+    text.push("${issue.kind}: ${issue.message}")
+    text
+}
+
+@derive(std.Eq,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PgRemoteParam { pub name: str,pub value: str }
+
+@derive(std.Eq,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PgRemoteSubtest {
+    pub label: str = "",
+    priv parent: str = "",
+    pub params: Vec<PgRemoteParam> = [],
+}
+
+pub fn PgRemoteSubtest.display(sub: PgRemoteSubtest) -> str {
+    let text = sub.parent.clone()
+    if !sub.label.is_empty() { text.push(" [${sub.label}]") }
+    if !sub.params.is_empty() {
+        let pairs: Vec<str> = []
+        for item in sub.params { pairs.push("${item.name}=${item.value}") }
+        let list = std.text.join(pairs,", ")
+        text.push(" ($list)")
+    } else if sub.label.is_empty() { text.push(" (<subtest>)") }
+    text
+}
+
+@derive(std.Eq,std.Json)
+pub enum PgRemoteAction {
+    StartTest,StopTest,AddDuration(u64),AddSuccess,AddSkip(str),
+    AddError(PgTestException),AddFailure(PgTestException),
+    AddSubTest(PgRemoteSubtest,PgTestException),
+    AddExpectedFailure(PgTestException),AddUnexpectedSuccess,
+}
+
+pub fn PgRemoteAction.name(action: PgRemoteAction) -> str {
+    match action {
+        .StartTest => "startTest",.StopTest => "stopTest",.AddDuration(_) => "addDuration",
+        .AddSuccess => "addSuccess",.AddSkip(_) => "addSkip",
+        .AddError(_) => "addError",.AddFailure(_) => "addFailure",
+        .AddSubTest(_,_) => "addSubTest",.AddExpectedFailure(_) => "addExpectedFailure",
+        .AddUnexpectedSuccess => "addUnexpectedSuccess",
+    }
+}
+
+priv fn pg_parallel_unsuccessful(action: PgRemoteAction) -> bool {
+    match action {
+        .AddError(_) | .AddFailure(_) | .AddSubTest(_,_) | .AddUnexpectedSuccess => true,
+        _ => false,
+    }
+}
+
+@derive(std.Eq,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PgRemoteEvent {
+    pub index: i64,
+    pub action: PgRemoteAction,
+    pub error_holder: Option<str> = .None,
+}
+
+@derive(std.Eq,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PgRemoteResult {
+    pub version: u64 = 1,
+    pub events: Vec<PgRemoteEvent> = [],
+}
+
+@derive(Copy,std.Eq,std.Show)
+pub enum PgParallelError { Invalid, Limit, Order, Index }
+
+pub fn PgRemoteResult.was_successful(result: PgRemoteResult) -> bool {
+    for event in result.events {
+        if pg_parallel_unsuccessful(event.action) { return false }
+    }
+    true
+}
+
+/// Validate before dispatch. A negative index is reserved for set-up
+/// failures and is never used to subscript the parent's list of tests.
+pub fn PgRemoteResult.validate(result: PgRemoteResult) fails { PgParallelError } {
+    if result.version != 1 { fail PgParallelError.Invalid }
+    if result.events.len() > 65536 { fail PgParallelError.Limit }
+    let next: i64 = 0
+    let active = false
+    let outcome = false
+    let subfailure = false
+    let timing = false
+    for event in result.events {
+        if event.index == -1 {
+            if active || next != 0 || !(event.action is .AddError(_)) { fail PgParallelError.Order }
+            let holder = event.error_holder ?? fail PgParallelError.Invalid
+            if holder.is_empty() { fail PgParallelError.Invalid }
+            continue
+        }
+        if event.error_holder.is_some() || event.index != next { fail PgParallelError.Index }
+        if event.action is .StartTest {
+            if active { fail PgParallelError.Order }
+            active = true
+            outcome = false
+            subfailure = false
+            timing = false
+            continue
+        }
+        if !active { fail PgParallelError.Order }
+        match event.action {
+            .StopTest => {
+                if !outcome && !subfailure { fail PgParallelError.Order }
+                active = false
+                next += 1
+            },
+            .AddDuration(_) => {
+                if timing { fail PgParallelError.Order }
+                timing = true
+            },
+            .AddSubTest(_,_) => {
+                if outcome { fail PgParallelError.Order }
+                subfailure = true
+            },
+            _ => {
+                if outcome || (subfailure && !(event.action is .AddError(_)) && !(event.action is .AddFailure(_))) {
+                    fail PgParallelError.Order
+                }
+                outcome = true
+            },
+        }
+    }
+    if active { fail PgParallelError.Order }
+}
+
+pub fn PgRemoteResult.encode(result: PgRemoteResult) -> str fails { PgParallelError } {
+    result.validate()?
+    let wire = std.json.encode(result)
+    if wire.len() > 1048576 { fail PgParallelError.Limit }
+    wire
+}
+
+pub fn PgRemoteResult.decode(wire: str) -> PgRemoteResult fails { PgParallelError } {
+    if wire.len() > 1048576 { fail PgParallelError.Limit }
+    let result = std.json.decode<PgRemoteResult>(wire) ?? fail PgParallelError.Invalid
+    result.validate()?
+    result
+}
+
+/// A worker records zero-based test indexes. Live test state remains local.
+/// Collect a complete bounded packet before crossing the worker boundary.
+pub struct PgTestWorker {
+    priv output: PgRemoteResult = PgRemoteResult {},
+    priv index: i64 = -1,
+    priv active: bool = false,
+    priv parent: str = "",
+    priv has_failure: bool = false,
+}
+
+priv fn PgTestWorker.emit(mut worker: PgTestWorker,action: PgRemoteAction) fails { PgParallelError } {
+    if !worker.active { fail PgParallelError.Order }
+    if worker.output.events.len() >= 65536 { fail PgParallelError.Limit }
+    if pg_parallel_unsuccessful(action) { worker.has_failure = true }
+    worker.output.events.push(PgRemoteEvent { index: worker.index,action: action.clone() })
+}
+
+pub fn PgTestWorker.start_test(mut worker: PgTestWorker,display: str = "") fails { PgParallelError } {
+    if worker.active { fail PgParallelError.Order }
+    worker.index += 1
+    worker.parent = display.clone()
+    worker.active = true
+    worker.has_failure = false
+    worker.emit(.StartTest)?
+}
+
+pub fn PgTestWorker.stop_test(mut worker: PgTestWorker) fails { PgParallelError } {
+    worker.emit(.StopTest)?
+    worker.active = false
+}
+
+pub fn PgTestWorker.add_error(mut worker: PgTestWorker,issue: PgTestException,holder: Option<str> = .None)
+    fails { PgParallelError } {
+    if worker.index == -1 {
+        let id = holder ?? fail PgParallelError.Order
+        if id.is_empty() { fail PgParallelError.Invalid }
+        if worker.output.events.len() >= 65536 { fail PgParallelError.Limit }
+        worker.output.events.push(PgRemoteEvent { index: -1,action: .AddError(issue.clone()),error_holder: .Some(id.clone()) })
+    } else {
+        if holder.is_some() { fail PgParallelError.Order }
+        worker.emit(.AddError(issue.clone()))?
+    }
+}
+
+pub fn PgTestWorker.add_failure(mut worker: PgTestWorker,issue: PgTestException) fails { PgParallelError } {
+    worker.emit(.AddFailure(issue.clone()))?
+}
+
+pub fn PgTestWorker.add_success(mut worker: PgTestWorker) fails { PgParallelError } {
+    worker.emit(.AddSuccess)?
+}
+
+pub fn PgTestWorker.add_skip(mut worker: PgTestWorker,reason: str) fails { PgParallelError } {
+    worker.emit(.AddSkip(reason.clone()))?
+}
+
+pub fn PgTestWorker.finish(worker: PgTestWorker) -> PgRemoteResult fails { PgParallelError } {
+    worker.output.validate()?
+    worker.output.clone()
+}
+
+/// The context is borrowed, so a failed assertion may refer to a memory
+/// view, function pointer, or other non-serializable application state.
+/// Only the explicit descriptor and exception enter the event stream.
+@inline
+pub fn PgTestWorker.subtest<T>(mut worker: PgTestWorker,sub: PgRemoteSubtest,context: T,
+    check: (T) -> Result<(),PgTestException> from { check },
+) fails { PgParallelError } {
+    if !worker.active { fail PgParallelError.Order }
+    match check(context) {
+        .Ok(_) => {},
+        .Err(reason) => {
+            let item = sub.clone()
+            item.parent = worker.parent.clone()
+            worker.emit(.AddSubTest(move item,reason.clone()))?
+        },
+    }
+}
+
+pub fn PgTestWorker.add_duration(mut worker: PgTestWorker,elapsed_ns: u64) fails { PgParallelError } {
+    worker.emit(.AddDuration(elapsed_ns))?
+}
+
+pub fn PgTestWorker.add_expected_failure(mut worker: PgTestWorker,issue: PgTestException) fails { PgParallelError } {
+    worker.emit(.AddExpectedFailure(issue.clone()))?
+}
+
+pub fn PgTestWorker.add_unexpected_success(mut worker: PgTestWorker) fails { PgParallelError } {
+    worker.emit(.AddUnexpectedSuccess)?
+}

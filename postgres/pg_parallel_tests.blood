@@ -1,0 +1,210 @@
+namespace briar
+
+// Adapted from tests/test_runner/test_parallel.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+// The Django methods require tblib in the reference environment. The
+// native transport is a typed event packet, round-tripped through the
+// disposable PostgreSQL backend to ensure no local object identity leaks.
+priv fn pg_parallel_transfer(report: PgRemoteResult) -> PgRemoteResult
+    needs { std.sys.Env,std.sys.TlsRoots,std.sys.Poll,std.sys.Dns,std.sys.Net,std.sys.Clock,std.sys.Random } fails { PgParallelError,sql.Error } {
+    let url = std.sys.Env.var("BRIAR_PG_TEST_URL") ?? ""
+    assert url.starts_with("postgres://postgres:") && url.contains("@127.0.0.1:")
+    let wire = report.encode()?
+    let pool = sql.pg.Pool.open_url(url)?
+    defer pool.close()
+    provide { sql.pg.Pooled(pool) } {
+        let rows = pg_read(.Query,"SELECT CAST(? AS jsonb)::text",[.Text(wire.clone())])?
+        let .Text(text) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+        let decoded = PgRemoteResult.decode(text)?
+        assert decoded == report
+        decoded
+    }
+}
+
+priv fn pg_parallel_throw() fails { PgTestException } {
+    fail PgTestException { kind: "ValueError",message: "woops",frames: ["pg_parallel_throw"] }
+}
+
+priv fn pg_parallel_setup() -> Result<(),PgTestException> { try pg_parallel_throw() }
+
+priv fn pg_parallel_bad_setup_body(mut _worker: PgTestWorker,_method: str) -> Result<(),PgTestException> {
+    .Err(PgTestException { kind: "AssertionError",message: "SampleErrorTest.dummy_test() was called" })
+}
+
+priv fn pg_parallel_equal(value: i64,expected: i64) fails { PgTestException } {
+    if value != expected {
+        fail PgTestException { kind: "AssertionError",message: "$value != $expected",frames: ["pg_parallel_equal"] }
+    }
+}
+
+priv fn pg_parallel_dummy(mut worker: PgTestWorker,method: str) -> Result<(),PgTestException> {
+    assert method == "dummy_test"
+    for i in 0..3 {
+        let sub = PgRemoteSubtest { params: [PgRemoteParam { name: "index",value: "$i" }] }
+        if (try worker.subtest(sub,i.to_i64(),|value: i64| { try pg_parallel_equal(value,1) })) is .Err(_) {
+            return .Err(PgTestException { kind: "ProtocolError",message: "Cannot record subtest" })
+        }
+    }
+    .Ok(())
+}
+
+priv fn pg_parallel_check_buffer(view: [u8]) -> Result<(),PgTestException> {
+    assert view.len == 0
+    .Err(PgTestException { kind: "AssertionError",message: "expected failure" })
+}
+
+// This object contains an executable callback and cannot derive std.Json.
+// The callback borrows the actual worker-owned byte buffer as a view.
+priv struct PgUnserializableCase {
+    bytes: Vec<u8>,
+    run: fn([u8]) -> Result<(),PgTestException>,
+}
+
+priv fn pg_parallel_local_only(mut worker: PgTestWorker,method: str) -> Result<(),PgTestException> {
+    assert method == "pickle_error_test"
+    let local = PgUnserializableCase { bytes: [],run: pg_parallel_check_buffer }
+    let sub = PgRemoteSubtest { label: "TypeError: cannot pickle memoryview object" }
+    if (try worker.subtest(sub,local,|context: PgUnserializableCase| {
+        let callback = context.run
+        callback(context.bytes).clone()
+    })) is .Err(_) {
+        return .Err(PgTestException { kind: "ProtocolError",message: "Unserializable subtest" })
+    }
+    .Ok(())
+}
+
+@derive(Copy)
+priv struct PgFailingSubtestFactory {}
+impl PgRemoteFactory for PgFailingSubtestFactory {
+    fn declaration() -> PgTestClass {
+        PgTestClass { name: "test_runner.test_parallel.SampleFailingSubtest",methods: ["dummy_test"],execute: pg_parallel_dummy }
+    }
+}
+
+@derive(Copy)
+priv struct PgFailedSetupFactory {}
+impl PgRemoteFactory for PgFailedSetupFactory {
+    fn declaration() -> PgTestClass {
+        PgTestClass { name: "test_runner.test_parallel.SampleErrorTest",methods: ["dummy_test"],
+            setup: .Some(pg_parallel_setup),execute: pg_parallel_bad_setup_body }
+    }
+}
+
+test "postgres test_runner.test_parallel.RemoteTestResultTest.test_was_successful_one_error" {
+    provide { std.sys.Host } {
+        let worker = PgTestWorker {}
+        worker.start_test()?
+        let .Err(error) = try pg_parallel_throw() else { fail PgParallelError.Invalid }
+        worker.add_error(error)?
+        worker.stop_test()?
+        let report = pg_parallel_transfer(worker.finish()?)?
+        assert !report.was_successful()
+        assert report.events[1].action is .AddError(_)
+    }
+}
+
+test "postgres test_runner.test_parallel.RemoteTestResultTest.test_was_successful_one_failure" {
+    provide { std.sys.Host } {
+        let worker = PgTestWorker {}
+        worker.start_test()?
+        let .Err(error) = try pg_parallel_throw() else { fail PgParallelError.Invalid }
+        worker.add_failure(error)?
+        worker.stop_test()?
+        let report = pg_parallel_transfer(worker.finish()?)?
+        assert !report.was_successful()
+        assert report.events[1].action is .AddFailure(_)
+    }
+}
+
+test "postgres test_runner.test_parallel.RemoteTestResultTest.test_add_error_before_first_test" {
+    provide { std.sys.Host } {
+        let worker = PgTestWorker {}
+        let id = "test_foo (tests.test_foo.FooTest.test_foo)"
+        let .Err(error) = try pg_parallel_throw() else { fail PgParallelError.Invalid }
+        worker.add_error(error,.Some(id.clone()))?
+        let report = pg_parallel_transfer(worker.finish()?)?
+        assert report.events.len() == 1
+        let event = report.events[0]
+        assert event.action.name() == "addError"
+        assert event.index == -1 && event.error_holder == .Some(id.clone())
+        let .AddError(issue) = event.action else { fail PgParallelError.Invalid }
+        assert issue.kind == "ValueError" && issue.message == "woops"
+        assert !report.was_successful()
+    }
+}
+
+test "postgres test_runner.test_parallel.RemoteTestResultTest.test_add_failing_subtests" {
+    provide { std.sys.Host } {
+        let group = PgFailingSubtestFactory.declaration()
+        let report = pg_parallel_transfer(group.run()?)?
+        assert report.events.len() == 5 && !report.was_successful()
+        assert report.events[0].action is .StartTest
+        assert report.events[1].action.name() == "addSubTest"
+        let .AddSubTest(first,one) = report.events[1].action else { fail PgParallelError.Invalid }
+        assert first.display() == "dummy_test (test_runner.test_parallel.SampleFailingSubtest.dummy_test) (index=0)"
+        assert one.repr() == "AssertionError('0 != 1')"
+        let .AddSubTest(second,two) = report.events[2].action else { fail PgParallelError.Invalid }
+        assert second.display().ends_with("(index=2)")
+        assert two.repr() == "AssertionError('2 != 1')"
+        assert report.events[3].action is .AddDuration(_)
+        assert report.events[4].action is .StopTest
+    }
+}
+
+test "postgres test_runner.test_parallel.RemoteTestResultTest.test_unpicklable_subtest" {
+    provide { std.sys.Host } {
+        let group = PgTestClass { name: "test_runner.test_parallel.SampleFailingSubtest",
+            methods: ["pickle_error_test"],execute: pg_parallel_local_only }
+        let report = pg_parallel_transfer(group.run()?)?
+        let .AddSubTest(sub,error) = report.events[1].action else { fail PgParallelError.Invalid }
+        assert sub.label == "TypeError: cannot pickle memoryview object"
+        assert error.kind == "AssertionError" && error.message == "expected failure"
+    }
+}
+
+test "postgres test_runner.test_parallel.ParallelTestSuiteTest.test_handle_add_error_before_first_test" {
+    provide { std.sys.Host } {
+        let group = PgFailedSetupFactory.declaration()
+        let report = pg_parallel_transfer(group.run()?)?
+        let parent = PgParallelSummary {}
+        for event in report.events { parent.handle_event(group.test_ids(),event)? }
+        assert parent.errors.len() == 1 && parent.tests_run == 0
+        let item = parent.errors[0]
+        let .ErrorHolder(id) = item.subject else { fail PgParallelError.Invalid }
+        assert id == "setUpClass (test_runner.test_parallel.SampleErrorTest)"
+        assert item.details.contains("Traceback (most recent call last):")
+        assert item.details.contains("ValueError: woops")
+        assert item.details.contains("pg_parallel_throw")
+    }
+}
+
+test "parallel suite joins independent workers without mixing test indexes" {
+    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let parent = pg_parallel_pair<PgFailingSubtestFactory,PgFailedSetupFactory>()?
+        assert parent.tests_run == 1 && parent.durations_ns.len() == 1
+        assert parent.failures.len() == 2 && parent.errors.len() == 1
+        assert parent.failures[0].subject is .Subtest(_)
+        assert parent.errors[0].subject is .ErrorHolder(_)
+        assert !parent.was_successful()
+    }
+}
+
+test "replay rejects invalid ordering and foreign indexes without partial mutation" {
+    let group = PgParallelSummary {}
+    let malformed = PgRemoteResult { events: [PgRemoteEvent { index: -1,action: .AddSuccess }] }
+    assert (try group.replay([],std.json.encode(malformed))) is .Err(.Order)
+    let worker = PgTestWorker {}
+    worker.start_test()?
+    worker.add_success()?
+    worker.stop_test()?
+    worker.start_test()?
+    worker.add_skip("not selected")?
+    worker.stop_test()?
+    let message = worker.finish()?.encode()?
+    assert (try group.replay(["one"],message)) is .Err(.Index)
+    assert group.successes.is_empty() && group.tests_run == 0
+    group.replay(["one","two"],message)?
+    assert group.successes == ["one"] && group.skipped == [("two","not selected")]
+    assert group.was_successful()
+}

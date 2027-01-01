@@ -1,0 +1,140 @@
+namespace briar
+
+/// A class runs in one worker. Methods are identified by their position
+/// in this class, and setup errors have an explicit synthetic holder ID.
+pub struct PgTestClass {
+    pub name: str,
+    pub methods: Vec<str>,
+    pub setup: Option<fn() -> Result<(),PgTestException>> = .None,
+    pub execute: fn(mut PgTestWorker,str) -> Result<(),PgTestException>,
+}
+
+pub fn PgTestClass.test_ids(group: PgTestClass) -> Vec<str> {
+    let ids: Vec<str> = []
+    for method in group.methods { ids.push("${group.name}.$method") }
+    ids
+}
+
+pub fn PgTestClass.run(group: PgTestClass) -> PgRemoteResult needs { std.sys.Clock } fails { PgParallelError } {
+    if group.name.is_empty() || group.methods.len() > 16384 { fail PgParallelError.Invalid }
+    let worker = PgTestWorker {}
+    if group.setup is .Some(setup) {
+        if setup() is .Err(original) {
+            let holder = "setUpClass (${group.name})"
+            let error = original.clone()
+            error.frames.push(holder.clone())
+            worker.add_error(error,.Some(holder.clone()))?
+            return worker.finish()?
+        }
+    }
+    for method in group.methods {
+        if method.is_empty() { fail PgParallelError.Invalid }
+        let name = "${group.name}.$method"
+        worker.start_test("$method ($name)")?
+        let before = std.sys.Clock.now()
+        let execute = group.execute
+        let outcome = execute(mut worker,method)
+        let after = std.sys.Clock.now()
+        if outcome is .Err(original) {
+            let error = original.clone()
+            error.frames.push(name.clone())
+            if error.kind == "AssertionError" { worker.add_failure(error)? }
+            else { worker.add_error(error)? }
+        } else if !worker.has_failure { worker.add_success()? }
+        worker.add_duration(if after >= before { after-before } else { 0 })?
+        worker.stop_test()?
+    }
+    worker.finish()?
+}
+
+@derive(std.Eq,std.Show)
+pub enum PgTestSubject { Registered(str), ErrorHolder(str), Subtest(str) }
+
+pub struct PgRemoteDiagnostic {
+    pub subject: PgTestSubject,
+    pub details: str,
+    pub exception: PgTestException,
+}
+
+pub struct PgParallelSummary {
+    pub tests_run: u64 = 0,
+    pub successes: Vec<str> = [],
+    pub errors: Vec<PgRemoteDiagnostic> = [],
+    pub failures: Vec<PgRemoteDiagnostic> = [],
+    pub skipped: Vec<(str,str)> = [],
+    pub durations_ns: Vec<(str,u64)> = [],
+    pub expected_failures: Vec<PgRemoteDiagnostic> = [],
+    pub unexpected_successes: Vec<str> = [],
+}
+
+pub fn PgParallelSummary.was_successful(summary: PgParallelSummary) -> bool {
+    summary.errors.is_empty() && summary.failures.is_empty() && summary.unexpected_successes.is_empty()
+}
+
+priv fn pg_parallel_diagnostic(subject: PgTestSubject,issue: PgTestException) -> PgRemoteDiagnostic {
+    PgRemoteDiagnostic { subject: subject.clone(),details: issue.traceback(),exception: issue.clone() }
+}
+
+/// Replay one already decoded event. The holder branch works even when
+/// class setup failed before any test case reached the parent.
+pub fn PgParallelSummary.handle_event(mut summary: PgParallelSummary,tests: [str],event: PgRemoteEvent)
+    fails { PgParallelError } {
+    if event.index == -1 && event.action is .AddError(error) {
+        let holder = event.error_holder ?? fail PgParallelError.Invalid
+        if holder.is_empty() { fail PgParallelError.Invalid }
+        summary.errors.push(pg_parallel_diagnostic(.ErrorHolder(holder.clone()),error))
+        return
+    }
+    if event.index < 0 || event.index.to_u64() >= tests.len || event.error_holder.is_some() {
+        fail PgParallelError.Index
+    }
+    let id = tests[event.index.to_u64()]
+    let subject = PgTestSubject.Registered(id.clone())
+    match event.action {
+        .StartTest => { summary.tests_run += 1 },
+        .StopTest => {},
+        .AddSuccess => summary.successes.push(id.clone()),
+        .AddSkip(reason) => summary.skipped.push((id.clone(),reason.clone())),
+        .AddDuration(ns) => summary.durations_ns.push((id.clone(),ns)),
+        .AddFailure(issue) => summary.failures.push(pg_parallel_diagnostic(subject,issue)),
+        .AddError(issue) => summary.errors.push(pg_parallel_diagnostic(subject,issue)),
+        .AddExpectedFailure(issue) => summary.expected_failures.push(pg_parallel_diagnostic(subject,issue)),
+        .AddUnexpectedSuccess => summary.unexpected_successes.push(id.clone()),
+        .AddSubTest(sub,issue) => {
+            let detail = pg_parallel_diagnostic(.Subtest(sub.display()),issue)
+            if issue.kind == "AssertionError" { summary.failures.push(move detail) }
+            else { summary.errors.push(move detail) }
+        },
+    }
+}
+
+/// Check the entire packet before applying any events to the destination.
+pub fn PgParallelSummary.replay(mut summary: PgParallelSummary,tests: [str],wire: str)
+    fails { PgParallelError } {
+    let report = PgRemoteResult.decode(wire)?
+    for event in report.events {
+        if event.index >= 0 && event.index.to_u64() >= tests.len { fail PgParallelError.Index }
+    }
+    for event in report.events { summary.handle_event(tests,event)? }
+}
+
+/// Build each class on its own worker, never transporting callbacks.
+pub trait PgRemoteFactory {
+    fn declaration() -> PgTestClass from {}
+}
+
+priv fn pg_parallel_packet<T: PgRemoteFactory>() -> (Vec<str>,str) needs { std.sys.Clock } fails { PgParallelError } {
+    let group = T.declaration()
+    let wire = group.run()?.encode()?
+    (group.test_ids(),move wire)
+}
+
+/// Results are replayed in class order, independently of completion order.
+pub fn pg_parallel_pair<A: PgRemoteFactory,B: PgRemoteFactory>() -> PgParallelSummary
+    needs { std.tasks.Tasks,std.sys.Clock } fails { PgParallelError } {
+    let (a,b) = all { pg_parallel_packet<A>()?,pg_parallel_packet<B>()? }
+    let summary = PgParallelSummary {}
+    summary.replay(a.0,a.1)?
+    summary.replay(b.0,b.1)?
+    summary
+}
