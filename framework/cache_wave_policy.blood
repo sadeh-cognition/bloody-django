@@ -1,0 +1,101 @@
+namespace briar
+
+pub enum CacheAction {
+    Add(str,CacheValue), Get(str), Set(str,CacheValue), Increment(str,i64), Decrement(str,i64),
+    Touch(str), Delete(str), GetMany(Vec<str>), SetMany(Vec<(str,CacheValue)>), DeleteMany(Vec<str>),
+}
+
+pub enum CacheAnswer {
+    Changed(bool), Count(i64), Value(Option<CacheValue>), Values(Vec<(str,CacheValue)>), Done,
+}
+
+priv fn cache_standard_warnings() -> Option<fn(str) -> Option<str>> { .Some(cache_portability_warning) }
+
+pub struct CacheKeyPolicy {
+    pub make: fn(str,i64) -> str,
+    pub validate: Option<fn(str) -> Option<str>> = cache_standard_warnings(),
+    pub warnings: Vec<str> = [],
+    pub version: i64 = 1,
+}
+
+pub fn cache_portability_warning(key: str) -> Option<str> {
+    let escaped = key.replace("\\","\\\\").replace("'","\\'").replace("\n","\\n").replace("\r","\\r").replace("\t","\\t")
+    if std.text.char_count(key) > 250 {
+        return .Some("Cache key will cause errors if used with memcached: '$escaped' (longer than 250)")
+    }
+    for i in 0..key.len() {
+        if key.byte(i) <= 32 || key.byte(i) == 127 {
+            return .Some("Cache key contains characters that will cause errors if used with memcached: '$escaped'")
+        }
+    }
+    .None
+}
+
+priv fn CacheKeyPolicy.map_key(mut policy: CacheKeyPolicy,key: str) -> str {
+    let mapper = policy.make
+    let mapped = mapper(key,policy.version).clone()
+    if policy.validate is .Some(check) && check(mapped) is .Some(warning) { policy.warnings.push(warning.clone()) }
+    mapped
+}
+
+/// Multiple key policies can share one LRU. The outer store's own key and
+/// version define the namespace. Validation inspects only the logical key.
+pub fn CacheKeyPolicy.execute(mut policy: CacheKeyPolicy,mut cache: LocMemCache,op: CacheAction,timeout: CacheTimeout = .Default)
+    -> CacheAnswer needs { std.sys.Clock } fails { CacheError } {
+    policy.warnings = []
+    defer { let _ = cache.take_key_warning() }
+    match op {
+        .Add(key,value) => .Changed(cache.add(policy.map_key(key),value,timeout)),
+        .Get(key) => .Value(cache.get(policy.map_key(key))),
+        .Set(key,value) => { cache.set(policy.map_key(key),value,timeout); .Done },
+        .Increment(key,n) => .Count(cache.incr(policy.map_key(key),n)?),
+        .Decrement(key,n) => .Count(cache.decr(policy.map_key(key),n)?),
+        .Touch(key) => .Changed(cache.touch(policy.map_key(key),timeout)),
+        .Delete(key) => .Changed(cache.delete(policy.map_key(key))),
+        .GetMany(keys) => {
+            let found: Vec<(str,CacheValue)> = []
+            for key in keys {
+                if cache.get(policy.map_key(key)) is .Some(v) { found.push((key.clone(),v.clone())) }
+            }
+            .Values(move found)
+        },
+        .SetMany(entries) => {
+            for (key,value) in entries { cache.set(policy.map_key(key),value,timeout) }
+            .Done
+        },
+        .DeleteMany(keys) => {
+            for key in keys { let _ = cache.delete(policy.map_key(key)) }
+            .Done
+        },
+    }
+}
+
+@derive(std.Eq)
+pub enum CacheCallError { TypeError(str) }
+
+/// Dynamic callers can omit a value. An explicit .Some(.Null) is a value.
+pub fn LocMemCache.resolve_default(mut c: LocMemCache,key: str,default_value: Option<CacheValue> = .None,
+    version: Option<i64> = .None,add: Option<fn(mut LocMemCache,str,CacheValue,Option<i64>) -> bool> = .None)
+    -> CacheValue needs { std.sys.Clock } fails { CacheCallError } {
+    let value = default_value ?? fail CacheCallError.TypeError("get_or_set() missing 1 required positional argument: 'default'")
+    if c.get(key,version) is .Some(hit) { return hit.clone() }
+    if add is .Some(write) { let _ = write(mut c,key,value,version) }
+    else { let _ = c.add(key,value,.Default,version) }
+    c.get(key,version) ?? value.clone()
+}
+
+@derive(Copy)
+pub enum CacheSerializationIssue { Unpicklable }
+
+/// Serialize a value outside the critical section. An encoding error
+/// propagates before the current entry can be evicted or replaced.
+@inline
+pub fn cache_publish(store: std.sync.Mutex<LocMemCache>,key: str,encode: |str| -> Result<CacheValue,CacheSerializationIssue> from { encode },
+    add_only: bool = false,timeout: CacheTimeout = .Default) -> bool needs { std.sys.Clock } fails { CacheSerializationIssue } {
+    let value = encode(key)?
+    store.with(|mut c: LocMemCache| -> bool {
+        if add_only { return c.add(key,value,timeout) }
+        c.set(key,value,timeout)
+        true
+    })
+}

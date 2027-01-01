@@ -1,0 +1,100 @@
+namespace briar
+
+/// Linux, application-owned directory. Atomic replacement prevents torn reads.
+/// add and touch serialize only within the application, not across processes.
+pub struct FilePageStore {
+    pub root: str,
+    pub default_timeout: u64 = 300,
+    pub limit: u64 = 1048576,
+    pub reads: u64 = 0,
+}
+
+@derive(Copy,std.Eq)
+pub enum CacheFileIssue { Io, InvalidRoot, InvalidData, TooLarge }
+
+priv fn cache_wave_mkdir(path: str) needs { std.sys.Fs,std.os.Libc } fails { CacheFileIssue } {
+    if !path.starts_with("/") || path == "/" { fail CacheFileIssue.InvalidRoot }
+    let current = ""
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        if part == "." || part == ".." || part.contains("\0") { fail CacheFileIssue.InvalidRoot }
+        current.push("/$part")
+        if !(std.sys.Fs.exists(current) ?? fail CacheFileIssue.Io) {
+            let created = try std.os.mkdir(current,448)
+            if created is .Err(e) && e.name() != "EEXIST" { fail CacheFileIssue.Io }
+        }
+        let info = std.sys.Fs.lstat(current) ?? fail CacheFileIssue.Io
+        if info.kind != .Dir { fail CacheFileIssue.InvalidRoot }
+    }
+    if current != path { fail CacheFileIssue.InvalidRoot }
+}
+
+pub fn FilePageStore.path(store: FilePageStore,key: str,version: i64 = 1) -> str {
+    let digest = db_hash_sha256(":$version:$key")
+    std.path.join(store.root,"briar-$digest.djcache")
+}
+
+priv fn cache_wave_now() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { return 0 }
+    ns.to_u64()
+}
+
+pub fn FilePageStore.set(store: FilePageStore,key: str,value: str,timeout: CacheTimeout = .Default,version: i64 = 1)
+    needs { std.sys.Fs,std.sys.Clock,std.os.Libc } fails { CacheFileIssue } {
+    cache_wave_mkdir(store.root)?
+    let end = cache_deadline(timeout,.Some(store.default_timeout),cache_wave_now()) ?? std.u64.MAX
+    let record = "$end\n$value"
+    if record.len() > store.limit { fail CacheFileIssue.TooLarge }
+    std.sys.Fs.write_atomic(store.path(key,version),std.bytes.of_str(record)) catch { _ => fail CacheFileIssue.Io }
+}
+
+pub fn FilePageStore.get(mut store: FilePageStore,key: str,fallback: Option<str> = .None,version: i64 = 1)
+    -> Option<str> needs { std.sys.Fs,std.sys.Clock } fails { CacheFileIssue } {
+    store.reads += 1
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(store.path(key,version),store.limit) catch {
+        e => {
+            if e.kind == .NotFound { return fallback.clone() }
+            fail CacheFileIssue.Io
+        },
+    }
+    let data = std.bytes.Bytes.into_str(move raw) ?? fail CacheFileIssue.InvalidData
+    if data.is_empty() { return fallback.clone() }
+    let at = data.find("\n") ?? fail CacheFileIssue.InvalidData
+    let until = std.num.parse_u64(data[0..at]) ?? fail CacheFileIssue.InvalidData
+    if until <= cache_wave_now() { return fallback.clone() }
+    .Some(data[at+1..data.len()].clone())
+}
+
+pub fn FilePageStore.has_key(mut store: FilePageStore,key: str) -> bool needs { std.sys.Fs,std.sys.Clock } fails { CacheFileIssue } {
+    store.get(key)?.is_some()
+}
+
+pub fn FilePageStore.add(mut store: FilePageStore,key: str,value: str,timeout: CacheTimeout = .Default)
+    -> bool needs { std.sys.Fs,std.sys.Clock,std.os.Libc } fails { CacheFileIssue } {
+    if store.has_key(key)? { return false }
+    store.set(key,value,timeout)?
+    true
+}
+
+pub fn FilePageStore.touch(mut store: FilePageStore,key: str,timeout: CacheTimeout = .Default)
+    -> bool needs { std.sys.Fs,std.sys.Clock,std.os.Libc } fails { CacheFileIssue } {
+    let prior = store.get(key)? ?? return false
+    store.set(key,prior,timeout)?
+    true
+}
+
+pub fn FilePageStore.clear(store: FilePageStore) needs { std.sys.Fs,std.os.Libc } fails { CacheFileIssue } {
+    cache_wave_mkdir(store.root)?
+    let files = std.sys.Fs.list(store.root) ?? fail CacheFileIssue.Io
+    for entry in files {
+        if entry.kind != .File || !entry.name.starts_with("briar-") || !entry.name.ends_with(".djcache") || entry.name.len() != 78 { continue }
+        let hex = for i in 6..70 {
+            let b = entry.name.byte(i)
+            if !std.text.is_ascii_digit(b) && (b < 'a' || b > 'f') { break false }
+        } else { true }
+        if hex && (try std.sys.Fs.remove(std.path.join(store.root,entry.name))) is .Err(e) && e.kind != .NotFound {
+            fail CacheFileIssue.Io
+        }
+    }
+}
