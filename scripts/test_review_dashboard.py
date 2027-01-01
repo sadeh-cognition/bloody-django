@@ -65,6 +65,23 @@ class TestReview(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dashboard.export_areas(root)
 
+    def test_open_placeholder_export_is_distinct_and_excludes_adapted(self):
+        item = dict(method="app.open", status="unreviewed", blood_file="f.blood", line="1", upstream="django",
+                    django_sqlite="skipped", django_postgres="skipped")
+        flag = dict(item, review="placeholders-a", source="framework/f.blood", finding="old", implementation="",
+                    previous_source="prior")
+        history = [flag, dict(flag, review="fixtures-b"),
+                   dict(flag, method="app.closed", status="ported")]
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            dashboard.render(root, "1afcdef", [item, dict(item, method="app.other")], history, [],
+                             [("app.closed", "core", "framework/t.blood", "5", "django", "No match")])
+            pending, = dashboard.records(root, "open-placeholders")
+            self.assertEqual(pending["method"], "app.open")
+            self.assertEqual(pending["audits"], "fixtures-b | placeholders-a")
+            self.assertTrue(pending["blood"].endswith("f.blood#L1"))
+            self.assertEqual(len(dashboard.records(root, "open-methods")), 2)
+
     def test_literal_audit_has_own_tab_and_source(self):
         item = {"review": "literals-3faacd3", "method": "a.b", "status": "unreviewed",
                 "source": "framework/f.blood", "line": "15", "upstream": "django",

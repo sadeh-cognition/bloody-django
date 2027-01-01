@@ -50,9 +50,9 @@ def named_rows(ports, postgres, gis, unresolved, reviews, translations=None, doc
 
 def export_open(out, revision, remaining, historical, probes):
     """Emit one row per open definition even if it appeared in several audits."""
-    reviews = {}
+    reviews = defaultdict(set)
     for entry in historical:
-        reviews.setdefault(entry["method"], []).append(entry["review"])
+        reviews[entry["method"]].add(entry["review"])
     url = f"https://github.com/sadeh-cognition/bloody-django/blob/{revision}/framework/"
     with (out / "open-methods.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream, lineterminator="\n")
@@ -107,10 +107,17 @@ def render(out, revision, remaining, historical, repeated, named, probes=None):
         raise ValueError("Use a hexadecimal Git revision")
     probes = probes or {}
     export_open(out, revision, remaining, historical, probes)
+    open_rows = records(out, "open-methods")
+    with (out / "open-placeholders.csv").open("w", newline="", encoding="utf-8") as file:
+        with (out / "open-methods.csv").open(encoding="utf-8") as src:
+            columns = next(csv.reader(src))
+        writer = csv.DictWriter(file, columns, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(r for r in open_rows if "placeholders-" in r["audits"])
     rows = []
-    for r in remaining:
+    for r, details in zip(remaining, open_rows, strict=True):
         rows.append([0, r["method"], r["status"], "framework/" + r["blood_file"], r["line"],
-                     r["upstream"], r["django_sqlite"], r["django_postgres"], *probes.get(r["method"], ("", "", ""))])
+                     r["upstream"], r["django_sqlite"], r["django_postgres"], *probes.get(r["method"], ("", "", "")), details["audits"]])
     for r in historical:
         tab = {"placeholders": 1, "repetitions": 2, "literals": 5, "fixtures": 6, "rechecks": 7}[r["review"].split("-", 1)[0]]
         rows.append([tab, r["method"], r["status"], r["source"], r["line"], r["upstream"],
@@ -205,18 +212,23 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:10px 
 <h1>Remaining Django work</h1>
 <p>COUNTS. A named adaptation links a passing Blood test to a Django method. It does not establish full behavior or production readiness.</p>
 <p>OPENDETAILS <b>STRICTSTATUS</b></p>
-<p><a href="open-methods.csv">Download open methods and evidence</a> · <a href="area-summary.csv">Summary by area</a> · <a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="gettext-ports.json">GNU gettext</a> · <a href="docutils-ports.json">Admin docs</a> · <a href="smtp-ports.json">SMTP</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="skips-42e6c3b.csv">Original skips</a> · <a href="expanded-42e6c3b.csv">Expanded replay</a> · <a href="selenium-42e6c3b.csv">Selenium</a> · <a href="py314-42e6c3b.csv">Python 3.14</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
+<p><a href="open-methods.csv">Download open methods and evidence</a> · <a href="open-placeholders.csv">Open original placeholders</a> · <a href="area-summary.csv">Summary by area</a> · <a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="gettext-ports.json">GNU gettext</a> · <a href="docutils-ports.json">Admin docs</a> · <a href="smtp-ports.json">SMTP</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="skips-42e6c3b.csv">Original skips</a> · <a href="expanded-42e6c3b.csv">Expanded replay</a> · <a href="selenium-42e6c3b.csv">Selenium</a> · <a href="py314-42e6c3b.csv">Python 3.14</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
 <nav aria-label="Report"><button>Open methods</button><button>Original placeholders</button><button>Repeated helpers</button><button>Current body review</button><button>Named adaptations</button><button>Literal checks</button><button>Fixture checks</button><button>Rechecked methods</button></nav>
 <p id="info"></p>
 <div class="line"><input type="search" id="search" aria-label="Search methods" placeholder="Search a test name or Blood file">
-<select id="area" aria-label="Test area"></select><select id="state" aria-label="Filter results"></select><button id="reset">Reset</button></div>
+<select id="area" aria-label="Test area"></select><select id="state" aria-label="Filter results"></select><select id="review" aria-label="Filter open methods by audit">
+<option value="">All audit histories</option><option value="any">Flagged in any audit</option>
+<option value="placeholders">Original placeholders</option><option value="repetitions">Repeated helpers</option>
+<option value="literals">Literal checks</option><option value="fixtures">Fixture checks</option>
+<option value="rechecks">Rechecked methods</option><option value="unflagged">Outside these audits</option>
+</select><button id="reset">Reset</button></div>
 <header><strong aria-live="polite" id="count"></strong><a id="download" href="combined-outstanding.csv" download>Download CSV</a></header>
 <table><thead><tr><th>Django method</th><th id="col1">SQLite</th><th id="col2">PostgreSQL</th><th>Blood</th></tr></thead><tbody id="results"></tbody></table>
 <footer><strong id="page"></strong><button id="prev">Previous</button><button id="next">Next</button></footer>
 <script>
 const data=DATA;
 const q=x=>document.getElementById(x), tabs=[...document.querySelectorAll('nav button')], per=35;
-const search=q('search'),area=q('area'),state=q('state');
+const search=q('search'),area=q('area'),state=q('state'),review=q('review');
 let which=0,page=0,source=[],filtered=[];
 function link(text,url){let a=document.createElement('a');a.textContent=text;if(url.startsWith('https://github.com/'))a.href=url;a.rel='noopener';a.target='_blank';return a}
 function show(){
@@ -227,6 +239,11 @@ function show(){
   for(let r of filtered.slice(start,end)){
    const tr=q('results').insertRow(),a=tr.insertCell(),b=tr.insertCell(),c=tr.insertCell(),d=tr.insertCell();
    a.append(link(r[1],r[5]));if(which===1||which===2||which===5||which===6||which===7)b.append(link(r[6],r[8]));else b.textContent=r[6];
+   if(!which && r[11]){
+     const history=document.createElement('p');
+     history.textContent='Audit · '+r[11].split(' | ').map(x=>x.split('-')[0]).join(', ');
+     a.append(history);
+   }
    if(!which && r[8]){
      const reason=document.createElement('p');
      reason.textContent='Original skip · '+r[9];
@@ -239,13 +256,21 @@ function show(){
    target.title=r[3]+' line '+r[4];target.className=r[2]==='ported'&&r[7]!=='Repeated body'?'good':'pending';d.append(target)
   }
 }
+function inReview(row){
+ if(which || !review.value)return true;
+ const found=row[11];
+ if(review.value==='any')return Boolean(found);
+ if(review.value==='unflagged')return !found;
+ return found.split(' | ').some(name=>name.startsWith(review.value+'-'));
+}
 function filter(){
  page=0;let term=search.value.toLowerCase().trim();
- filtered=source.filter(r=>(!term||[r[1],r[3],r[6],r[9],r[10]].join(' ').toLowerCase().includes(term))&&(!area.value||r[1].startsWith(area.value+'.'))&&
+ filtered=source.filter(r=>inReview(r)&&(!term||[r[1],r[3],r[6],r[9],r[10]].join(' ').toLowerCase().includes(term))&&(!area.value||r[1].startsWith(area.value+'.'))&&
  (!state.value||(which===4?(state.value==='inspect'?r[7]==='Repeated body':r[6]===state.value):which?(state.value==='adapted')===(r[2]==='ported'):state.value==='expanded'?r[8]==='passed':state.value==='original'?(r[6]==='passed'||r[7]==='passed'):(state.value==='observed')===(r[6]==='passed'||r[7]==='passed'||r[8]==='passed'))));show()
 }
 function choose(index){
  which=index;tabs.forEach((b,i)=>b.setAttribute('aria-pressed',String(i===index)));source=data.filter(r=>r[0]===index);
+ review.hidden=index!==0;review.value='';
  search.value='';area.replaceChildren(new Option('All test areas',''));state.replaceChildren(new Option('All results',''));
  for(let s of [...new Set(source.map(r=>r[1].split('.')[0]))].sort())area.add(new Option(s,s));
  state.disabled=index===3; if(index===4){for(const option of ['core','postgres','gis','gettext','docutils','smtp','inspect'])state.add(new Option(option==='inspect'?'Needs review':option,option))} else if(index===3){} else if(index){state.add(new Option('Still open','open'));state.add(new Option('Adapted','adapted'))}
@@ -257,7 +282,7 @@ function choose(index){
  filter()
 }
 tabs.forEach((b,i)=>b.onclick=()=>choose(i));q('reset').onclick=()=>choose(which);
-area.onchange=state.onchange=search.oninput=filter;
+area.onchange=state.onchange=review.onchange=search.oninput=filter;
 q('prev').onclick=()=>{page--;show()};q('next').onclick=()=>{page++;show()};choose(0);
 </script></html>"""
 
