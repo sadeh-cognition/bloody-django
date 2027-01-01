@@ -1,0 +1,175 @@
+namespace briar
+
+// Adapted from django/core/management/commands/test.py and django/test/runner.py,
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+@derive(Copy)
+pub enum DiscoveryLoader {
+    Default,
+    Custom(fn(RunnerCatalog,[str]) -> Result<Vec<RunnerCase>,RunnerError>),
+}
+
+@derive(Copy)
+pub enum DiscoverySuite {
+    Standard,
+    Custom(fn([RunnerCase]) -> Vec<RunnerCase>),
+}
+
+@derive(Copy)
+pub enum DiscoveryExecutor {
+    Text,
+    Custom(fn([RunnerCase],Map<str,CommandValue>) -> RunnerSummary),
+}
+
+/// Select the hooks independently. Applications can change collection,
+/// filtering and reporting without changing how command options are parsed.
+@derive(Copy)
+pub struct RunnerProfile {
+    pub test_loader: DiscoveryLoader = .Default,
+    pub test_suite: DiscoverySuite = .Standard,
+    pub test_runner: DiscoveryExecutor = .Text,
+    pub failfast: bool = false,
+}
+
+pub fn RunnerProfile.get_test_runner_kwargs(profile: RunnerProfile,runner: SuiteRunner)
+    -> Map<str,CommandValue> {
+    let args: Map<str,CommandValue> = Map.new()
+    let _ = args.insert("failfast",.Boolean(profile.failfast))
+    let _ = args.insert("verbosity",.Number(runner.verbosity.to_i64()))
+    let _ = args.insert("buffer",.Boolean(runner.buffer))
+    let _ = args.insert("resultclass",if runner.debug_sql { .Text("DebugSQLTextTestResult") } else { .Missing })
+    let _ = args.insert("durations",if runner.durations is .Some(n) { .Number(n.to_i64()) } else { .Missing })
+    args
+}
+
+pub fn RunnerProfile.collect(profile: RunnerProfile,mut runner: SuiteRunner,catalog: RunnerCatalog,labels: [str])
+    -> Vec<RunnerCase> fails { RunnerError } {
+    let cases = match profile.test_loader {
+        .Default => runner.build_suite(catalog,labels)?,
+        .Custom(load) => match load(catalog,labels) {
+            .Ok(items) => items.clone(),
+            .Err(error) => fail error.clone(),
+        },
+    }
+    if profile.test_suite is .Custom(assemble) { return assemble(cases).clone() }
+    cases
+}
+
+pub fn RunnerProfile.execute(profile: RunnerProfile,mut runner: SuiteRunner,cases: [RunnerCase])
+    -> RunnerSummary needs { std.sys.Clock } {
+    if profile.test_runner is .Custom(execute) {
+        return execute(cases,profile.get_test_runner_kwargs(runner)).clone()
+    }
+    if !profile.failfast { return runner.run_suite(cases) }
+    let summary = RunnerSummary {}
+    for item in cases {
+        let single = runner.run_suite([item.clone()])
+        for result in single.outcomes { summary.outcomes.push(result.clone()) }
+        for duration in single.durations_ns { summary.durations_ns.push(duration.clone()) }
+        if single.suite_result() != 0 { break }
+    }
+    summary
+}
+
+pub struct TestCommandDriver {
+    pub path: str,
+    pub options: Vec<CommandOption> = [],
+    pub run: fn(mut CommandContext) -> CommandReply,
+}
+
+pub struct TestCommand {
+    pub catalog: RunnerCatalog = RunnerCatalog {},
+    pub profile: RunnerProfile = RunnerProfile {},
+    pub drivers: Vec<TestCommandDriver> = [],
+    pub settings: Map<str,str> = Map.new(),
+    pub default_runner: str = "django.test.runner.DiscoverRunner",
+}
+
+priv fn test_preparse(args: [str],name: str) -> Option<str> {
+    let key = "--$name"
+    let prefix = "$key="
+    let option: Option<str> = .None
+    for i in 0..args.len {
+        let word = args[i].clone()
+        if word == "--" { break }
+        if word == key && i+1 < args.len { option = .Some(args[i+1].clone()) }
+        if word.starts_with(prefix) { option = .Some(word[prefix.len()..word.len()].clone()) }
+    }
+    option
+}
+
+priv fn test_command_spec() -> ManagementCommand {
+    ManagementCommand { name: "test",positionals: .Many,system_checks: false,handle: external_command,
+        options: [
+            CommandOption { name: "testrunner" },
+            CommandOption { name: "timing",action: .StoreTrue },
+            CommandOption { name: "reverse",action: .StoreTrue },
+            CommandOption { name: "debug-sql",action: .StoreTrue },
+            CommandOption { name: "buffer",action: .StoreTrue },
+            CommandOption { name: "failfast",action: .StoreTrue },
+            CommandOption { name: "durations",action: .Integer },
+        ] }
+}
+
+pub fn TestCommand.call(command: TestCommand,words: [str],settings: str = "",testrunner: str = "")
+    -> CommandResult needs { std.sys.Clock } fails { CommandError } {
+    let configured = test_preparse(words,"settings") ?? settings.clone()
+    let fallback = command.settings.get_cloned(configured) ?? command.default_runner.clone()
+    let path = if testrunner.is_empty() { test_preparse(words,"testrunner") ?? fallback.clone() } else { testrunner.clone() }
+    let spec = test_command_spec()
+    let custom = path != "django.test.runner.DiscoverRunner"
+    if custom {
+        let found = for driver in command.drivers {
+            if driver.path != path { continue }
+            for option in driver.options { spec.options.push(option.clone()) }
+            spec.handle = driver.run
+            break true
+        } else { false }
+        if !found { fail CommandError.Unknown("Unknown test runner '$path'.") }
+    }
+    let registry = CommandRegistry.new("0.4.0")
+    registry.install(CommandApp { label: "testing",name: "briar.testing",commands: [spec.clone()] })?
+    let plan = registry.prepare("test",words,[],true)?
+    let timing = plan.context.args.flag("timing")
+    let started = std.sys.Clock.now()
+    if custom {
+        while plan.pending() {
+            let reply = (spec.handle)(mut plan.context).clone()
+            plan.reply(reply)?
+        }
+    } else {
+        let args = plan.context.args.clone()
+        let runner = SuiteRunner { verbosity: args.number("verbosity",1).to_u64(),timing,
+            debug_sql: args.flag("debug_sql"),buffer: args.flag("buffer"),reverse: args.flag("reverse") }
+        if args.get("durations") is .Number(n) {
+            if n < 0 { fail CommandError.Usage("--durations must be non-negative.") }
+            runner.durations = .Some(n.to_u64())
+        }
+        let profile = command.profile
+        if args.flag("failfast") { profile.failfast = true }
+        let cases = profile.collect(mut runner,command.catalog,args.labels) ??
+            fail CommandError.Usage("Unable to load requested tests.")
+        let result = profile.execute(mut runner,cases)
+        plan.context.result.stdout.push(runner.output.stdout)
+        plan.context.result.stderr.push(runner.output.stderr)
+        if result.suite_result() > 0 { plan.context.result.code = 1 }
+        plan.reply(.Done)?
+    }
+    if timing {
+        let ended = std.sys.Clock.now()
+        let elapsed = if ended > started { ended-started } else { 0 }
+        plan.context.result.write("Total run took $elapsed ns",true)
+    }
+    plan.finish()?
+}
+
+pub fn TestCommand.run_from_argv(command: TestCommand,argv: [str],settings: str = "")
+    -> CommandResult needs { std.sys.Clock } {
+    if argv.len < 2 || argv[1] != "test" {
+        return CommandResult { code: 2,stderr: "usage: manage test [options] [labels]\n" }
+    }
+    command.call(argv[2..argv.len],settings) catch {
+        error => command_failure(error,argv[0],test_command_spec())
+    }
+}
