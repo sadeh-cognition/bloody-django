@@ -1,0 +1,92 @@
+namespace briar
+
+// Restricted, insert-only subset of the Django auth JSON fixture format.
+// See django/contrib/auth/models.py and compatibility/LICENSE.Django.
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DjangoAuthRow {
+    model: str, pk: i64, fields: std.json.Value,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DjangoAuthGroup {
+    name: str, permissions: Vec<std.json.Value>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DjangoAuthProfile {
+    username: str, email: str, first_name: str, last_name: str, password: str,
+    is_staff: bool, is_superuser: bool, is_active: bool, last_login: str, date_joined: str,
+    groups: Vec<std.json.Value>, user_permissions: Vec<std.json.Value>,
+}
+
+priv fn django_group_pk(mut db: bsqlite.Database,key: std.json.Value)
+    -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let source = std.json.encode(key)
+    if (try std.json.decode<i64>(source)) is .Ok(id) {
+        if id < 1 { fail bsqlite.Error.Usage }
+        return id
+    }
+    let parts = std.json.decode<Vec<str>>(source) ?? fail bsqlite.Error.Mismatch
+    if parts.len() != 1 { fail bsqlite.Error.Mismatch }
+    let groups = db_rows(mut db,"SELECT id FROM auth_group WHERE name=?",parts)?
+    if groups.len() != 1 { fail bsqlite.Error.NotFound }
+    db_integer(groups[0][0])?
+}
+
+priv fn django_insert_profile(mut db: bsqlite.Database,pk: i64,fields: DjangoAuthProfile)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !fields.first_name.is_empty() || !fields.last_name.is_empty() ||
+        !fields.user_permissions.is_empty() || fields.password.len() > 128 ||
+        fields.last_login.len() > 64 || fields.date_joined.len() > 64 { fail bsqlite.Error.Usage }
+    let account = ManagedUser { user: User { id: "$pk",username: fields.username.clone(),
+        staff: fields.is_staff,superuser: fields.is_superuser },email: fields.email.clone() }
+    account.clean() catch { _ => fail bsqlite.Error.Usage }
+    if account.user.username != fields.username { fail bsqlite.Error.Usage }
+    if is_password_usable(.Some(fields.password.clone())) {
+        let _ = DjangoPasswordHasher.sha256().decode(fields.password) ?? fail bsqlite.Error.Usage
+    }
+    let staff = if fields.is_staff { "1" } else { "0" }
+    let admin = if fields.is_superuser { "1" } else { "0" }
+    let active = if fields.is_active { "1" } else { "0" }
+    let _ = db_exec(mut db,"INSERT INTO auth_user(id,username,password,is_staff,is_superuser,is_active) VALUES (?,?,?,?,?,?)",
+        ["$pk",fields.username.clone(),fields.password.clone(),staff.clone(),admin.clone(),active.clone()])?
+    let _ = auth_user_profile_model().insert(mut db,[("user_id","$pk"),("email",fields.email.clone())])?
+    let _ = admin_user_dates().insert(mut db,[("user_id","$pk"),("date_joined",fields.date_joined.clone()),
+        ("last_login",fields.last_login.clone())])?
+    for entry in fields.groups {
+        let group = django_group_pk(mut db,entry)?
+        if !add_to_group(mut db,pk,group)? { fail bsqlite.Error.Constraint }
+    }
+}
+
+/// Only for trusted operator-provided Django dumps. Roles and credentials
+/// are restored exactly. Requires auth_models(), auth_user_profile_model()
+/// and admin_user_dates(). Existing rows and unsupported fields fail closed.
+/// Groups can be addressed either by integer id or by a one-part natural key.
+pub fn load_auth_fixture(mut db: bsqlite.Database,source: str) -> u64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if source.len() > 1048576 { fail bsqlite.Error.Usage }
+    let rows = std.json.decode<Vec<DjangoAuthRow>>(source) ?? fail bsqlite.Error.Mismatch
+    if rows.len() > 4096 { fail bsqlite.Error.Usage }
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> u64 {
+        for row in rows {
+            if row.pk < 1 { fail bsqlite.Error.Usage }
+            if row.model == "auth.user" { continue }
+            if row.model != "auth.group" { fail bsqlite.Error.Usage }
+            let group = std.json.decode<DjangoAuthGroup>(std.json.encode(row.fields)) ?? fail bsqlite.Error.Mismatch
+            if !group.permissions.is_empty() || group.name.trim().is_empty() || group.name.contains("\0") ||
+                group.name.len() > 150 { fail bsqlite.Error.Usage }
+            let _ = db_exec(mut tx,"INSERT INTO auth_group(id,name) VALUES (?,?)",["${row.pk}",group.name.clone()])?
+        }
+        for row in rows {
+            if row.model != "auth.user" { continue }
+            let fields = std.json.decode<DjangoAuthProfile>(std.json.encode(row.fields)) ?? fail bsqlite.Error.Mismatch
+            django_insert_profile(mut tx,row.pk,fields)?
+        }
+        rows.len()
+    })?
+}

@@ -1,0 +1,83 @@
+namespace briar
+
+// Adapted from tests/auth_tests/test_models.py and test_middleware.py,
+// Django 5.2.20. See compatibility/LICENSE.Django.
+
+priv fn django_test_changed(mut state: Record,_password: str,_profile: [(str,str)]) {
+    state.set("changed","yes")
+}
+
+priv fn django_check_upgrade(path: str,asynchronous: bool)
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random,DjangoCrypto,PasswordEngine } fails { bsqlite.Error } {
+    let store = SessionDatabase.new(path)?
+    let db = open_database(path)?
+    defer bsqlite.Database.close(move db)
+    let models = auth_models()
+    models.push(auth_user_profile_model())
+    db_migrate(mut db,[Migration { version: 1,models }],1)?
+    let rule = PasswordRule.minimum(1)
+    rule.changed = .Some(django_test_changed)
+    let users = DjangoUserStore { database: store,manager: UserManager { minimum_password_bytes: 1,rules: [rule] } }
+    let user = if asynchronous { users.acreate_user("user","foo")? } else { users.create_user("user","foo")? }
+    assert users.changes.get("changed") == "yes"
+    let initial = django_user_credential(mut db,user)? ?? fail bsqlite.Error.NotFound
+    if asynchronous { assert users.acheck_password(user,"foo")? } else { assert users.check_password(user,"foo")? }
+    let hasher = users.passwords.get_hasher() ?? fail bsqlite.Error.Usage
+    assert hasher.algorithm == .Some("pbkdf2_sha256")
+    let next = hasher.rounds()+1
+    users.passwords = users.passwords.with_rounds(next) ?? fail bsqlite.Error.Usage
+    users.changes = Record.new()
+    if asynchronous { assert users.acheck_password(user,"foo")? } else { assert users.check_password(user,"foo")? }
+    assert users.changes.get("changed").is_empty()
+    let fresh = django_user_credential(mut db,user)? ?? fail bsqlite.Error.NotFound
+    assert initial != fresh
+    let record = hasher.decode(fresh) ?? fail bsqlite.Error.Corrupt
+    assert record.iterations == next
+}
+
+test "django auth_tests.test_models.AbstractUserTestCase.test_check_password_upgrade" {
+    provide { std.sys.Host,DjangoCrypto,PasswordEngine,std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("rehash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        django_check_upgrade(dir.join("accounts.sqlite")?,false)?
+    }
+}
+
+test "django auth_tests.test_models.AbstractUserTestCase.test_acheck_password_upgrade" {
+    provide { std.sys.Host,DjangoCrypto,PasswordEngine,std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("rehash-async")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        django_check_upgrade(dir.join("accounts.sqlite")?,true)?
+    }
+}
+
+test "django auth_tests.test_middleware.TestAuthenticationMiddleware.test_auser" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("request-user")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("accounts.sqlite")?
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        let models = auth_models()
+        models.push(auth_user_profile_model())
+        models.push(backend_session_model())
+        db_migrate(mut db,[Migration { version: 1,models }],1)?
+        let manager = UserManager {}
+        let profile = manager.create_user(mut db,"test_user",.Some("test@example.com"),.Some("test_password"))?
+        let chain = AuthBackends.new([AuthBackend.database()])?
+        let c = TestClient.new()?
+        let _ = c.force_login(mut db,chain,profile.user)?
+        let session = c.cookie("sessionid") ?? fail bsqlite.Error.NotFound
+        let factory = RequestFactory.new()
+        factory.load_cookies("sessionid=$session")?
+        let state = AsyncRequestUser.new(SessionDatabase.new(path)?,factory.get("/")?.web,["briar.ModelBackend"])
+        defer AsyncRequestUser.close(move state)
+        let first = state.auser()?
+        defer std.sync.Shared.release(move first)
+        assert first.with(|u: User| -> bool { u.id == profile.user.id && u.username == profile.get_username() && u.active })
+        assert first.strong_count() == 2
+        let second = state.auser()?
+        defer std.sync.Shared.release(move second)
+        assert first.strong_count() == 3 && second.strong_count() == 3
+    }
+}

@@ -1,0 +1,156 @@
+namespace briar
+
+/// Optional bridge to a Django-format credential column on an independently
+/// migrated auth_user + auth_user_profile database. This never changes the
+/// default authentication backends. Callers must check authorization.
+pub struct DjangoUserStore {
+    pub database: SessionDatabase,
+    pub passwords: DjangoPasswords = DjangoPasswords {},
+    pub manager: UserManager = UserManager {},
+    pub changes: Record = Record.new(),
+}
+
+priv fn django_user_hash(passwords: DjangoPasswords,password: str) -> str
+    needs { std.sys.Random,DjangoCrypto } fails { bsqlite.Error } {
+    let encoded = passwords.make_password(.Text(password.clone())) ?? fail bsqlite.Error.Io
+    if encoded.len() > 128 { fail bsqlite.Error.Usage }
+    encoded
+}
+
+priv fn django_valid_user(store: DjangoUserStore,username: str,password: str,email: str)
+    -> ManagedUser fails { bsqlite.Error } {
+    let account = ManagedUser { user: User { id: "",username: username.clone(),staff: false,superuser: false },email: email.clone() }
+    account.clean() catch { _ => fail bsqlite.Error.Usage }
+    let minimum = store.manager.minimum_password_bytes
+    if !auth_valid_minimum(minimum) || password.len() < minimum || password.len() > 4096 { fail bsqlite.Error.Usage }
+    let attrs = managed_attributes(account)
+    if !validate_password(password,store.manager.rules,attrs).is_empty() { fail bsqlite.Error.Usage }
+    account
+}
+
+priv fn django_write_user(database: SessionDatabase,passwords: DjangoPasswords,profile: ManagedUser,password: str)
+    -> ManagedUser needs { std.sys.Fs,std.sys.Clock,std.sys.Random,DjangoCrypto } fails { bsqlite.Error } {
+    let account = profile.clone()
+    let hash = django_user_hash(passwords,password)?
+    let db = open_database(database.path)?
+    defer bsqlite.Database.close(move db)
+    let id = db_atomic(mut db,|mut tx: bsqlite.Database| -> i64 {
+        let created = user_model().insert(mut tx,[("username",account.get_username()),("password",hash.clone())])?
+        let _ = auth_user_profile_model().insert(mut tx,[("user_id","$created"),("email",account.email.clone())])?
+        created
+    })?
+    account.user.id = "$id"
+    account
+}
+
+pub fn DjangoUserStore.create_user(mut store: DjangoUserStore,username: str,password: str,email: str = "")
+    -> ManagedUser needs { std.sys.Fs,std.sys.Clock,std.sys.Random,DjangoCrypto } fails { bsqlite.Error } {
+    let profile = django_valid_user(store,username,password,email)?
+    let account = django_write_user(store.database,store.passwords,profile,password)?
+    let attrs = managed_attributes(account)
+    password_changed(password,store.manager.rules,attrs,mut store.changes)
+    account
+}
+
+priv fn django_user_credential(mut db: bsqlite.Database,account: ManagedUser)
+    -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db_rows(mut db,"SELECT password FROM auth_user WHERE id=? AND username=? AND is_active=1",
+        [account.user.id.clone(),account.get_username()])?
+    if rows.len() != 1 { return .None }
+    .Some(rows[0][0].clone())
+}
+
+/// A successful change of work factor preserves the password. Recheck the
+/// exact credential, user and activation state before writing the new value.
+pub fn DjangoUserStore.check_password(store: DjangoUserStore,account: ManagedUser,password: str)
+    -> bool needs { std.sys.Fs,std.sys.Random,std.sys.Clock,DjangoCrypto,PasswordEngine } fails { bsqlite.Error } {
+    django_check_user(store.database,store.passwords,account,password)?
+}
+
+priv fn django_check_user(database: SessionDatabase,passwords: DjangoPasswords,account: ManagedUser,password: str)
+    -> bool needs { std.sys.Fs,std.sys.Random,std.sys.Clock,DjangoCrypto,PasswordEngine } fails { bsqlite.Error } {
+    let db = open_database(database.path)?
+    defer bsqlite.Database.close(move db)
+    let initial = django_user_credential(mut db,account)? ?? ""
+    let outcome = passwords.verify_password(.Text(password.clone()),initial) ?? fail bsqlite.Error.Io
+    if !outcome.valid { return false }
+    if !outcome.upgrade { return django_user_credential(mut db,account)? == .Some(initial.clone()) }
+    let fresh = django_user_hash(passwords,password)?
+    let sql = "UPDATE auth_user SET password=? WHERE id=? AND username=? AND password=? AND is_active=1"
+    db_exec(mut db,sql,[fresh.clone(),account.user.id.clone(),account.get_username(),initial.clone()])? == 1
+}
+
+pub fn DjangoUserStore.acreate_user(mut store: DjangoUserStore,username: str,password: str,email: str = "")
+    -> ManagedUser needs { std.tasks.Tasks,std.sys.Fs,std.sys.Random,std.sys.Clock,DjangoCrypto } fails { bsqlite.Error } {
+    let profile = django_valid_user(store,username,password,email)?
+    let database = store.database.clone()
+    let passwords = store.passwords
+    let result = scope {
+        let job = fork { try django_write_user(database,passwords,profile,password) }
+        job.join_ok()
+    }
+    let account = result?
+    password_changed(password,store.manager.rules,managed_attributes(account),mut store.changes)
+    account
+}
+
+pub fn DjangoUserStore.acheck_password(store: DjangoUserStore,account: ManagedUser,password: str)
+    -> bool needs { std.tasks.Tasks,std.sys.Fs,std.sys.Random,std.sys.Clock,DjangoCrypto,PasswordEngine } fails { bsqlite.Error } {
+    let database = store.database.clone()
+    let passwords = store.passwords
+    let result = scope {
+        let job = fork { try django_check_user(database,passwords,account,password) }
+        job.join_ok()
+    }
+    result?
+}
+
+/// Request-scoped lazy authentication. Every returned handle shares one
+/// immutable authenticated or anonymous principal. Release handles after use.
+pub linear struct AsyncRequestUser {
+    priv store: SessionDatabase,
+    priv request: WebRequest,
+    priv chain: Vec<str>,
+    priv cache: Option<std.sync.Shared<User>> = .None,
+}
+
+pub fn AsyncRequestUser.new(store: SessionDatabase,request: WebRequest,chain: Vec<str> = [])
+    -> AsyncRequestUser {
+    AsyncRequestUser { store: store.clone(),request: request.clone(),chain: chain.clone() }
+}
+
+priv fn django_user_resolve(store: SessionDatabase,request: WebRequest,names: Vec<str>)
+    -> User needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let db = open_database(store.path)?
+    defer bsqlite.Database.close(move db)
+    let chain: Option<AuthBackends> = .None
+    if !names.is_empty() {
+        let backends: Vec<AuthBackend> = []
+        for name in names { backends.push(AuthBackend.database(name)) }
+        chain = .Some(AuthBackends.new(backends) ?? fail bsqlite.Error.Usage)
+    }
+    request_identity(mut db,request,chain)?.user
+}
+
+pub fn AsyncRequestUser.auser(mut current: AsyncRequestUser)
+    -> std.sync.Shared<User> needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    if current.cache is .Some(value) { return value.share() }
+    let store = current.store.clone()
+    let request = current.request.clone()
+    let names = current.chain.clone()
+    let result = scope {
+        let task = fork { try django_user_resolve(store,request,names) }
+        task.join_ok()
+    }
+    let principal = result?
+    let shared = std.sync.Shared.new<User>(move principal)
+    let handle = shared.share()
+    let old = std.mem.replace(mut current.cache,.Some(move shared))
+    if move old is .Some(prev) { std.sync.Shared.release(move prev) }
+    handle
+}
+
+pub fn AsyncRequestUser.close(move current: AsyncRequestUser) {
+    let AsyncRequestUser { cache,.. } = move current
+    if move cache is .Some(shared) { std.sync.Shared.release(move shared) }
+}

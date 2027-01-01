@@ -1,0 +1,186 @@
+namespace briar
+
+// Django 5.2.20 django/contrib/auth/hashers.py. See compatibility/LICENSE.Django.
+// Password database interoperability only. The application's authentication
+// service continues to issue and verify libsodium Argon2id credentials.
+
+@derive(std.Eq,std.Show)
+pub enum PasswordHasherError {
+    Unsupported(str), Configuration(str), Invalid(str), Provider,
+}
+
+/// Metadata for a trusted stored encoding. Neither this type nor its secret
+/// fields implement Show. Use safe_summary() for a displayable value.
+pub struct PasswordEncoding {
+    pub algorithm: str,
+    pub iterations: u64,
+    pub salt: str,
+    pub digest: str,
+}
+
+pub struct PasswordHardening {
+    pub iterations: u64 = 0,
+    pub warnings: Vec<str> = [],
+}
+
+/// An unconfigured descriptor has the base class defaults. Use sha256() for
+/// Django interoperability and sha1() only for legacy imports.
+pub struct DjangoPasswordHasher {
+    pub algorithm: Option<str> = .None,
+    pub library: Option<str> = .None,
+    priv iterations: u64 = 1000000,
+}
+
+pub fn DjangoPasswordHasher.sha256() -> DjangoPasswordHasher {
+    DjangoPasswordHasher { algorithm: .Some("pbkdf2_sha256"),library: .Some("OpenSSL") }
+}
+
+pub fn DjangoPasswordHasher.sha1() -> DjangoPasswordHasher {
+    DjangoPasswordHasher { algorithm: .Some("pbkdf2_sha1"),library: .Some("OpenSSL") }
+}
+
+pub fn DjangoPasswordHasher.rounds(hasher: DjangoPasswordHasher) -> u64 { hasher.iterations }
+
+/// Explicit limits prevent an untrusted encoding from specifying unbounded work.
+pub fn DjangoPasswordHasher.with_rounds(hasher: DjangoPasswordHasher,n: u64) -> DjangoPasswordHasher fails { PasswordHasherError } {
+    if n < 1000000 || n > 4000000 { fail PasswordHasherError.Configuration("Expected 1000000 to 4000000 iterations.") }
+    let copy = hasher.clone()
+    copy.iterations = n
+    copy
+}
+
+priv fn hasher_unimplemented(operation: str) -> PasswordHasherError {
+    PasswordHasherError.Unsupported("subclasses of BasePasswordHasher must provide $operation() method")
+}
+
+priv fn hasher_bad_algorithm(name: str) -> PasswordHasherError {
+    // Identify unknown algorithms without disclosing a stored secret.
+    if name.is_empty() || name.len() > 32 { return .Configuration("Unknown password hashing algorithm.") }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '_' && !std.text.is_ascii_alnum(c) { return .Configuration("Unknown password hashing algorithm.") }
+    }
+    .Configuration("Unknown password hashing algorithm '$name'. Did you specify it in the PASSWORD_HASHERS setting?")
+}
+
+priv fn hasher_digest(h: DjangoPasswordHasher) -> str fails { PasswordHasherError } {
+    let name = h.algorithm ?? fail hasher_bad_algorithm("")
+    if h.library != .Some("OpenSSL") { fail PasswordHasherError.Configuration("Unsupported password hashing library.") }
+    match name {
+        "pbkdf2_sha256" => "sha256",
+        "pbkdf2_sha1" => "sha1",
+        _ => fail hasher_bad_algorithm(name),
+    }
+}
+
+pub fn DjangoPasswordHasher.salt(_hasher: DjangoPasswordHasher) -> str
+    needs { std.sys.Random } fails { PasswordHasherError } {
+    let random = random_token() ?? fail PasswordHasherError.Provider
+    random[0..22].clone()
+}
+
+priv fn hasher_validate_salt(salt: str) fails { PasswordHasherError } {
+    if salt.is_empty() || salt.contains("$") {
+        fail PasswordHasherError.Invalid("salt must be provided and cannot contain $.")
+    }
+    if salt.len() > 64 || !std.text.is_ascii(salt) || !mail_header(salt) {
+        fail PasswordHasherError.Invalid("Invalid password salt.")
+    }
+}
+
+priv fn hasher_encode(h: DjangoPasswordHasher,password: [u8],salt: str,iterations: u64) -> str
+    needs { DjangoCrypto } fails { PasswordHasherError } {
+    let name = h.algorithm ?? fail hasher_unimplemented("an encode")
+    if password.len > 4096 || iterations == 0 || iterations > 4000000 {
+        fail PasswordHasherError.Invalid("Invalid password length or iteration count.")
+    }
+    hasher_validate_salt(salt)?
+    let digest = hasher_digest(h)?
+    let raw = pbkdf2(password,salt,iterations,0,digest) ?? fail PasswordHasherError.Provider
+    let value = std.enc.base64_str(raw,.Standard)
+    std.text.join([name.clone(),"$iterations",salt.clone(),value],"$")
+}
+
+pub fn DjangoPasswordHasher.encode(hasher: DjangoPasswordHasher,password: [u8],salt: str)
+    -> str needs { DjangoCrypto } fails { PasswordHasherError } {
+    hasher_encode(hasher,password,salt,hasher.iterations)?
+}
+
+pub fn DjangoPasswordHasher.decode(hasher: DjangoPasswordHasher,encoded: str)
+    -> PasswordEncoding fails { PasswordHasherError } {
+    let name = hasher.algorithm ?? fail hasher_unimplemented("a decode")
+    let digest = hasher_digest(hasher)?
+    let invalid = PasswordHasherError.Invalid("Malformed password encoding.")
+    if encoded.len() > 160 { fail invalid.clone() }
+    let fields = encoded.split("$")
+    if fields.len() != 4 || fields[0] != name { fail invalid.clone() }
+    let iterations = std.num.parse_u64(fields[1]) ?? fail invalid.clone()
+    if iterations == 0 || iterations > 4000000 || "$iterations" != fields[1] { fail invalid.clone() }
+    hasher_validate_salt(fields[2])?
+    let width: u64 = if digest == "sha1" { 28 } else { 44 }
+    if fields[3].len() != width || !fields[3].ends_with("=") { fail invalid.clone() }
+    for i in 0..width-1 {
+        let c = fields[3].byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '+' && c != '/' { fail invalid.clone() }
+    }
+    PasswordEncoding { algorithm: name.clone(),iterations,salt: fields[2].clone(),digest: fields[3].clone() }
+}
+
+pub fn DjangoPasswordHasher.verify(hasher: DjangoPasswordHasher,password: [u8],encoded: str)
+    -> bool needs { DjangoCrypto,PasswordEngine } fails { PasswordHasherError } {
+    if hasher.algorithm.is_none() { fail hasher_unimplemented("a verify") }
+    let info = hasher.decode(encoded)?
+    let actual = hasher_encode(hasher,password,info.salt,info.iterations)?
+    if PasswordEngine.init() < 0 { fail PasswordHasherError.Provider }
+    actual.len() == encoded.len() && PasswordEngine.compare(actual,encoded,actual.len()) == 0
+}
+
+pub fn DjangoPasswordHasher.must_update(hasher: DjangoPasswordHasher,encoded: str)
+    -> bool fails { PasswordHasherError } {
+    if hasher.algorithm.is_none() { return false }
+    let info = hasher.decode(encoded)?
+    info.iterations < hasher.iterations || (info.iterations == hasher.iterations && info.salt.len() < 22)
+}
+
+priv fn hasher_mask(text: str,keep: u64) -> str {
+    let value = text[0..std.num.min<u64>(text.len(),keep)].clone()
+    while value.len() < text.len() { value.push("*") }
+    value
+}
+
+pub fn DjangoPasswordHasher.safe_summary(hasher: DjangoPasswordHasher,encoded: str)
+    -> Vec<(str,str)> fails { PasswordHasherError } {
+    if hasher.algorithm.is_none() { fail hasher_unimplemented("a safe_summary") }
+    let info = hasher.decode(encoded)?
+    let n = info.iterations
+    [("algorithm",info.algorithm.clone()),("iterations","$n"),("salt",hasher_mask(info.salt,2)),("hash",hasher_mask(info.digest,6))]
+}
+
+pub fn DjangoPasswordHasher.harden_runtime(hasher: DjangoPasswordHasher,password: [u8],encoded: str)
+    -> PasswordHardening needs { DjangoCrypto } fails { PasswordHasherError } {
+    hasher_harden_with(hasher,password,encoded,|raw: [u8],salt: str,rounds: u64| {
+        let _ = hasher_encode(hasher,raw,salt,rounds)?
+    })?
+}
+
+priv fn hasher_harden_with(hasher: DjangoPasswordHasher,password: [u8],encoded: str,
+    derive: |[u8],str,u64| from { derive } fails E) -> PasswordHardening fails { PasswordHasherError,E } {
+    if hasher.algorithm.is_none() {
+        return PasswordHardening { warnings: ["subclasses of BasePasswordHasher should provide a harden_runtime() method"] }
+    }
+    let info = hasher.decode(encoded)?
+    if info.iterations >= hasher.iterations { return PasswordHardening {} }
+    let remaining = hasher.iterations-info.iterations
+    derive(password,info.salt,remaining)?
+    PasswordHardening { iterations: remaining }
+}
+
+/// Resolve a supported digest from the statically linked provider.
+pub fn DjangoPasswordHasher.require_provider(hasher: DjangoPasswordHasher)
+    needs { DjangoCrypto } fails { PasswordHasherError } {
+    if hasher.library.is_none() {
+        fail PasswordHasherError.Configuration("Hasher 'BasePasswordHasher' doesn't specify a library attribute")
+    }
+    let digest = hasher_digest(hasher)?
+    let _ = crypto_digest(digest) ?? fail PasswordHasherError.Provider
+}

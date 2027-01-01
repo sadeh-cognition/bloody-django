@@ -1,0 +1,140 @@
+namespace briar
+
+// Adapted from tests/auth_tests/test_admin_multidb.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn django_admin_default(_request: RouteRequest) -> RouteDecision { .Use("default") }
+priv fn django_admin_other(_request: RouteRequest) -> RouteDecision { .Use("other") }
+
+priv fn django_admin_schema(mut db: bsqlite.Database)
+    needs { std.sys.Fs,PasswordEngine } fails { bsqlite.Error,UserManagerError } {
+    for model in auth_models() { model.create(mut db)? }
+    for model in auth_catalog_models() { model.create(mut db)? }
+    ensure_catalog_indexes(mut db)?
+    auth_user_profile_model().create(mut db)?
+    admin_user_dates().create(mut db)?
+    backend_session_model().create(mut db)?
+    session_model().create(mut db)?
+    install_admin_log(mut db)?
+    let manager = UserManager { rules: [],minimum_password_bytes: 4 }
+    let _ = manager.create_superuser(mut db,"admin",.Some("test@test.org"),.Some("something"))?
+}
+
+priv fn django_admin_login(mut db: bsqlite.Database) -> str
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error,BackendError,ClientIssue,std.sys.IoError,TestClientError } {
+    let admin = find_user(mut db,"admin")? ?? fail bsqlite.Error.NotFound
+    let client = TestClient.new()?
+    let _ = client.force_login(mut db,AuthBackends.new([AuthBackend.database()])?,admin)?
+    client.cookie("sessionid") ?? fail bsqlite.Error.NotFound
+}
+
+priv fn django_choose_router(mut session: RoutingSession,route: fn(RouteRequest) -> RouteDecision) {
+    session.policy = .Some(route)
+}
+
+priv fn django_admin_routes(mut session: RoutingSession,readonly: bool)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,UserManagerError,RouteError,OrmBatch7Error,AuthFormError,ClientIssue,std.sys.IoError,TestClientError,BackendError,AdminError,AuthCatalogError } {
+    let site = UserAdminPortal.new("/admin/","test_adminsite")?
+    site.policy = AuthFormOptions { rules: [],minimum_password_bytes: 4 }
+    session.on("default",|mut db: bsqlite.Database| { django_admin_schema(mut db)? })?
+    session.on("other",|mut db: bsqlite.Database| { django_admin_schema(mut db)? })?
+    django_choose_router(mut session,django_admin_default)
+    django_admin_one(mut session,site,"default",readonly)?
+    django_choose_router(mut session,django_admin_other)
+    django_admin_one(mut session,site,"other",readonly)?
+}
+
+priv fn django_admin_one(mut session: RoutingSession,site: UserAdminPortal,alias: str,readonly: bool)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,RouteError,OrmBatch7Error,AuthFormError,ClientIssue,std.sys.IoError,TestClientError,BackendError } {
+    if readonly {
+        for method in [http.Method.Get,.Options,.Head,.Trace] {
+            django_admin_method(mut session,site,alias,method)?
+        }
+    } else {
+        django_admin_method(mut session,site,alias,.Post)?
+    }
+}
+
+priv fn django_admin_method(mut session: RoutingSession,site: UserAdminPortal,alias: str,method: http.Method)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,RouteError,OrmBatch7Error,AuthFormError,ClientIssue,std.sys.IoError,TestClientError,BackendError } {
+    let readonly = method != .Post
+    let path = "/admin/auth/user/add/"
+    let login = session.on(alias,|mut db: bsqlite.Database| -> str { django_admin_login(mut db)? })?
+    let factory = RequestFactory.new()
+    factory.load_cookies("sessionid=$login")?
+    let token = "abcdefghijklmnopqrstuvwxyz012345"
+    let form = ClientOptions.form([("username","some_user"),("password1","helloworld"),
+        ("password2","helloworld"),("csrfmiddlewaretoken",token.clone())])
+    let request = if readonly { factory.request(method,path,ClientOptions {})? } else { factory.request(method,path,form)? }
+    request.web.csrf_secret = token.clone()
+    if readonly {
+        let page = site.routed_add(request.web,mut session)?
+        assert page.alias == alias && page.result.response.status == 200
+        assert page.result.context.get("in_transaction") == "0"
+        assert page.result.response.header("Cache-Control") == .Some("private, no-store")
+        if method == .Get { assert page.result.html().contains("csrfmiddlewaretoken") }
+        else { assert page.result.html().is_empty() }
+        if method == .Options { assert page.result.response.header("Allow") == .Some("GET, HEAD, OPTIONS, POST") }
+        let anonymous = request.web.clone()
+        anonymous.cookies = ""
+        let refused = site.routed_add(anonymous,mut session)?
+        assert refused.result.response.status == 403
+        assert refused.result.response.header("Cache-Control") == .Some("private, no-store")
+        if method != .Get { assert refused.result.html().is_empty() }
+        assert refused.result.response.header("Allow").is_none()
+    } else {
+        let forged = request.web.clone()
+        forged.csrf_secret = ""
+        let refused = site.routed_add(forged,mut session)?
+        assert refused.result.response.status == 403
+        assert refused.result.response.header("Cache-Control") == .Some("private, no-store")
+        // Force a late failure after the user and its profile were
+        // inserted. Atomicity must hold on the selected database.
+        session.on(alias,|mut db: bsqlite.Database| {
+            let _ = db.exec("CREATE TRIGGER reject_log BEFORE INSERT ON briar_admin_log BEGIN SELECT RAISE(ABORT,'audit refused'); END")?
+        })?
+        let denied = site.routed_add(request.web,mut session) catch {
+            bsqlite.Error.Constraint => RoutedUserAdminResult { alias: alias.clone(),result: user_port_status(409) },
+            other_error => fail other_error,
+        }
+        assert denied.result.response.status == 409
+        session.on(alias,|mut db: bsqlite.Database| {
+            assert find_user(mut db,"some_user")?.is_none()
+            assert auth_user_profile_model().objects().count(mut db)? == 1
+            let _ = db.exec("DROP TRIGGER reject_log")?
+        })?
+        let page = site.routed_add(request.web,mut session)?
+        assert page.alias == alias && page.result.response.status == 302
+        session.on(alias,|mut db: bsqlite.Database| {
+            assert authenticate(mut db,"some_user","helloworld")?.is_some()
+            assert admin_log_model().objects().count(mut db)? == 1
+        })?
+    }
+}
+
+test "django auth_tests.test_admin_multidb.MultiDatabaseTests.test_add_view" {
+    provide { std.sys.Host,PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("admin-write")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let primary = dir.join("default.sqlite")?
+        let other = dir.join("other.sqlite")?
+        let session = RoutingSession.open(primary,other)?
+        defer RoutingSession.close(move session)
+        django_admin_routes(mut session,false)?
+    }
+}
+
+test "django auth_tests.test_admin_multidb.MultiDatabaseTests.test_read_only_methods_add_view" {
+    provide { std.sys.Host,PasswordEngine } {
+        let dir = std.r#test.TempDir.with_prefix("admin-read")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let primary = dir.join("default.sqlite")?
+        let other = dir.join("other.sqlite")?
+        let session = RoutingSession.open(primary,other)?
+        defer RoutingSession.close(move session)
+        django_admin_routes(mut session,true)?
+    }
+}
