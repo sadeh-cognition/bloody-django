@@ -105,7 +105,7 @@ TEMPLATE = r"""<!doctype html>
 <style>
 *{box-sizing:border-box}body{margin:0 auto;padding:30px 4vw 55px;max-width:1450px;background:#f8f8f5;color:#182b28;font:15px/1.5 system-ui,sans-serif}
 header,footer,.line,nav{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
-h1{font-size:clamp(26px,4vw,48px);letter-spacing:-.05em;margin:.4em 0 .1em;line-height:1.15}p{margin:.5em 0 1em;color:#435652;max-width:84ch}a{color:#006458;text-underline-offset:3px}
+h1{font-size:clamp(26px,4vw,48px);letter-spacing:-.05em;margin:.4em 0 .1em;line-height:1.15}p{margin:.5em 0 1em;color:#435652;max-width:84ch}a{color:#006458;text-underline-offset:3px;overflow-wrap:anywhere}
 nav{justify-content:flex-start;gap:3px;border-bottom:1px solid #becac6;margin-top:22px}
 button,input,select{font:inherit;background:white;padding:8px 11px;border:1px solid #bbc9c1;border-radius:6px;color:inherit;max-width:100%}button{cursor:pointer}button:disabled{color:#718582;cursor:default}
 nav button{background:transparent;font-weight:600;border:0;border-bottom:3px solid transparent;border-radius:0}nav [aria-pressed=true]{color:#005a4c;border-color:#067365}

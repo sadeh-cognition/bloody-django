@@ -21,6 +21,7 @@ PATTERNS = (
     "framework/native/libsodium.so", "framework/starter/*.in", "framework/polls",
     "framework/fixtures/common-passwords.txt.gz",
     "gis/*.blood", "gis/fixtures/raster.tif", "gis/fixtures/raster.u8",
+    "gis/fixtures/geoapp.json", "gis/fixtures/distapp.json", "gis/fixtures/geogapp.json", "gis/fixtures/relatedapp.json",
     "gis/fixtures/texas.dbf", "gis/fixtures/*/*", "gis/*.c", "gis/package.lock", "compatibility/reports/gis-ports.json",
     "postgres/*.blood", "postgres/package.lock", "postgres/test_pg.py",
     "scripts/*.py", "scripts/*.sh", "scripts/consumer_tests.blood", "scripts/popup_probe.blood", "docs/*.md", "docs/benchmark.json",
@@ -53,6 +54,11 @@ def inputs():
             if not path.is_file() or path.is_symlink() or path.resolve() != path:
                 raise SystemExit(f"Expected a local regular file at {path}")
             files.add(path.relative_to(ROOT).as_posix())
+    missing = sorted(path.relative_to(ROOT).as_posix()
+                     for path in (ROOT / "gis/fixtures").rglob("*")
+                     if path.is_file() and path.relative_to(ROOT).as_posix() not in files)
+    if missing:
+        raise SystemExit(f"Unpackaged GIS fixtures: {missing}")
     return sorted(files)
 
 
