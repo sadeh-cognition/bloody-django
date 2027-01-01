@@ -1,0 +1,141 @@
+namespace briar
+
+// Time-based system checks adapted from django/db/models/fields/__init__.py
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// Distinguish an eager date, time or timestamp from a deferred clock.
+pub enum ModelTimeDefault {
+    Date(std.time.Date),
+    Time(std.time.TimeOfDay,Option<ZoneOffset>),
+    DateTime(ZonedDateTime),
+    Now,
+}
+
+pub fn ModelTimeDefault.resolve(value: ModelTimeDefault,clock: ZoneContext)
+    -> ModelTimeDefault needs { std.sys.Clock } fails { ZoneError } {
+    if value is .Now { return .DateTime(clock.now()?) }
+    value.clone()
+}
+
+priv fn audit_day(seconds: i64) -> i64 {
+    let days = seconds/86400
+    if seconds < 0 && seconds%86400 != 0 { return days-1 }
+    days
+}
+
+priv fn audit_moment(stamp: ZonedDateTime) -> i64 fails { ZoneError } {
+    if stamp.offset is .Some(offset) {
+        if offset.seconds <= -86400 || offset.seconds >= 86400 { fail ZoneError.InvalidOffset }
+        return stamp.unix_seconds()?
+    }
+    zone_seconds(stamp.civil)
+}
+
+priv fn audit_near(now: i64,nano: std.time.Nano,stamp: i64,fraction: std.time.Nano) -> bool {
+    if stamp == now-10 { return fraction >= nano }
+    if stamp == now+10 { return fraction <= nano }
+    stamp > now-10 && stamp < now+10
+}
+
+priv fn audit_fixed_default(kind: DeclaredType,value: ModelTimeDefault,current: ZonedDateTime)
+    -> bool fails { ZoneError } {
+    let now = audit_moment(current)?
+    let nano = current.civil.time.nano
+    let day = match value {
+        .Now => return false,
+        .Date(date) => {
+            if kind == .Time { return false }
+            std.time.days_from_civil(date)
+        },
+        .DateTime(stamp) => {
+            let at = audit_moment(stamp)?
+            if kind != .Date { return audit_near(now,nano,at,stamp.civil.time.nano) }
+            audit_day(at)
+        },
+        .Time(time,offset) => {
+            if kind != .Time { return false }
+            let at = audit_day(now)*86400+human_clock_seconds(time)
+            if offset is .Some(zone) {
+                if zone.seconds <= -86400 || zone.seconds >= 86400 { fail ZoneError.InvalidOffset }
+                at -= zone.seconds
+            }
+            return audit_near(now,nano,at,time.nano)
+        },
+    }
+    day >= audit_day(now-10) && day <= audit_day(now+10)
+}
+
+/// Check a declared native default in the same clock context as the
+/// application. A callable default is never evaluated by a system check.
+pub fn FieldSpec.check_time_default(field: FieldSpec,owner: str,value: ModelTimeDefault,clock: ZoneContext,
+    backend: ModelBackend = ModelBackend {}) -> Vec<ModelCheck> needs { std.sys.Clock }
+    fails { ZoneError, ModelDeclarationError } {
+    if field.kind != .Date && field.kind != .Time && field.kind != .DateTime {
+        fail ModelDeclarationError.ValueError("A temporal default requires a date, datetime or time field.")
+    }
+    let spec = field.clone()
+    spec.default_value = match value {
+        .Now => .Factory("now"),
+        .Date(day) => .Text(std.time.format_date(day)),
+        .Time(time,_) => .Text(std.time.format_time(time)),
+        .DateTime(moment) => .Text("${std.time.format_date(moment.civil.date)}T${std.time.format_time(moment.civil.time)}"),
+    }
+    let issues = spec.check(owner,backend)
+    if !(value is .Now) && audit_fixed_default(spec.kind,value,clock.now()?)? {
+        let hint = "It seems you set a fixed date / time / datetime value as default for this field. This may not be what you want. If you want to have the current date as default, use `django.utils.timezone.now`"
+        issues.push(model_warning("$owner.${field.name}","fields.W161","Fixed default value provided.",.Some(hint)))
+    }
+    issues
+}
+
+/// A generator returns each row's own sequence of columns or None to stop.
+/// Lazy declarations evaluate only when choices are resolved.
+@derive(Copy)
+pub enum ModelChoiceRows {
+    Lazy(fn() -> std.json.Value),
+    Iterator(fn(u64) -> Option<Vec<std.json.Value>>),
+}
+
+pub fn ModelChoiceRows.resolve(rows: ModelChoiceRows,limit: u64 = 10000)
+    -> std.json.Value fails { ModelDeclarationError } {
+    match rows {
+        .Lazy(load) => load(),
+        .Iterator(next) => {
+            let groups: Vec<Vec<std.json.Value>> = []
+            let i = 0u64
+            while true {
+                let .Some(columns) = next(i) else { break }
+                if i >= limit { fail ModelDeclarationError.ValueError("Choice row limit exceeded.") }
+                groups.push(columns.clone())
+                i += 1
+            }
+            std.json.decode<std.json.Value>(std.json.encode(groups)) ??
+                fail ModelDeclarationError.ValueError("Invalid choice rows.")
+        },
+    }
+}
+
+/// Defer per-instance factories. Only a choices provider is materialized by
+/// the checker, since each (value, label) row must be examined.
+pub struct RuntimeFieldSpec {
+    pub field: FieldSpec,
+    pub upload_to: Option<fn(Record,str) -> str> = .None,
+    pub json_default: Option<fn() -> std.json.Value> = .None,
+    pub choices: Option<ModelChoiceRows> = .None,
+}
+
+pub fn RuntimeFieldSpec.check(binding: RuntimeFieldSpec,owner: str,backend: ModelBackend = ModelBackend {})
+    -> Vec<ModelCheck> fails { ModelDeclarationError } {
+    let spec = binding.field.clone()
+    if binding.upload_to.is_some() {
+        if spec.kind != .File { fail ModelDeclarationError.ValueError("An upload path requires a file field.") }
+        spec.upload_to = .Factory("upload_to")
+    }
+    if binding.json_default.is_some() {
+        if spec.kind != .Json { fail ModelDeclarationError.ValueError("A JSON factory requires a JSON field.") }
+        spec.default_value = .Factory("default")
+    }
+    if binding.choices is .Some(source) { spec.choices = .Some(source.resolve()?) }
+    spec.check(owner,backend)
+}

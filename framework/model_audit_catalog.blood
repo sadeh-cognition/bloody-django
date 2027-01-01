@@ -1,0 +1,265 @@
+namespace briar
+
+// Model and relation checks adapted from django/db/models/base.py and
+// django/db/models/fields/related.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// An explicitly configured ManyToManyField intermediary. Without a declaration
+/// the catalog synthesizes the usual two-key join in the owner's app.
+pub struct ModelJunction {
+    pub field: str,
+    pub through: str,
+    pub links: Option<Vec<Option<str>>> = .None,
+}
+
+/// A ForeignObject is a virtual relation over existing columns. It does not
+/// add another concrete foreign key column.
+pub struct ModelForeignObject {
+    pub field: str,
+    pub target: str,
+    pub from_fields: Vec<str>,
+    pub to_fields: Vec<str>,
+    pub on_delete: RelationDelete = .Cascade,
+    pub related_name: Option<str> = .None,
+}
+
+pub struct ModelReview {
+    pub spec: ModelSpec,
+    pub constraints: Vec<DbConstraint> = [],
+    pub junctions: Vec<ModelJunction> = [],
+    pub references: Vec<ModelForeignObject> = [],
+    pub properties: Vec<str> = [],
+    pub composite_key: Vec<str> = [],
+}
+
+@derive(std.Eq)
+pub enum ModelDeclarationError { ValueError(str), Unknown(str), Duplicate(str) }
+
+pub struct ModelCheckCatalog {
+    priv declarations: Vec<ModelReview>,
+    priv models: Vec<ModelSpec>,
+}
+
+priv fn audit_junction(item: ModelReview,name: str) -> Option<ModelJunction> {
+    for link in item.junctions { if link.field == name { return .Some(link.clone()) } }
+    .None
+}
+
+priv fn audit_local_name(spec: ModelSpec,name: str) -> str {
+    if name == "self" { return model_label(spec) }
+    if spec.app_label.is_empty() || name.contains(".") { return name.clone() }
+    "${spec.app_label}.$name"
+}
+
+priv fn audit_lookup(models: [ModelSpec],owner: ModelSpec,name: str) -> Option<ModelSpec> {
+    let label = audit_local_name(owner,name)
+    for model in models {
+        if std.text.eq_ignore_ascii_case(model_label(model),label) { return .Some(model.clone()) }
+    }
+    .None
+}
+
+priv fn audit_declaration(catalog: ModelCheckCatalog,name: str) -> ModelReview fails { ModelDeclarationError } {
+    let found: Option<ModelReview> = .None
+    for entry in catalog.declarations {
+        if std.text.eq_ignore_ascii_case(model_label(entry.spec),name) ||
+            std.text.eq_ignore_ascii_case(entry.spec.name,name) {
+            if found.is_some() { fail ModelDeclarationError.Duplicate(name.clone()) }
+            found = .Some(entry.clone())
+        }
+    }
+    found ?? fail ModelDeclarationError.Unknown(name.clone())
+}
+
+priv fn audit_implicit(owner: ModelSpec,field: FieldSpec,target: ModelSpec) -> ModelSpec {
+    let first = std.text.lower(owner.name)
+    let second = std.text.lower(target.name)
+    if first == second {
+        first = "from_$first"
+        second = "to_$second"
+    }
+    ModelSpec { name: "${owner.name}_${field.name}", app_label: owner.app_label.clone(),
+        fields: [
+            FieldSpec { name: first.clone(),kind: .ForeignKey,target: model_label(owner),related_name: .Some("+") },
+            FieldSpec { name: second.clone(),kind: .ForeignKey,target: model_label(target),related_name: .Some("+") },
+        ], unique_together: [[first,second]] }
+}
+
+// Keep short relation names inside their owning app. A second app may
+// legitimately install another model with exactly the same class name.
+priv fn audit_qualify(model: ModelSpec) -> ModelSpec {
+    let spec = model.clone()
+    if spec.app_label.is_empty() { return spec }
+    for i in 0..spec.fields.len() {
+        let field = spec.fields[i].clone()
+        if !model_related(field) || field.target == "self" || field.target.is_empty() { continue }
+        spec.fields[i].target = audit_local_name(model,field.target)
+    }
+    spec
+}
+
+/// Resolve references after collecting the entire isolated registry, so
+/// strings, forward declarations and automatic intermediary models work.
+pub fn ModelCheckCatalog.new(entries: [ModelReview]) -> ModelCheckCatalog fails { ModelDeclarationError } {
+    let models: Vec<ModelSpec> = []
+    let declarations: Vec<ModelReview> = []
+    let names: Vec<str> = []
+    for item in entries {
+        let spec = audit_qualify(item.spec)
+        let label = model_label(spec)
+        let key = std.text.lower(label)
+        if names.contains(key) { fail ModelDeclarationError.Duplicate(label.clone()) }
+        names.push(move key)
+        let auto = 0u64
+        for field in spec.fields {
+            if field.kind == .Auto {
+                auto += 1
+                if auto > 1 {
+                    fail ModelDeclarationError.ValueError("Model $label can't have more than one auto-generated field.")
+                }
+            }
+        }
+        let linked: Vec<str> = []
+        for config in item.junctions {
+            if linked.contains(config.field) { fail ModelDeclarationError.Duplicate(config.field.clone()) }
+            if !(model_declared(spec,config.field) is .Some(field) && field.kind == .ManyToMany) {
+                fail ModelDeclarationError.Unknown(config.field.clone())
+            }
+            linked.push(config.field.clone())
+        }
+        let registered = item.clone()
+        registered.spec = spec.clone()
+        declarations.push(move registered)
+        models.push(move spec)
+    }
+    for item in entries {
+        for field in item.spec.fields {
+            if field.kind != .ManyToMany || audit_junction(item,field.name).is_some() { continue }
+            let target = audit_lookup(models,item.spec,field.target) ?? continue
+            let link = audit_implicit(item.spec,field,target)
+            let label = model_label(link)
+            let key = std.text.lower(label)
+            if names.contains(key) { fail ModelDeclarationError.Duplicate(label.clone()) }
+            names.push(move key)
+            declarations.push(ModelReview { spec: link.clone() })
+            models.push(move link)
+        }
+    }
+    ModelCheckCatalog { declarations,models }
+}
+
+pub fn ModelCheckCatalog.lookup(catalog: ModelCheckCatalog,owner: str,name: str) -> Option<ModelSpec>
+    fails { ModelDeclarationError } {
+    let declaration = audit_declaration(catalog,owner)?
+    audit_lookup(catalog.models,declaration.spec,name)
+}
+
+priv fn audit_names(item: ModelReview,mut issues: Vec<ModelCheck>) -> bool {
+    let spec = item.spec.clone()
+    let owner = spec.name.clone()
+    let label = std.text.lower(model_label(spec))
+    let aliases: Vec<(str,str)> = []
+    let shadowed = false
+    let has_key = false
+    for field in spec.fields {
+        if field.primary_key == .Some(true) || field.kind == .CompositeKey || field.kind == .Auto { has_key = true }
+    }
+    for field in spec.fields {
+        let name = field.name.clone()
+        if name == "id" && !has_key {
+            issues.push(model_problem(owner,"models.E004","'id' can only be used as a field name if the field also sets 'primary_key=True'."))
+        }
+        let column = if field.kind == .ForeignKey || field.kind == .OneToOne { "${name}_id" } else { name.clone() }
+        if name != column && item.properties.contains(column) {
+            issues.push(model_problem(owner,"models.E025","The property '$column' clashes with a related field accessor."))
+        }
+        for (alias,original) in aliases {
+            if alias == name || alias == column {
+                issues.push(model_problem("$owner.$name","models.E006","The field '$name' clashes with the field '$original' from model '$label'."))
+                shadowed = true
+                break
+            }
+        }
+        aliases.push((name.clone(),name.clone()))
+        if column != name { aliases.push((column.clone(),name.clone())) }
+    }
+    shadowed
+}
+
+priv fn audit_constraints(item: ModelReview,backend: ModelBackend,mut issues: Vec<ModelCheck>) {
+    let spec = item.spec.clone()
+    for rule in item.constraints {
+        if !rule.expressions.is_empty() && model_lacks(backend,.ExpressionIndexes) && !spec.required.contains(.ExpressionIndexes) {
+            issues.push(model_warning(spec.name,"models.W044","${backend.display} does not support unique constraints on expressions.",
+                .Some("A constraint won't be created. Silence this warning if you don't care about it.")))
+            continue
+        }
+        let refs = constraint_refs(rule)
+        for key in refs {
+            let path = key.split("__")
+            let base = path[0].clone()
+            model_local_field(spec,"constraints",base,mut issues)
+            if path.len() < 2 { continue }
+            let field = model_declared(spec,base) ?? continue
+            for i in 1..path.len() {
+                if field.transforms.contains(path[i]) { continue }
+                issues.push(model_problem(spec.name,"models.E041","'constraints' refers to the joined field '$key'."))
+                break
+            }
+        }
+    }
+}
+
+pub fn ModelCheckCatalog.check_field(catalog: ModelCheckCatalog,owner: str,name: str,backend: ModelBackend = ModelBackend {})
+    -> Vec<ModelCheck> fails { ModelDeclarationError } {
+    let item = audit_declaration(catalog,owner)?
+    for reference in item.references {
+        if reference.field == name { return audit_reference(catalog,item.spec,reference)? }
+    }
+    let field = model_declared(item.spec,name) ?? fail ModelDeclarationError.Unknown(name.clone())
+    let issues = field.check(item.spec.name,backend)
+    if model_related(field) { model_check_relation(item.spec,field,catalog.models,mut issues) }
+    if audit_junction(item,name) is .Some(join) { audit_through(catalog,item.spec,field,join,mut issues) }
+    issues
+}
+
+pub fn ModelCheckCatalog.check_model(catalog: ModelCheckCatalog,owner: str,backend: ModelBackend = ModelBackend {})
+    -> Vec<ModelCheck> fails { ModelDeclarationError } {
+    let item = audit_declaration(catalog,owner)?
+    let issues: Vec<ModelCheck> = []
+    if item.spec.abstract_model { return issues }
+    let shadowed = audit_names(item,mut issues)
+    for problem in item.spec.check(catalog.models,backend) {
+        // Django skips duplicate-column diagnostics after a field name clash.
+        if !shadowed || problem.id != "models.E007" { issues.push(problem.clone()) }
+    }
+    for reference in item.references {
+        issues.append_cloned(audit_reference(catalog,item.spec,reference)?)
+    }
+    let seen: Vec<(str,str,Option<Vec<Option<str>>>)> = []
+    for field in item.spec.fields {
+        let join = audit_junction(item,field.name) ?? continue
+        audit_through(catalog,item.spec,field,join,mut issues)
+        let model = audit_lookup(catalog.models,item.spec,join.through) ?? continue
+        let key = (audit_local_name(item.spec,field.target),model_label(model),join.links.clone())
+        if seen.contains(key) {
+            issues.push(model_problem(item.spec.name,"models.E003",
+                "The model has two identical many-to-many relations through the intermediate model '${model_label(model)}'."))
+        }
+        seen.push(move key)
+    }
+    audit_constraints(item,backend,mut issues)
+    issues
+}
+
+/// Register a transform on all matching local fields in this declaration.
+/// This keeps the check isolated from unrelated applications.
+pub fn ModelReview.register_transform(mut item: ModelReview,kind: DeclaredType,name: str)
+    fails { ModelDeclarationError } {
+    if name.is_empty() || name.contains("__") { fail ModelDeclarationError.ValueError("Invalid transform name.") }
+    for i in 0..item.spec.fields.len() {
+        if item.spec.fields[i].kind == kind && !item.spec.fields[i].transforms.contains(name) {
+            item.spec.fields[i].transforms.push(name.clone())
+        }
+    }
+}
