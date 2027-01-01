@@ -1,0 +1,231 @@
+namespace briar
+
+/// Implement this service with the application's trusted session lookup.
+/// Neither user IDs nor permissions should be accepted from request fields.
+pub shareable service EndpointUsers {
+    fn current(req: WebRequest) -> Result<User,bsqlite.Error>
+    fn has_permissions(user: User, names: Vec<str>) -> Result<bool,bsqlite.Error>
+}
+
+priv fn endpoint_session_user(file: str, req: WebRequest, database_backend: Option<str> = .None) -> User
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_database(file)?
+    defer bsqlite.Database.close(move db)
+    if database_backend is .Some(name) {
+        let chain = AuthBackends.new([AuthBackend.database(name)]) ?? fail bsqlite.Error.Usage
+        let identity = request_identity(mut db,req,.Some(move chain))?
+        return move identity.user
+    }
+    let identity = request_identity(mut db,req)?
+    // A cookie bound to a backend must never be treated as an ordinary
+    // session after that backend is disabled or removed from configuration.
+    if identity.session_key is .Some(key) {
+        let schema = db_rows(mut db,"SELECT type FROM sqlite_schema WHERE lower(name)='auth_session_backend'",[])?
+        if !schema.is_empty() {
+            if schema.len() != 1 || schema[0][0] != "table" { fail bsqlite.Error.Mismatch }
+            let rows = db_rows(mut db,"SELECT s.id FROM web_session s LEFT JOIN auth_session_backend b ON b.session_id=s.id WHERE s.session_key=? AND b.id IS NULL", [key.clone()])?
+            if rows.len() != 1 { return anonymous_user() }
+        }
+    }
+    move identity.user
+}
+
+priv fn endpoint_session_permissions(file: str, user: User, names: Vec<str>) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_database(file)?
+    defer bsqlite.Database.close(move db)
+    user.can_all(mut db,names)?
+}
+
+/// For file-backed applications using start_session(). Each worker opens
+/// its own connection. Backend-bound sessions require a matching provider.
+pub layer SessionEndpointUsers(move file: str): EndpointUsers
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    fn current(req: WebRequest) -> Result<User,bsqlite.Error> {
+        try endpoint_session_user(file,req)
+    }
+    fn has_permissions(user: User, names: Vec<str>) -> Result<bool,bsqlite.Error> {
+        try endpoint_session_permissions(file,user,names)
+    }
+}
+
+/// For AuthBackends.start() sessions bound to one configured database
+/// backend. Custom permission backends must supply their own EndpointUsers.
+pub layer BoundEndpointUsers(move file: str, move backend: str): EndpointUsers
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    fn current(req: WebRequest) -> Result<User,bsqlite.Error> {
+        try endpoint_session_user(file,req,.Some(backend.clone()))
+    }
+    fn has_permissions(user: User, names: Vec<str>) -> Result<bool,bsqlite.Error> {
+        try endpoint_session_permissions(file,user,names)
+    }
+}
+
+/// Named handlers can carry application state and run on worker tasks.
+/// Resolve only server-configured names. Unknown predicates must fail closed.
+pub shareable service EndpointHandlers {
+    fn invoke(name: str, req: WebRequest, user: User) -> http.Response
+    fn satisfies(name: str, user: User) -> Result<bool,bsqlite.Error>
+}
+
+/// For applications using only function views and built-in permission checks.
+pub layer FunctionEndpoints: EndpointHandlers {
+    fn invoke(_name: str, _req: WebRequest, _user: User) -> http.Response { http.Response.status(500) }
+    fn satisfies(_name: str, _user: User) -> Result<bool,bsqlite.Error> { .Err(.Usage) }
+}
+
+priv enum EndpointHandler {
+    Function(fn(WebRequest,User) -> http.Response),
+    Callable(str),
+    Task(str),
+}
+
+priv enum EndpointCondition { Login, Permissions(Vec<str>), Predicate(str,bool) }
+
+pub struct AuthRedirect {
+    pub login_url: str = "/accounts/login/",
+    pub redirect_parameter: str = "next",
+    pub return_origin: str = "",
+}
+
+priv struct EndpointGuard {
+    condition: EndpointCondition,
+    redirect: AuthRedirect,
+    raise_exception: bool = false,
+}
+
+/// Decorators wrap from the outside in. No wrapper can replace or remove
+/// checks already on the view. Login middleware metadata is independent.
+pub struct AuthEndpoint {
+    priv handler: EndpointHandler,
+    priv guards: Vec<EndpointGuard> = [],
+    priv middleware_login: bool = true,
+}
+
+pub fn AuthEndpoint.view(handler: fn(WebRequest,User) -> http.Response) -> AuthEndpoint {
+    AuthEndpoint { handler: .Function(handler) }
+}
+
+pub fn AuthEndpoint.callable(name: str) -> AuthEndpoint {
+    AuthEndpoint { handler: .Callable(name.clone()) }
+}
+
+pub fn AuthEndpoint.task(name: str) -> AuthEndpoint {
+    AuthEndpoint { handler: .Task(name.clone()) }
+}
+
+pub fn AuthEndpoint.is_async(view: AuthEndpoint) -> bool { view.handler is .Task(_) }
+
+pub fn AuthEndpoint.login_not_required(view: AuthEndpoint) -> AuthEndpoint {
+    let wrapped = view.clone()
+    wrapped.middleware_login = false
+    wrapped
+}
+
+pub fn AuthEndpoint.login_required(view: AuthEndpoint, redirect: AuthRedirect = AuthRedirect {}) -> AuthEndpoint {
+    let wrapped = view.clone()
+    wrapped.guards.push(EndpointGuard { condition: .Login, redirect: redirect.clone() })
+    wrapped
+}
+
+pub fn AuthEndpoint.permissions_required(view: AuthEndpoint, names: [str], raise_exception: bool = false,
+    redirect: AuthRedirect = AuthRedirect {}) -> AuthEndpoint {
+    let wrapped = view.clone()
+    wrapped.guards.push(EndpointGuard { condition: .Permissions(names.to_vec()), redirect: redirect.clone(), raise_exception })
+    wrapped
+}
+
+pub fn AuthEndpoint.permission_required(view: AuthEndpoint, name: str, raise_exception: bool = false,
+    redirect: AuthRedirect = AuthRedirect {}) -> AuthEndpoint {
+    view.permissions_required([name.clone()],raise_exception,redirect)
+}
+
+pub fn AuthEndpoint.user_passes_test(view: AuthEndpoint, name: str, scheduled: bool = false,
+    redirect: AuthRedirect = AuthRedirect {}) -> AuthEndpoint {
+    let wrapped = view.clone()
+    wrapped.guards.push(EndpointGuard { condition: .Predicate(name.clone(),scheduled), redirect: redirect.clone() })
+    wrapped
+}
+
+pub fn AuthEndpoint.login_rule(view: AuthEndpoint, route_name: str) -> LoginRule {
+    let rule = LoginRule { route_name: route_name.clone(), login_required: view.middleware_login }
+    if !view.guards.is_empty() {
+        let options = view.guards[view.guards.len()-1].redirect
+        rule.login_url = .Some(options.login_url.clone())
+        rule.redirect_field_name = .Some(options.redirect_parameter.clone())
+    }
+    rule
+}
+
+priv fn endpoint_identity(req: WebRequest, scheduled: bool)
+    -> Result<User,bsqlite.Error> needs { EndpointUsers, std.tasks.Tasks } {
+    if !scheduled { return EndpointUsers.current(req) }
+    scope {
+        let task = fork { EndpointUsers.current(req) }
+        task.join_ok()
+    }
+}
+
+priv fn endpoint_check(condition: EndpointCondition, user: User)
+    -> Result<bool,bsqlite.Error> needs { EndpointUsers, EndpointHandlers } {
+    match condition {
+        .Login => .Ok(user.is_authenticated() && user.active),
+        .Permissions(names) => EndpointUsers.has_permissions(user,names),
+        .Predicate(name,_) => EndpointHandlers.satisfies(name,user),
+    }
+}
+
+priv fn endpoint_allows(condition: EndpointCondition, user: User, scheduled: bool)
+    -> Result<bool,bsqlite.Error> needs { EndpointUsers, EndpointHandlers, std.tasks.Tasks } {
+    if !scheduled && !(condition is .Predicate(_,true)) { return endpoint_check(condition,user) }
+    scope {
+        let task = fork { endpoint_check(condition,user) }
+        task.join_ok()
+    }
+}
+
+priv fn endpoint_invoke(name: str, req: WebRequest, user: User)
+    -> http.Response needs { EndpointHandlers, std.tasks.Tasks } {
+    scope {
+        let task = fork { EndpointHandlers.invoke(name,req,user) }
+        task.join_ok()
+    }
+}
+
+/// Resolve once per request. A failed lookup or predicate stops dispatch.
+/// Task views run identity lookup, each check and the view in joined child
+/// tasks. Sync views can independently schedule an asynchronous predicate.
+pub fn AuthEndpoint.dispatch(view: AuthEndpoint, req: WebRequest)
+    -> http.Response needs { EndpointUsers, EndpointHandlers, std.tasks.Tasks }
+    fails { bsqlite.Error, AccessError } {
+    let scheduled = view.is_async()
+    let user = endpoint_identity(req,scheduled)?
+    if user.is_authenticated() && !user.active { fail AccessError.Denied("") }
+    let i = view.guards.len()
+    while i > 0 {
+        i -= 1
+        let guard = view.guards[i]
+        if guard.condition is .Permissions(names) {
+            if names.is_empty() { fail AccessError.InvalidConfiguration }
+            for name in names {
+                if !valid_permission(name) { fail AccessError.InvalidConfiguration }
+            }
+        }
+        if guard.condition is .Predicate(name,_) && name.trim().is_empty() {
+            fail AccessError.InvalidConfiguration
+        }
+        if endpoint_allows(guard.condition,user,scheduled)? { continue }
+        let policy = AccessPolicy { redirect_authenticated: true, raise_exception: guard.raise_exception,
+            login_url: guard.redirect.login_url.clone(), redirect_parameter: guard.redirect.redirect_parameter.clone(),
+            return_origin: guard.redirect.return_origin.clone() }
+        return access_denied(policy,user,req)?
+    }
+    match view.handler {
+        .Function(handler) => {
+            let response = handler(req.clone(),user.clone())
+            response.clone()
+        },
+        .Callable(name) => EndpointHandlers.invoke(name,req,user),
+        .Task(name) => endpoint_invoke(name,req,user),
+    }
+}

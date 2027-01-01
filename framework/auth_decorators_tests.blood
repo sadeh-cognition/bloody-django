@@ -1,0 +1,383 @@
+namespace briar
+
+// Adapted from tests/auth_tests/test_decorators.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See
+// compatibility/LICENSE.Django. The native coroutine equivalent is a
+// scoped task. Test dispatch as well as the wrapper's execution mode.
+
+priv fn endpoint_test_view(_req: WebRequest, user: User) -> http.Response {
+    http.Response.empty(200).with_header("X-Fixture-User",user.username)
+}
+
+priv fn endpoint_group_prefix(path: str, user: User) -> bool
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_database(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db_rows(mut db,"SELECT id FROM auth_group WHERE lower(substr(name,1,length(?)))=lower(?) LIMIT 1",
+        [user.username.clone(),user.username.clone()])?
+    !rows.is_empty()
+}
+
+priv layer DecoratorApplication(move file: str, move marker: str): EndpointHandlers
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, EndpointUsers } {
+    fn invoke(name: str, req: WebRequest, user: User) -> http.Response {
+        if name != "example" { return http.Response.status(404) }
+        endpoint_test_view(req,user).with_header("X-Fixture-Callable",marker)
+    }
+    fn satisfies(name: str, user: User) -> Result<bool,bsqlite.Error> {
+        match name {
+            "all" => .Ok(true),
+            "group_prefix" => try endpoint_group_prefix(file,user),
+            "can_add" => EndpointUsers.has_permissions(user,["auth_tests.add_customuser"]),
+            _ => .Err(.Usage),
+        }
+    }
+}
+
+priv fn endpoint_fixture(file: str, login: bool = false, both: bool = false) -> (WebRequest,WebRequest)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, PasswordEngine } fails { bsqlite.Error } {
+    let db = open_database(file)?
+    defer bsqlite.Database.close(move db)
+    db_migrate(mut db,[Migration { version: 1, models: auth_models() }],1)?
+    let principal = if login {
+        backend_principal(mut db,"testclient","password")?
+    } else {
+        access_test_user(mut db)?
+    }
+    let key = start_session(mut db,principal,"")?
+    let first = generic_request(.Get,"/rand")
+    first.cookies = "sessionid=$key"
+    let second = generic_request(.Get,"/rand")
+    if both {
+        let other = backend_principal(mut db,"jim","qwerty")?
+        let second_key = start_session(mut db,other,"")?
+        second.cookies = "sessionid=$second_key"
+        let _ = create_group(mut db,"Joe group")?
+    }
+    (move first,move second)
+}
+
+priv fn endpoint_test_login_redirect(response: http.Response, url: str) {
+    assert response.status == 302
+    assert response.header("Location") == .Some("$url?next=/rand")
+    assert response.header("X-Fixture-User").is_none()
+    assert response.header("X-Fixture-Callable").is_none()
+}
+
+priv fn endpoint_test_identity(response: http.Response, name: str) {
+    assert response.status == 200
+    assert response.header("X-Fixture-User") == .Some(name.clone())
+}
+
+priv fn endpoint_test_login(view: AuthEndpoint, required: bool, named: bool, url: str = "/accounts/login/")
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, PasswordEngine, std.tasks.Tasks, std.sys.Env }
+    fails { bsqlite.Error, AccessError, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("loginview")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let file = dir.join("users.db") ?? fail bsqlite.Error.Io
+    let (signed_in,anon) = endpoint_fixture(file,true)?
+    let rule = view.login_rule("example")
+    assert rule.login_required == required
+    provide { SessionEndpointUsers(file.clone()), DecoratorApplication(file.clone(),"sample") } {
+        let response = view.dispatch(anon)?
+        if required {
+            assert rule.login_url == .Some(url.clone())
+            endpoint_test_login_redirect(response,url)
+        } else {
+            assert response.status == 200
+        }
+        let reply = view.dispatch(signed_in)?
+        endpoint_test_identity(reply,"testclient")
+        assert reply.header("X-Fixture-Callable").is_some() == named
+        if named { assert reply.header("X-Fixture-Callable") == .Some("sample") }
+    }
+}
+
+test "django auth_tests.test_decorators.LoginRequiredTestCase.test_callable" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let view = AuthEndpoint.callable("example").login_required()
+        endpoint_test_login(view,true,true)?
+    }
+}
+
+test "django auth_tests.test_decorators.LoginRequiredTestCase.test_view" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let view = AuthEndpoint.view(endpoint_test_view).login_required()
+        endpoint_test_login(view,true,false)?
+    }
+}
+
+test "django auth_tests.test_decorators.LoginNotRequiredTestCase.test_callable" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let view = AuthEndpoint.callable("example").login_not_required()
+        endpoint_test_login(view,false,true)?
+    }
+}
+
+test "django auth_tests.test_decorators.LoginNotRequiredTestCase.test_view" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let view = AuthEndpoint.view(endpoint_test_view).login_not_required()
+        endpoint_test_login(view,false,false)?
+    }
+}
+
+test "django auth_tests.test_decorators.LoginRequiredTestCase.test_wrapped_sync_function_is_not_coroutine_function" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let wrapped = AuthEndpoint.view(endpoint_test_view).login_required()
+        assert !wrapped.is_async()
+        endpoint_test_login(wrapped,true,false)?
+    }
+}
+
+test "django auth_tests.test_decorators.LoginRequiredTestCase.test_wrapped_async_function_is_coroutine_function" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let wrapped = AuthEndpoint.task("example").login_required()
+        assert wrapped.is_async()
+        endpoint_test_login(wrapped,true,true)?
+    }
+}
+
+test "django auth_tests.test_decorators.LoginRequiredTestCase.test_login_required_async_view" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let view = AuthEndpoint.task("example").login_required()
+        endpoint_test_login(view,true,true)?
+    }
+}
+
+test "django auth_tests.test_decorators.LoginRequiredTestCase.test_login_required_next_url_async_view" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let view = AuthEndpoint.task("example").login_required(AuthRedirect { login_url: "/somewhere/" })
+        endpoint_test_login(view,true,true,"/somewhere/")?
+    }
+}
+
+priv fn endpoint_test_grants(view: AuthEndpoint)
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, PasswordEngine, std.tasks.Tasks, std.sys.Env }
+    fails { bsqlite.Error, AccessError, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("grantview")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let file = dir.join("users.db") ?? fail bsqlite.Error.Io
+    let (joe,_) = endpoint_fixture(file)?
+    provide { SessionEndpointUsers(file.clone()), DecoratorApplication(file.clone(),"sample") } {
+        endpoint_test_identity(view.dispatch(joe)?,"joe")
+    }
+}
+
+// Django checks the wrapper type with an empty list. Briar additionally
+// rejects empty permission configurations when an endpoint is invoked.
+priv fn endpoint_test_empty_permissions(view: AuthEndpoint)
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, PasswordEngine, std.tasks.Tasks, std.sys.Env }
+    fails { bsqlite.Error, AccessError, std.sys.IoError } {
+    endpoint_test_grants(view) catch {
+        AccessError.InvalidConfiguration => return,
+        e => fail e
+    }
+    assert false
+}
+
+test "django auth_tests.test_decorators.PermissionsRequiredDecoratorTest.test_wrapped_sync_function_is_not_coroutine_function" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let wrapped = AuthEndpoint.view(endpoint_test_view).permissions_required([])
+        assert !wrapped.is_async()
+        endpoint_test_empty_permissions(wrapped)?
+    }
+}
+
+test "django auth_tests.test_decorators.PermissionsRequiredDecoratorTest.test_wrapped_async_function_is_coroutine_function" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let wrapped = AuthEndpoint.task("example").permissions_required([])
+        assert wrapped.is_async()
+        endpoint_test_empty_permissions(wrapped)?
+    }
+}
+
+test "django auth_tests.test_decorators.PermissionsRequiredDecoratorTest.test_many_permissions_pass_async_view" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let view = AuthEndpoint.task("example").permissions_required(access_test_permissions())
+        endpoint_test_grants(view)?
+    }
+}
+
+test "django auth_tests.test_decorators.PermissionsRequiredDecoratorTest.test_many_permissions_in_set_pass_async_view" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let names: Set<str> = Set.new()
+        for name in access_test_permissions() { let _ = names.insert(name.clone()) }
+        let view = AuthEndpoint.task("example").permissions_required(names.items())
+        endpoint_test_grants(view)?
+    }
+}
+
+test "django auth_tests.test_decorators.PermissionsRequiredDecoratorTest.test_single_permission_pass_async_view" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let view = AuthEndpoint.task("example").permission_required("auth_tests.add_customuser")
+        endpoint_test_grants(view)?
+    }
+}
+
+test "django auth_tests.test_decorators.PermissionsRequiredDecoratorTest.test_permissioned_denied_redirect_async_view" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("denied")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("users.db") ?? fail bsqlite.Error.Io
+        let (joe,_) = endpoint_fixture(file)?
+        let names = access_test_permissions()
+        names.push("nonexistent-permission")
+        let view = AuthEndpoint.task("example").permissions_required(names)
+        provide { SessionEndpointUsers(file.clone()), DecoratorApplication(file.clone(),"sample") } {
+            endpoint_test_login_redirect(view.dispatch(joe)?,"/accounts/login/")
+        }
+    }
+}
+
+test "django auth_tests.test_decorators.PermissionsRequiredDecoratorTest.test_permissioned_denied_exception_raised_async_view" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("forbidden")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("users.db") ?? fail bsqlite.Error.Io
+        let (joe,_) = endpoint_fixture(file)?
+        let names = access_test_permissions()
+        names.push("nonexistent-permission")
+        let view = AuthEndpoint.task("example").permissions_required(names,true)
+        provide { SessionEndpointUsers(file.clone()), DecoratorApplication(file.clone(),"sample") } {
+            let denied = false
+            let _ = view.dispatch(joe) catch {
+                AccessError.Denied(_) => { denied = true; http.Response.status(403) },
+                e => fail e
+            }
+            assert denied
+        }
+    }
+}
+
+test "django auth_tests.test_decorators.UserPassesTestDecoratorTest.test_wrapped_sync_function_is_not_coroutine_function" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let wrapped = AuthEndpoint.view(endpoint_test_view).user_passes_test("all")
+        assert !wrapped.is_async()
+        endpoint_test_grants(wrapped)?
+    }
+}
+
+test "django auth_tests.test_decorators.UserPassesTestDecoratorTest.test_wrapped_async_function_is_coroutine_function" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let wrapped = AuthEndpoint.task("example").user_passes_test("all")
+        assert wrapped.is_async()
+        endpoint_test_grants(wrapped)?
+    }
+}
+
+priv fn endpoint_test_predicate(view: AuthEndpoint)
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, PasswordEngine, std.tasks.Tasks, std.sys.Env }
+    fails { bsqlite.Error, AccessError, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("predicate")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let file = dir.join("users.db") ?? fail bsqlite.Error.Io
+    let (joe,jim) = endpoint_fixture(file,false,true)?
+    provide { SessionEndpointUsers(file.clone()), DecoratorApplication(file.clone(),"sample") } {
+        endpoint_test_identity(view.dispatch(joe)?,"joe")
+        endpoint_test_login_redirect(view.dispatch(jim)?,"/accounts/login/")
+    }
+}
+
+test "django auth_tests.test_decorators.UserPassesTestDecoratorTest.test_decorator" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let view = AuthEndpoint.view(endpoint_test_view).user_passes_test("group_prefix")
+        endpoint_test_predicate(view)?
+    }
+}
+
+test "django auth_tests.test_decorators.UserPassesTestDecoratorTest.test_decorator_async_test_func" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let view = AuthEndpoint.view(endpoint_test_view).user_passes_test("can_add",true)
+        assert !view.is_async()
+        endpoint_test_predicate(view)?
+    }
+}
+
+test "django auth_tests.test_decorators.UserPassesTestDecoratorTest.test_decorator_async_view" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let view = AuthEndpoint.task("example").user_passes_test("group_prefix")
+        endpoint_test_predicate(view)?
+    }
+}
+
+test "django auth_tests.test_decorators.UserPassesTestDecoratorTest.test_decorator_async_view_async_test_func" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let view = AuthEndpoint.task("example").user_passes_test("can_add",true)
+        assert view.is_async()
+        endpoint_test_predicate(view)?
+    }
+}
+
+test "auth endpoints enforce existing guards even on public middleware routes and observe grant revocation" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("stacked")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("users.db") ?? fail bsqlite.Error.Io
+        let (joe,anon) = endpoint_fixture(file)?
+        let db = open_database(file)?
+        defer bsqlite.Database.close(move db)
+        let user = find_user(mut db,"joe")? ?? fail bsqlite.Error.NotFound
+        let user_id = std.num.parse_i64(user.id) ?? fail bsqlite.Error.Corrupt
+        let base = AuthEndpoint.task("example").permission_required("auth_tests.add_customuser")
+        let view = base.login_required(AuthRedirect { login_url: "/sign-in/" }).login_not_required()
+        assert base.login_rule("base").login_required && !view.login_rule("example").login_required
+        provide { SessionEndpointUsers(file.clone()), DecoratorApplication(file.clone(),"sample") } {
+            endpoint_test_login_redirect(view.dispatch(anon)?,"/sign-in/")
+            endpoint_test_identity(view.dispatch(joe)?,"joe")
+            assert revoke_user(mut db,user_id,"auth_tests.add_customuser")?
+            endpoint_test_login_redirect(view.dispatch(joe)?,"/accounts/login/")
+            assert grant_user(mut db,user_id,"auth_tests.add_customuser")?
+            endpoint_test_identity(view.dispatch(joe)?,"joe")
+            assert set_user_active(mut db,user_id,false)? == 1
+            endpoint_test_login_redirect(view.dispatch(joe)?,"/sign-in/")
+        }
+    }
+}
+
+test "auth endpoint database providers cannot silently drop a session's backend binding" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("bound")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("users.db") ?? fail bsqlite.Error.Io
+        let db = open_database(file)?
+        defer bsqlite.Database.close(move db)
+        let models = auth_models()
+        models.push(backend_session_model())
+        db_migrate(mut db,[Migration { version: 1, models }],1)?
+        let user = backend_principal(mut db,"joe")?
+        let chain = AuthBackends.new([AuthBackend.database("app.Database")])?
+        let key = chain.start(mut db,user)?
+        let req = generic_request(.Get,"/rand")
+        req.cookies = "sessionid=$key"
+        let view = AuthEndpoint.view(endpoint_test_view).login_required()
+        provide { FunctionEndpoints, SessionEndpointUsers(file.clone()) } {
+            endpoint_test_login_redirect(view.dispatch(req)?,"/accounts/login/")
+        }
+        provide { FunctionEndpoints, BoundEndpointUsers(file.clone(),"former.Database") } {
+            endpoint_test_login_redirect(view.dispatch(req)?,"/accounts/login/")
+        }
+        provide { FunctionEndpoints, BoundEndpointUsers(file.clone(),"app.Database") } {
+            endpoint_test_identity(view.dispatch(req)?,"joe")
+            end_session(mut db,key)?
+            endpoint_test_login_redirect(view.dispatch(req)?,"/accounts/login/")
+        }
+    }
+}
+
+test "auth task endpoint propagates predicate failures without invoking the view" {
+    provide { std.sys.Host, PasswordEngine, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("predicate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("users.db") ?? fail bsqlite.Error.Io
+        let (joe,_) = endpoint_fixture(file)?
+        let view = AuthEndpoint.task("example").user_passes_test("not-registered",true)
+        provide { SessionEndpointUsers(file.clone()), DecoratorApplication(file.clone(),"sample") } {
+            let errored = false
+            let _ = view.dispatch(joe) catch {
+                bsqlite.Error.Usage => { errored = true; http.Response.status(500) },
+                e => fail e
+            }
+            assert errored
+        }
+    }
+}
