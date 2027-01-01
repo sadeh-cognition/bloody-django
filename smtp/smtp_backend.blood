@@ -1,0 +1,149 @@
+namespace briar
+
+// SMTP lifecycle adapted from django/core/mail/backends/smtp.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq,std.Show)
+pub enum SmtpError {
+    Configuration(str), Unsupported(str), Transport, Tls, Disconnected, Protocol,
+    Rejected(u16), Message(EmailError),
+}
+
+/// Values supplied by the application's EMAIL_* settings. Timeout is in
+/// seconds. Credentials are excluded from the transport's connect options.
+pub struct SmtpSettings {
+    pub host: str = "localhost",
+    pub port: u16 = 25,
+    pub local_hostname: str = "localhost",
+    pub username: str = "",
+    pub password: str = "",
+    pub use_tls: bool = false,
+    pub use_ssl: bool = false,
+    pub timeout: Option<u64> = .None,
+    pub ssl_keyfile: Option<str> = .None,
+    pub ssl_certfile: Option<str> = .None,
+    pub fail_silently: bool = false,
+}
+
+/// An explicit empty credential overrides a nonempty setting.
+pub struct SmtpOverrides {
+    pub host: Option<str> = .None,
+    pub port: Option<u16> = .None,
+    pub username: Option<str> = .None,
+    pub password: Option<str> = .None,
+    pub use_tls: Option<bool> = .None,
+    pub use_ssl: Option<bool> = .None,
+    pub timeout: Option<u64> = .None,
+    pub ssl_keyfile: Option<str> = .None,
+    pub ssl_certfile: Option<str> = .None,
+    pub fail_silently: Option<bool> = .None,
+}
+
+pub struct SmtpEndpoint {
+    pub host: str,
+    pub port: u16,
+    pub use_ssl: bool,
+    pub timeout: Option<u64>,
+    pub ssl_keyfile: Option<str>,
+    pub ssl_certfile: Option<str>,
+}
+
+pub fn SmtpSettings.resolve(settings: SmtpSettings, options: SmtpOverrides) -> SmtpSettings fails { SmtpError } {
+    let result = settings.clone()
+    if options.host is .Some(host) && !host.is_empty() { result.host = host.clone() }
+    if options.port is .Some(port) && port > 0 { result.port = port }
+    if options.username is .Some(name) { result.username = name.clone() }
+    if options.password is .Some(password) { result.password = password.clone() }
+    if options.use_tls is .Some(value) { result.use_tls = value }
+    if options.use_ssl is .Some(value) { result.use_ssl = value }
+    if options.fail_silently is .Some(value) { result.fail_silently = value }
+    if options.timeout.is_some() { result.timeout = options.timeout }
+    if options.ssl_keyfile.is_some() { result.ssl_keyfile = options.ssl_keyfile.clone() }
+    if options.ssl_certfile.is_some() { result.ssl_certfile = options.ssl_certfile.clone() }
+    if result.use_ssl && result.use_tls {
+        fail SmtpError.Configuration("EMAIL_USE_TLS/EMAIL_USE_SSL are mutually exclusive, so only set one of those settings to True.")
+    }
+    if result.timeout is .Some(n) && (n == 0 || n > 86400) {
+        fail SmtpError.Configuration("SMTP timeout must be between 1 and 86400 seconds.")
+    }
+    if result.host.is_empty() || result.host.len() > 255 || !mail_header(result.host) || result.port == 0 {
+        fail SmtpError.Configuration("Invalid SMTP endpoint.")
+    }
+    if !mail_header(result.username) || !mail_header(result.password) || result.username.len() + result.password.len() > 360 {
+        fail SmtpError.Configuration("Invalid SMTP credentials.")
+    }
+    result.local_hostname = mail_id_domain(settings.local_hostname) ?? fail SmtpError.Configuration("Invalid EHLO name.")
+    result
+}
+
+priv fn smtp_endpoint(settings: SmtpSettings) -> SmtpEndpoint {
+    SmtpEndpoint { host: settings.host.clone(),port: settings.port,use_ssl: settings.use_ssl,
+        timeout: settings.timeout,ssl_keyfile: settings.ssl_keyfile.clone(),ssl_certfile: settings.ssl_certfile.clone() }
+}
+
+/// Opaque provider handle or owned socket. A provider may set verified only
+/// after authenticating the requested server using a trusted TLS connection.
+/// It must implement its own certificate handling or reject the request.
+pub linear struct SmtpWireConnection {
+    pub socket: Option<std.os.Fd> = .None,
+    pub encrypted: Option<http.Socket> = .None,
+    pub token: u64 = 0,
+    pub verified: bool = false,
+    pub timeout: Option<u64> = .None,
+}
+
+/// An empty frame reads the server greeting. Other exchanges send a complete
+/// command or DATA frame and return exactly one complete CRLF reply. Never
+/// log frame contents. They may include private messages and credentials.
+pub shareable service SmtpWire {
+    fn connect(endpoint: SmtpEndpoint) -> SmtpWireConnection from {} fails { SmtpError }
+    fn exchange(mut connection: SmtpWireConnection, frame: [u8]) -> str from {} fails { SmtpError }
+    fn upgrade(mut connection: SmtpWireConnection, endpoint: SmtpEndpoint) fails { SmtpError }
+    fn release(move connection: SmtpWireConnection)
+}
+
+@derive(Copy,std.Eq,std.Show)
+pub struct SmtpSessionInfo {
+    pub generation: u64,
+    pub timeout: Option<u64>,
+    pub verified: bool,
+    pub connected: bool,
+}
+
+pub linear struct SmtpBackend {
+    priv config: SmtpSettings,
+    priv socket: Option<SmtpWireConnection> = .None,
+    priv ready: bool = false,
+    priv quit_allowed: bool = false,
+    priv generation: u64 = 0,
+    pub fail_silently: bool,
+}
+
+pub fn SmtpBackend.new(settings: SmtpSettings = SmtpSettings {},options: SmtpOverrides = SmtpOverrides {})
+    -> SmtpBackend fails { SmtpError } {
+    let config = settings.resolve(options)?
+    let silent = config.fail_silently
+    SmtpBackend { config: move config,fail_silently: silent }
+}
+
+pub fn SmtpBackend.settings(backend: SmtpBackend) -> SmtpSettings {
+    let config = backend.config.clone()
+    config.fail_silently = backend.fail_silently
+    config
+}
+
+priv fn smtp_info(backend: SmtpBackend) -> Option<SmtpSessionInfo> {
+    if backend.socket is .Some(wire) {
+        return .Some(SmtpSessionInfo { generation: backend.generation,timeout: wire.timeout,
+            verified: wire.verified,connected: wire.socket.is_some() || wire.encrypted.is_some() || wire.token != 0 })
+    }
+    .None
+}
+
+pub fn SmtpBackend.connection(backend: SmtpBackend) -> Option<SmtpSessionInfo> {
+    if backend.ready { smtp_info(backend) } else { .None }
+}
+
+pub fn SmtpBackend.partial_connection(backend: SmtpBackend) -> Option<SmtpSessionInfo> {
+    if !backend.ready { smtp_info(backend) } else { .None }
+}

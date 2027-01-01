@@ -1,0 +1,149 @@
+namespace briar
+
+/// Prepare a single DATA frame from the framework's validated MIME tree.
+/// Dot-stuff only whole lines. A message needn't end with a line break.
+priv fn smtp_frame(mime: MimePart) -> str fails { SmtpError } {
+    let part = mime.clone()
+    smtp_seven_bit(mut part)?
+    let source = part.as_string()
+    if !std.text.is_ascii(source) { fail SmtpError.Message(.InvalidContent) }
+    if source.len() > 33554432 { fail SmtpError.Message(.TooLarge) }
+    let wire = ""
+    let start = 0u64
+    for i in 0..source.len() {
+        let c = source.byte(i)
+        if c == '\r' && (i+1 == source.len() || source.byte(i+1) != '\n') { fail SmtpError.Protocol }
+        if c != '\n' { continue }
+        if i == 0 || source.byte(i-1) != '\r' { fail SmtpError.Protocol }
+        if i-1-start > 998 { fail SmtpError.Message(.TooLarge) }
+        if source.byte(start) == '.' { wire.push(".") }
+        wire.push(source[start..i+1])
+        start = i+1
+    }
+    if start < source.len() {
+        if source.len()-start > 998 { fail SmtpError.Message(.TooLarge) }
+        if source.byte(start) == '.' { wire.push(".") }
+        wire.push(source[start..source.len()])
+        wire.push("\r\n")
+    }
+    wire.push(".\r\n")
+    wire
+}
+
+priv fn smtp_envelope(mut wire: SmtpWireConnection,delivery: MailDelivery,frame: str)
+    needs { SmtpWire } fails { SmtpError } {
+    let sender = delivery.sender.clone()
+    smtp_expect(smtp_exchange(mut wire,"MAIL FROM:<$sender>\r\n")?,250)?
+    let accepted = false
+    let rejected = 550u16
+    for recipient in delivery.recipients {
+        let address = recipient.clone()
+        let rcpt = smtp_exchange(mut wire,"RCPT TO:<$address>\r\n")?
+        if rcpt.code == 250 || rcpt.code == 251 { accepted = true }
+        else if rcpt.code == 421 { fail SmtpError.Disconnected }
+        else if rcpt.code >= 400 { rejected = rcpt.code }
+        else { fail SmtpError.Protocol }
+    }
+    if !accepted { fail SmtpError.Rejected(rejected) }
+    smtp_expect(smtp_exchange(mut wire,"DATA\r\n")?,354)?
+    smtp_expect(smtp_exchange(mut wire,frame)?,250)?
+}
+
+priv fn smtp_submit(mut backend: SmtpBackend,delivery: MailDelivery) needs { SmtpWire } fails { SmtpError } {
+    let frame = smtp_frame(delivery.mime)?
+    let .Some(wire) = std.mem.replace(mut backend.socket,.None) else { fail SmtpError.Disconnected }
+    let result = try smtp_envelope(mut wire,delivery,frame)
+    if result is .Err(reason) {
+        if reason is .Rejected(_) {
+            let reset = try smtp_exchange(mut wire,"RSET\r\n")
+            if reset is .Ok(reply) && reply.code == 250 {
+                smtp_install(mut backend,move wire)
+                fail reason.clone()
+            }
+        }
+        // Never reuse a connection with an unknown command/DATA boundary.
+        backend.ready = false
+        backend.quit_allowed = false
+        SmtpWire.release(move wire)
+        fail reason.clone()
+    }
+    smtp_install(mut backend,move wire)
+}
+
+priv fn smtp_batch(mut backend: SmtpBackend,emails: [EmailMessage]) -> u64
+    needs { SmtpWire,std.sys.Random,std.sys.Clock } fails { SmtpError } {
+    let count = 0u64
+    for message in emails {
+        if !backend.ready { break }
+        if message.to.len()+message.cc.len()+message.bcc.len()+message.reply_to.len() > 500 {
+            fail SmtpError.Message(.TooLarge)
+        }
+        let addresses = message.recipients()
+        if addresses.is_empty() { continue }
+        // Address and header validation failures are never suppressed,
+        // even when a caller opts out of delivery errors.
+        let delivery = smtp_prepare(message,addresses) catch { e => fail SmtpError.Message(e) }
+        smtp_submit(mut backend,delivery) catch {
+            SmtpError.Message(reason) => fail SmtpError.Message(reason),
+            error => { if backend.fail_silently { continue }; fail error },
+        }
+        count += 1
+    }
+    count
+}
+
+/// A successful open is distinct from merely having a socket. An
+/// application-supplied opener can defer a batch by returning None even
+/// when it retained the current connection for a subsequent attempt.
+pub fn SmtpBackend.send_with(mut backend: SmtpBackend,emails: [EmailMessage],
+    opener: |mut SmtpBackend| -> Result<Option<bool>,SmtpError> from { opener }) -> u64
+    needs { SmtpWire,std.sys.Random,std.sys.Clock } fails { SmtpError } {
+    if emails.len == 0 { return 0 }
+    let .Some(created) = opener(mut backend)? else { return 0 }
+    if !backend.ready { return 0 }
+    let result = try smtp_batch(mut backend,emails)
+    if created {
+        let cleanup = try backend.close()
+        if result.is_ok() { cleanup? }
+    }
+    result?
+}
+
+/// Send a batch, closing only a connection opened by this call. Owned
+/// mutable access serializes use of the session, including error cleanup.
+pub fn SmtpBackend.send_messages(mut backend: SmtpBackend,emails: [EmailMessage]) -> u64
+    needs { SmtpWire,std.sys.Random,std.sys.Clock } fails { SmtpError } {
+    backend.send_with(emails,|mut session: SmtpBackend| -> Result<Option<bool>,SmtpError> { try session.open() })?
+}
+
+/// SMTP envelopes are validated before MIME construction, independently
+/// of visible From/To header overrides. A blind recipient is never allowed
+/// to bypass address validation or alter a subsequent protocol command.
+priv fn smtp_prepare(email: EmailMessage,addresses: [str]) -> MailDelivery
+    needs { std.sys.Random,std.sys.Clock } fails { EmailError } {
+    let sender = mail_address(email.from_email,email.encoding.charset)?.bare
+    let recipients: Vec<str> = []
+    for address in addresses {
+        recipients.push(mail_address(address,email.encoding.charset)?.bare.clone())
+    }
+    let mime = email.message()?
+    MailDelivery { sender,recipients,original: email.clone(),mime }
+}
+
+/// Use the 7-bit transport subset even when 8BITMIME isn't advertised.
+/// Encode text leaves without changing their declared character set.
+/// Embedded messages with non-ASCII bytes need a different transport.
+priv fn smtp_seven_bit(mut part: MimePart) fails { SmtpError } {
+    if !part.parts.is_empty() {
+        for child in mut part.parts { smtp_seven_bit(mut child)? }
+        return
+    }
+    if part.header("Content-Transfer-Encoding") == .Some("8bit") || part.payload.contains("\0") {
+        if !part.mimetype.starts_with("text/") { fail SmtpError.Message(.InvalidContent) }
+        let encoded = mail_qp_bytes(std.bytes.of_str(part.payload))
+        part.payload = move encoded
+        mail_set_header(mut part,"Content-Transfer-Encoding","quoted-printable") catch {
+            e => fail SmtpError.Message(e),
+        }
+    }
+}

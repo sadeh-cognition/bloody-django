@@ -2,6 +2,8 @@
 
 Use `EmailMessage` to compose UTF-8 mail. The API separates the message seen by readers from the envelope used for delivery. It works with an explicit in-memory outbox or an application-supplied transport. The existing `Email` type and its plain-text `MailBackend` remain available to queued jobs.
 
+See the [optional SMTP adapter](smtp.md) for a loopback relay and a comparison with Django.
+
 ## Compose and inspect
 
 ```blood

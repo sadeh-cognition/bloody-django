@@ -17,7 +17,7 @@ tracks historical findings and how to inspect shared test bodies.
 Run `python3 scripts/review_dashboard.py /tmp/briar-review` from a verified
 Git checkout with a new output directory. Open `index.html` there to filter
 by Django app, method, source file, adapter or review status. The report
-checks the core, PostgreSQL, GIS and gettext evidence before exporting. A generated
+checks the core, PostgreSQL, GIS, gettext, documentation and SMTP evidence before exporting. A generated
 report can show incomplete coverage. Use
 `python3 scripts/postgres_report.py --require-complete` for the strict check.
 
@@ -80,7 +80,7 @@ Visit [Notebook](http://127.0.0.1:8000/). The generator requires a new directory
 | Sitemaps, RSS and Atom | [Publishing](docs/publishing.md) · [Sites and feeds](docs/publication.md) · [Site directory](docs/sites.md) |
 | In-process requests and redirects | [Native test client](docs/testing.md) · [Client sessions and uploads](docs/client-services.md) |
 | GNU gettext | [Catalog compilation and translation verification](docs/gettext.md) |
-| Admin views | [Documentation and staff access](docs/admin-docs.md) · [Keyed inlines](docs/admin-keyed-inlines.md) · [Query tracing and routing](docs/admin-query-views.md) · [Autocomplete](docs/admin-inline-choices.md#autocomplete) |
+| Admin views | [Documentation](docs/admin-docs.md) · [Staff access and user editing](docs/admin-handlers.md) · [Keyed inlines](docs/admin-keyed-inlines.md) · [Query tracing and routing](docs/admin-query-views.md) · [Autocomplete](docs/admin-inline-choices.md#autocomplete) |
 | Optional GIS utilities | [Measurements, envelopes, coordinate lists, geometry validation and GDAL driver lookup](docs/gis.md) |
 | PostgreSQL adapter and verification | [Feature guides, known limits and replay instructions](docs/postgres-ports.md) |
 | Native Django test ports | [Test mapping and remaining work](docs/porting.md) · [Source-by-source results](compatibility/reports/port-status.csv) · [SQLite executions by area](compatibility/reports/runtime-areas.csv) · [Replacement audit](docs/placeholder-audit.md) |
@@ -94,11 +94,11 @@ Use Python 3.12 and [uv](https://docs.astral.sh/uv/) in addition to the build to
 bash scripts/verify.sh
 ```
 
-The combined verification with `--postgres` also runs the [GIS suite](docs/gis.md), which requires `libgdal-dev`, `libgeos-dev`, `libspatialite-dev`, `libsqlite3-dev`, `libsqlite3-mod-spatialite` and `binutils` on Ubuntu 24.04. The [gettext checks](docs/gettext.md) use the Ubuntu `gettext` package. For the additional browser and PostgreSQL checks, install the Playwright browser shown in the [compatibility guide](compatibility/README.md) and have local Docker images for `postgres:16` and `postgres:17`. For the loopback proxy test, make Nginx and OpenSSL available on the command path or set `NGINX` to the Nginx binary. Run `bash scripts/verify.sh --browser --postgres --gettext --edge --load` for the complete local checks, including a two-minute read/write test and the [operating checks](docs/operations.md). The [CI workflow](.github/workflows/verify.yml) defines the same checks for a Linux runner.
+The combined verification with `--postgres` also runs the [GIS suite](docs/gis.md), which requires `libgdal-dev`, `libgeos-dev`, `libspatialite-dev`, `libsqlite3-dev`, `libsqlite3-mod-spatialite` and `binutils` on Ubuntu 24.04. The [gettext checks](docs/gettext.md) use the Ubuntu `gettext` package. Combined verification also installs the pinned Python dependencies temporarily for the [documentation replay](docs/admin-docs.md) and [local SMTP comparison](docs/smtp.md). For the additional browser and PostgreSQL checks, install the Playwright browser shown in the [compatibility guide](compatibility/README.md) and have local Docker images for `postgres:16` and `postgres:17`. For the loopback proxy test, make Nginx and OpenSSL available on the command path or set `NGINX` to the Nginx binary. Run `bash scripts/verify.sh --browser --postgres --gettext --edge --load` for the complete local checks, including a two-minute read/write test and the [operating checks](docs/operations.md). The [CI workflow](.github/workflows/verify.yml) defines the same checks for a Linux runner.
 
 ## Package the checked build
 
-After a successful verification including `--postgres --edge --load`, measure the executable and bundle it with the source, guides, licenses and selected test reports. These commands require Linux or WSL with Python 3.12. Run them from the project root.
+After a successful verification including `--postgres --gettext --edge --load`, measure the executable and bundle it with the source, guides, licenses and selected test reports. These commands require Linux or WSL with Python 3.12. Run them from the project root.
 
 ```sh
 (cd compatibility && UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference" uv run --locked python benchmark.py --requests 150 --report ../docs/benchmark.json)

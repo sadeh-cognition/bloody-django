@@ -1,0 +1,85 @@
+namespace briar
+
+// Experimental implicit TLS for a loopback SMTP relay. Blood 0.0.26 TLS is
+// pre-alpha and unaudited. Do not use for production or real credentials.
+// The HTTP package exposes a generic verified TLS socket below HTTP framing.
+priv fn smtp_implicit_connect(endpoint: SmtpEndpoint) -> http.Socket
+    needs { std.sys.Net,std.sys.Random,std.sys.Clock,std.sys.Poll,std.sys.TlsRoots } fails { SmtpError } {
+    if !endpoint.use_ssl || endpoint.ssl_certfile.is_some() || endpoint.ssl_keyfile.is_some() {
+        fail SmtpError.Unsupported("Requires implicit TLS without a client certificate.")
+    }
+    let identity: tls.ServerName = match endpoint.host {
+        "127.0.0.1" => .Ip4 { addr: 0x7f000001 },
+        "localhost" => .Dns { name: "localhost" },
+        _ => fail SmtpError.Configuration("Implicit TLS is restricted to the loopback relay."),
+    }
+    let roots = tls.TrustStore.system() ?? fail SmtpError.Configuration("Cannot load system trust roots.")
+    let bytes = std.sys.Random.bytes(32) ?? fail SmtpError.Transport
+    if bytes.len() != 32 { fail SmtpError.Transport }
+    let seconds = endpoint.timeout ?? 10u64
+    if seconds == 0 || seconds > 86400 { fail SmtpError.Configuration("Invalid connection timeout.") }
+    let timeout = std.os.Timespec { sec: seconds.to_i64(),nsec: 0 }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(endpoint.port),.Some(timeout)) ?? fail SmtpError.Transport
+    std.sys.Net.set_nonblocking(fd,true) catch {
+        _ => { std.sys.Net.close_quiet(move fd); fail SmtpError.Transport },
+    }
+    let seed = tls.array32(bytes)
+    std.mem.volatile_zero(mut bytes)
+    let cfg = tls.ClientConfig { server_name: move identity,roots: move roots,alpn: [] }
+    let hs = tls.io.Handshake.client_manual(move cfg,move fd,seed,std.sys.Clock.wall())
+    std.mem.volatile_zero(mut seed)
+    http.Socket.handshake(move hs,http.read_deadline(std.sys.Clock.now(),seconds*1000)) catch {
+        std.sys.IoError { .. } => fail SmtpError.Transport,
+        _ => fail SmtpError.Tls,
+    }
+}
+
+priv fn smtp_implicit_exchange(mut stream: http.Socket,frame: [u8],seconds: u64) -> str
+    needs { std.sys.Net,std.sys.Clock,std.sys.Poll } fails { SmtpError } {
+    let deadline = http.read_deadline(std.sys.Clock.now(),seconds*1000)
+    if frame.len != 0 { stream.write_all(frame,deadline) ?? fail SmtpError.Disconnected }
+    let bytes = std.bytes.Bytes.new()
+    let offset = 0u64
+    while bytes.len() < 32768 {
+        let n = stream.read(mut bytes,32768-bytes.len(),deadline) ?? fail SmtpError.Disconnected
+        if n == 0 { fail SmtpError.Disconnected }
+        let raw = bytes.view_of()
+        for i in offset..raw.len {
+            if i-offset >= 512 { fail SmtpError.Protocol }
+            if raw[i] != '\n' { continue }
+            if i < offset+4 || raw[i-1] != '\r' { fail SmtpError.Protocol }
+            if raw[offset+3] != '-' {
+                if i+1 != raw.len { fail SmtpError.Protocol }
+                return std.bytes.to_str(raw) ?? fail SmtpError.Protocol
+            }
+            offset = i+1
+        }
+    }
+    fail SmtpError.Protocol
+}
+
+/// No STARTTLS, plaintext fallback, external hosts, or custom trust overrides.
+pub layer SmtpImplicitLoopback: SmtpWire needs { std.sys.Net,std.sys.Random,std.sys.Clock,std.sys.Poll,std.sys.TlsRoots } {
+    fn connect(endpoint: SmtpEndpoint) -> SmtpWireConnection fails { SmtpError } {
+        let stream = smtp_implicit_connect(endpoint)?
+        SmtpWireConnection { encrypted: .Some(move stream),verified: true,timeout: endpoint.timeout }
+    }
+
+    fn exchange(mut connection: SmtpWireConnection,frame: [u8]) -> str fails { SmtpError } {
+        let .Some(stream) = std.mem.replace(mut connection.encrypted,.None) else { fail SmtpError.Disconnected }
+        let reply = try smtp_implicit_exchange(mut stream,frame,connection.timeout ?? 10u64)
+        let old = std.mem.replace(mut connection.encrypted,.Some(move stream))
+        if move old is .Some(previous) { previous.close_before(0) }
+        reply?
+    }
+
+    fn upgrade(mut _connection: SmtpWireConnection,_endpoint: SmtpEndpoint) fails { SmtpError } {
+        fail SmtpError.Tls
+    }
+
+    fn release(move connection: SmtpWireConnection) {
+        let SmtpWireConnection { socket,encrypted,.. } = move connection
+        if move socket is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        if move encrypted is .Some(stream) { stream.close() }
+    }
+}

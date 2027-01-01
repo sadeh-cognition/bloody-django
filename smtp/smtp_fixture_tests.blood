@@ -1,0 +1,131 @@
+namespace briar
+
+// SMTP test collector and cases adapted from tests/mail/tests.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv struct SmtpReceived {
+    sender: str = "",
+    recipients: Vec<str> = [],
+    frame: str = "",
+}
+
+priv struct SmtpCapture {
+    commands: Vec<str> = [],
+    mail: Vec<SmtpReceived> = [],
+    closes: u64 = 0,
+    sent: u64 = 0,
+}
+
+priv fn smtp_read_client(fd: std.os.Fd, terminator: str) -> str needs { std.sys.Net } fails { SmtpError } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 262144 {
+        let n = std.sys.Net.recv_upto(fd,mut buf,16384) ?? fail SmtpError.Transport
+        if n == 0 { fail SmtpError.Disconnected }
+        if buf.len() < terminator.len() { continue }
+        let bytes = buf.view_of()
+        if (std.bytes.to_str(bytes[buf.len()-terminator.len()..buf.len()]) ?? "") == terminator {
+            return std.bytes.to_str(bytes) ?? fail SmtpError.Protocol
+        }
+    }
+    fail SmtpError.Protocol
+}
+
+priv fn smtp_receive_one(fd: std.os.Fd,mut out: SmtpCapture)
+    needs { std.sys.Net } fails { SmtpError } {
+    std.sys.Net.send(fd,"220 localhost ESMTP\r\n") ?? fail SmtpError.Transport
+    let current = SmtpReceived {}
+    for _ in 0..100 {
+        let line = smtp_read_client(fd,"\r\n")?
+        let command = line[0..line.len()-2].clone()
+        out.commands.push(command.clone())
+        let reply = "250 OK\r\n"
+        if command.starts_with("EHLO ") { reply = "250-localhost\r\n250 SIZE 262144\r\n" }
+        else if command.starts_with("MAIL FROM:<") && command.ends_with(">") {
+            current = SmtpReceived { sender: command[11..command.len()-1].clone() }
+        } else if command.starts_with("RCPT TO:<") && command.ends_with(">") {
+            let address = command[9..command.len()-1].clone()
+            if address == "reject@example.com" { reply = "550 Refused\r\n" }
+            else { current.recipients.push(move address) }
+        } else if command == "DATA" {
+            if current.sender.is_empty() || current.recipients.is_empty() { fail SmtpError.Protocol }
+            std.sys.Net.send(fd,"354 End with a single dot\r\n") ?? fail SmtpError.Transport
+            let data = smtp_read_client(fd,"\r\n.\r\n")?
+            let from = for header in data.split("\r\n") {
+                if header.starts_with("From: ") { break header[6..header.len()].clone() }
+            } else { "" }
+            if from != current.sender && !from.ends_with("<${current.sender}>") {
+                reply = "553 Sender mismatch\r\n"
+            } else {
+                current.frame = move data
+                out.mail.push(move current)
+                current = SmtpReceived {}
+            }
+        } else if command == "RSET" { current = SmtpReceived {} }
+        else if command == "QUIT" {
+            std.sys.Net.send(fd,"221 Bye\r\n") ?? fail SmtpError.Transport
+            out.closes += 1
+            return
+        } else { reply = "500 Unrecognized command\r\n" }
+        std.sys.Net.send(fd,reply) ?? fail SmtpError.Transport
+    }
+    fail SmtpError.Protocol
+}
+
+priv fn smtp_capture(listener: std.os.Fd,connections: u64) -> SmtpCapture
+    needs { std.sys.Net } fails { SmtpError } {
+    let out = SmtpCapture {}
+    for _ in 0..connections {
+        let fd = std.sys.Net.accept(listener) ?? fail SmtpError.Transport
+        defer std.sys.Net.close_quiet(move fd)
+        smtp_receive_one(fd,mut out)?
+    }
+    out
+}
+
+@inline
+priv fn smtp_fixture(settings: SmtpSettings,connections: u64,
+    operation: |mut SmtpBackend| -> Result<u64,SmtpError> from { operation }) -> SmtpCapture
+    needs { std.tasks.Tasks,std.sys.Net,SmtpWire } fails { SmtpError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {}) ?? fail SmtpError.Transport
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? fail SmtpError.Transport
+    let options = SmtpOverrides { host: .Some("127.0.0.1"),port: .Some(port) }
+    let backend = SmtpBackend.new(settings,options)?
+    defer SmtpBackend.dispose(move backend)
+    scope {
+        let worker = fork { try smtp_bounded_capture(listener,connections) }
+        let result = operation(mut backend)
+        let closed = try backend.close()
+        let captured = worker.join_ok()
+        let count = result?
+        closed?
+        let output = captured?
+        output.sent = count
+        output
+    }
+}
+
+test "django mail.tests.SMTPBackendTests.test_server_open" {
+    provide { std.sys.Host,std.tasks.PoolTasks,SmtpLoopback } {
+        let result = smtp_fixture(SmtpSettings { username: "",password: "" },1,
+            |mut backend: SmtpBackend| -> Result<u64,SmtpError> {
+                try {
+                    assert backend.connection().is_none()
+                    let opened = backend.open()?
+                    assert backend.connection().is_some() && backend.partial_connection().is_none()
+                    backend.close()?
+                    assert opened == .Some(true)
+                    assert backend.connection().is_none() && backend.partial_connection().is_none()
+                    0u64
+                }
+            })?
+        assert result.closes == 1
+    }
+}
+
+priv fn smtp_bounded_capture(listener: std.os.Fd,connections: u64) -> SmtpCapture
+    needs { std.tasks.Tasks,std.sys.Net } fails { SmtpError } {
+    try {
+        with_timeout(std.time.millis(6000)) { smtp_capture(listener,connections)? }
+    } catch { std.tasks.Timeout {} => fail SmtpError.Transport, e => fail e }
+}

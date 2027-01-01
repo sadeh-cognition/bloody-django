@@ -21,6 +21,26 @@ class TestReview(unittest.TestCase):
             "framework/core_tests.blood", "gis/geo_tests.blood", "postgres/pg_tests.blood"])
         self.assertEqual(names[2][-1], "Repeated body")
 
+    def test_mail_source_and_skipped_reference_are_both_required(self):
+        name = "mail.tests.SMTPBackendTests.test_server_open"
+        header = "method,status,django_sqlite,django_postgres\n"
+        rows = header + f"{name},unreviewed,skipped,skipped\n"
+        smtp = {name: ("smtp_transport_tests.blood", 18)}
+        output, counts = dashboard.reports.combine(rows, {}, smtp=smtp)
+        self.assertEqual((output, counts["open"]), (header, 0))
+        result, = dashboard.named_rows([entry(name, "unreviewed")], {}, {}, [], [], smtp=smtp)
+        self.assertEqual(result[1:4], ("smtp", "smtp/smtp_transport_tests.blood", "18"))
+        for bad in (header, rows * 2, rows.replace("skipped", "passed", 1),
+                    rows.replace("unreviewed", "partial"), rows.replace("skipped", "unobserved")):
+            with self.assertRaises(ValueError):
+                dashboard.reports.combine(bad, {}, smtp=smtp)
+        with self.assertRaises(ValueError):
+            dashboard.reports.combine(rows, smtp, smtp=smtp)
+        with self.assertRaises(ValueError):
+            dashboard.reports.combine(rows.replace(name, "other.test"), {}, smtp={"other.test": ("x", 1)})
+        with self.assertRaises(ValueError):
+            list(dashboard.named_rows([entry(name)], {}, {}, [], [], smtp=smtp))
+
     def test_area_summary_handles_multiple_audits_and_extra_reference_runs(self):
         item = dict(method="app.open", status="unreviewed", blood_file="f.blood", line="1", upstream="django",
                     django_sqlite="skipped", django_postgres="skipped")

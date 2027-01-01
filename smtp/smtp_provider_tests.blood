@@ -1,0 +1,88 @@
+namespace briar
+
+// A strictly in-memory script exercises the provider boundary. No TLS
+// handshake is performed here. Only synthetic credentials are accepted.
+priv layer SmtpUpgradeProbe(verified: bool): SmtpWire needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
+    fn connect(endpoint: SmtpEndpoint) -> SmtpWireConnection fails { SmtpError } {
+        if endpoint.use_ssl || endpoint.host != "localhost" { fail SmtpError.Tls }
+        SmtpWireConnection { token: 1 }
+    }
+
+    fn exchange(mut connection: SmtpWireConnection,frame: [u8]) -> str fails { SmtpError } {
+        let line = std.bytes.to_str(frame) ?? fail SmtpError.Protocol
+        let state = connection.token
+        connection.token += 1
+        if state == 1 && line.is_empty() { return "220 localhost\r\n" }
+        if state == 2 && line == "EHLO localhost\r\n" {
+            return "250-localhost\r\n250-AUTH LOGIN\r\n250 STARTTLS\r\n"
+        }
+        if state == 3 && line == "STARTTLS\r\n" { return "220 Ready\r\n" }
+        if state == 5 && connection.verified && line == "EHLO localhost\r\n" {
+            return "250-localhost\r\n250 AUTH PLAIN\r\n"
+        }
+        if state == 6 && connection.verified && line == "AUTH PLAIN AGFsaWNlAHNlY3JldA==\r\n" {
+            return "235 Authenticated\r\n"
+        }
+        if state == 7 && line == "QUIT\r\n" { return "221 Bye\r\n" }
+        fail SmtpError.Protocol
+    }
+
+    fn upgrade(mut connection: SmtpWireConnection,endpoint: SmtpEndpoint) fails { SmtpError } {
+        if connection.token != 4 || endpoint.host != "localhost" { fail SmtpError.Protocol }
+        connection.token = 5
+        connection.verified = verified
+    }
+
+    fn release(move connection: SmtpWireConnection) {
+        let SmtpWireConnection { socket,encrypted,.. } = move connection
+        if move socket is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        if move encrypted is .Some(stream) { stream.close_before(0) }
+    }
+}
+
+test "SMTP negotiates new capabilities after verified upgrade before sending synthetic credentials" {
+    provide { std.sys.Host,SmtpUpgradeProbe(true) } {
+        let backend = SmtpBackend.new(SmtpSettings { username: "alice",password: "secret",use_tls: true })?
+        defer SmtpBackend.dispose(move backend)
+        assert backend.open()? == .Some(true)
+        let info = backend.connection() ?? fail SmtpError.Disconnected
+        assert info.verified
+        backend.close()?
+        assert backend.connection().is_none()
+    }
+}
+
+test "SMTP does not authenticate on plaintext or after an unverified upgrade" {
+    provide { std.sys.Host,SmtpUpgradeProbe(false) } {
+        for starttls in [false,true] {
+            let backend = SmtpBackend.new(SmtpSettings { username: "alice",password: "secret",use_tls: starttls })?
+            defer SmtpBackend.dispose(move backend)
+            assert (try backend.open()) == .Err(SmtpError.Tls)
+            assert backend.connection().is_none() && backend.partial_connection().is_some()
+            backend.close()?
+        }
+    }
+}
+
+test "SMTP loopback rejects remote endpoints and TLS settings without a provider" {
+    provide { std.sys.Host,std.tasks.PoolTasks,SmtpLoopback } {
+        let server = SmtpBackend.new(SmtpSettings { host: "invalid.example" })?
+        defer SmtpBackend.dispose(move server)
+        let .Err(SmtpError.Configuration(_)) = try server.open() else { fail SmtpError.Protocol }
+        assert server.connection().is_none() && server.partial_connection().is_none()
+        let implicit = SmtpBackend.new(SmtpSettings { use_ssl: true })?
+        defer SmtpBackend.dispose(move implicit)
+        assert (try implicit.open()) == .Err(SmtpError.Tls)
+        assert implicit.connection().is_none() && implicit.partial_connection().is_none()
+    }
+}
+
+test "SMTP reply parser rejects mixed status, incomplete or injected replies" {
+    for invalid in ["250-partial\r\n","250-test\r\n550 failed\r\n","250 ok\n","250 ok\r\n250 more\r\n",
+        "250 ok\r\n\r\n","２５０ OK\r\n","2ñ0 \r\n","250\r\n250 OK\r\n"] {
+        let .Err(reason) = try smtp_parse_reply(invalid) else { fail SmtpError.Protocol }
+        assert reason == SmtpError.Protocol
+    }
+    let valid = smtp_parse_reply("250-example\r\n250-STARTTLS\r\n250 AUTH PLAIN\r\n")?
+    assert valid.code == 250 && valid.lines == ["example","STARTTLS","AUTH PLAIN"]
+}

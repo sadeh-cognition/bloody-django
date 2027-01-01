@@ -1,0 +1,159 @@
+namespace briar
+
+priv struct SmtpReply {
+    code: u16,
+    lines: Vec<str> = [],
+}
+
+/// SMTP uses three-digit codes, a dash on each continued line and a
+/// space on the final line. Reject a second reply and incomplete frames.
+priv fn smtp_parse_reply(raw: str) -> SmtpReply fails { SmtpError } {
+    if raw.len() < 5 || raw.len() > 32768 || !raw.ends_with("\r\n") { fail SmtpError.Protocol }
+    let parts = raw.split("\r\n")
+    let reply = SmtpReply { code: 0 }
+    for i in 0..parts.len()-1 {
+        let line = parts[i]
+        if line.len() < 3 || line.len() > 510 || !mail_header(line) || !std.text.is_ascii_digit(line.byte(0)) || !std.text.is_ascii_digit(line.byte(1)) || !std.text.is_ascii_digit(line.byte(2)) {
+            fail SmtpError.Protocol
+        }
+        let code = std.num.parse_u64(line[0..3]) ?? fail SmtpError.Protocol
+        if code < 200 || code > 599 || (reply.code != 0 && code != reply.code.to_u64()) {
+            fail SmtpError.Protocol
+        }
+        reply.code = code.to_u16()
+        let more = i+2 < parts.len()
+        if more && (line.len() < 4 || line.byte(3) != '-') { fail SmtpError.Protocol }
+        if !more && line.len() > 3 && line.byte(3) != ' ' { fail SmtpError.Protocol }
+        if line.len() > 4 { reply.lines.push(line[4..line.len()].clone()) }
+        else { reply.lines.push("") }
+    }
+    reply
+}
+
+priv fn smtp_expect(reply: SmtpReply, code: u16) fails { SmtpError } {
+    if reply.code == code { return }
+    if reply.code == 421 { fail SmtpError.Disconnected }
+    if reply.code >= 400 { fail SmtpError.Rejected(reply.code) }
+    fail SmtpError.Protocol
+}
+
+priv fn smtp_exchange(mut wire: SmtpWireConnection,frame: str) -> SmtpReply
+    needs { SmtpWire } fails { SmtpError } {
+    let reply = SmtpWire.exchange(mut wire,frame)?
+    smtp_parse_reply(reply)?
+}
+
+priv fn smtp_hello(mut wire: SmtpWireConnection, local: str) -> Vec<str>
+    needs { SmtpWire } fails { SmtpError } {
+    let response = smtp_exchange(mut wire,"EHLO $local\r\n")?
+    if response.code == 500 || response.code == 502 || response.code == 504 {
+        smtp_expect(smtp_exchange(mut wire,"HELO $local\r\n")?,250)?
+        return []
+    }
+    smtp_expect(response,250)?
+    let features: Vec<str> = []
+    for i in 1..response.lines.len() {
+        features.push(std.text.upper(response.lines[i]))
+    }
+    features
+}
+
+priv fn smtp_login(mut wire: SmtpWireConnection,settings: SmtpSettings,features: [str])
+    needs { SmtpWire } fails { SmtpError } {
+    if settings.username.is_empty() || settings.password.is_empty() { return }
+    let auth = false
+    let plain = false
+    for feature in features {
+        let words = std.text.split_whitespace(feature)
+        if !words.is_empty() && words[0] == "AUTH" {
+            auth = true
+            if words.contains("PLAIN") { plain = true }
+        }
+    }
+    if !auth { fail SmtpError.Unsupported("SMTP AUTH extension not supported by server.") }
+    if !wire.verified { fail SmtpError.Tls }
+    if !plain { fail SmtpError.Unsupported("No supported SMTP authentication mechanism.") }
+    let data: Vec<u8> = [0]
+    for b in std.bytes.of_str(settings.username) { data.push(b) }
+    data.push(0)
+    for b in std.bytes.of_str(settings.password) { data.push(b) }
+    let encoded = std.enc.base64_str(data,.Standard)
+    smtp_expect(smtp_exchange(mut wire,"AUTH PLAIN $encoded\r\n")?,235)?
+}
+
+priv fn smtp_negotiate(mut wire: SmtpWireConnection, settings: SmtpSettings, mut quit: bool)
+    needs { SmtpWire } fails { SmtpError } {
+    if settings.use_ssl && !wire.verified { fail SmtpError.Tls }
+    smtp_expect(smtp_exchange(mut wire,"")?,220)?
+    quit = true
+    let features = smtp_hello(mut wire,settings.local_hostname)?
+    if settings.use_tls {
+        if !features.contains("STARTTLS") {
+            fail SmtpError.Unsupported("STARTTLS extension not supported by server.")
+        }
+        smtp_expect(smtp_exchange(mut wire,"STARTTLS\r\n")?,220)?
+        quit = false
+        SmtpWire.upgrade(mut wire,smtp_endpoint(settings))?
+        if !wire.verified { fail SmtpError.Tls }
+        quit = true
+        // Discard all capabilities advertised before the upgrade.
+        features = smtp_hello(mut wire,settings.local_hostname)?
+    }
+    smtp_login(mut wire,settings,features)?
+}
+
+priv fn smtp_open(mut backend: SmtpBackend) -> bool needs { SmtpWire } fails { SmtpError } {
+    if backend.ready { return false }
+    if backend.socket.is_some() { backend.close()? }
+    let wire = SmtpWire.connect(smtp_endpoint(backend.config))?
+    backend.generation += 1
+    let result = try smtp_negotiate(mut wire,backend.config,mut backend.quit_allowed)
+    if result is .Err(reason) {
+        // Only a complete reply leaves us at an SMTP command boundary.
+        // Never send QUIT into a failed TLS exchange or an AUTH prompt.
+        if !(reason is .Unsupported(_) || reason is .Rejected(_)) { backend.quit_allowed = false }
+    }
+    smtp_install(mut backend,move wire)
+    result?
+    backend.ready = true
+    true
+}
+
+/// Some(true) opened a new connection, Some(false) reused a live one.
+/// None is reserved for a suppressed connection failure. A partially
+/// authenticated connection is retained for cleanup and cannot send mail.
+pub fn SmtpBackend.open(mut backend: SmtpBackend) -> Option<bool> needs { SmtpWire } fails { SmtpError } {
+    let opened = smtp_open(mut backend) catch {
+        error => { if backend.fail_silently { return .None }; fail error },
+    }
+    .Some(opened)
+}
+
+priv fn smtp_quit(move socket: SmtpWireConnection,quit: bool) needs { SmtpWire } fails { SmtpError } {
+    let wire = move socket
+    defer SmtpWire.release(move wire)
+    if quit { smtp_expect(smtp_exchange(mut wire,"QUIT\r\n")?,221)? }
+}
+
+pub fn SmtpBackend.close(mut backend: SmtpBackend) needs { SmtpWire } fails { SmtpError } {
+    backend.ready = false
+    let send_quit = backend.quit_allowed
+    backend.quit_allowed = false
+    let .Some(wire) = std.mem.replace(mut backend.socket,.None) else { return }
+    smtp_quit(move wire,send_quit) catch {
+        SmtpError.Disconnected | SmtpError.Tls => return,
+        error => { if !backend.fail_silently { fail error } },
+    }
+}
+
+/// Release handles without network exchanges in defer/errdefer. Use
+/// close() explicitly for a graceful QUIT before disposing the backend.
+pub fn SmtpBackend.dispose(move backend: SmtpBackend) needs { SmtpWire } {
+    let SmtpBackend { socket,.. } = move backend
+    if move socket is .Some(wire) { SmtpWire.release(move wire) }
+}
+
+priv fn smtp_install(mut backend: SmtpBackend,move wire: SmtpWireConnection) needs { SmtpWire } {
+    let old = std.mem.replace(mut backend.socket,.Some(move wire))
+    if move old is .Some(previous) { SmtpWire.release(move previous) }
+}
