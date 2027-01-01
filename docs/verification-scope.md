@@ -9,6 +9,7 @@ This is a development build. Keep the release decision separate from the number 
 * The PostgreSQL runner verifies additional methods on both supported major versions. Only the PostgreSQL-only names that pass the two native modes and their Python comparisons are deducted from the core backlog. The two database versions do not multiply the count.
 * The [GIS runner](gis.md) loads the pinned original modules with GDAL and GEOS present. Adapter credit requires the complete native workspace in both modes. Inherited methods exercise both storage strategies but contribute only one definition.
 * The [replacement audit](../compatibility/reports/replacement-status.csv) starts from two historical lists of weak tests. Those findings overlap the combined backlog. The audit cannot detect every weak assertion in other files. Review each new port against its upstream fixture, action, result and side effects.
+* The [current repeated-body audit](../compatibility/reports/repeated-bodies.csv) identifies identical checks among credited methods. The strict gate also checks this review queue.
 * The raw native count also includes internal regressions. Use the paired evidence to evaluate a port. A passing suite is insufficient evidence of total compatibility.
 
 ## Scope of the adaptations
@@ -16,6 +17,10 @@ This is a development build. Keep the release decision separate from the number 
 | Area | Behavior checked | Limit that still matters |
 | --- | --- | --- |
 | [Admin](admin-inline-panels.md) | SQLite-backed staff permissions, typed form selection, read-only rendering, [choice lists and deletion previews](admin-inline-choices.md) | The panel API requires explicit registration. It does not install arbitrary change handlers, inherited model writes or protected inline POST validation. |
+| [Admin change list](admin-browse.md) | Authenticated SQLite browsing, ordering, filters, computed columns and date hierarchies | Read-only. Date navigation uses bounded UTC epoch data. Row actions need handlers. |
+| [GIS](gis.md) | GEOS, OGR, form controls and byte rasters | The adapter runs independently of the web service. Database-backed spatial models, migrations and browser map behavior still need verification. |
+| [Migration export](migration-source.md) | Generated, optimized and squashed migration modules | The input is a typed history for one application. Data callbacks require a manual port. |
+| [Superuser command](auth-superuser-command.md) | Field validation, environment options and controlled prompts | A registered user model and typed input/output provider are required. |
 | [Application startup](../framework/app_startup.blood) | Initialization warnings and reads or writes on two aliases, including PostgreSQL procedures | The host invokes typed callbacks. Arbitrary Python module imports are outside the loader. |
 | [Management commands](../framework/management_launch.blood) | File-based settings, argument precedence, app lookup, stream selection, system checks | Applications must be registered. The [local template generator](../framework/project_templates.blood) writes Blood sources. It accepts a bounded local tree and ASCII identifiers. It does not fetch or unpack remote project archives. |
 | [Live HTTP test support](../framework/live_test_server.blood) | Bounded loopback requests, repeated requests on a connection, HEAD and streaming response headers | The test client scripts both ends of a connection. The callback runs in the caller's transaction. Nested requests on independent server threads need separate coverage. |

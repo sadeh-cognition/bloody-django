@@ -31,7 +31,7 @@ PATTERNS = (
     "deploy/nginx.conf.in", "deploy/briar.service",
     "compatibility/reports/django-tests.csv", "compatibility/reports/django-ports.json",
     "compatibility/reports/django-runtime.csv", "compatibility/reports/postgres-changes.csv", "compatibility/reports/runtime-areas.csv",
-    "compatibility/reports/replacement-status.csv",
+    "compatibility/reports/replacement-status.csv", "compatibility/reports/repeated-bodies.csv",
     "compatibility/reports/combined-outstanding.csv", "compatibility/reports/postgres-ports-*.json",
     "compatibility/reports/outstanding.csv", "compatibility/audits/*.csv",
     "compatibility/reports/port-areas.csv", "compatibility/reports/port-status.csv", "compatibility/reports/template-audit.csv",

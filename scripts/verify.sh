@@ -7,6 +7,7 @@ python3 scripts/test_native_reports.py
 python3 scripts/test_pending.py
 python3 scripts/test_postgres_ports.py
 python3 scripts/test_gis_ports.py
+python3 scripts/test_repeated_bodies.py
 python3 compatibility/port_status.py --check-index
 python3 scripts/outstanding.py
 cd "$ROOT/framework"

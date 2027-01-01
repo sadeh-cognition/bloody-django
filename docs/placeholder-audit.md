@@ -6,16 +6,16 @@ and verification outcomes. The two audit lists describe different reviews.
 Use the [combined open list](../compatibility/reports/combined-outstanding.csv)
 for the number of unresolved methods across the whole project.
 
-The verified checkpoint with 13,805 core, 852 PostgreSQL and 148 GIS
-methods has **14,805 named adaptations out of 16,802**. Of the 1,997
-outstanding definitions, 874 passed in at least one original database run.
-The other 1,123 still need an applicability decision or another reference
+The verified checkpoint with 13,941 core, 852 PostgreSQL and 283 GIS
+methods has **15,076 named adaptations out of 16,802**. Of the 1,726
+outstanding definitions, 738 passed in at least one original database run.
+The other 988 still need an applicability decision or another reference
 environment. The strict gate fails while any definition is unresolved.
 
 | Review | Adapted | Open |
 | --- | ---: | ---: |
-| 1,929 original placeholders | 1,273 | 656 |
-| 1,843 repeated checks | 1,158 | 685 |
+| 1,929 original placeholders | 1,378 | 551 |
+| 1,843 repeated checks | 1,313 | 530 |
 
 The open counts already contribute to the combined list. A replacement
 means the framework has a named test and paired results. Review its source
@@ -33,6 +33,22 @@ checkout. After fresh core and adapter runs, `--write` regenerates the
 replacement report and combined list. A missing method, a changed historical
 input, an unresolved case with port credit or a pending marker with a
 native verdict fails the audit.
+
+## Review of current executable tests
+
+The [repeated-body report](../compatibility/reports/repeated-bodies.csv)
+compares all named core, PostgreSQL and GIS tests. Each row gives the Blood
+file and line, Django source link, number of uses and digest of the body
+after trimming indentation and trailing whitespace on each line. Sort by
+digest to compare the cases side by side.
+
+There are 471 named methods in 193 groups at this checkpoint. They are
+already in the named total and separate from the open list. Equal text
+can be legitimate, especially if two names describe the same behavior.
+Other groups reuse a check where Django expects distinct actions or state
+changes. A different body can also be insufficient. Compare the upstream
+inputs, assertions and observable effects before accepting a port. The
+strict gate requires resolution of this queue as well as the open list.
 
 ## First review checkpoint
 

@@ -9,6 +9,7 @@ from port_report import ports, audit as audit_primary
 import gis_ports
 import postgres_ports
 import replacement_report
+import repeated_bodies
 
 
 def combine(open_text, postgres, gis=None):
@@ -67,7 +68,9 @@ def verify(write=False):
         raise ValueError("Combined port accounting mismatch")
     print(f"{direct:,} named adaptations, including {len(labels):,} PostgreSQL-only and {len(gis):,} GIS cases. "
           f"{counts['open']:,} unresolved, of which {counts['applicable']:,} passed in Django.")
-    return counts["open"]
+    repeated = repeated_bodies.verify(ports.FILES, labels, gis, write)
+    print(f"{repeated:,} named methods share test bodies. Review compatibility/reports/repeated-bodies.csv")
+    return counts["open"] + repeated
 
 
 if __name__ == "__main__":
@@ -76,4 +79,4 @@ if __name__ == "__main__":
     parser.add_argument("--require-complete", action="store_true")
     args = parser.parse_args()
     if verify(write=args.write) and args.require_complete:
-        raise SystemExit("Incomplete Django coverage. See compatibility/reports/combined-outstanding.csv")
+        raise SystemExit("Incomplete Django coverage. Check combined-outstanding.csv and repeated-bodies.csv")
