@@ -23,3 +23,17 @@ The query tests observe actual SQL through the supplied wrapper. With a cold con
 Use [AdminCascadeReview.serve](../framework/admin_cascade_review_http.blood) for nested deletion previews. Register dependent models in `hidden` if they should have no route. Supply explicit parent and generic relation metadata. The collector checks each matching content type, including proxies sharing the same table. Unknown dependencies with related rows block the operation. Confirmation requires CSRF and `post=yes`. The handler reloads the actor and relationships in the write transaction and rejects a changed preview when a stamp was submitted. Direct confirmation is supported. Applications that require a prior preview must enforce that additional rule.
 
 Use [AdminSite.save_related](../framework/admin_cascade_review_save.blood) for the standard add, change and list-edit routes of one registered parent and inline. Dispatch GET and POST through the same handler. The callback receives the saved parent and each child in the inline queryset, including unchanged children. Return field and value pairs for that child only. The handler requires child change permission and rejects duplicate or unwritable fields, primary keys and parent reassignment. It processes up to 1,000 child rows per request. The ordinary edits, related updates and audit writes share a transaction. Keep external side effects out of the callback.
+
+## Check the user editor tests
+
+Run the [negative controls](../scripts/admin_user_controls.py) on Linux with the pinned Blood toolchain. The output directory must be new.
+
+~~~sh
+work=$(mktemp -d)
+python3 scripts/admin_user_controls.py framework "$work/results"
+cat "$work/results/status.csv"
+~~~
+
+The script verifies the user editor sources, makes a disposable copy, runs all 19 editor tests, then disables five behaviors one at a time. It checks the exact failed test names, rejected or skipped tests and exit status, restores the file after each change and reruns the original suite. The controls cover the one-shot session message, validation errors, assigned permissions, deletion guard and case-only username change. Review the test expectations and update the script's source digests together when changing that suite.
+
+Session messages reserve `_admin_added_user`. Opaque session data cannot carry a message and will cause the save to roll back. Case-insensitive conflicts use SQLite `NOCASE`, which does not provide full Unicode case folding. The deletion check assumes trusted schemas with single-column relationships to numeric ID fields.
