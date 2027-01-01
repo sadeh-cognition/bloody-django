@@ -85,6 +85,7 @@ priv fn catalog_tokens(sql: str) -> Vec<CatalogWord> fails { bsqlite.Error } {
             let close = if b == '[' { 93u8 } else { b }
             let part = i
             let word = ""
+            let closed = false
             while i < sql.len() {
                 if sql.byte(i) != close { i += 1; continue }
                 word.push(sql[part..i])
@@ -94,8 +95,10 @@ priv fn catalog_tokens(sql: str) -> Vec<CatalogWord> fails { bsqlite.Error } {
                     i += 1
                     continue
                 }
+                closed = true
                 break
             }
+            if !closed { fail bsqlite.Error.Corrupt }
             if b != '\'' { tokens.push(CatalogWord { text: move word, start }) }
             continue
         }
@@ -110,42 +113,90 @@ priv fn catalog_keyword(word: CatalogWord, keyword: str) -> bool {
     word.keyword && std.text.eq_ignore_ascii_case(word.text, keyword)
 }
 
-priv fn catalog_checks(info: TableInfo, sql: str, mut out: Vec<CatalogConstraint>) fails { bsqlite.Error } {
+// Read one column or table constraint, or all the definitions in a CREATE
+// TABLE statement. Retain the exact check expression for schema inspection.
+// Empty names denote anonymous constraints, distinct from SQLite autoindexes.
+pub fn sqlite_constraints(sql: str, columns: [str]) -> Vec<CatalogConstraint> fails { bsqlite.Error } {
     let words = catalog_tokens(sql)?
+    let out: Vec<CatalogConstraint> = []
     let i: u64 = 0
-    let serial: u64 = 0
-    while i+1 < words.len() {
-        if !catalog_keyword(words[i], "check") || !words[i+1].symbol || words[i+1].text != "(" { i += 1; continue }
-        let name = if i >= 2 && catalog_keyword(words[i-2], "constraint") { words[i-1].text.clone() }
-            else { "__check_$serial" }
-        serial += 1
-        let start = words[i+1].start+1
-        i += 2
-        let depth: u64 = 1
-        let columns: Vec<str> = []
+    if !words.is_empty() && catalog_keyword(words[0],"create") {
+        while i < words.len() && !(words[i].symbol && words[i].text == "(") { i += 1 }
+        if i == words.len() { return out }
+        i += 1
+    }
+    let field: Option<str> = .None
+    let name = ""
+    let first = true
+    let depth: u64 = 0
+    while i < words.len() {
+        let word = words[i]
+        i += 1
+        if word.symbol {
+            if word.text == "(" { depth += 1 }
+            if word.text == ")" {
+                if depth == 0 { break }
+                depth -= 1
+            }
+            if depth == 0 && word.text == "," {
+                first = true
+                field = .None
+                name = ""
+            }
+            continue
+        }
+        if depth != 0 { continue }
+        let unique = catalog_keyword(word,"unique")
+        let check = catalog_keyword(word,"check")
+        if first {
+            first = false
+            if !catalog_keyword(word,"constraint") && !unique && !check {
+                field = .Some(word.text.clone())
+                continue
+            }
+        }
+        if catalog_keyword(word,"constraint") {
+            if i == words.len() || words[i].symbol { fail bsqlite.Error.Corrupt }
+            name = words[i].text.clone()
+            i += 1
+            continue
+        }
+        if !unique && !check { continue }
+        if unique && field is .Some(col) {
+            out.push(CatalogConstraint { name: name.clone(), columns: [col.clone()], unique: true })
+            name = ""
+            continue
+        }
+        if i >= words.len() || !words[i].symbol || words[i].text != "(" { fail bsqlite.Error.Corrupt }
+        let start = words[i].start+1
+        i += 1
+        depth = 1
+        let refs: Vec<str> = []
         while i < words.len() {
-            let word = words[i]
-            if word.symbol {
-                if word.text == "(" { depth += 1 }
-                if word.text == ")" {
+            let item = words[i]
+            if item.symbol {
+                if item.text == "(" { depth += 1 }
+                if item.text == ")" {
                     depth -= 1
                     if depth == 0 { break }
                 }
             } else if !(i+1 < words.len() && words[i+1].symbol && words[i+1].text == "(") &&
-                    !catalog_keyword(words[i-1], "collate") && !catalog_keyword(words[i-1], "as") {
-                for col in info.columns {
-                    if std.text.eq_ignore_ascii_case(col.name, word.text) && !columns.contains(col.name) {
-                        columns.push(col.name.clone())
+                    !catalog_keyword(words[i-1],"collate") && !catalog_keyword(words[i-1],"as") {
+                for col in columns {
+                    if std.text.eq_ignore_ascii_case(col,item.text) && !refs.contains(col) {
+                        refs.push(col.clone())
                     }
                 }
             }
             i += 1
         }
         if depth != 0 { fail bsqlite.Error.Corrupt }
-        out.push(CatalogConstraint { name, columns: move columns, check: true,
-            expression: .Some(sql[start..words[i].start].clone()) })
+        let expression: Option<str> = if check { .Some(sql[start..words[i].start].clone()) } else { .None }
+        out.push(CatalogConstraint { name: name.clone(), columns: move refs, unique, check, expression })
+        name = ""
         i += 1
     }
+    out
 }
 
 pub fn describe_constraints(mut db: bsqlite.Database, table: str) -> Vec<CatalogConstraint>
@@ -154,7 +205,15 @@ pub fn describe_constraints(mut db: bsqlite.Database, table: str) -> Vec<Catalog
     let sql = db_rows(mut db, "SELECT sql FROM sqlite_schema WHERE name = ? COLLATE NOCASE AND type = 'table'", [table.clone()])?
     if sql.len() != 1 { fail bsqlite.Error.Usage }
     let result: Vec<CatalogConstraint> = []
-    catalog_checks(info, sql[0][0], mut result)?
+    let names: Vec<str> = []
+    for col in info.columns { names.push(col.name.clone()) }
+    let definitions = sqlite_constraints(sql[0][0], names)?
+    for item in definitions {
+        if !item.check { continue }
+        let constraint = item.clone()
+        if constraint.name == "" { constraint.name = "__check_${result.len()}" }
+        result.push(move constraint)
+    }
     let primary: Vec<str> = []
     for position in 1..info.columns.len()+1 {
         for col in info.columns { if col.primary_position == position { primary.push(col.name.clone()) } }
@@ -164,7 +223,13 @@ pub fn describe_constraints(mut db: bsqlite.Database, table: str) -> Vec<Catalog
     }
     for ix in info.indexes {
         if ix.origin == "pk" { continue }
-        result.push(CatalogConstraint { name: ix.name.clone(), columns: ix.columns.clone(), unique: ix.unique,
+        let name = ix.name.clone()
+        if ix.origin == "u" {
+            for item in definitions {
+                if item.unique && item.name != "" && item.columns == ix.columns { name = item.name.clone(); break }
+            }
+        }
+        result.push(CatalogConstraint { name, columns: ix.columns.clone(), unique: ix.unique,
             index: ix.origin == "c", orders: ix.orders.clone(), partial: ix.partial })
     }
     for link in info.relations {
