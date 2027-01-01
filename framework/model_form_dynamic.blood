@@ -1,0 +1,148 @@
+namespace briar
+
+/// A provider for server-side initial data. Related defaults resolve a
+/// model key before the option list is read, including get_or_create.
+pub enum ModelInitial {
+    Callable(fn() -> FormValue),
+    Today(TimeZone),
+    Related(QuerySet,Vec<(str,str)>),
+}
+
+/// Declarations are reusable. Every instance gets its own limited queries,
+/// field properties and per-request initial values.
+pub struct DynamicModelForm {
+    pub definition: ModelFormClass,
+    pub initial: Vec<(str,ModelInitial)> = [],
+    pub choices: Vec<(str,ChoiceSource)> = [],
+    pub limits: Vec<(str,fn(mut QuerySet,mut Record))> = [],
+    pub properties: Vec<(str,str,FormValue)> = [],
+}
+
+pub struct DynamicModelInstance {
+    priv form: ModelForm,
+    priv providers: Vec<(str,ModelInitial)>,
+    priv options: Vec<(str,Choices)>,
+    priv attributes: Vec<(str,str,FormValue)>,
+    priv defaults: Option<Vec<(str,FormValue)>> = .None,
+}
+
+pub fn DynamicModelForm.instantiate(spec: DynamicModelForm,mut state: Record)
+    -> DynamicModelInstance fails { ModelFormError } {
+    let source = spec.definition.clone()
+    for (name,limit) in spec.limits {
+        let found = false
+        for item in mut source.options.relations {
+            if item.0 == name {
+                let query = item.1.query.clone() ?? fail ModelFormError.Configuration(name.clone())
+                limit(mut query,mut state)
+                item.1.query = .Some(move query)
+                found = true
+            }
+        }
+        for item in mut source.options.many {
+            if item.name == name {
+                let query = item.choices.query.clone() ?? fail ModelFormError.Configuration(name.clone())
+                limit(mut query,mut state)
+                item.choices.query = .Some(move query)
+                found = true
+            }
+        }
+        if !found { fail ModelFormError.Configuration("Unknown relation '$name'.") }
+    }
+    let form = source.instantiate()?
+    let names = form.names()
+    let providers: Vec<str> = []
+    for (name,_) in spec.initial {
+        if !names.contains(name) || providers.contains(name) { fail ModelFormError.Configuration(name.clone()) }
+        providers.push(name.clone())
+    }
+    let options: Vec<(str,Choices)> = []
+    let configured: Vec<str> = []
+    for (name,choices) in spec.choices {
+        let field = form.field(name) ?? fail ModelFormError.Configuration(name.clone())
+        let column = form.model.field(name) ?? fail ModelFormError.Configuration(name.clone())
+        if configured.contains(name) || column.kind is .Foreign(_) { fail ModelFormError.Configuration(name.clone()) }
+        let source_choices = normalize_choices(choices.clone())
+        if !field.required || (!providers.contains(name) && column.default_value.is_none()) {
+            source_choices = source_choices.with_blank()
+        }
+        configured.push(name.clone())
+        options.push((name.clone(),move source_choices))
+    }
+    for (name,_,_) in spec.properties {
+        if !names.contains(name) { fail ModelFormError.Configuration(name.clone()) }
+    }
+    DynamicModelInstance { form: move form,providers: spec.initial.clone(),options: move options,
+        attributes: spec.properties.clone() }
+}
+
+pub fn DynamicModelInstance.property(form: DynamicModelInstance,name: str,attribute: str) -> Option<FormValue> {
+    for (key,prop,value) in form.attributes {
+        if name == key && prop == attribute { return .Some(value.clone()) }
+    }
+    .None
+}
+
+pub fn DynamicModelInstance.choices(form: DynamicModelInstance,name: str) -> Choices fails { ModelFormError } {
+    for (key,options) in form.options { if name == key { return options.clone() } }
+    fail ModelFormError.Configuration(name.clone())
+}
+
+pub fn Choices.includes_blank(options: Choices) -> bool { options.blank.is_some() }
+
+priv fn dynamic_initial(mut db: bsqlite.Database,initial: ModelInitial,field: FormField)
+    -> FormValue needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,ModelFormError } {
+    match initial {
+        .Callable(provider) => provider().clone(),
+        .Today(zone) => {
+            let today = ZoneContext.new(zone).today() ?? fail ModelFormError.Invalid(field.name.clone())
+            .Date(today)
+        },
+        .Related(query,filters) => {
+            let row = query.get_or_create(mut db,filters) catch {
+                bsqlite.Error.Usage => fail bsqlite.Error.Usage,
+                _ => fail ModelFormError.Invalid("Unable to resolve the default for '${field.name}'."),
+            }
+            let key = FormValue.Integer("${row.id}")
+            if field.kind == .MultipleSelect { .Many([move key]) } else { move key }
+        },
+    }
+}
+
+/// Evaluate field choices on demand. A form's callable defaults are stable
+/// across subsequent rendering and binding. A new form evaluates them again.
+pub fn DynamicModelInstance.present(mut instance: DynamicModelInstance,mut db: bsqlite.Database,
+        mut state: Record,post: Option<QueryDict> = .None) -> PresentedForm
+        needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,ModelFormError,PresentationError,ChoicesError } {
+    if instance.defaults.is_none() {
+        let defaults: Vec<(str,FormValue)> = []
+        for (name,provider) in instance.providers {
+            let field = instance.form.field(name) ?? fail ModelFormError.Configuration(name.clone())
+            defaults.push((name.clone(),dynamic_initial(mut db,provider,field)?))
+        }
+        instance.defaults = .Some(move defaults)
+    }
+    let defaults = instance.defaults.clone() ?? []
+    let form = instance.form.clone()
+    for relation in mut form.config.relations {
+        for (name,_) in defaults {
+            if name == relation.0 && relation.1.required { relation.1.empty_label = .None }
+        }
+    }
+    form.prepare(mut db)?
+    let spec = form.presentation()
+    for item in mut spec.fields {
+        let name = item.field.name.clone()
+        for (key,choices) in instance.options {
+            if key != name { continue }
+            if item.field.kind == .Integer { item.field.coerce = .Integer }
+            item.field.kind = .Select
+            item.field.max_length = 0
+            let control = item.field.default_widget()
+            install_choices(choices.resolve(mut state)?,mut item.field,mut control)
+            item.widget = move control
+        }
+        for (key,_) in defaults { if key == name { item.show_hidden_initial = true } }
+    }
+    spec.present(post,defaults)?
+}
