@@ -190,17 +190,22 @@ test "django migrations.test_executor.ExecutorTests.test_soft_apply" {
         assert !table_names(mut db)?.contains("migrations_author")
         assert !table_names(mut db)?.contains("migrations_tribble")
         mx_expect(named_plan(mut db,h,[first.clone()])?,[first.clone()],false)
-        let normal = migrate_named(mut db,h,[first.clone()])?
+        let events: Vec<MigrationProgress> = []
+        let normal = migrate_named_with_progress(mut db,h,[first.clone()],mut events,mx_notify)?
         assert table_names(mut db)?.contains("migrations_author")
         assert table_names(mut db)?.contains("migrations_tribble")
         assert !normal[0].faked
-        let reversed = migrate_named(mut db,h,[zero.clone()],.Fake)?
+        assert events[events.len()-1] == MigrationProgress.ApplySuccess(first.clone(),false)
+        let reversed = migrate_named_with_progress(mut db,h,[zero.clone()],mut events,mx_notify,.Fake)?
         assert table_names(mut db)?.contains("migrations_author")
         assert table_names(mut db)?.contains("migrations_tribble")
         assert reversed[0].faked
+        assert events[events.len()-1] == MigrationProgress.UnapplySuccess(first.clone(),true)
         mx_expect(named_plan(mut db,h,[first.clone()])?,[first.clone()],false)
         assert (try migrate_named(mut db,h,[first.clone()])).is_err()
-        let adopted = migrate_named(mut db,h,[first],.FakeInitial)?
+        events = []
+        let adopted = migrate_named_with_progress(mut db,h,[first.clone()],mut events,mx_notify,.FakeInitial)?
+        assert events[events.len()-1] == MigrationProgress.ApplySuccess(first,true)
         assert adopted[0].faked
         let _ = migrate_named(mut db,h,[zero])?
         assert !table_names(mut db)?.contains("migrations_author")
@@ -461,5 +466,132 @@ test "soft adoption cannot conceal an incompatible type, missing field or index"
         let _ = db.exec("ALTER TABLE migrations_tribble DROP COLUMN bool")?
         assert (try migrate_named(mut db,h,[first],.FakeInitial)) is .Err(.Mismatch)
         assert MigrationRecorder.applied_migrations(mut db)?.is_empty()
+    }
+}
+
+priv fn mx_notify(mut events: Vec<MigrationProgress>,move event: MigrationProgress) -> Result<(),bsqlite.Error> {
+    events.push(move event)
+    .Ok(())
+}
+
+test "django migrations.test_executor.ExecutorTests.test_process_callback" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let h = mx_history()
+        let one = h[0].key.clone()
+        let two = h[1].key.clone()
+        let zero = migration_key("migrations","")
+        let events: Vec<MigrationProgress> = []
+        assert !table_names(mut db)?.contains("migrations_author")
+        assert !table_names(mut db)?.contains("migrations_tribble")
+        let _ = migrate_named_with_progress(mut db,h,[one.clone(),two.clone()],mut events,mx_notify)?
+        let _ = migrate_named_with_progress(mut db,h,[zero.clone(),zero],mut events,mx_notify)?
+        assert !table_names(mut db)?.contains("migrations_author")
+        assert !table_names(mut db)?.contains("migrations_tribble")
+        let expected: Vec<MigrationProgress> = [
+            .RenderStart,.RenderSuccess,
+            .ApplyStart(one.clone(),false),.ApplySuccess(one.clone(),false),
+            .ApplyStart(two.clone(),false),.ApplySuccess(two.clone(),false),
+            .RenderStart,.RenderSuccess,
+            .UnapplyStart(two.clone(),false),.UnapplySuccess(two,false),
+            .UnapplyStart(one.clone(),false),.UnapplySuccess(one,false),
+        ]
+        assert events == expected
+    }
+}
+
+test "django migrations.test_executor.ExecutorTests.test_mixed_plan_not_supported" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let h = mx_history()
+        let other = mx_other(h,false)
+        h.push(move other)
+        let first = named_actions(mut db,h,[h[1].key.clone()])?
+        assert first.actions == [
+            MigrationAction { key: h[0].key.clone(),backwards: false },
+            MigrationAction { key: h[1].key.clone(),backwards: false },
+        ]
+        let _ = first.execute(mut db,h)?
+        let applied = MigrationRecorder.applied_migrations(mut db)?
+        assert applied.contains(h[0].key) && applied.contains(h[1].key)
+        assert !applied.contains(h[2].key)
+        let mixed = named_actions(mut db,h,[migration_key("migrations",""),h[2].key.clone()])?
+        let expected = [
+            MigrationAction { key: h[1].key.clone(),backwards: true },
+            MigrationAction { key: h[0].key.clone(),backwards: true },
+            MigrationAction { key: h[2].key.clone(),backwards: false },
+        ]
+        let message = "Migration plans with both forwards and backwards migrations are not supported. Please split your migration process into separate plans of only forwards OR backwards migrations."
+        let rejected = mixed.execute(mut db,h) catch {
+            MigrationPlanError.Mixed(detail,actions) => {
+                assert detail == message
+                assert actions == expected
+                let empty: Vec<MigrationStep> = []
+                empty
+            },
+            _ => ?,
+        }
+        assert rejected.is_empty() && mixed.actions == expected
+        assert MigrationRecorder.applied_migrations(mut db)? == applied
+        let _ = migrate_named(mut db,h,[migration_key("migrations",""),migration_key("migrations2","")])?
+        mx_tables(mut db,false,false)?
+        assert !table_names(mut db)?.contains("migrations2_otherauthor")
+    }
+}
+
+test "executing a stale action plan cannot replay a committed operation" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let h = mx_history()
+        let first = named_actions(mut db,h,[h[0].key.clone()])?
+        let _ = first.execute(mut db,h)?
+        mx_stale(first,mut db,h)?
+        assert MigrationRecorder.applied_migrations(mut db)? == [h[0].key.clone()]
+    }
+}
+
+priv fn mx_stale(plan: NamedActionPlan,mut db: bsqlite.Database,history: [NamedMigration])
+    needs { std.sys.Fs } fails { bsqlite.Error,MigrationPlanError } {
+    let _ = plan.execute(mut db,history) catch {
+        bsqlite.Error.Mismatch => return,
+        _ => ?,
+    }
+    fail bsqlite.Error.Usage
+}
+
+priv fn mx_cancel(mut events: Vec<MigrationProgress>,move event: MigrationProgress) -> Result<(),bsqlite.Error> {
+    let stop = event is .ApplySuccess(_,false)
+    events.push(move event)
+    if stop { return .Err(.Usage) }
+    .Ok(())
+}
+
+test "a progress handler can abort after a successful operation without leaving DDL or ledger changes" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let h = mx_history()
+        let events: Vec<MigrationProgress> = []
+        let cancelled = try migrate_named_with_progress(mut db,h,[h[1].key.clone()],mut events,mx_cancel)
+        assert cancelled is .Err(.Usage)
+        assert events.len() == 4 && events[3] == MigrationProgress.ApplySuccess(h[0].key.clone(),false)
+        mx_tables(mut db,false,false)?
+        assert !MigrationRecorder.has_table(mut db)?
+        assert !db.is_in_transaction()
+        assert db_rows(mut db,"PRAGMA foreign_keys",[])? == [["1"]]
+    }
+}
+
+test "an explicitly empty action plan with no migration definitions leaves the recorder uninitialized" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let plan = NamedActionPlan { targets: [],actions: [] }
+        assert !MigrationRecorder.has_table(mut db)?
+        assert plan.execute(mut db,[])?.is_empty()
+        assert !MigrationRecorder.has_table(mut db)?
     }
 }

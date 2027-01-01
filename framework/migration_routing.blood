@@ -1,0 +1,98 @@
+namespace briar
+
+// Resolve each table once, including retired names, so snapshots of the
+// same app remain on the same connection throughout the migration chain.
+priv struct MigrationRoute {
+    app: str,
+    table: str,
+    allowed: bool,
+}
+
+priv fn migration_destination(routes: [MigrationRoute],app: str,table: str) -> bool fails { GraphError } {
+    for rule in routes {
+        if rule.app == app && rule.table == table { return rule.allowed }
+    }
+    fail GraphError.Missing("Unknown table $table in app $app")
+}
+
+priv fn migration_project(snapshot: Migration,app: str,routes: [MigrationRoute])
+    -> Migration fails { GraphError } {
+    let output = Migration { version: snapshot.version,models: [] }
+    for model in snapshot.models {
+        if !migration_destination(routes,app,model.table)? { continue }
+        for field in model.fields {
+            if field.kind is .Foreign(parent) {
+                for rule in routes {
+                    if rule.table == parent && !rule.allowed {
+                        fail GraphError.Invalid("Cannot route foreign key from ${model.table} to $parent across databases.")
+                    }
+                }
+            }
+        }
+        output.models.push(model.clone())
+    }
+    for index in snapshot.indexes {
+        if migration_destination(routes,app,index.table)? { output.indexes.push(index.clone()) }
+    }
+    for fill in snapshot.fills {
+        if migration_destination(routes,app,fill.table)? { output.fills.push(fill.clone()) }
+    }
+    for change in snapshot.renames {
+        if migration_destination(routes,app,change.table)? { output.renames.push(change.clone()) }
+    }
+    for change in snapshot.table_renames {
+        let was = migration_destination(routes,app,change.old)?
+        let now = migration_destination(routes,app,change.new)?
+        if was != now { fail GraphError.Invalid("A rename cannot move a table between databases.") }
+        if now { output.table_renames.push(change.clone()) }
+    }
+    output
+}
+
+/// Return a catalog for one database alias. The callback receives the
+/// alias, app label and physical table name. The caller supplies the
+/// corresponding connection. Even an empty routed step retains its key
+/// and dependencies so that later steps can depend on that migration.
+pub fn MigrationCommands.routed(catalog: MigrationCommands, alias: str, allow: |str,str,str| -> bool from {})
+    -> MigrationCommands fails { GraphError } {
+    if alias.is_empty() { fail GraphError.Invalid("A database alias is required.") }
+    let rules: Vec<MigrationRoute> = []
+    for app in catalog.apps {
+        let tables: Vec<str> = []
+        for step in catalog.history {
+            if step.key.app != app.label { continue }
+            for model in step.schema.models {
+                if !tables.contains(model.table) { tables.push(model.table.clone()) }
+            }
+        }
+        if app.current is .Some(snapshot) {
+            for model in snapshot.models {
+                if !tables.contains(model.table) { tables.push(model.table.clone()) }
+            }
+        }
+        for table in tables {
+            rules.push(MigrationRoute { app: app.label.clone(),table: table.clone(),allowed: allow(alias,app.label,table) })
+        }
+    }
+    let routed = catalog.clone()
+    for i in 0..catalog.apps.len() {
+        let app = catalog.apps[i]
+        if app.current is .Some(snapshot) {
+            routed.apps[i].current = .Some(migration_project(snapshot,app.label,rules)?)
+        }
+    }
+    for i in 0..catalog.history.len() {
+        let step = catalog.history[i]
+        let app = step.key.app.clone()
+        routed.history[i].schema = migration_project(step.schema,app,rules)?
+        routed.history[i].retire_models = []
+        routed.history[i].retire_fields = []
+        for table in step.retire_models {
+            if migration_destination(rules,app,table)? { routed.history[i].retire_models.push(table.clone()) }
+        }
+        for field in step.retire_fields {
+            if migration_destination(rules,app,field.0)? { routed.history[i].retire_fields.push(field.clone()) }
+        }
+    }
+    routed
+}

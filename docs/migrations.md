@@ -74,6 +74,23 @@ A missing table or field alone cannot authorize a drop. On a named step, use `re
 - The standalone graph supports branches, joins, replacement nodes, consistency checks, prefix lookup and iterative forward and backward plans. The SQLite snapshot executor requires a single chain per app and one direction per call. It rejects competing versions. Resolve branch conflicts in the source history before applying it.
 - Schema changes follow the numbered snapshot rules with the explicit retirements described above. This API has no arbitrary Python data migrations, automatic squashing, schema drift repair or PostgreSQL execution.
 
+## Inspecting a plan and observing progress
+
+`named_actions(mut db,history,targets)?` returns the ordered keys and directions before SQL generation. Call `plan.execute(mut db,history)?` to apply those actions. A mixed plan fails with `MigrationPlanError.Mixed(message,actions)`. Separate its forward and reverse targets into different calls. Execution recomputes the sequence under a writer lock. If the sequence differs, the executor fails with `bsqlite.Error.Mismatch`. The current catalog supplies the SQL. Keep it immutable, since the preview alone does not pin the definitions of unapplied steps.
+
+Use `migrate_named_with_progress` to observe each step. For example, collect a trace in application-owned memory.
+
+```blood
+let events: Vec<briar.MigrationProgress> = []
+let applied = briar.migrate_named_with_progress(mut db,history,targets,mut events,
+    |mut trace: Vec<briar.MigrationProgress>, move event: briar.MigrationProgress| -> Result<(),bsqlite.Error> {
+        trace.push(move event)
+        .Ok(())
+    })?
+```
+
+Rendering emits `RenderStart` and `RenderSuccess`. Apply and unapply events carry the migration key and a flag indicating whether SQL is skipped. The handler runs synchronously inside the transaction. An error from the handler aborts the transaction, including all earlier steps. A step's success event reports completion within the transaction. Wait for the function to return successfully before publishing externally visible changes.
+
 ## Planning operations
 
 Use `SchemaChange` to review changes within one app before creating a snapshot. For example, an added field followed by a rename can be folded into the model creation.

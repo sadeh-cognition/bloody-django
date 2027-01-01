@@ -30,6 +30,20 @@ For a command-line wrapper, call `catalog.run_from_argv(mut db,["manage","migrat
 
 Use `migrate --fake-initial` for pre-existing tables, or set `mode: .FakeInitial` on a migration request. The executor checks the combined initial schema. **`migrate --fake` changes the ledger without executing schema operations.** It also skips the starting schema check. Never use `--fake` to silence an unexplained error. Both flags work with read-only previews and cannot be combined with each other, pruning or synchronization. Applied steps with no SQL due to either flag report `FAKED`. See [adoption and rollback](migrations.md) for the boundaries.
 
+## Routing tables to a database
+
+Build one catalog per connection with `catalog.routed(alias,allow)?`. The callback receives the database alias, app label and physical table name. For example, to keep a standalone audit table on a separate connection, select the catalog for that alias with the following code.
+
+```blood
+let audit = catalog.routed("audit",|alias: str,_app: str,table: str| -> bool {
+    if table == "audit_log" { return alias == "audit" }
+    alias == "default"
+})?
+let result = audit.run_from_argv(mut audit_db,["manage","migrate","--plan"])?
+```
+
+The catalog filters each historical snapshot, including index definitions, fills, retirements and initial detection. It retains dependencies and records a step even when that step owns no tables on the selected database. A rename or foreign key cannot cross a routing boundary. Keep the routing policy stable across deployments. Changing how an existing step is routed changes its stored definition. Supply each connection explicitly. Transactions are independent and the framework does not coordinate commits across databases.
+
 ## Maintenance requests
 
 Only use `prune: true` with a complete catalog for the named app, after retiring superseded definitions and checking every database. **Pruning deletes ledger records** whose source keys are absent. It does not undo their SQL or translate a ledger to a squashed history. The caller must retain all still-required definitions. Prune rejects unmigrated apps, empty histories and conflicting heads. If a surviving migration still lists a candidate in `NamedMigration.replaces`, the command prints a notice and preserves every record. Review the output even on exit code 0. `syncdb: true` creates missing tables and indexes for one app marked `migrated: false`, verifies its schema, and rolls back on mismatch. The sync operation reserves internal migration names and verifies that external foreign keys point to an existing table with an `id` primary key. Maintenance modes reject plan, check and prefix arguments.
