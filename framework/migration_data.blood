@@ -1,0 +1,153 @@
+namespace briar
+
+/// Placement of a named application callback relative to generated DDL.
+/// Reversal mirrors Before, After and Created. Deferred callbacks always
+/// run after the remaining operations and before recording the migration.
+@derive(std.Eq,std.Show)
+pub enum MigrationWhen {
+    Before,
+    Created(str),
+    After,
+    Deferred,
+}
+
+@derive(std.Eq,std.Show)
+pub struct MigrationHook {
+    pub name: str,
+    pub when: MigrationWhen = .After,
+    pub atomic: bool = false,
+}
+
+pub struct MigrationCall {
+    pub key: MigrationKey,
+    pub hook: MigrationHook,
+    pub backwards: bool,
+}
+
+pub struct ScheduledHook {
+    pub hook: MigrationHook,
+    /// Number of generated SQL statements to execute before dispatch.
+    pub position: u64,
+}
+
+priv fn migration_hook_signature(hook: MigrationHook) -> str {
+    let point = match hook.when {
+        .Before => "before",
+        .After => "after",
+        .Deferred => "deferred",
+        .Created(table) => "created:$table",
+    }
+    let parts: Vec<str> = [point,hook.name.clone(),std.json.encode(hook.atomic)]
+    std.json.encode(parts)
+}
+
+priv fn migration_hook_position(hook: MigrationHook, sql: [str], backwards: bool)
+    -> u64 fails { bsqlite.Error } {
+    match hook.when {
+        .Before => if backwards { sql.len } else { 0u64 },
+        .After => if backwards { 0u64 } else { sql.len },
+        .Deferred => sql.len,
+        .Created(table) => {
+            let quoted = db_name(table)?
+            for i in 0..sql.len {
+                if backwards && sql[i] == "DROP TABLE $quoted" { return i }
+                if !backwards && sql[i].starts_with("CREATE TABLE $quoted (") { return i+1 }
+            }
+            fail bsqlite.Error.Usage
+        },
+    }
+}
+
+// Preserve source order for callbacks sharing one position. On reverse
+// execute in the opposite order, still keeping deferred callbacks last.
+priv fn migration_hook_schedule(hooks: [MigrationHook],sql: [str],backwards: bool)
+    -> Vec<ScheduledHook> fails { bsqlite.Error } {
+    let result: Vec<ScheduledHook> = []
+    let names: Vec<str> = []
+    for deferred in [false,true] {
+        for i in 0..hooks.len {
+            let n = if backwards { hooks.len-1-i } else { i }
+            let hook = hooks[n]
+            if (hook.when == .Deferred) != deferred { continue }
+            if hook.name.is_empty() || names.contains(hook.name) { fail bsqlite.Error.Usage }
+            names.push(hook.name.clone())
+            let position = migration_hook_position(hook,sql,backwards)?
+            if !result.is_empty() && result[result.len()-1].position > position { fail bsqlite.Error.Usage }
+            result.push(ScheduledHook { hook: hook.clone(),position })
+        }
+    }
+    result
+}
+
+// Non-atomic execution deliberately excludes rebuilds, renames and edits
+// to populated columns. These need all-or-nothing DDL and data copying.
+priv fn migration_allow_loose(steps: [MigrationStep]) -> bool fails { bsqlite.Error } {
+    for step in steps {
+        if step.faked || step.atomic { continue }
+        if steps.len != 1 { fail bsqlite.Error.Unsupported }
+        for sql in step.sql {
+            if step.action.backwards {
+                if !sql.starts_with("DROP TABLE ") && !sql.starts_with("DROP INDEX ") { fail bsqlite.Error.Unsupported }
+            } else if !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE INDEX ") && !sql.starts_with("CREATE UNIQUE INDEX ") {
+                fail bsqlite.Error.Unsupported
+            }
+        }
+        return true
+    }
+    false
+}
+
+// With foreign keys enabled SQLite may cascade an implicit DELETE on
+// DROP TABLE. Only allow child tables already scheduled for prior removal.
+priv fn migration_check_loose_rollback(mut db: bsqlite.Database,step: MigrationStep)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !step.action.backwards { return }
+    let removed: Vec<str> = []
+    let tables = table_names(mut db)?
+    for sql in step.sql {
+        if !sql.starts_with("DROP TABLE ") { continue }
+        let name = sql[12..sql.len()-1].clone()
+        for other in tables {
+            if other == name || removed.contains(other) { continue }
+            let quoted = other.replace("\"","\"\"")
+            for key in db_rows(mut db,"PRAGMA foreign_key_list(\"$quoted\")",[])? {
+                if std.text.eq_ignore_ascii_case(key[2],name) { fail bsqlite.Error.Unsupported }
+            }
+        }
+        removed.push(name)
+    }
+}
+
+priv fn migration_no_data(mut _db: bsqlite.Database,_call: MigrationCall) fails { bsqlite.Error } {
+    fail bsqlite.Error.Unsupported
+}
+
+priv fn migration_perform(mut db: bsqlite.Database,step: MigrationStep,
+    handle: |mut bsqlite.Database,MigrationCall| from { handle } fails E)
+    needs { std.sys.Fs } fails { bsqlite.Error,E } {
+    let start = 0u64
+    for scheduled in step.hooks {
+        if scheduled.position > start {
+            db_run_plan(mut db,step.sql[start..scheduled.position],true)?
+        }
+        start = scheduled.position
+        let call = MigrationCall { key: step.action.key.clone(),hook: scheduled.hook.clone(),backwards: step.action.backwards }
+        if !step.atomic && scheduled.hook.atomic {
+            db.transaction_immediate(|mut tx: bsqlite.Database| { handle(mut tx,call)? })?
+        } else {
+            handle(mut db,call)?
+        }
+        if db.is_in_transaction() != step.atomic { fail bsqlite.Error.Transaction }
+    }
+    db_run_plan(mut db,step.sql[start..step.sql.len()],true)?
+}
+
+/// Supply application code for named callbacks. A callback receives the
+/// executor connection, key, hook and direction. It must not change the
+/// transaction state or connection settings. Do not execute untrusted SQL.
+pub fn migrate_named_with_data(mut db: bsqlite.Database,history: [NamedMigration],targets: [MigrationKey],
+    handle: |mut bsqlite.Database,MigrationCall| from { handle } fails E,mode: MigrationMode = .Apply)
+    -> Vec<MigrationStep> needs { std.sys.Fs } fails { bsqlite.Error,E } {
+    let unused = false
+    named_execute(mut db,history,targets,mode,.None,mut unused,named_ignore_progress,handle,true)?
+}

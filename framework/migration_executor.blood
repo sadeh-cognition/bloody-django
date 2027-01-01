@@ -15,6 +15,9 @@ pub struct NamedMigration {
     /// Destructive drops are never inferred from missing definitions.
     pub retire_models: Vec<str> = [],
     pub retire_fields: Vec<(str,str)> = [],
+    /// The default wraps all SQL, callbacks and recording in one transaction.
+    pub atomic: bool = true,
+    pub hooks: Vec<MigrationHook> = [],
 }
 
 /// The effective graph for a fresh database. Use the loader with the
@@ -43,6 +46,11 @@ priv fn named_definition(step: NamedMigration) -> str {
             let names: Vec<str> = [column.0.clone(),column.1.clone()]
             parts.push(std.json.encode(names))
         }
+    }
+    if !step.atomic || !step.hooks.is_empty() {
+        parts.push("hooks")
+        parts.push(std.json.encode(step.atomic))
+        for hook in step.hooks { parts.push(migration_hook_signature(hook)) }
     }
     std.json.encode(parts)
 }
@@ -134,6 +142,8 @@ pub struct MigrationStep {
     pub action: MigrationAction,
     pub sql: Vec<str>,
     pub faked: bool = false,
+    pub atomic: bool = true,
+    pub hooks: Vec<ScheduledHook> = [],
 }
 
 @derive(Copy,std.Eq)
@@ -167,7 +177,7 @@ pub fn named_plan(mut db: bsqlite.Database, history: [NamedMigration], targets: 
         let next = named_state(history,active,action.key)?
         let item = history[named_index(history,action.key)?]
         let fake = mode == .Fake
-        if mode == .FakeInitial && !action.backwards && !applying.contains(action.key.app) {
+        if mode == .FakeInitial && !action.backwards && !applying.contains(action.key.app) && item.hooks.is_empty() {
             fake = item.detect_soft_applied(mut db,history)?
             if fake { inspected.push(action.key.clone()) }
             else { applying.push(action.key.app.clone()) }
@@ -181,7 +191,9 @@ pub fn named_plan(mut db: bsqlite.Database, history: [NamedMigration], targets: 
             named_sql(item,next,current,false)?
         }
         if fake { sql = [] }
-        result.push(MigrationStep { action: action.clone(), sql, faked: fake })
+        let hooks: Vec<ScheduledHook> = []
+        if !fake { hooks = migration_hook_schedule(item.hooks,sql,action.backwards)? }
+        result.push(MigrationStep { action: action.clone(),sql,faked: fake,atomic: item.atomic,hooks })
     }
     if !actions.is_empty() && mode != .Fake {
         let start = named_state(history,inspected,migration_key("",""))?
@@ -191,6 +203,7 @@ pub fn named_plan(mut db: bsqlite.Database, history: [NamedMigration], targets: 
             if !named_matches(mut db,start)? { fail bsqlite.Error.Mismatch }
         } else if !start.matches_schema(mut db)? { fail bsqlite.Error.Mismatch }
     }
+    let _ = migration_allow_loose(result)?
     // A later target can implicitly roll back an earlier one. Check the
     // resulting per-app heads before releasing any executable SQL.
     for target in resolved {
@@ -212,12 +225,13 @@ pub fn named_plan(mut db: bsqlite.Database, history: [NamedMigration], targets: 
 pub fn migrate_named(mut db: bsqlite.Database, history: [NamedMigration], targets: [MigrationKey],
     mode: MigrationMode = .Apply) -> Vec<MigrationStep> needs { std.sys.Fs } fails { bsqlite.Error } {
     let unused = false
-    named_execute(mut db,history,targets,mode,.None,mut unused,named_ignore_progress)?
+    named_execute(mut db,history,targets,mode,.None,mut unused,named_ignore_progress,migration_no_data,false)?
 }
 
 priv fn named_execute<T>(mut db: bsqlite.Database,history: [NamedMigration],targets: [MigrationKey],mode: MigrationMode,
-    expected: Option<Vec<MigrationAction>>,mut state: T,notify: |mut T,move MigrationProgress| -> Result<(),bsqlite.Error> from { notify })
-    -> Vec<MigrationStep> needs { std.sys.Fs } fails { bsqlite.Error } {
+    expected: Option<Vec<MigrationAction>>,mut state: T,notify: |mut T,move MigrationProgress| -> Result<(),bsqlite.Error> from { notify },
+    handle: |mut bsqlite.Database,MigrationCall| from { handle } fails E,allow_hooks: bool)
+    -> Vec<MigrationStep> needs { std.sys.Fs } fails { bsqlite.Error,E } {
     if db.is_in_transaction() { fail bsqlite.Error.Usage }
     let enabled = db_rows(mut db,"PRAGMA foreign_keys",[])? == [["1"]]
     if enabled { let _ = db.exec("PRAGMA foreign_keys = OFF")? }
@@ -237,18 +251,34 @@ priv fn named_execute<T>(mut db: bsqlite.Database,history: [NamedMigration],targ
             if plan[i].action != actions[i] { fail bsqlite.Error.Mismatch }
         }
     }
+    if !allow_hooks {
+        for step in plan { if !step.hooks.is_empty() { fail bsqlite.Error.Unsupported } }
+    }
+    let loose = migration_allow_loose(plan)?
+    let ledger: Vec<Vec<str>> = []
+    if loose {
+        if !enabled { fail bsqlite.Error.Unsupported }
+        migration_check_loose_rollback(mut db,plan[0])?
+        ledger = migration_records(mut db)?
+        let _ = db.exec("COMMIT")?
+        if enabled { let _ = db.exec("PRAGMA foreign_keys = ON")? }
+    }
     notify(mut state,.RenderSuccess)?
     for step in plan {
         let key = step.action.key.clone()
         if step.action.backwards { notify(mut state,.UnapplyStart(key.clone(),step.faked))? }
         else { notify(mut state,.ApplyStart(key.clone(),step.faked))? }
-        if !step.faked { db_run_plan(mut db,step.sql,true)? }
+        if !step.faked { migration_perform(mut db,step,handle)? }
+        if loose {
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            if migration_records(mut db)? != ledger { fail bsqlite.Error.Mismatch }
+        }
         named_record_step(mut db,history,step.action)?
         if step.action.backwards { notify(mut state,.UnapplySuccess(key,step.faked))? }
         else { notify(mut state,.ApplySuccess(key,step.faked))? }
     }
     named_reconcile(mut db,history)?
     let _ = db.exec("COMMIT")?
-    if enabled { let _ = db.exec("PRAGMA foreign_keys = ON")? }
+    if enabled && !loose { let _ = db.exec("PRAGMA foreign_keys = ON")? }
     plan
 }

@@ -1,0 +1,215 @@
+namespace briar
+
+priv enum MigrationFixtureError { Abort(str),Database(str) }
+
+priv fn mx_data_handler(mut db: bsqlite.Database, call: MigrationCall)
+    needs { std.sys.Fs } fails { bsqlite.Error,MigrationFixtureError } {
+    let name = call.hook.name
+    if name == "abort_publisher" {
+        assert !db.is_in_transaction()
+        let _ = db.exec("INSERT INTO migrations_publisher(name) VALUES ('Test Publisher')")?
+        fail MigrationFixtureError.Abort("Abort migration")
+    }
+    if name == "abort_editor" {
+        assert db.is_in_transaction()
+        let _ = db.exec("INSERT INTO migrations_editor(name) VALUES ('Test Editor')")?
+        fail MigrationFixtureError.Abort("Abort migration")
+    }
+    if name == "broken_deferred" {
+        assert !db.is_in_transaction()
+        assert call.hook.when == .Deferred
+        let _ = db.exec("CREATE INDEX bad ON missing_table(no_such_column)") catch {
+            _ => fail MigrationFixtureError.Database("Failed to apply deferred SQL"),
+        }
+        fail bsqlite.Error.Usage
+    }
+    if name == "seed" {
+        if call.backwards {
+            let _ = db.exec("DELETE FROM migrations_editor WHERE name='Test Editor'")?
+        } else {
+            let _ = db.exec("INSERT INTO migrations_editor(name) VALUES ('Test Editor')")?
+        }
+        return
+    }
+    fail bsqlite.Error.Unsupported
+}
+
+priv fn mx_abort_migration(mut db: bsqlite.Database,step: NamedMigration,target: MigrationKey)
+    needs { std.sys.Fs } fails { bsqlite.Error,MigrationFixtureError } {
+    let _ = migrate_named_with_data(mut db,[step.clone()],[target.clone()],mx_data_handler) catch {
+        MigrationFixtureError.Abort(message) => {
+            assert message == "Abort migration"
+            return
+        },
+        _ => ?,
+    }
+    fail bsqlite.Error.Usage
+}
+
+priv fn mx_editor() -> NamedMigration {
+    let editor = Model { table: "migrations_editor",
+        fields: [Field { name: "name",kind: .Text,unique: true,max_length: 255 }] }
+    NamedMigration { key: migration_key("migrations","0001_initial"),
+        schema: Migration { version: 1,models: [editor] },atomic: false,
+        hooks: [MigrationHook { name: "abort_editor",when: .Created("migrations_editor"),atomic: true }] }
+}
+
+// Django's name/title primary keys are unique text columns here, with
+// Briar also supplying the conventional integer row key.
+test "django migrations.test_executor.ExecutorTests.test_non_atomic_migration" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let publisher = Model { table: "migrations_publisher",
+            fields: [Field { name: "name",kind: .Text,unique: true,max_length: 255 }] }
+        let book = Model { table: "migrations_book",fields: [
+            Field { name: "title",kind: .Text,unique: true,max_length: 255 },
+            Field { name: "publisher_id",kind: .Foreign("migrations_publisher"),nullable: true },
+        ] }
+        let step = NamedMigration { key: migration_key("migrations","0001_initial"),
+            schema: Migration { version: 1,models: [publisher,book] },atomic: false,
+            hooks: [MigrationHook { name: "abort_publisher",when: .Created("migrations_publisher") }] }
+        mx_abort_migration(mut db,step,step.key)?
+        assert table_names(mut db)?.contains("migrations_publisher")
+        assert db_rows(mut db,"SELECT name FROM migrations_publisher",[])? == [["Test Publisher"]]
+        assert !table_names(mut db)?.contains("migrations_book")
+        assert MigrationRecorder.applied_migrations(mut db)?.is_empty()
+        assert !db.is_in_transaction()
+    }
+}
+
+test "django migrations.test_executor.ExecutorTests.test_atomic_operation_in_non_atomic_migration" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let step = mx_editor()
+        mx_abort_migration(mut db,step,step.key)?
+        assert db_rows(mut db,"SELECT name FROM migrations_editor",[])?.is_empty()
+        let _ = migrate_named(mut db,[step.clone()],[step.key.clone()],.Fake)?
+        mx_abort_migration(mut db,step,migration_key("migrations",""))?
+        assert db_rows(mut db,"SELECT name FROM migrations_editor",[])?.is_empty()
+        assert MigrationRecorder.applied_migrations(mut db)? == [step.key.clone()]
+        assert !db.is_in_transaction()
+    }
+}
+
+priv fn mx_deferred_failure(mut db: bsqlite.Database,step: NamedMigration)
+    needs { std.sys.Fs } fails { bsqlite.Error,MigrationFixtureError } {
+    let _ = migrate_named_with_data(mut db,[step.clone()],[step.key.clone()],mx_data_handler) catch {
+        MigrationFixtureError.Database(message) => {
+            assert message == "Failed to apply deferred SQL"
+            return
+        },
+        _ => ?,
+    }
+    fail bsqlite.Error.Usage
+}
+
+test "django migrations.test_executor.ExecutorTests.test_migrations_not_applied_on_deferred_sql_failure" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let step = NamedMigration { key: migration_key("deferred_sql","0001_initial"),
+            schema: Migration { version: 1,models: [] },atomic: false,
+            hooks: [MigrationHook { name: "broken_deferred",when: .Deferred }] }
+        mx_deferred_failure(mut db,step)?
+        assert !MigrationRecorder.applied_migrations(mut db)?.contains(step.key)
+    }
+}
+
+test "named data migrations require a handler, reverse in order, and sign callback metadata" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let step = mx_editor()
+        step.hooks[0].name = "seed"
+        step.atomic = true
+        let target = [step.key.clone()]
+        let zero = [migration_key("migrations","")]
+        let preview = named_plan(mut db,[step.clone()],target)?
+        assert preview[0].hooks[0].position == 1
+        assert (try migrate_named(mut db,[step.clone()],target)) is .Err(.Unsupported)
+        assert !table_names(mut db)?.contains("migrations_editor")
+        let _ = migrate_named_with_data(mut db,[step.clone()],target,mx_data_handler)?
+        assert db_rows(mut db,"SELECT name FROM migrations_editor",[])? == [["Test Editor"]]
+        let bad = step.clone()
+        bad.hooks[0].name = "other"
+        assert (try named_plan(mut db,[bad],zero)) is .Err(.Mismatch)
+        let reversed = migrate_named_with_data(mut db,[step],zero,mx_data_handler)?
+        assert reversed[0].hooks[0].position == 0
+        assert !table_names(mut db)?.contains("migrations_editor")
+        assert MigrationRecorder.applied_migrations(mut db)?.is_empty()
+    }
+}
+
+test "non-atomic migration rollback refuses an external cascade and keeps the original marker" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let step = mx_editor()
+        step.hooks[0].name = "seed"
+        let target = [step.key.clone()]
+        let zero = [migration_key("migrations","")]
+        let _ = migrate_named_with_data(mut db,[step.clone()],target,mx_data_handler)?
+        let _ = db.exec("CREATE TABLE external_editor (editor INTEGER NOT NULL REFERENCES migrations_editor(id) ON DELETE CASCADE); INSERT INTO external_editor VALUES (1)")?
+        let result = migrate_named_with_data(mut db,[step.clone()],zero,mx_data_handler) catch {
+            bsqlite.Error.Unsupported => {
+                let empty: Vec<MigrationStep> = []
+                empty
+            },
+            _ => ?,
+        }
+        assert result.is_empty()
+        assert db_rows(mut db,"SELECT name FROM migrations_editor",[])? == [["Test Editor"]]
+        assert db_rows(mut db,"SELECT editor FROM external_editor",[])? == [["1"]]
+        assert MigrationRecorder.applied_migrations(mut db)? == target
+        let _ = db.exec("DROP TABLE external_editor")?
+        let _ = migrate_named_with_data(mut db,[step],zero,mx_data_handler)?
+        assert MigrationRecorder.applied_migrations(mut db)?.is_empty()
+    }
+}
+
+test "an atomic callback error undoes earlier migrations and leaves the ledger absent" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let step = mx_editor()
+        step.atomic = true
+        let parent = NamedMigration { key: migration_key("library","0001_initial"),
+            schema: Migration { version: 1,models: [Model { table: "library_author",fields: [] }] } }
+        step.dependencies = [parent.key.clone()]
+        let targets = [step.key.clone()]
+        let result = migrate_named_with_data(mut db,[parent.clone(),step.clone()],targets,mx_data_handler) catch {
+            MigrationFixtureError.Abort(detail) => {
+                assert detail == "Abort migration"
+                let empty: Vec<MigrationStep> = []
+                empty
+            },
+            _ => ?,
+        }
+        assert result.is_empty()
+        assert !table_names(mut db)?.contains("library_author")
+        assert !table_names(mut db)?.contains("migrations_editor")
+        assert !MigrationRecorder.has_table(mut db)?
+        step.atomic = false
+        assert (try named_plan(mut db,[parent,step],targets)) is .Err(.Unsupported)
+        assert !db.is_in_transaction()
+    }
+}
+
+test "invalid callback anchors and duplicate callbacks fail before executing any DDL" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let step = mx_editor()
+        let targets = [step.key.clone()]
+        step.hooks[0].when = .Created("unknown_table")
+        assert (try named_plan(mut db,[step.clone()],targets)) is .Err(.Usage)
+        step.hooks[0].when = .After
+        let hook = step.hooks[0].clone()
+        step.hooks.push(move hook)
+        assert (try named_plan(mut db,[step],targets)) is .Err(.Usage)
+        assert !table_names(mut db)?.contains("migrations_editor")
+        assert !MigrationRecorder.has_table(mut db)?
+    }
+}

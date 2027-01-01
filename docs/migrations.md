@@ -68,7 +68,7 @@ A missing table or field alone cannot authorize a drop. On a named step, use `re
 
 ## Checks and boundaries
 
-- `named_plan` reads the ledger without creating it. `migrate_named` recalculates the plan under an immediate writer transaction. The schema and ledger commit together. The executor checks foreign keys after each step and restores the connection's foreign key setting. Start outside a transaction.
+- `named_plan` reads the ledger without creating it. `migrate_named` recalculates the plan under an immediate writer transaction. By default the schema, data hooks and ledger commit together. See the non-atomic exception below. The executor checks foreign keys after each step and restores the connection's foreign key setting. Start outside a transaction.
 - `MigrationRecorder.applied_migrations(mut db)` returns keys in application order. The ledger stores the full serialized definition. An edited or missing applied definition causes a mismatch, except for retired originals covered by a declared replacement. A manually recorded key without a definition cannot be used to fake a completed migration.
 - Keep table and index ownership within an app. Both ends of a table rename must belong to consecutive snapshots of that app. Conflicting targets are rejected before DDL. When a migration is needed, the executor checks the current column names against the ledger before modifying tables. Use a single migration system for each set of tables. The Polls CLI continues to use the numbered snapshots and ledger described in the database guide. There is no automatic conversion from a numbered ledger or Django's migration table.
 - The standalone graph supports branches, joins, replacement nodes, consistency checks, prefix lookup and iterative forward and backward plans. The SQLite snapshot executor requires a single chain per app and one direction per call. It rejects competing versions. Resolve branch conflicts in the source history before applying it.
@@ -90,6 +90,37 @@ let applied = briar.migrate_named_with_progress(mut db,history,targets,mut event
 ```
 
 Rendering emits `RenderStart` and `RenderSuccess`. Apply and unapply events carry the migration key and a flag indicating whether SQL is skipped. The handler runs synchronously inside the transaction. An error from the handler aborts the transaction, including all earlier steps. A step's success event reports completion within the transaction. Wait for the function to return successfully before publishing externally visible changes.
+
+## Data operations and transaction boundaries
+
+Give a named migration an ordered list of `MigrationHook` entries. Supply the handler to `migrate_named_with_data`. The same graph, snapshot planner, history checks and recorder are used for schema and data work. The following example seeds a newly created table and removes the seeded row on reversal.
+
+```blood
+let step = briar.NamedMigration {
+    key: briar.migration_key("library","0001_initial"),
+    schema: briar.Migration { version: 1,models: [
+        briar.Model { table: "library_categories",fields: [
+            briar.Field { name: "name",kind: .Text,unique: true }
+        ] }
+    ] },
+    hooks: [briar.MigrationHook { name: "seed_v1",when: .Created("library_categories") }]
+}
+let applied = briar.migrate_named_with_data(mut db,[step.clone()],[step.key.clone()],
+    |mut tx: bsqlite.Database, call: briar.MigrationCall| {
+        if call.hook.name != "seed_v1" { fail bsqlite.Error.Unsupported }
+        if call.backwards {
+            let _ = tx.exec("DELETE FROM library_categories WHERE name='Reference'")?
+        } else {
+            let _ = tx.exec("INSERT INTO library_categories(name) VALUES ('Reference')")?
+        }
+    })?
+```
+
+A hook can run `.Before` all SQL, immediately after a specified table is `.Created(table)`, or `.After` the generated SQL. Describe hooks in execution order. On reversal, the executor mirrors these positions and reverses the order. The example runs the reverse handler before dropping its table. A `.Deferred` hook runs after the other operations in either direction and must succeed before recording the step. The plan exposes hook positions as counts of preceding SQL statements.
+
+The ledger signs callback names, positions and transaction flags. The application owns the code behind each name. Use immutable, versioned names and retain the handlers for reverse migrations. Keep transaction control, connection settings and ledger changes out of the callback. A fake step skips its handlers. Initial adoption skips automatic detection for a migration with handlers. Normal execution without a handler and SQL export both reject live callback steps. Do not combine data hooks with replacement groups or automatic database routing.
+
+**The default transaction covers the entire plan, including callbacks.** Set `NamedMigration.atomic` to `false` only when earlier successful statements must survive a later error. Run that migration as a single step on a dedicated database with exclusive application access and foreign keys enabled. The non-atomic mode supports table and index creation, their reversal and data callbacks. It rejects table rebuilds, column alterations and mixed batches. Set `MigrationHook.atomic` to `true` for a single callback that must roll back on failure, in both directions. The recorder still commits separately after all work succeeds. After a non-atomic failure, inspect and repair partial changes before retrying.
 
 ## Planning operations
 
