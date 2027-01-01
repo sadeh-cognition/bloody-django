@@ -75,7 +75,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 
 ### Areas with native adaptations
 
-**3,791 unresolved** across 208 areas. The inventory includes 13,011 named ports, 28 partial, 3,763 unreviewed and 0 known gaps. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
+**3,758 unresolved** across 208 areas. The inventory includes 13,044 named ports, 28 partial, 3,730 unreviewed and 0 known gaps. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
 
 | Django area | Named ports | Partial | Remaining | Source definitions |
 | --- | ---: | ---: | ---: | ---: |
@@ -143,9 +143,9 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `field_deconstruction` | 38 | 0 | 0 | 38 |
 | `field_defaults` | 15 | 0 | 2 | 17 |
 | `field_subclassing` | 2 | 0 | 0 | 2 |
-| `file_storage` | 70 | 0 | 41 | 111 |
+| `file_storage` | 96 | 0 | 15 | 111 |
 | `file_uploads` | 33 | 0 | 7 | 40 |
-| `files` | 28 | 0 | 17 | 45 |
+| `files` | 35 | 0 | 10 | 45 |
 | `filtered_relation` | 62 | 0 | 1 | 63 |
 | `fixtures` | 47 | 0 | 1 | 48 |
 | `fixtures_model_package` | 2 | 0 | 0 | 2 |

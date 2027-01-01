@@ -1,0 +1,221 @@
+namespace briar
+
+/// A normalized relative path with a specific storage root. Constructing it
+/// doesn't reserve a name. Each access still checks the path on disk.
+pub struct StoredPath { priv store: FileStorage,priv key: str }
+
+pub fn FileStorage.named(store: FileStorage,key: str) -> StoredPath fails { FileError } {
+    StoredPath { store: store.clone(),key: storage_key(key,false,true)? }
+}
+
+pub fn FileStorage.named_path(store: FileStorage,path: std.path.OsPath) -> StoredPath fails { FileError } {
+    let name = path.to_str() ?? fail FileError.Encoding
+    store.named(name)?
+}
+
+pub fn StoredPath.name(item: StoredPath) -> str { item.key.clone() }
+
+pub fn StoredPath.path(item: StoredPath) -> str needs { std.sys.Fs } fails { FileError } {
+    item.store.path(item.key)?
+}
+
+pub fn StoredPath.exists(item: StoredPath) -> bool needs { std.sys.Fs } fails { FileError } {
+    item.store.exists(item.key)?
+}
+
+pub fn StoredPath.size(item: StoredPath) -> u64 needs { std.sys.Fs } fails { FileError } {
+    item.store.size(item.key)?
+}
+
+pub fn StoredPath.url(item: StoredPath) -> str fails { FileError } {
+    item.store.url(.Some(item.key.clone()))?
+}
+
+pub fn StoredPath.open(item: StoredPath,text: bool = false) -> ContentFile needs { std.sys.Fs } fails { FileError } {
+    item.store.open(item.key,text)?
+}
+
+pub fn StoredPath.save(item: StoredPath,content: ContentFile,max_length: u64 = 4096)
+    -> str needs { std.sys.Fs,std.sys.Random } fails { FileError } {
+    item.store.save(.Some(item.key.clone()),content,max_length)?
+}
+
+pub fn StoredPath.delete(item: StoredPath) needs { std.sys.Fs } fails { FileError } {
+    item.store.delete(.Some(item.key.clone()))?
+}
+
+/// Write exactly this name for an explicit write-mode open. Refuse links,
+/// directories, special files and multiply-linked destinations.
+priv fn StoredPath.replace(item: StoredPath,data: [u8]) needs { std.sys.Fs } fails { FileError } {
+    if data.len > item.store.max_bytes { fail FileError.Limit }
+    let path = storage_path(item.store,item.key,true)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.ReadWriteCreateNoFollow,384) catch { e => fail file_io_error(e) }
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        let meta = std.sys.Fs.stat_fd(fd) catch { e => fail file_io_error(e) }
+        if meta.kind != .File || meta.nlink > 1 { fail FileError.Traversal(item.key.clone()) }
+        std.sys.Fs.truncate(fd,0) catch { e => fail file_io_error(e) }
+        std.sys.Fs.write_all(fd,data) catch { e => fail file_io_error(e) }
+        std.sys.Fs.sync(fd,.Stable) catch { e => fail file_io_error(e) }
+    }
+    std.sys.Fs.close(move fd) catch { e => fail file_io_error(e) }
+}
+
+pub struct StorageWriter { priv destination: StoredPath,priv buffer: ContentFile }
+
+/// A bounded overwrite buffer. Publish only on a successful explicit close.
+pub fn StoredPath.open_writer(item: StoredPath) -> StorageWriter fails { FileError } {
+    StorageWriter { destination: item.clone(),buffer: ContentFile.new([],.Some(item.key.clone()),item.store.max_bytes)? }
+}
+
+pub fn StorageWriter.write(mut writer: StorageWriter,bytes: [u8]) fails { FileError } {
+    writer.buffer.write(bytes)?
+}
+
+pub fn StorageWriter.close(mut writer: StorageWriter) needs { std.sys.Fs } fails { FileError } {
+    if !writer.buffer.readable() { return }
+    writer.destination.replace(writer.buffer.data)?
+    writer.buffer.close()
+}
+
+/// Drain a caller-defined chunk iterator into a bounded buffer. Empty chunks
+/// cannot spin and an iterator error never publishes a partial destination.
+pub fn StoredPath.save_chunks(item: StoredPath,mut source: ContentFile,
+    read: fn(mut ContentFile,u64) -> Result<Option<Vec<u8>>,FileError>,chunk_size: u64 = 65536)
+    -> str needs { std.sys.Fs,std.sys.Random } fails { FileError } {
+    if chunk_size == 0 { fail FileError.Limit }
+    let output = ContentFile.new([],.None,item.store.max_bytes)?
+    while true {
+        let next = read(mut source,chunk_size)
+        if next is .Err(err) { fail err.clone() }
+        let .Ok(.Some(chunk)) = next else { break }
+        if chunk.is_empty() || chunk.len() > chunk_size { fail FileError.Limit }
+        output.write(chunk)?
+    }
+    item.save(output)?
+}
+
+/// An upload's private staging path and a separately readable file view.
+/// Publishing consumes the path while leaving the view open for the caller.
+pub struct StagedFile {
+    priv path: StoredPath,
+    priv view: ContentFile,
+    priv delete_on_close: bool,
+    priv present: bool,
+    priv device: u64,
+    priv inode: u64,
+}
+
+pub fn FileStorage.stage(store: FileStorage,content: ContentFile,delete_on_close: bool = true)
+    -> StagedFile needs { std.sys.Fs,std.sys.Random } fails { FileError } {
+    if !content.readable() { fail FileError.Closed }
+    if content.size() > store.max_bytes { fail FileError.Limit }
+    for _ in 0..16 {
+        let nonce = random_token() ?? fail FileError.Io
+        let key = "upload_$nonce"
+        let path = storage_path(store,key,true)?
+        let result = try upload_create(path,content.data)
+        if result is .Err(err) {
+            if err.kind == .Exists { continue }
+            fail file_io_error(err)
+        }
+        errdefer { let _ = try std.sys.Fs.remove(path) }
+        let meta = storage_stat(path)? ?? fail FileError.NotFound
+        let view = content.clone()
+        view.open()
+        return StagedFile {
+            path: store.named(key)?,view: move view,delete_on_close,present: true,device: meta.dev,inode: meta.inode,
+        }
+    }
+    fail FileError.FileExists
+}
+
+pub fn StagedFile.path(file: StagedFile) -> StoredPath { file.path.clone() }
+pub fn StagedFile.closed(file: StagedFile) -> bool { !file.view.readable() }
+pub fn StagedFile.content(file: StagedFile) -> ContentFile { file.view.clone() }
+
+priv fn StagedFile.check(file: StagedFile) needs { std.sys.Fs } fails { FileError } {
+    if !file.present { fail FileError.NotFound }
+    let meta = storage_stat(file.path.path()?)? ?? fail FileError.NotFound
+    if meta.kind != .File || meta.dev != file.device || meta.inode != file.inode { fail FileError.Io }
+}
+
+pub fn StagedFile.write(mut file: StagedFile,bytes: [u8]) needs { std.sys.Fs } fails { FileError } {
+    file.check()?
+    let pending = file.view.clone()
+    pending.write(bytes)?
+    file.path.replace(pending.data)?
+    file.view = move pending
+}
+
+pub fn StagedFile.seek(mut file: StagedFile,pos: u64) fails { FileError } { file.view.seek(pos)? }
+
+pub fn StagedFile.discard(mut file: StagedFile) needs { std.sys.Fs } fails { FileError } {
+    if !file.present { return }
+    file.check()?
+    file.path.delete()?
+    file.present = false
+}
+
+pub fn StagedFile.close(mut file: StagedFile) needs { std.sys.Fs } fails { FileError } {
+    if file.delete_on_close { file.discard()? }
+    file.view.close()
+}
+
+pub fn StagedFile.publish(mut file: StagedFile,destination: StoredPath)
+    -> str needs { std.sys.Fs,std.sys.Random } fails { FileError } {
+    if file.closed() { fail FileError.Closed }
+    file.check()?
+    if file.path.path()? == destination.path()? { fail FileError.FileExists }
+    let data = file.path.open()?
+    let name = destination.save(data)?
+    file.discard()?
+    name
+}
+
+/// Reopen through the storage path and close the read handle at scope exit.
+@inline
+pub fn StagedFile.with_open<T>(mut file: StagedFile,
+    body: |mut ContentFile| -> T from { body } fails E,
+) -> T needs { std.sys.Fs } fails { FileError,E } {
+    file.check()?
+    file.view = file.path.open()?
+    defer file.view.close()
+    let out = body(mut file.view)?
+    out
+}
+
+/// Supply a strategy for opening the stored content in binary or text mode.
+@inline
+pub fn StagedFile.with_opener<T>(mut file: StagedFile,text: bool,
+    opener: (StoredPath,bool) -> Result<ContentFile,FileError> from { opener },
+    body: |mut ContentFile| -> T from { body } fails E,
+) -> T needs { std.sys.Fs } fails { FileError,E } {
+    file.check()?
+    let opened = opener(file.path,text)
+    if opened is .Err(err) { fail err.clone() }
+    let .Ok(view) = opened else { fail FileError.Io }
+    file.view = view.clone()
+    defer file.view.close()
+    let out = body(mut file.view)?
+    out
+}
+
+/// Validate object keys at each backend boundary, preserving the original
+/// spelling for backends that do not treat backslashes as separators.
+@inline
+pub fn save_checked(name: str,content: ContentFile,
+    available: (str) -> Result<str,FileError> from { available },
+    write: (str,ContentFile) -> Result<str,FileError> from { write },
+) -> str fails { FileError } {
+    let _ = storage_key(name,false,true)?
+    let proposal = available(name)
+    if proposal is .Err(err) { fail err.clone() }
+    let .Ok(candidate) = proposal else { fail FileError.Io }
+    let _ = storage_key(candidate,false,true)?
+    let written = write(candidate,content)
+    if written is .Err(err) { fail err.clone() }
+    let .Ok(actual) = written else { fail FileError.Io }
+    let _ = storage_key(actual,false,true)?
+    actual.clone()
+}

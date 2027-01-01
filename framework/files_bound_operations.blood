@@ -1,0 +1,114 @@
+namespace briar
+
+/// Collect a bounded deletion plan first. Reject links and names that
+/// would normalize to another file. Deletion never follows an unsupported node.
+priv fn files_plan_delete(store: FileStorage,key: str,limit: u64,mut removal: Vec<str>)
+    needs { std.sys.Fs } fails { FileError } {
+    if removal.len() >= limit { fail FileError.Limit }
+    let path = store.path(key)?
+    let .Some(stat) = storage_stat(path)? else { return }
+    removal.push(key.clone())
+    if stat.kind == .File { return }
+    if stat.kind != .Dir { fail FileError.Traversal(key.clone()) }
+    let entries = std.sys.Fs.list(path) catch { e => fail file_io_error(e) }
+    for entry in entries {
+        let child = "$key/${entry.name}"
+        if storage_key(child,false,true)? != child { fail FileError.Traversal(child.clone()) }
+        files_plan_delete(store,child,limit,mut removal)?
+    }
+}
+
+/// Explicit opt-in for application-owned trees. Ordinary delete() retains
+/// its file-or-empty-directory semantics. The root is never a valid key.
+pub fn FileStorage.delete_tree(store: FileStorage,key: str,limit: u64 = 4096)
+    needs { std.sys.Fs } fails { FileError } {
+    let relative = storage_key(key,false,true)?
+    let removal: Vec<str> = []
+    files_plan_delete(store,relative,limit,mut removal)?
+    while !removal.is_empty() {
+        let name = removal.pop() ?? break
+        store.delete(.Some(move name))?
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum FileMoveError { DestinationExists(str), Storage(FileError) }
+
+pub fn FileMoveError.message(error: FileMoveError) -> str {
+    match error {
+        .DestinationExists(name) => "Destination file $name exists and allow_overwrite is False.",
+        .Storage(inner) => inner.message(),
+    }
+}
+
+/// Move between two application-owned stores. In no-overwrite mode the
+/// destination is exclusively created. The copy fallback stages on the
+/// target filesystem, then replaces an existing regular file by rename.
+@inline
+pub fn file_move_with(source: StoredPath,target: StoredPath,allow_overwrite: bool,
+    rename: (str,str) -> Result<(),std.sys.IoError> from { rename },
+) needs { std.sys.Fs,std.sys.Random } fails { FileMoveError } {
+    let from = source.path() catch { e => fail FileMoveError.Storage(e) }
+    let to = storage_path(target.store,target.key,true) catch { e => fail FileMoveError.Storage(e) }
+    let length = source.size() catch { e => fail FileMoveError.Storage(e) }
+    if length > target.store.max_bytes { fail FileMoveError.Storage(.Limit) }
+    if from == to { return }
+    if allow_overwrite {
+        let result = rename(from,to)
+        if result is .Ok(_) { return }
+    }
+    let content = source.open() catch { e => fail FileMoveError.Storage(e) }
+    if allow_overwrite {
+        let temp = target.store.stage(content) catch { e => fail FileMoveError.Storage(e) }
+        errdefer { let _ = try temp.discard() }
+        let staging = temp.path.path() catch { e => fail FileMoveError.Storage(e) }
+        std.sys.Fs.rename(staging,to) catch { e => fail FileMoveError.Storage(file_io_error(e)) }
+        temp.present = false
+    } else {
+        let created = try upload_create(to,content.data)
+        if created is .Err(err) {
+            if err.kind == .Exists { fail FileMoveError.DestinationExists(to.clone()) }
+            fail FileMoveError.Storage(file_io_error(err))
+        }
+    }
+    source.delete() catch { e => fail FileMoveError.Storage(e) }
+}
+
+pub fn file_move_safe(source: StoredPath,target: StoredPath,allow_overwrite: bool = false)
+    needs { std.sys.Fs,std.sys.Random } fails { FileMoveError } {
+    file_move_with(source,target,allow_overwrite,|from: str,to: str| { try std.sys.Fs.rename(from,to) })?
+}
+
+/// The returned file descriptor belongs to the caller. Consume it using
+/// std.sys.Fs.close() or close_quiet() on every exit path.
+pub fn StoredPath.lock_handle(item: StoredPath) -> std.os.Fd needs { std.sys.Fs } fails { FileError } {
+    let path = item.path()?
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) catch { e => fail file_io_error(e) }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) catch { e => fail file_io_error(e) }
+    if stat.kind != .File || stat.nlink > 1 { fail FileError.Traversal(item.key.clone()) }
+    move fd
+}
+
+@derive(Copy, std.Eq)
+pub enum FileLockKind { Shared, Exclusive }
+
+/// False means non-blocking contention. Other failures remain visible.
+pub fn file_lock(fd: std.os.Fd,kind: FileLockKind,blocking: bool = true) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode: std.os.FlockMode = if kind == .Exclusive {
+        if blocking { .Exclusive } else { .ExclusiveNonBlocking }
+    } else {
+        if blocking { .Shared } else { .SharedNonBlocking }
+    }
+    if (try std.sys.Fs.lock(fd,mode)) is .Err(error) {
+        if !blocking && error.kind == .WouldBlock { return false }
+        fail error
+    }
+    true
+}
+
+pub fn file_unlock(fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock(fd,.Unlock)?
+    true
+}

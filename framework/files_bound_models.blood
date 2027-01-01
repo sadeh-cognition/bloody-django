@@ -1,0 +1,172 @@
+namespace briar
+
+/// A path builder receives the uploaded name, and for Randomized also a
+/// fresh, server-generated token. The result is checked before any I/O.
+pub enum UploadFolder {
+    Root,
+    Directory(std.path.OsPath),
+    Callable(fn(str) -> std.path.OsPath),
+    Randomized(fn(str,str) -> std.path.OsPath),
+}
+
+@derive(std.Eq, std.Show)
+pub enum StoredFileDefault { Empty, Value(str), Database(str) }
+
+/// A text column containing a relative key. Other columns must have
+/// database defaults or be nullable when using the single-column insert.
+pub struct StoredFileField {
+    pub storage: FileStorage,
+    pub upload_to: UploadFolder = .Root,
+    pub valid_name: Option<fn(str) -> str> = .None,
+    pub max_length: u64 = 100,
+    pub default_name: StoredFileDefault = .Empty,
+    pub column: str = "file",
+}
+
+pub fn StoredFileField.new(default_storage: FileStorage,storage: Option<FileStorage> = .None) -> StoredFileField {
+    StoredFileField { storage: (storage ?? default_storage.clone()).clone() }
+}
+
+@inline
+pub fn StoredFileField.with_storage(factory: || -> FileStorage from { factory }) -> StoredFileField {
+    StoredFileField { storage: factory() }
+}
+
+pub fn FileStorage.same_backend(left: FileStorage,right: FileStorage) -> bool {
+    left.root == right.root && left.base_url == right.base_url &&
+        left.allow_overwrite == right.allow_overwrite && left.max_bytes == right.max_bytes
+}
+
+pub fn FileStorage.location(store: FileStorage) -> str { store.root.clone() }
+
+pub fn StoredFileField.field(spec: StoredFileField) -> Field {
+    let value: Option<str> = match spec.default_name {
+        .Database(name) => .Some(name.clone()),
+        _ => .None,
+    }
+    Field { name: spec.column.clone(),kind: .Text,default_value: move value,max_length: spec.max_length }
+}
+
+pub fn StoredFileField.generate(spec: StoredFileField,name: str)
+    -> str needs { std.sys.Random } fails { FileError } {
+    let _ = storage_key(name,false,true)?
+    let raw = match spec.upload_to {
+        .Root => name.clone(),
+        .Directory(dir) => {
+            let folder = dir.to_str() ?? fail FileError.Encoding
+            if folder.is_empty() { name.clone() } else { "$folder/$name" }
+        },
+        .Callable(resolve) => {
+            let path = resolve(name)
+            path.to_str() ?? fail FileError.Encoding
+        },
+        .Randomized(resolve) => {
+            let token = random_token() ?? fail FileError.Io
+            let path = resolve(name,token)
+            path.to_str() ?? fail FileError.Encoding
+        },
+    }
+    let key = storage_key(raw,false,true)?
+    if spec.valid_name is .Some(rewrite) {
+        let (prefix,leaf) = storage_tail(key)
+        let valid = rewrite(leaf)
+        if valid.contains("/") || valid.contains("\\") { fail FileError.InvalidName(valid.clone()) }
+        return storage_key("$prefix$valid",false,true)?
+    }
+    generate_filename(key)?
+}
+
+pub struct StoredFile {
+    priv spec: StoredFileField,
+    priv model: Model,
+    priv id: Option<i64>,
+    priv key: str,
+    priv pending: Option<(str,ContentFile)>,
+}
+
+pub fn StoredFileField.bind(spec: StoredFileField,model: Model) -> StoredFile fails { FileError } {
+    if spec.storage.allow_overwrite || spec.max_length == 0 { fail FileError.Limit }
+    let column = model.field(spec.column) ?? fail FileError.NoName
+    if column != spec.field() { fail FileError.InvalidName(spec.column.clone()) }
+    let key = match spec.default_name {
+        .Empty => "",
+        .Value(path) | .Database(path) => storage_key(path,false,true)?,
+    }
+    if std.text.char_count(key) > spec.max_length { fail FileError.TooLong }
+    StoredFile { spec: spec.clone(),model: model.clone(),id: .None,key: move key,pending: .None }
+}
+
+pub fn StoredFileField.load(spec: StoredFileField,model: Model,mut db: bsqlite.Database,id: i64)
+    -> StoredFile needs { std.sys.Fs } fails { FileError,bsqlite.Error } {
+    let record = spec.bind(model)?
+    let row = model.get(mut db,id)? ?? fail FileError.NotFound
+    for i in 0..model.fields.len() {
+        if spec.column == model.fields[i].name {
+            let key = row[i+1]
+            record.id = .Some(id)
+            record.key = if key.is_empty() { "" } else { storage_key(key,false,true)? }
+            return move record
+        }
+    }
+    fail FileError.NoName
+}
+
+pub fn StoredFile.name(record: StoredFile) -> str {
+    if record.pending is .Some((name,_)) { return name.clone() }
+    record.key.clone()
+}
+
+pub fn StoredFile.storage(record: StoredFile) -> FileStorage { record.spec.storage.clone() }
+
+pub fn StoredFile.open(record: StoredFile) -> ContentFile needs { std.sys.Fs } fails { FileError } {
+    if record.pending is .Some((_,content)) { return content.clone() }
+    if record.key.is_empty() { fail FileError.NoName }
+    record.spec.storage.open(record.key)?
+}
+
+pub fn StoredFile.size(record: StoredFile) -> u64 needs { std.sys.Fs } fails { FileError } {
+    if record.pending is .Some((_,content)) { return content.size() }
+    if record.key.is_empty() { fail FileError.NoName }
+    record.spec.storage.size(record.key)?
+}
+
+pub fn StoredFile.assign(mut record: StoredFile,name: str,content: ContentFile) fails { FileError } {
+    if !content.readable() { fail FileError.Closed }
+    if content.size() > record.spec.storage.max_bytes { fail FileError.Limit }
+    let _ = storage_key(name,false,true)?
+    record.pending = .Some((name.clone(),content.clone()))
+}
+
+/// The old key is retained when assignment is replaced or the row removed.
+/// Remove only the new exclusive save when the database write itself fails.
+pub fn StoredFile.save(mut record: StoredFile,mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs,std.sys.Random } fails { FileError,bsqlite.Error } {
+    let fresh = record.pending.is_some()
+    let key = if record.pending is .Some((name,content)) {
+        let target = record.spec.generate(name)?
+        record.spec.storage.save(.Some(target),content,record.spec.max_length)?
+    } else { record.key.clone() }
+    errdefer {
+        if fresh { let _ = try record.spec.storage.delete(.Some(key.clone())) }
+    }
+    let values = [(record.spec.column.clone(),key.clone())]
+    let id = if record.id is .Some(existing) {
+        if record.model.update(mut db,existing,values)? != 1 { fail FileError.NotFound }
+        existing
+    } else if !fresh && record.spec.default_name is .Database(_) {
+        record.model.insert(mut db,[])?
+    } else {
+        record.model.insert(mut db,values)?
+    }
+    record.key = key.clone()
+    record.id = .Some(id)
+    record.pending = .None
+    id
+}
+
+pub fn StoredFile.delete_row(mut record: StoredFile,mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { FileError,bsqlite.Error } {
+    let id = record.id ?? fail FileError.NotFound
+    if record.model.delete(mut db,id)? != 1 { fail FileError.NotFound }
+    record.id = .None
+}
