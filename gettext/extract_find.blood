@@ -1,0 +1,149 @@
+namespace briar
+
+priv fn extract_path(parent: str,name: str) -> str {
+    if parent.is_empty() { name.clone() } else { "$parent/$name" }
+}
+
+// Name or entire relative path, with shell-style * and ? wildcards. No shell
+// expansion or regular-expression evaluation in project-controlled names.
+priv fn extract_matches(pattern: str,path: str) -> bool {
+    let pos: u64 = 0
+    let at: u64 = 0
+    let star: Option<u64> = .None
+    let retry: u64 = 0
+    while at < path.len() {
+        if pos < pattern.len() && pattern.byte(pos) == '*' {
+            pos += 1
+            star = .Some(pos)
+            retry = at
+        } else if pos < pattern.len() && (pattern.byte(pos) == '?' || path.byte(at) == pattern.byte(pos)) {
+            at += 1
+            pos += 1
+        } else {
+            pos = star ?? return false
+            retry += 1
+            at = retry
+        }
+    }
+    while pos < pattern.len() && pattern.byte(pos) == '*' { pos += 1 }
+    pos == pattern.len()
+}
+
+priv fn extract_ignore(options: ExtractOptions,path: str,name: str,directory: bool,django: bool) -> bool {
+    if name == "__pycache__" || name.starts_with(".briar-gettext-") { return true }
+    if options.use_default_ignore_patterns && (name == "CVS" || name.starts_with(".") ||
+        name.ends_with("~") || name.ends_with(".pyc")) { return true }
+    if directory && (path == options.static_root || path == options.media_root || path == options.locale_path) { return true }
+    if django && path == "views/templates/i18n_catalog.js" { return true }
+    for pattern in options.ignore_patterns {
+        if extract_matches(pattern,path) || extract_matches(pattern,name) ||
+            (directory && extract_matches(pattern,"$path/")) { return true }
+    }
+    false
+}
+
+priv fn extract_extension(config: ExtractOptions,name: str) -> bool {
+    if config.extensions.is_empty() {
+        if config.domain == "djangojs" { return name.ends_with(".js") }
+        return name.ends_with(".py") || name.ends_with(".html") || name.ends_with(".txt")
+    }
+    for list in config.extensions {
+        for value in list.replace(" ","").split(",") {
+            let suffix = if value.starts_with(".") { value.clone() } else { ".$value" }
+            if name.ends_with(suffix) { return true }
+        }
+    }
+    false
+}
+
+priv fn extract_walk(root: str,relative: str,inherited: str,django: bool,options: ExtractOptions,
+    parents: [str],mut report: ExtractReport) needs { std.sys.Fs } fails { ExtractError } {
+    if parents.len > 48 || relative.len() > 3500 { fail ExtractError.Limit }
+    let dir = extract_path(root,relative)
+    let canonical = std.sys.Fs.resolve(dir) ?? fail ExtractError.Io
+    if canonical != root && !canonical.starts_with("$root/") { fail ExtractError.UnsafePath }
+    if parents.to_vec().contains(canonical) { return }
+    let trail = parents.to_vec()
+    trail.push(canonical.clone())
+    let bucket = inherited.clone()
+    if relative.is_empty() && extract_dir(root,"locale")? { bucket = "locale" }
+    if !relative.is_empty() && canonical == dir && extract_dir(root,"$relative/locale")? { bucket = "$relative/locale" }
+    let entries = std.sys.Fs.list(dir) ?? fail ExtractError.Io
+    let display = if relative.is_empty() { "." } else { "./$relative" }
+    for entry in entries {
+        report.visits += 1
+        if report.visits > 20000 || report.files.len() > 4096 { fail ExtractError.Limit }
+        let name = entry.name
+        if !extract_leaf(name) { fail ExtractError.UnsafePath }
+        let path = extract_path(relative,name)
+        let kind = entry.kind
+        if kind == .Symlink {
+            if !options.symlinks { continue }
+            let target = std.sys.Fs.resolve("$root/$path") ?? fail ExtractError.UnsafePath
+            if !target.starts_with("$root/") { fail ExtractError.UnsafePath }
+            kind = (std.sys.Fs.stat(target) ?? fail ExtractError.Io).kind
+        }
+        let ignored = extract_ignore(options,path,name,kind == .Dir,django)
+        if kind == .Dir {
+            if name == "locale" { continue }
+            if ignored {
+                if options.verbosity > 1 { report.output.push("ignoring directory $name\n") }
+            } else { extract_walk(root,path,bucket,django,options,trail,mut report)? }
+        } else if kind == .File {
+            if ignored || !extract_extension(options,name) {
+                if options.verbosity > 1 { report.output.push("ignoring file $name in $display\n") }
+            } else { report.files.push(ExtractFile { path: move path,locale_dir: bucket.clone() }) }
+        }
+    }
+}
+
+/// Locale roots may be represented as native paths as well as UTF-8 strings.
+pub fn ExtractOptions.with_locale_path(options: ExtractOptions,path: std.path.OsPath) -> ExtractOptions fails { ExtractError } {
+    let result = options.clone()
+    result.locale_path = path.to_str() ?? fail ExtractError.UnsafePath
+    result
+}
+
+priv fn extract_relative(root: str,path: str) -> str fails { ExtractError } {
+    if path.is_empty() { return "" }
+    let start = if path.starts_with("$root/") { root.len()+1 } else { 0u64 }
+    let end = path.len()
+    while end > start && path.byte(end-1) == '/' { end -= 1 }
+    let relative = path[start..end].clone()
+    for part in relative.split("/") { if !extract_leaf(part) { fail ExtractError.UnsafePath } }
+    relative
+}
+
+priv fn extract_discover(root: str,options: ExtractOptions,mut report: ExtractReport)
+    -> (str,bool) needs { std.sys.Fs } fails { ExtractError } {
+    if !root.starts_with("/") || root == "/" || (std.sys.Fs.resolve(root) ?? fail ExtractError.Io) != root {
+        fail ExtractError.UnsafePath
+    }
+    if options.domain != "django" && options.domain != "djangojs" {
+        fail ExtractError.Command("currently makemessages only supports domains 'django' and 'djangojs'")
+    }
+    if !["","file","full","never"].to_vec().contains(options.add_location) { fail ExtractError.Command("Invalid location mode.") }
+    if options.ignore_patterns.len() > 256 || options.extensions.len() > 128 { fail ExtractError.Limit }
+    for pattern in options.ignore_patterns { if pattern.len() > 512 { fail ExtractError.Limit } }
+    for item in options.extensions { if item.len() > 512 { fail ExtractError.Limit } }
+    if options.exclude.len() > 512 || options.locale.len() > 512 { fail ExtractError.Limit }
+    let resolved = options.clone()
+    resolved.static_root = extract_relative(root,options.static_root)?
+    resolved.media_root = extract_relative(root,options.media_root)?
+    resolved.locale_path = extract_relative(root,options.locale_path)?
+    let django = extract_dir(root,"conf/locale")?
+    let bucket = if django { "conf/locale" } else if !resolved.locale_path.is_empty() {
+        let _ = extract_dir(root,resolved.locale_path,true)?
+        resolved.locale_path.clone()
+    } else if extract_dir(root,"locale")? { "locale" } else { "" }
+    extract_walk(root,"",bucket,django,resolved,[],mut report)?
+    report.files.sort_by { a,b => std.Ord.cmp(a.path,b.path) }
+    (bucket,django)
+}
+
+pub fn extract_find_files(root: str,options: ExtractOptions = ExtractOptions {}) -> Vec<ExtractFile>
+    needs { std.sys.Fs } fails { ExtractError } {
+    let report = ExtractReport {}
+    let _ = extract_discover(root,options,mut report)?
+    report.files
+}

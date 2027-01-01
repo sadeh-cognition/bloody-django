@@ -17,6 +17,7 @@ import port_status as ports
 
 ROOT = ports.HOME.parent
 TOOLS = ROOT / "gettext"
+MAIN = TOOLS / "cli/main.blood"
 CATALOG = [ports.FRAMEWORK / f"i18n_{n}.blood" for n in ("mo", "plural", "catalog", "languages")]
 TEMPLATE = ports.FRAMEWORK / "template_i18n.blood"
 REPORT = ports.FILES / "gettext-ports.json"
@@ -29,7 +30,7 @@ MERGE = "i18n.tests.TranslationTests.test_multiple_plurals_merge"
 
 def source_hash():
     digest = hashlib.sha256()
-    for path in [*sorted(TOOLS.glob("*.blood")), TOOLS / "package.lock", *CATALOG, TEMPLATE, Path(__file__),
+    for path in [*sorted(TOOLS.glob("*.blood")), TOOLS / "package.lock", *CATALOG, MAIN, TEMPLATE, Path(__file__),
                  ports.HOME / "port_status.py", ports.HOME / "uv.lock", ports.HOME / "runtime_sqlite.py",
                  ROOT / "scripts/replay_settings.py", ROOT / "scripts/replay_skips.py"]:
         digest.update(path.relative_to(ROOT).as_posix().encode() + b"\0")
@@ -79,12 +80,29 @@ def verify_native(directory, entries, manifest):
             raise ValueError(f"Incomplete gettext {mode} suite")
 
 
+def prepare_command(workspace):
+    cli = workspace / "cli"
+    cli.mkdir()
+    for path in workspace.glob("*.blood"):
+        if not path.name.endswith("_tests.blood"):
+            shutil.copyfile(path, cli / path.name)
+    shutil.copyfile(workspace / "package.lock", cli / "package.lock")
+    shutil.copyfile(MAIN, cli / "main.blood")
+    return cli
+
+
 def native(workspace, reports, entries, manifest):
     env = {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}
     for flags in (["pkg", "fetch"], ["check", "--frozen"], ["lint", "--frozen"]):
         subprocess.run(["blood", *flags], cwd=workspace, env=env, check=True)
+    # The command is a separate application. Build it from the same
+    # library files and instrument subprocess tests in both modes.
+    cli = prepare_command(workspace)
     reports.mkdir(parents=True, exist_ok=True)
     for mode in ports.PRIMARY:
+        subprocess.run(["blood", "build", "--frozen", "--" + mode, "briar.main",
+                        "-o", str((workspace / "briar-extract").resolve())],
+                       cwd=cli, env=env, check=True)
         path = reports / f"{mode}.json"
         with path.open("wb") as stream:
             result = subprocess.run(["blood", "test", "--frozen", "--engine", "native",
@@ -164,6 +182,7 @@ def main():
         workspace = args.prepare or root / "native"
         prepare(archive, workspace, package)
         if args.prepare:
+            prepare_command(workspace)
             return
         for program in ("msgfmt", "xgettext", "msgmerge", "msguniq", "msgattrib"):
             subprocess.run([program, "--version"], check=True, stdout=subprocess.DEVNULL)

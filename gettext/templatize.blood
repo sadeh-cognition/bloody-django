@@ -1,0 +1,410 @@
+namespace briar
+
+// Adapted from django/utils/translation/template.py and django/template/base.py
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+@derive(std.Eq,std.Show)
+pub enum TplError { Syntax(str) }
+
+/// Keep typed, structured diagnostics as well as messages suitable for
+/// makemessages. Template line numbers start at one.
+@derive(std.Eq,std.Show)
+pub enum TplWarning { TranslatorCommentWarning(str,str,u64) }
+
+pub struct TplSource {
+    pub text: str = "",
+    pub warnings: Vec<str> = [],
+    pub diagnostics: Vec<TplWarning> = [],
+}
+
+priv fn tpl_location(origin: str,line: u64) -> str {
+    if origin.is_empty() { "line $line" } else { "file $origin, line $line" }
+}
+
+pub fn TplWarning.message(warning: TplWarning) -> str {
+    match warning {
+        .TranslatorCommentWarning(comment,origin,line) => {
+            let at = tpl_location(origin,line)
+            "The translator-targeted comment '$comment' ($at) was ignored, because it wasn't the last item on the line."
+        }
+    }
+}
+
+@derive(Copy,std.Eq)
+priv enum TplKind { Text,Block,Var,Comment }
+
+priv struct TplState {
+    origin: str,
+    output: TplSource = TplSource {},
+    line: u64 = 1,
+    in_comment: bool = false,
+    comment: str = "",
+    pending: Vec<str> = [],
+    pending_line: u64 = 0,
+    watching: bool = false,
+    in_block: bool = false,
+    in_plural: bool = false,
+    trimmed: bool = false,
+    context: str = "",
+    singular: str = "",
+    plural: str = "",
+}
+
+priv fn tpl_blank(mut dest: str,src: str,marker: str) {
+    for ch in src.chars() {
+        let c: u32 = ch
+        if std.text.is_whitespace(ch) || (c >= 28 && c <= 31) { std.text.push_char(mut dest,ch) }
+        else { dest.push(marker) }
+    }
+}
+
+// trim_whitespace() replaces only a run containing a newline. Spaces and
+// tabs in the middle of a line are significant.
+priv fn tpl_trim(text: str,collapse: bool = true) -> str {
+    let output = ""
+    let space = ""
+    let newline = false
+    for ch in text.chars() {
+        let c: u32 = ch
+        if std.text.is_whitespace(ch) || (c >= 28 && c <= 31) {
+            if output.is_empty() { continue }
+            if c == 10 && collapse { newline = true }
+            std.text.push_char(mut space,ch)
+        } else {
+            if newline { output.push(" ") } else { output.push(space) }
+            newline = false
+            space = ""
+            std.text.push_char(mut output,ch)
+        }
+    }
+    output
+}
+
+priv fn tpl_hex_escape(c: u32) -> str {
+    let digits = "0123456789abcdef"
+    let count: u64 = if c <= 255 { 2 } else if c <= 65535 { 4 } else { 8 }
+    let out = if count == 2 { "\\x" } else if count == 4 { "\\u" } else { "\\U" }
+    for i in 0..count {
+        let shift = ((count-1-i)*4).to_u32()
+        let n = ((c >> shift) & 15).to_u64()
+        out.push(digits[n..n+1])
+    }
+    out
+}
+
+/// Python-literal spelling for xgettext's Python lexer. This text is data,
+/// never a script to execute. The u prefix matters for escaped non-ASCII.
+priv fn tpl_literal(text: str) -> str {
+    let double = text.contains("'") && !text.contains("\"")
+    let quote = if double { "\"" } else { "'" }
+    let out = "u$quote"
+    for ch in text.chars() {
+        let c: u32 = ch
+        if c == 9 { out.push("\\t") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 13 { out.push("\\r") }
+        else if c == 92 || (double && c == 34) || (!double && c == 39) {
+            out.push("\\")
+            std.text.push_char(mut out,ch)
+        } else if c < 32 || (c >= 127 && c <= 160) || c == 173 ||
+            (c != 32 && std.text.is_whitespace(ch)) || (c >= 8203 && c <= 8207) ||
+            (c >= 8234 && c <= 8238) || (c >= 8288 && c <= 8303) || c == 65279 {
+            out.push(tpl_hex_escape(c))
+        } else { std.text.push_char(mut out,ch) }
+    }
+    out.push(quote)
+    out
+}
+
+priv fn tpl_quoted(value: str) -> Option<(str,u64)> {
+    if value.is_empty() || (value.byte(0) != 34 && value.byte(0) != 39) { return .None }
+    let stop = value.find_from(value[0..1],1) ?? return .None
+    .Some((value[1..stop].clone(),stop+1))
+}
+
+// Split tag arguments only outside quoted values. In particular a filter
+// argument containing the word "context" is not a context declaration.
+priv fn tpl_arguments(tag: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    let quote: u32 = 0
+    let escaped = false
+    for ch in tag.chars() {
+        let c: u32 = ch
+        if quote == 0 && (std.text.is_whitespace(ch) || (c >= 28 && c <= 31)) {
+            if !word.is_empty() { words.push(move word); word = "" }
+            continue
+        }
+        if escaped { escaped = false }
+        else if quote != 0 && c == 92 { escaped = true }
+        else if quote != 0 && c == quote { quote = 0 }
+        else if quote == 0 && (c == 34 || c == 39) { quote = c }
+        std.text.push_char(mut word,ch)
+    }
+    if !word.is_empty() { words.push(move word) }
+    words
+}
+
+priv fn tpl_context(words: [str]) -> Option<str> {
+    let context: Option<str> = .None
+    for i in 0..words.len() {
+        if words[i] == "context" && i+1 < words.len() {
+            if tpl_quoted(words[i+1]) is .Some(pair) { context = .Some(pair.0.clone()) }
+        }
+    }
+    context
+}
+
+// Extract constant _("...") arguments from tags and variable expressions.
+// For a variable without filters, only a leading constant is recognized.
+priv fn tpl_constants(mut output: str,tag: str,leading: bool = false) -> bool {
+    let offset = 0u64
+    let found = false
+    let missing = [false,false]
+    while offset < tag.len() {
+        let start = tag.find_from("_(",offset) ?? break
+        if leading && start != 0 { break }
+        let quote = start+2
+        offset = quote
+        if quote == tag.len() || (tag.byte(quote) != 34 && tag.byte(quote) != 39) { continue }
+        let close = if tag.byte(quote) == 34 { "\")" } else { "')" }
+        let slot: u64 = if tag.byte(quote) == 34 { 0 } else { 1 }
+        if missing[slot] { continue }
+        let end = tag.find_from(close,quote+1) ?? tag.len()
+        if end == tag.len() { missing[slot] = true; continue }
+        output.push(" ")
+        output.push(tag[start..end+2])
+        output.push(" ")
+        found = true
+        if leading { break }
+        offset = end+2
+    }
+    found
+}
+
+priv fn tpl_variable(mut output: str,contents: str) {
+    let parts = contents.split("|")
+    if parts.is_empty() { return }
+    let _ = tpl_constants(mut output,parts[0],true)
+    for i in 1..parts.len() {
+        let part = parts[i]
+        if part.contains(":_(") {
+            let colon = part.find(":") ?? continue
+            output.push(" ")
+            output.push(part[colon+1..part.len()])
+            output.push(" ")
+        } else { tpl_blank(mut output,part,"F") }
+    }
+}
+
+priv fn tpl_singular(mut out: str,context: Option<str>,text: str) {
+    let value = tpl_literal(text)
+    if context is .Some(label) { out.push(" pgettext(${tpl_literal(label)}, $value) ") }
+    else { out.push(" gettext($value) ") }
+}
+
+priv fn tpl_endblock(mut state: TplState) {
+    let first = if state.trimmed { tpl_trim(state.singular) } else { state.singular.clone() }
+    if state.in_plural {
+        let second = if state.trimmed { tpl_trim(state.plural) } else { state.plural.clone() }
+        let one = tpl_literal(first)
+        let many = tpl_literal(second)
+        if state.context.is_empty() { state.output.text.push(" ngettext($one, $many, count) ") }
+        else { state.output.text.push(" npgettext(${tpl_literal(state.context)}, $one, $many,count) ") }
+    } else {
+        // Unlike inline translate, Django treats an empty block context as absent.
+        let context: Option<str> = if state.context.is_empty() { .None } else { .Some(state.context.clone()) }
+        tpl_singular(mut state.output.text,context,first)
+    }
+    // Preserve the whitespace of the untrimmed block after the call so that
+    // xgettext reports original template line numbers even for trimmed tags.
+    tpl_blank(mut state.output.text,state.singular,"S")
+    tpl_blank(mut state.output.text,state.plural,"P")
+    state.in_block = false
+    state.in_plural = false
+    state.context = ""
+    state.singular = ""
+    state.plural = ""
+}
+
+priv fn tpl_translation(mut state: TplState,kind: TplKind,content: str) fails { TplError } {
+    if kind == .Block {
+        if content == "endblocktranslate" || content == "endblocktrans" { tpl_endblock(mut state) }
+        else if content == "plural" { state.in_plural = true }
+        else {
+            let location = tpl_location(state.origin,state.line)
+            fail TplError.Syntax("Translation blocks must not include other block tags: $content ($location)")
+        }
+        return
+    }
+    if kind == .Comment { return }
+    let part = if kind == .Var { "%($content)s" } else { content.replace("%","%%") }
+    if state.in_plural { state.plural.push(part) }
+    else { state.singular.push(part) }
+}
+
+priv fn tpl_tag(mut state: TplState,tag: str) {
+    let words = tpl_arguments(tag)
+    if words.len() >= 2 && (words[0] == "trans" || words[0] == "translate") {
+        if tpl_quoted(words[1]) is .Some(pair) {
+            let context = tpl_context(words)
+            tpl_singular(mut state.output.text,context,pair.0.replace("%","%%"))
+            return
+        }
+    }
+    if !words.is_empty() && (words[0] == "blocktrans" || words[0] == "blocktranslate") {
+        let _ = tpl_constants(mut state.output.text,tag)
+        state.context = tpl_context(words) ?? ""
+        state.trimmed = words.contains("trimmed")
+        state.in_block = true
+        return
+    }
+    if tpl_constants(mut state.output.text,tag) { return }
+    if tag == "comment" { state.in_comment = true }
+    else { tpl_blank(mut state.output.text,tag,"B") }
+}
+
+// Python's splitlines(keepends=True) also recognizes lone CR, NEL,
+// vertical tab, form feed, separators and Unicode line boundaries.
+priv fn tpl_line_end(text: str,start: u64) -> u64 {
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 13 && i+1 < text.len() && text.byte(i+1) == 10 { return i+2 }
+        if (c >= 10 && c <= 13) || (c >= 28 && c <= 30) { return i+1 }
+        if c == 194 && i+1 < text.len() && text.byte(i+1) == 133 { return i+2 }
+        if c == 226 && i+2 < text.len() && text.byte(i+1) == 128 &&
+            (text.byte(i+2) == 168 || text.byte(i+2) == 169) { return i+3 }
+        i += 1
+    }
+    text.len()
+}
+
+// A comment block contributes only the lines beginning at the final
+// Translators marker. Preserve original terminators on the retained lines.
+priv fn tpl_endcomment(mut state: TplState) {
+    let lines: Vec<str> = []
+    let offset = 0u64
+    let start: Option<u64> = .None
+    while offset < state.comment.len() {
+        let stop = tpl_line_end(state.comment,offset)
+        let line = state.comment[offset..stop].clone()
+        if tpl_trim(line,false).starts_with("Translators") { start = .Some(lines.len()) }
+        lines.push(move line)
+        offset = stop
+    }
+    for i in 0..lines.len() {
+        if start is .Some(at) && i >= at {
+            state.output.text.push(" # ")
+            state.output.text.push(lines[i])
+        } else { state.output.text.push(" #\n") }
+    }
+    state.in_comment = false
+    state.comment = ""
+}
+
+priv fn tpl_pending(mut state: TplState,kind: TplKind,end_line: u64) {
+    if !state.watching { return }
+    state.watching = false
+    if state.pending_line != end_line {
+        state.output.text.push("# ")
+        state.output.text.push(std.text.join(state.pending," | "))
+        state.pending = []
+    } else if kind != .Comment {
+        for comment in state.pending {
+            let item = TplWarning.TranslatorCommentWarning(comment.clone(),state.origin.clone(),state.pending_line)
+            state.output.warnings.push(item.message())
+            state.output.diagnostics.push(move item)
+        }
+        state.pending = []
+    }
+}
+
+priv fn tpl_token(mut state: TplState,kind: TplKind,content: str) fails { TplError } {
+    let end_line = state.line
+    for i in 0..content.len() { if content.byte(i) == 10 { end_line += 1 } }
+    if state.in_comment {
+        if kind == .Block && content == "endcomment" { tpl_endcomment(mut state) }
+        else { state.comment.push(content) }
+    } else if state.in_block {
+        tpl_translation(mut state,kind,content)?
+    } else {
+        tpl_pending(mut state,kind,end_line)
+        match kind {
+            .Text => tpl_blank(mut state.output.text,content,"X"),
+            .Var => tpl_variable(mut state.output.text,content),
+            .Block => tpl_tag(mut state,content),
+            .Comment => {
+                if content.starts_with("Translators") {
+                    if state.pending_line != state.line { state.pending = [] }
+                    state.pending.push(content.clone())
+                    state.pending_line = state.line
+                    state.watching = true
+                }
+            }
+        }
+    }
+    state.line = end_line
+}
+
+priv fn tpl_scan(mut state: TplState,source: str) fails { TplError } {
+    let position = 0u64
+    let literal = 0u64
+    let verbatim = ""
+    // Cache failed searches through a line. A template with many unmatched
+    // opening braces must not repeatedly scan the rest of the input.
+    let unmatched = [0u64,0u64,0u64]
+    while position < source.len() {
+        let start = source.find_from("{",position) ?? break
+        position = start+1
+        if start+3 >= source.len() { break }
+        let mark = source.byte(position)
+        let slot: u64 = if mark == 37 { 0 } else if mark == 123 { 1 } else if mark == 35 { 2 } else { continue }
+        if start < unmatched[slot] { continue }
+        let close: u8 = if mark == 123 { 125 } else { mark }
+        let cursor = start+2
+        while cursor+1 < source.len() && source.byte(cursor) != 10 &&
+            (source.byte(cursor) != close || source.byte(cursor+1) != 125) { cursor += 1 }
+        if cursor+1 >= source.len() || source.byte(cursor) == 10 {
+            unmatched[slot] = cursor
+            continue
+        }
+        if start > literal { tpl_token(mut state,.Text,source[literal..start].clone())? }
+        let content = tpl_trim(source[start+2..cursor],false)
+        let kind: TplKind = if mark == 37 { .Block } else if mark == 123 { .Var } else { .Comment }
+        if !verbatim.is_empty() {
+            if kind == .Block && content == verbatim { verbatim = "" }
+            else { kind = .Text }
+        } else if kind == .Block && (content == "verbatim" || content.starts_with("verbatim ")) {
+            verbatim = "end$content"
+        }
+        position = cursor+2
+        literal = position
+        if kind == .Text { tpl_token(mut state,.Text,source[start..position].clone())? }
+        else { tpl_token(mut state,kind,content)? }
+    }
+    if literal < source.len() { tpl_token(mut state,.Text,source[literal..source.len()].clone())? }
+}
+
+/// Collect diagnostics even if a later malformed block prevents extraction.
+/// No partial Python source is returned on a syntax failure.
+pub fn tpl_extract_into(mut dest: TplSource,source: str,origin: str = "") fails { TplError } {
+    let state = TplState { origin: origin.clone() }
+    let result: Result<(),TplError> = try tpl_scan(mut state,source)
+    if result is .Err(problem) {
+        state.output.text = ""
+        dest = state.output.clone()
+        fail problem.clone()
+    }
+    dest = state.output.clone()
+}
+
+/// Convert Django template translation expressions to Python syntax for
+/// xgettext. The returned text is an extraction input only and must not be
+/// evaluated. As in Django, recognized tag delimiters cannot span a newline.
+pub fn templatize(source: str, origin: str = "") -> TplSource fails { TplError } {
+    let state = TplState { origin: origin.clone() }
+    tpl_scan(mut state,source)?
+    state.output
+}

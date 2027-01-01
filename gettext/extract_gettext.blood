@@ -1,0 +1,215 @@
+namespace briar
+
+// GNU gettext is a build-time dependency. Resolve only fixed executable
+// names from the operator's PATH and pass arguments without a command shell.
+priv fn extract_tool(tool: str,args: [str],cwd: str,verbosity: u64,mut report: ExtractReport)
+    -> str needs { std.sys.Process } fails { ExtractError } {
+    let cmd = std.sys.command(tool)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.to_vec()
+    cmd.timeout_ns = 30000000000
+    let response = std.sys.Process.run_status(cmd) ?? fail ExtractError.Command("Cannot run $tool.")
+    if response.timed_out { fail ExtractError.Command("Timed out running $tool.") }
+    let .Code { code } = response.status else { fail ExtractError.Command("$tool terminated unexpectedly.") }
+    if code != 0 { fail ExtractError.Command("errors happened while running $tool\n${response.stderr}") }
+    if response.stdout.len() > 16777216 || response.stderr.len() > 1048576 { fail ExtractError.Limit }
+    if verbosity > 0 { report.output.push(response.stderr) }
+    response.stdout
+}
+
+pub fn extract_gettext_version() -> Vec<u64> needs { std.sys.Process } fails { ExtractError } {
+    let report = ExtractReport {}
+    gettext_version(extract_tool("xgettext",["--version"],"",0,mut report)?)?
+}
+
+priv fn extract_flags(options: ExtractOptions) -> Vec<str> {
+    let flags: Vec<str> = []
+    if options.no_wrap { flags.push("--no-wrap") }
+    if options.no_location { flags.push("--no-location") }
+    if !options.add_location.is_empty() { flags.push("--add-location=${options.add_location}") }
+    flags
+}
+
+priv fn extract_mkdir(root: str) -> str needs { std.sys.Fs,std.sys.Process } fails { ExtractError } {
+    let pid = std.sys.Process.pid()
+    for i in 0..128 {
+        let path = "$root/.briar-gettext-$pid-$i"
+        let result = try std.sys.Fs.create_dir_mode(path,448u32)
+        if result is .Ok(_) { return path }
+        if result is .Err(err) && err.kind != .Exists { fail ExtractError.Io }
+    }
+    fail ExtractError.Limit
+}
+
+priv fn extract_stage(root: str,stage: str,file: ExtractFile,opts: ExtractOptions,mut report: ExtractReport)
+    -> bool needs { std.sys.Fs } fails { ExtractError } {
+    let path = file.path
+    let canonical = std.sys.Fs.resolve("$root/$path") ?? fail ExtractError.Io
+    if !canonical.starts_with("$root/") || (!opts.symlinks && canonical != "$root/$path") { fail ExtractError.UnsafePath }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(canonical,4194304) ?? fail ExtractError.Io
+    let parts = path.split("/")
+    let name = parts[parts.len()-1]
+    let parent = std.text.join(parts[0..parts.len()-1].to_vec(),"/")
+    let source = std.text.from_utf8_slice(data.view_of()) catch {
+        std.Malformed { .. } => {
+            let folder = if parent.is_empty() { "." } else { "./$parent" }
+            report.output.push("UnicodeDecodeError: skipped file $name in $folder\n")
+            return false
+        },
+    }
+    if opts.domain == "django" && !path.ends_with(".py") {
+        let translation = templatize(source,path) catch { TplError.Syntax(text) => fail ExtractError.Template(text.clone()) }
+        report.warnings.append_cloned(translation.warnings)
+        source = move translation.text
+    }
+    report.bytes += source.len()
+    if report.bytes > 67108864 { fail ExtractError.Limit }
+    if !parent.is_empty() { let _ = extract_dir(stage,parent,true)? }
+    std.sys.Fs.write("$stage/$path",std.bytes.of_str(source)) ?? fail ExtractError.Io
+    true
+}
+
+/// Change the charset placeholder only in the generated metadata header.
+pub fn extract_write_pot(path: str,source: str) needs { std.sys.Fs } fails { ExtractError } {
+    let lines = source.replace("\r\n","\n").split("\n")
+    for i in 0..lines.len() {
+        if lines[i].is_empty() { break }
+        if lines[i].contains("charset=CHARSET") {
+            lines[i] = lines[i].replace("charset=CHARSET","charset=UTF-8")
+            break
+        }
+    }
+    let result = std.text.join(lines,"\n")
+    if !result.ends_with("\n") { result.push("\n") }
+    extract_save(path,result)?
+}
+
+priv fn extract_plural_header(text: str) -> str {
+    let block = ""
+    for line in text.split("\n") {
+        if line.is_empty() { break }
+        if !block.is_empty() || line.starts_with("\"Plural-Forms:") {
+            block.push("$line\n")
+            if line.ends_with("\\n\"") { return block }
+        }
+    }
+    ""
+}
+
+priv fn extract_plural(text: str,options: ExtractOptions,language: str)
+    -> str needs { std.sys.Fs } fails { ExtractError } {
+    if options.plural_catalog.is_empty() { return text.clone() }
+    let domains: Vec<str> = if options.domain == "djangojs" { ["djangojs","django"] } else { ["django"] }
+    for domain in domains {
+        let path = "${options.plural_catalog}/$language/LC_MESSAGES/$domain.po"
+        if extract_stat(path)?.is_none() { continue }
+        let block = extract_plural_header(extract_read(path)?)
+        if block.is_empty() { continue }
+        let old = extract_plural_header(text)
+        if !old.is_empty() { return text.replace(old,block) }
+        let head = text.split("\n\n")[0]
+        if head.len() < text.len() { return "$head\n$block${text[head.len()+1..text.len()]}" }
+    }
+    text.clone()
+}
+
+priv struct ExtractOutput {
+    root: str,
+    stage: str,
+    folder: str,
+}
+
+priv fn extract_catalog(output: ExtractOutput,language: str,pot: str,options: ExtractOptions,
+    django: bool,mut report: ExtractReport) needs { std.sys.Fs,std.sys.Process } fails { ExtractError } {
+    let folder = output.folder
+    let stage = output.stage
+    let root = output.root
+    let relative = "$folder/$language/LC_MESSAGES"
+    let _ = extract_dir(root,relative,true)?
+    let name = options.domain
+    let path = "$root/$relative/$name.po"
+    let pending = "$stage/$name.po"
+    let contents = pot.clone()
+    if extract_stat(path)? is .Some(entry) {
+        if entry.kind != .File { fail ExtractError.UnsafePath }
+        extract_save(pending,extract_read(path)?)?
+        let args: Vec<str> = ["--quiet","--update","--backup=none","--previous"]
+        args.append_cloned(extract_flags(options))
+        args.push("$name.po")
+        args.push("$name.pot")
+        let _ = extract_tool("msgmerge",args,stage,options.verbosity,mut report)?
+        contents = extract_read(pending)?
+    } else if !django { contents = extract_plural(contents,options,language)? }
+    contents = contents.replace("#. #-#-#-#-#  $name.pot (PACKAGE VERSION)  #-#-#-#-#\n","")
+    if options.no_obsolete {
+        extract_save(pending,contents)?
+        let args = extract_flags(options)
+        args.push("--no-obsolete")
+        args.push("$name.po")
+        contents = extract_tool("msgattrib",args,stage,options.verbosity,mut report)?
+    }
+    extract_save(path,contents.replace("\r\n","\n"))?
+    report.written.push("$relative/$name.po")
+}
+
+priv fn extract_group(root: str,bucket: str,files: [ExtractFile],languages: [str],django: bool,options: ExtractOptions,
+    mut report: ExtractReport) needs { std.sys.Fs,std.sys.Process } fails { ExtractError } {
+    let stage = extract_mkdir(root)?
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    let source = "$stage/sources"
+    std.sys.Fs.create_dir(source) ?? fail ExtractError.Io
+    let names = ""
+    let first = ""
+    for file in files {
+        if file.locale_dir != bucket { continue }
+        if extract_stage(root,source,file,options,mut report)? {
+            if first.is_empty() { first = file.path.clone() }
+            names.push("./${file.path}\n")
+        }
+    }
+    if names.is_empty() { return }
+    extract_save("$stage/sources.list",names)?
+    let domain = options.domain
+    let args: Vec<str> = ["-d",domain.clone(),"--keyword=gettext_noop","--keyword=gettext_lazy",
+        "--keyword=ngettext_lazy:1,2","--keyword=pgettext:1c,2","--keyword=npgettext:1c,2,3",
+        "--from-code=UTF-8","--add-comments=Translators","--output=-","--files-from=../sources.list"]
+    if domain == "djangojs" { args.push("--language=JavaScript") }
+    else { args.append_cloned(["--language=Python","--keyword=pgettext_lazy:1c,2","--keyword=npgettext_lazy:1c,2,3"]) }
+    args.append_cloned(extract_flags(options))
+    let source_pot = extract_tool("xgettext",args,source,options.verbosity,mut report)?
+    if source_pot.is_empty() { return }
+    if bucket.is_empty() {
+        fail ExtractError.Command("Unable to find a locale path to store translations for file $first. Make sure the 'locale' directory exists in an app or LOCALE_PATHS setting is set.")
+    }
+    let path = "$stage/$domain.pot"
+    extract_write_pot(path,source_pot)?
+    let unique = extract_flags(options)
+    unique.push("--to-code=utf-8")
+    unique.push("$domain.pot")
+    let pot = extract_tool("msguniq",unique,stage,options.verbosity,mut report)?
+    extract_save(path,pot)?
+    if options.keep_pot { extract_save("$root/$bucket/$domain.pot",pot)? }
+    let output = ExtractOutput { root: root.clone(), stage: stage.clone(),folder: bucket.clone() }
+    for language in languages { extract_catalog(output,language,pot,options,django,mut report)? }
+}
+
+/// Extract one application or project tree. Run only on a stable, trusted
+/// checkout with a trusted PATH. Source templates are never written in place.
+/// Each target is replaced atomically. Earlier targets survive later failures.
+pub fn makemessages(root: str,options: ExtractOptions) -> ExtractReport
+    needs { std.sys.Fs,std.sys.Process } fails { ExtractError } {
+    if options.locale.is_empty() && options.exclude.is_empty() && !options.all {
+        fail ExtractError.Command("Type 'manage.py help makemessages' for usage information.")
+    }
+    let report = ExtractReport {}
+    let (default_dir,django) = extract_discover(root,options,mut report)?
+    let languages = extract_locales(root,default_dir,options,mut report)?
+    let buckets: Vec<str> = []
+    for file in report.files {
+        if !buckets.contains(file.locale_dir) { buckets.push(file.locale_dir.clone()) }
+    }
+    if buckets.len() > 128 { fail ExtractError.Limit }
+    let files = report.files.clone()
+    for bucket in buckets { extract_group(root,bucket,files,languages,django,options,mut report)? }
+    report
+}

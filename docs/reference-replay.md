@@ -7,7 +7,7 @@ The pinned SQLite and PostgreSQL inventories skipped 518 of the definitions stil
 | [Original dependencies](../compatibility/audits/skips-42e6c3b.csv) | 0 | 570 | 0 |
 | [Additional dependencies](../compatibility/audits/expanded-42e6c3b.csv) | 307 | 263 | 264 |
 
-The second run used GNU gettext 0.21, Python 3.12 and [this package set](../compatibility/audits/expanded-42e6c3b.txt). It confirmed 88 internationalization methods, 49 admin documentation methods, 34 mail methods, 21 model field methods and 72 others. Each method still needs a Blood implementation and passing native tests.
+The second run used GNU gettext 0.21, Python 3.12 and [this package set](../compatibility/audits/expanded-42e6c3b.txt). It confirmed 88 internationalization methods, 49 admin documentation methods, 34 mail methods, 21 model field methods and 72 others. The [gettext workspace](gettext.md) now pairs the 88 internationalization methods with native tests. See the [combined list](../compatibility/reports/combined-outstanding.csv) for the other methods.
 
 We selected additional cases that the second environment still skipped.
 

@@ -24,3 +24,26 @@ The full verification command accepts `--gettext`. The combined report validates
 `compile_messages(root, options)` discovers app and project locale directories and accepts configured locale roots. `CompileOptions` controls selected languages, exclusions, directory patterns and fuzzy translations. `compile_messages_cli` accepts an argument vector and defaults, and `compile_messages_command` returns a process status. These functions invoke `msgfmt` directly. A malformed catalog produces a per-file diagnostic and leaves any previously compiled catalog in place. The tests exercise translated lookups, error propagation, permissions and files skipped as already current.
 
 Use trusted, stable project and configuration directories. Discovery ignores symlinks. When exclusions remove all selected languages the command compiles nothing. It runs one child at a time with a 60-second timeout and a 64 MiB output limit per child. Supply locale configuration explicitly. The command does not import Python settings. Use the framework's catalog implementation for plural selection. The permission test uses FFI to change directory mode.
+
+## Extract messages and build the command
+
+From the repository root, assemble the package in an unused directory, then build the executable outside the project to scan.
+
+~~~sh
+work=$(mktemp -d)
+(cd compatibility && uv run --locked python gettext_ports.py --prepare "$work/lib")
+(cd "$work/lib/cli" && blood build --frozen --release briar.main -o "$work/briar-extract")
+cd /path/to/your/project
+mkdir -p locale
+"$work/briar-extract" makemessages -l de -e html,txt,py
+# Translate the entries in locale/de/LC_MESSAGES/django.po before compiling.
+"$work/briar-extract" compilemessages -l de
+~~~
+
+Use `help makemessages` or `help compilemessages` for flags. The [entry point](../gettext/cli/main.blood) runs both commands without loading a Python project. The Python step above assembles the pinned fixtures and shared framework sources for this workspace. The executable calls the GNU tools at runtime. It does not need the Django test fixtures.
+
+For embedding, use `makemessages(root, ExtractOptions { ... })` or pass an argument vector including the program name to `makemessages_command`. The result includes discovered files, paths written, warnings and console output. `TranslationProject` keeps the runtime translation switch separate from extraction. The template lexer emits translation calls for extraction only. It never evaluates source templates. The catalog update uses a private staging directory and replaces one file at a time. If a later target fails, earlier successful updates remain.
+
+Use a canonical writable project root controlled by the developer. Use UTF-8 paths, keep referenced source files inside that tree and avoid concurrent edits. Ignore patterns support `*` and `?`. Extraction limits include 20,000 visited entries, 4 MiB per source file and 30 seconds per external tool. Supply explicit settings such as the locale path and any trusted plural catalog directory. Symlink tests use `/usr/bin/ln`. The verifier rebuilds the CLI for release and AddressSanitizer and runs it from fresh project directories, including one with no settings.
+
+The Django comparison covers 66 extraction methods, 21 compilation methods and one multiple-plural merge. The fuzzy compilation tests load a fresh message catalog instead of resetting a process-global Python translation cache.
