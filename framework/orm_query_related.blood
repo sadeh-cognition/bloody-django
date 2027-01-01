@@ -1,0 +1,147 @@
+namespace briar
+
+/// Runtime model identity for relation lookups. A proxy inherits its concrete
+/// table. Parent links describe shared primary keys under multi-table inheritance.
+pub struct RelatedModel {
+    pub concrete: Model,
+    pub parents: Vec<Model> = [],
+    pub proxy: Option<str> = .None,
+}
+
+pub fn RelatedModel.as_proxy(kind: RelatedModel, name: str) -> RelatedModel {
+    let next = kind.clone()
+    next.proxy = .Some(name.clone())
+    next
+}
+
+pub fn RelatedModel.child(kind: RelatedModel, child: Model) -> RelatedModel {
+    let ancestors = kind.parents.clone()
+    ancestors.push(kind.concrete.clone())
+    RelatedModel { concrete: child.clone(), parents: move ancestors }
+}
+
+pub fn RelatedModel.compatible(left: RelatedModel, right: RelatedModel) -> bool {
+    left.concrete == right.concrete || left.parents.contains(right.concrete) || right.parents.contains(left.concrete)
+}
+
+pub struct RelatedObject {
+    pub kind: RelatedModel,
+    pub pk: i64,
+    pub display: str,
+}
+
+pub fn RelatedModel.instance(kind: RelatedModel, pk: i64, display: str) -> RelatedObject {
+    RelatedObject { kind: kind.clone(), pk, display: display.clone() }
+}
+
+pub struct TypedRelation {
+    priv base: QuerySet,
+    priv relation: DbRelation,
+    priv target: RelatedModel,
+}
+
+pub fn QuerySet.related_lookup(base: QuerySet, relation: DbRelation, target: RelatedModel)
+    -> TypedRelation fails { bsqlite.Error } {
+    if relation.owner != base.model || relation.target != target.concrete { fail bsqlite.Error.Mismatch }
+    TypedRelation { base: base.clone(), relation: relation.clone(), target: target.clone() }
+}
+
+priv enum RelatedSource { Keys(Vec<str>), Subquery(QuerySet) }
+
+pub struct RelatedSelection {
+    priv owner: TypedRelation,
+    priv source: RelatedSource,
+    priv exclude: bool = false,
+    priv single: bool = false,
+}
+
+priv fn typed_relation_check(edge: TypedRelation, obj: RelatedObject) fails { OrmValidationError } {
+    if !edge.target.compatible(obj.kind) {
+        let name = edge.target.proxy.clone() ?? edge.target.concrete.table.clone()
+        fail OrmValidationError.ValueError("Cannot query \"${obj.display}\": Must be \"$name\" instance.")
+    }
+}
+
+pub fn TypedRelation.filter(edge: TypedRelation, objects: [RelatedObject]) -> RelatedSelection fails { OrmValidationError } {
+    let ids: Vec<str> = []
+    for obj in objects {
+        typed_relation_check(edge, obj)?
+        ids.push("${obj.pk}")
+    }
+    RelatedSelection { owner: edge.clone(), source: .Keys(move ids) }
+}
+
+/// Validate a single-pass source as it is consumed, before compiling SQL.
+pub struct RelatedObjects { priv objects: Vec<RelatedObject>, priv offset: u64 = 0 }
+
+pub fn RelatedObjects.iter(objects: [RelatedObject]) -> RelatedObjects {
+    RelatedObjects { objects: objects.to_vec() }
+}
+
+pub fn RelatedObjects.next(mut source: RelatedObjects) -> Option<RelatedObject> {
+    if source.offset >= source.objects.len() { return .None }
+    let item = source.objects[source.offset].clone()
+    source.offset += 1
+    .Some(move item)
+}
+
+pub fn TypedRelation.filter_iter(edge: TypedRelation, mut items: RelatedObjects)
+    -> RelatedSelection fails { OrmValidationError } {
+    let ids: Vec<str> = []
+    loop {
+        let obj = items.next() ?? break
+        typed_relation_check(edge, obj)?
+        ids.push("${obj.pk}")
+    }
+    RelatedSelection { owner: edge.clone(), source: .Keys(move ids) }
+}
+
+pub fn TypedRelation.exclude(edge: TypedRelation, obj: RelatedObject) -> RelatedSelection fails { OrmValidationError } {
+    let query = edge.filter([obj.clone()])?
+    query.exclude = true
+    query
+}
+
+pub fn TypedRelation.get(edge: TypedRelation, obj: RelatedObject) -> RelatedSelection fails { OrmValidationError } {
+    let query = edge.filter([obj.clone()])?
+    query.single = true
+    query
+}
+
+/// Query construction and type checking require no database or filesystem
+/// effects. The input queryset remains a parameterized subquery.
+pub fn TypedRelation.filter_query(edge: TypedRelation, kind: RelatedModel, right: QuerySet)
+    -> RelatedSelection fails { OrmValidationError } {
+    if kind.concrete != right.model || !edge.target.compatible(kind) {
+        let name = kind.proxy.clone() ?? kind.concrete.table.clone()
+        fail OrmValidationError.ValueError("Cannot use QuerySet for \"$name\": Use a QuerySet for \"${edge.target.concrete.table}\".")
+    }
+    RelatedSelection { owner: edge.clone(), source: .Subquery(right.clone()) }
+}
+
+pub fn RelatedSelection.compile(q: RelatedSelection) -> SummaryQuery fails { bsqlite.Error } {
+    let base = q.owner.base.summaries()?
+    let matches = base.join(q.owner.relation)?
+    let name = "${q.owner.relation.name}__id"
+    let included = match q.source {
+        .Keys(ids) => matches.filter(Q.one_of(name, ids))?,
+        .Subquery(inner) => matches.in_query(name, inner.summaries()?, "id")?,
+    }
+    if !q.exclude { return move included }
+    // Exclude the owner once any edge matches, retaining owners without
+    // related rows and rows with NULL foreign keys.
+    let out = base.clone()
+    let nested = summary_nested(included, mut out.args)?
+    out.sql = "SELECT * FROM (${base.sql}) AS s WHERE s.id NOT IN (SELECT id FROM ($nested) AS i)"
+    out
+}
+
+pub fn RelatedSelection.values(q: RelatedSelection, mut db: bsqlite.Database, fields: [str], ordering: [str] = [])
+    -> Vec<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error, InstanceError } {
+    let rows = db_strings(q.compile()?.order_by(ordering)?.project(fields)?.select(mut db)?)?
+    if q.single {
+        if rows.is_empty() { fail InstanceError.NotFound }
+        if rows.len() != 1 { fail InstanceError.Multiple("Expected one related row, got ${rows.len()}.") }
+    }
+    rows
+}
