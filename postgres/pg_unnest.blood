@@ -1,0 +1,208 @@
+namespace briar
+
+/// Database identity returned by INSERT. Equality includes the target table.
+@derive(std.Eq, std.Show)
+pub struct PgCreatedKey {
+    pub table: str,
+    pub id: i64,
+}
+
+/// Values and foreign keys come from RETURNING, including database defaults.
+pub struct PgCreatedRow {
+    pub key: PgCreatedKey,
+    pub values: Vec<(str, Option<str>)> = [],
+    pub relations: Vec<(str, PgCreatedKey)> = [],
+}
+
+pub fn PgCreatedRow.related(row: PgCreatedRow, field: str) -> Option<PgCreatedKey> {
+    for (name, parent) in row.relations {
+        if name == field { return .Some(parent.clone()) }
+    }
+    .None
+}
+
+priv struct PgBulkColumn {
+    field: Field,
+    scalar: str,
+}
+
+priv fn pg_bulk_scalar(field: Field, storage: [(str, PgArrayType)]) -> str fails { sql.Error } {
+    for (name, kind) in storage {
+        if name == field.name {
+            // Briar models store booleans as 0/1 and references as integer keys.
+            if field.kind != .Text && kind != .Integer && kind != .SmallInt && kind != .BigInt {
+                fail sql.Error.Usage
+            }
+            return pg_element_sql(kind)
+        }
+    }
+    if field.kind != .Text { return "bigint" }
+    // A varchar(n)[] cast would truncate input before checking the column.
+    if field.max_length > 0 { return "varchar" }
+    "text"
+}
+
+priv fn pg_bulk_value(row: BulkRow, name: str) -> Option<BulkValue> {
+    if name == "id" {
+        if row.id is .Some(key) { return .Some(.Value("$key")) }
+        return .None
+    }
+    bulk_value(row, name)
+}
+
+// Always quote text elements. PostgreSQL's array input grammar uses
+// backslash escapes inside double quotes. This text is a single bound
+// parameter, never part of the SQL statement.
+priv fn pg_bulk_element(field: Field, value: BulkValue) -> str fails { sql.Error } {
+    match value {
+        .Null => "NULL",
+        .Related(parent) => {
+            if !(field.kind is .Foreign(_)) { fail sql.Error.Usage }
+            let .Some(key) = parent else { fail sql.Error.Usage }
+            "$key"
+        }
+        .Value(text) => {
+            if text.contains("\0") { fail sql.Error.Usage }
+            if field.kind != .Text {
+                let bound = db_bound(field.kind, text) ?? fail sql.Error.Usage
+                let .Int(n) = bound else { fail sql.Error.Usage }
+                return "$n"
+            }
+            let escaped = text.replace("\\", "\\\\").replace("\"", "\\\"")
+            "\"$escaped\""
+        }
+        .Now | .Expression(_) => fail sql.Error.Usage,
+    }
+}
+
+priv fn pg_bulk_arrays(columns: [PgBulkColumn], rows: [BulkRow], mut args: Vec<sql.Val>)
+    -> str fails { sql.Error } {
+    let casts: Vec<str> = []
+    for column in columns {
+        let items: Vec<str> = []
+        for row in rows {
+            let .Some(cell) = pg_bulk_value(row, column.field.name) else { fail sql.Error.Usage }
+            items.push(pg_bulk_element(column.field, cell)?)
+        }
+        let content = std.text.join(items, ",")
+        args.push(.Text("{$content}"))
+        casts.push("CAST(? AS ${column.scalar}[])")
+    }
+    let inputs = std.text.join(casts, ", ")
+    "SELECT * FROM UNNEST($inputs)"
+}
+
+priv fn pg_bulk_tuples(model: Model, columns: [PgBulkColumn], rows: [BulkRow], mut args: Vec<sql.Val>)
+    -> str fails { sql.Error } {
+    let tuples: Vec<str> = []
+    for row in rows {
+        let entries: Vec<str> = []
+        for column in columns {
+            if pg_bulk_value(row, column.field.name) is .Some(cell) {
+                if cell is .Value(text) && text.contains("\0") { fail sql.Error.Usage }
+                let compiled = bulk_cell(model, column.field, cell, true) ?? fail sql.Error.Usage
+                for arg in pg_args(compiled.args)? {
+                    if arg is .Text(s) && s.contains("\0") { fail sql.Error.Usage }
+                    args.push(arg.clone())
+                }
+                entries.push("CAST(${compiled.sql} AS ${column.scalar})")
+            } else {
+                entries.push("DEFAULT")
+            }
+        }
+        let items = std.text.join(entries, ", ")
+        tuples.push("($items)")
+    }
+    let values = std.text.join(tuples, ", ")
+    "VALUES $values"
+}
+
+priv fn pg_bulk_returned(model: Model, result: sql.Rows, count: u64) -> Vec<PgCreatedRow> fails { sql.Error } {
+    if result.items.len() != count { fail sql.Error.Decode }
+    let created: Vec<PgCreatedRow> = []
+    for row in result.items {
+        if row.vals.len() != model.fields.len() + 1 { fail sql.Error.Decode }
+        let .Int(key) = row.vals[0] else { fail sql.Error.Decode }
+        let item = PgCreatedRow { key: PgCreatedKey { table: model.table.clone(), id: key } }
+        for i in 0..model.fields.len() {
+            let field = model.fields[i]
+            match row.vals[i + 1] {
+                .Null => { item.values.push((field.name.clone(), .None)) }
+                .Text(s) => {
+                    item.values.push((field.name.clone(), .Some(s.clone())))
+                    if field.kind is .Foreign(parent) {
+                        let id = db_integer(s) ?? fail sql.Error.Decode
+                        item.relations.push((field.name.clone(), PgCreatedKey { table: parent.clone(), id }))
+                    }
+                }
+                _ => fail sql.Error.Decode,
+            }
+        }
+        created.push(move item)
+    }
+    created
+}
+
+/// Insert a rectangular batch of scalar literals with one parameter per
+/// column. Single rows, expressions and mixed defaults use one VALUES
+/// statement. The optional storage overrides describe the physical types
+/// of PostgreSQL columns when they differ from Model.create_sql_for().
+pub fn Model.pg_bulk_create(model: Model, rows: [BulkRow], storage: [(str, PgArrayType)] = [])
+    -> Vec<PgCreatedRow> needs { sql.Db } fails { sql.Error } {
+    if rows.len == 0 { return [] }
+    let _ = model.create_sql_for(.PostgreSQL) ?? fail sql.Error.Usage
+    let table = pg_array_name(model.table)?
+    let seen: Vec<str> = []
+    for (name, _) in storage {
+        if seen.contains(name) || model.field(name).is_none() { fail sql.Error.Usage }
+        seen.push(name.clone())
+    }
+    let use_arrays = rows.len > 1
+    let included: Vec<str> = []
+    for row in rows {
+        bulk_validate_row(model, row) ?? fail sql.Error.Usage
+        if row.id.is_some() && !included.contains("id") { included.push("id") }
+        for (name, value) in row.values {
+            if !included.contains(name) { included.push(name.clone()) }
+            if value is .Expression(_) || value is .Now { use_arrays = false }
+        }
+    }
+    if included.is_empty() { included.push("id") }
+    for row in rows {
+        let supplied = row.values.len() + if row.id.is_some() { 1u64 } else { 0u64 }
+        if supplied != included.len() { use_arrays = false }
+    }
+    let columns: Vec<PgBulkColumn> = []
+    let names: Vec<str> = []
+    for name in included {
+        let .Some(field) = model.field(name) else { fail sql.Error.Usage }
+        let quoted = pg_array_name(name)?
+        columns.push(PgBulkColumn { field: field.clone(), scalar: pg_bulk_scalar(field, storage)? })
+        names.push(move quoted)
+    }
+    let args: Vec<sql.Val> = []
+    let source = if use_arrays {
+        pg_bulk_arrays(columns, rows, mut args)?
+    } else {
+        pg_bulk_tuples(model, columns, rows, mut args)?
+    }
+    if args.len() > sql.Dialect.Postgres.caps().max_bind_params { fail sql.Error.Usage }
+    let returning: Vec<str> = ["id"]
+    for field in model.fields {
+        let col = pg_array_name(field.name)?
+        returning.push("CAST($col AS text)")
+    }
+    let targets = std.text.join(names, ", ")
+    let output = std.text.join(returning, ", ")
+    let statement = "INSERT INTO $table ($targets) $source RETURNING $output"
+    pg_bulk_returned(model, pg_read(.Returning, statement, args)?, rows.len)?
+}
+
+/// The derived record's pairs use the same normalized field names and scalar
+/// representation as pg_insert_record(). Returned rows include generated IDs.
+pub fn pg_bulk_create_records<T: DBRecord>(records: [T]) -> Vec<PgCreatedRow>
+    needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<BulkRow> = []
+    for record in records { rows.push(BulkRow.new(record.pairs())) }
+    T.model().pg_bulk_create(rows)?
+}

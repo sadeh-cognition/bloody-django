@@ -1,0 +1,363 @@
+namespace briar
+
+// Adapted from tests/backends/postgresql/test_compilation.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+// Record the statements and bind counts actually dispatched by sql.Db. The
+// underlying transaction runs each statement against the PostgreSQL server.
+priv service PgUnnestLog { fn statements() -> Vec<(str, u64)> }
+
+priv layer PgUnnestCapture: sql.Db, PgUnnestLog needs { sql.Db } {
+    let calls: std.sync.Mutex<Vec<(str, u64)>> = std.sync.Mutex.new<Vec<(str, u64)>>([])
+    fn statements() -> Vec<(str, u64)> {
+        calls.with(|mut current: Vec<(str, u64)>| -> Vec<(str, u64)> { current.clone() })
+    }
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(scope: sql.TxScope, kind: sql.BatchKind, statement: str, params: [sql.Val], id: u64)
+        -> sql.BatchOut fails { sql.Error } {
+        calls.with(|mut current: Vec<(str, u64)>| { current.push((statement.clone(), params.len)) })
+        sql.Db.run(scope, kind, statement, params, id)?
+    }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(id: u64) fails { sql.Error } { sql.Db.commit(id)? }
+    fn rollback(id: u64) fails { sql.Error } { sql.Db.rollback(id)? }
+}
+
+priv fn pg_unnest_statement(bindings: u64) -> str needs { PgUnnestLog } {
+    let log = PgUnnestLog.statements()
+    assert log.len() == 1
+    let (statement, count) = log[0]
+    assert count == bindings
+    statement.clone()
+}
+
+priv fn pg_unnest_square() -> Model needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("CREATE TEMP TABLE square (id bigserial PRIMARY KEY, root integer NOT NULL, square integer NOT NULL CHECK (square >= 0)) ON COMMIT DROP", [])?
+    Model { table: "square", fields: [
+        Field { name: "root", kind: .Integer },
+        Field { name: "square", kind: .Integer },
+    ] }
+}
+
+priv fn pg_unnest_square_rows(model: Model) -> Vec<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let q = model.objects()
+    q.order_by("id", false)
+    q.pg_values(["root", "square"])?
+}
+
+priv fn pg_unnest_reporter() -> Model needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("CREATE TEMP TABLE reporter (id bigserial PRIMARY KEY, first_name varchar(30) NOT NULL, last_name varchar(30) NOT NULL) ON COMMIT DROP", [])?
+    Model { table: "reporter", fields: [
+        Field { name: "first_name", kind: .Text, max_length: 30 },
+        Field { name: "last_name", kind: .Text, max_length: 30 },
+    ] }
+}
+
+priv fn pg_unnest_empty_reporter() -> BulkRow {
+    BulkRow.new([("first_name", ""), ("last_name", "")])
+}
+
+test "postgres backends.postgresql.test_compilation.BulkCreateUnnestTests.test_single_object" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_compound_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let model = pg_unnest_square()?
+                    let types: Vec<(str, PgArrayType)> = [("root", .Integer), ("square", .Integer)]
+                    let batch = [BulkRow.new([("root", "2"), ("square", "4")])]
+                    provide { PgUnnestCapture } {
+                        let result = model.pg_bulk_create(batch, types)?
+                        assert result.len() == 1
+                        let statement = pg_unnest_statement(2)
+                        assert !statement.contains("UNNEST")
+                        assert statement.contains("VALUES")
+                    }
+                    assert pg_unnest_square_rows(model)? == [["2", "4"]]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres backends.postgresql.test_compilation.BulkCreateUnnestTests.test_non_literal" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_compound_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let model = pg_unnest_square()?
+                    let types: Vec<(str, PgArrayType)> = [("root", .Integer), ("square", .Integer)]
+                    // A bound single-parameter expression, equivalent to RawSQL("%s", (4,)).
+                    let first = BulkRow { values: [("root", .Value("2")), ("square", .Expression(F.number(4)))] }
+                    let second = BulkRow.new([("root", "3"), ("square", "9")])
+                    provide { PgUnnestCapture } {
+                        let result = model.pg_bulk_create([first, second], types)?
+                        assert result.len() == 2
+                        let statement = pg_unnest_statement(4)
+                        assert !statement.contains("UNNEST")
+                        assert statement.contains("VALUES")
+                    }
+                    assert pg_unnest_square_rows(model)? == [["2", "4"], ["3", "9"]]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres backends.postgresql.test_compilation.BulkCreateUnnestTests.test_unnest_eligible" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_compound_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let model = pg_unnest_square()?
+                    let types: Vec<(str, PgArrayType)> = [("root", .Integer), ("square", .Integer)]
+                    let first = BulkRow.new([("root", "2"), ("square", "4")])
+                    let second = BulkRow.new([("root", "3"), ("square", "9")])
+                    provide { PgUnnestCapture } {
+                        let result = model.pg_bulk_create([first, second], types)?
+                        assert result.len() == 2
+                        assert result[0].key.id != result[1].key.id
+                        assert pg_unnest_statement(2).contains("UNNEST")
+                    }
+                    assert pg_unnest_square_rows(model)? == [["2", "4"], ["3", "9"]]
+                }
+            })?
+        }
+    }
+}
+
+test "postgres backends.postgresql.test_compilation.BulkCreateUnnestTests.test_unnest_eligible_foreign_keys" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_compound_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let reporters = pg_unnest_reporter()?
+                    let reporter = reporters.pg_bulk_create([pg_unnest_empty_reporter()])?[0].key.clone()
+                    let _ = sql.exec("CREATE TEMP TABLE article (id bigserial PRIMARY KEY, headline varchar(100) NOT NULL, pub_date date NOT NULL, reporter bigint NOT NULL REFERENCES pg_temp.reporter(id), reporter_proxy bigint REFERENCES pg_temp.reporter(id) ON DELETE SET NULL) ON COMMIT DROP", [])?
+                    let articles = Model { table: "article", fields: [
+                        Field { name: "headline", kind: .Text, max_length: 100 }, Field { name: "pub_date", kind: .Text },
+                        Field { name: "reporter", kind: .Foreign("reporter") }, Field { name: "reporter_proxy", kind: .Foreign("reporter"), nullable: true },
+                    ] }
+                    let date = pg_strings(pg_read(.Query, "SELECT CURRENT_DATE::text", [])?)?[0][0].clone()
+                    let article = BulkRow { values: [
+                        ("headline", .Value("")), ("pub_date", .Value(date.clone())),
+                        ("reporter", .Related(.Some(reporter.id))), ("reporter_proxy", .Null),
+                    ] }
+                    provide { PgUnnestCapture } {
+                        let created = articles.pg_bulk_create([article.clone(), article.clone()], [("pub_date", .Date)])?
+                        let statement = pg_unnest_statement(4)
+                        assert statement.contains("UNNEST")
+                        assert statement.contains("date[]")
+                        assert created.len() == 2
+                        for row in created {
+                            assert row.related("reporter") == .Some(reporter.clone())
+                            assert row.related("reporter_proxy").is_none()
+                            assert row.values[1] == ("pub_date", .Some(date.clone()))
+                        }
+                    }
+                    assert articles.objects().pg_count()? == 2
+                }
+            })?
+        }
+    }
+}
+
+test "postgres backends.postgresql.test_compilation.BulkCreateUnnestTests.test_parametrized_db_type" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_compound_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let reporters = pg_unnest_reporter()?
+                    let too_long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    assert too_long.len() == 31
+                    let bad = BulkRow.new([("first_name", too_long), ("last_name", "")])
+                    let _ = sql.exec("SAVEPOINT before_length_error", [])?
+                    provide { PgUnnestCapture } {
+                        let result = try reporters.pg_bulk_create([pg_unnest_empty_reporter(), bad])
+                        assert result is .Err(.Decode)
+                        let statement = pg_unnest_statement(2)
+                        assert statement.contains("UNNEST") && statement.contains("varchar[]")
+                        assert !statement.contains("varchar(30)")
+                        // sql.pg maps all SQLSTATE class 22 data errors to sql.Error.Decode.
+                        // Check the precise server error on this test's dedicated pool too.
+                        let .Some(detail) = sql.pg.Pg.last_server_error() else { fail sql.Error.Internal }
+                        assert detail.code == "22001"
+                    }
+                    let _ = sql.exec("ROLLBACK TO SAVEPOINT before_length_error", [])?
+                    assert reporters.objects().pg_count()? == 0
+                }
+            })?
+        }
+    }
+}
+
+test "PostgreSQL UNNEST keeps NULL distinct from text and escapes individual array elements" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_compound_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let model = Model { table: "unnest_items", fields: [
+                        Field { name: "label", kind: .Text, nullable: true },
+                        Field { name: "n", kind: .Integer },
+                    ] }
+                    pg_compound_table(model)?
+                    let labels: Vec<str> = ["NULL", "null", "", "  alpha  ", "a,b", "{braces}", "\"quoted\"", "\\", "two\nlines", "café", "what?"]
+                    let rows: Vec<BulkRow> = [BulkRow { values: [("label", .Null), ("n", .Value("-1"))] }]
+                    for i in 0..labels.len() {
+                        rows.push(BulkRow.new([("n", "$i"), ("label", labels[i].clone())]))
+                    }
+                    provide { PgUnnestCapture } {
+                        let result = model.pg_bulk_create(rows)?
+                        assert pg_unnest_statement(2).contains("UNNEST")
+                        assert result.len() == rows.len()
+                        assert result[0].values[0] == ("label", .None)
+                        for i in 0..labels.len() {
+                            assert result[i + 1].values[0] == ("label", .Some(labels[i].clone()))
+                            assert result[i + 1].values[1] == ("n", .Some("$i"))
+                        }
+                    }
+                    assert model.objects().pg_count()? == rows.len().to_i64()
+                }
+            })?
+        }
+    }
+}
+
+test "PostgreSQL default-only and heterogeneous bulk rows use DEFAULT and preserve RETURNING" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_compound_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let model = Model { table: "unnest_defaults", fields: [
+                        Field { name: "score", kind: .Integer, default_value: .Some("19") },
+                    ] }
+                    pg_compound_table(model)?
+                    provide { PgUnnestCapture } {
+                        assert model.pg_bulk_create([])?.is_empty()
+                        assert PgUnnestLog.statements().is_empty()
+                        let rows = model.pg_bulk_create([BulkRow {}, BulkRow {}])?
+                        let statement = pg_unnest_statement(0)
+                        assert !statement.contains("UNNEST") && statement.contains("DEFAULT")
+                        assert rows.len() == 2
+                        for row in rows { assert row.values == [("score", .Some("19"))] }
+                    }
+                    provide { PgUnnestCapture } {
+                        let rows = model.pg_bulk_create([BulkRow.new([("score", "4")], .Some(100)), BulkRow {}])?
+                        let statement = pg_unnest_statement(2)
+                        assert !statement.contains("UNNEST") && statement.contains("DEFAULT")
+                        assert rows[0].key.id == 100
+                        assert rows[0].values == [("score", .Some("4"))]
+                        assert rows[1].values == [("score", .Some("19"))]
+                    }
+                    assert model.objects().pg_count()? == 4
+                }
+            })?
+        }
+    }
+}
+
+test "PostgreSQL bulk validation rejects unknown or duplicate names and unsaved relations before dispatch" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_compound_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let model = Model { table: "unnest_parent_check", fields: [
+                        Field { name: "parent", kind: .Foreign("reporter") }, Field { name: "note", kind: .Text },
+                    ] }
+                    let saved = BulkRow { values: [("parent", .Related(.Some(4)))] }
+                    let unsaved = BulkRow { values: [("parent", .Related(.None))] }
+                    provide { PgUnnestCapture } {
+                        assert (try model.pg_bulk_create([saved.clone(), unsaved.clone()])) is .Err(.Usage)
+                        assert (try model.pg_bulk_create([unsaved.clone()])) is .Err(.Usage)
+                        assert (try model.pg_bulk_create([BulkRow.new([("absent", "1")])])) is .Err(.Usage)
+                        assert (try model.pg_bulk_create([BulkRow.new([("note", "1"), ("note", "2")])])) is .Err(.Usage)
+                        assert (try model.pg_bulk_create([saved.clone()], [("parent", .Date)])) is .Err(.Usage)
+                        assert (try model.pg_bulk_create([saved.clone()], [("parent", .Integer), ("parent", .BigInt)])) is .Err(.Usage)
+                        assert (try model.pg_bulk_create([BulkRow.new([("note", "a\0b")])])) is .Err(.Usage)
+                        let ref = BulkRow { values: [("note", .Expression(F.field("note")))] }
+                        assert (try model.pg_bulk_create([ref])) is .Err(.Usage)
+                        assert PgUnnestLog.statements().is_empty()
+                    }
+                }
+            })?
+        }
+    }
+}
+
+@derive(DBRecord, std.Eq, std.Show)
+priv struct PgUnnestEntry {
+    @DBRecord(unique: true)
+    priv name: str,
+    priv quantity: i64,
+    priv active: bool,
+}
+
+test "PostgreSQL derived bulk records use one bind per column and roll back failed batches" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_compound_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let model = PgUnnestEntry.model()
+                    pg_compound_table(model)?
+                    let records: Vec<PgUnnestEntry> = []
+                    for i in 0..200 {
+                        records.push(PgUnnestEntry { name: "entry $i", quantity: i.to_i64(), active: i % 2 == 0 })
+                    }
+                    provide { PgUnnestCapture } {
+                        let inserted = pg_bulk_create_records<PgUnnestEntry>(records)?
+                        assert inserted.len() == 200
+                        assert pg_unnest_statement(3).contains("UNNEST")
+                    }
+                    let q = model.objects()
+                    q.order_by("id", false)
+                    assert pg_records<PgUnnestEntry>(q)? == records
+                    let _ = sql.exec("SAVEPOINT before_duplicate", [])?
+                    let extra = PgUnnestEntry { name: "new", quantity: 9, active: true }
+                    assert (try pg_bulk_create_records<PgUnnestEntry>([extra, records[0].clone()])) is .Err(.UniqueViolation)
+                    let _ = sql.exec("ROLLBACK TO SAVEPOINT before_duplicate", [])?
+                    assert pg_records<PgUnnestEntry>(q)? == records
+                }
+            })?
+        }
+    }
+}
+
+test "PostgreSQL computed bulk values preserve expression semantics and bound parameter order" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(pg_compound_url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.tx(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let model = pg_unnest_square()?
+                    let calc = F.number(9).calc(.Multiply, F.number(9))
+                    let first = BulkRow { values: [("root", .Value("9")), ("square", .Expression(calc))] }
+                    let second = BulkRow.new([("square", "64"), ("root", "8")])
+                    provide { PgUnnestCapture } {
+                        let _ = model.pg_bulk_create([first, second])?
+                        let statement = pg_unnest_statement(5)
+                        assert statement.contains("VALUES") && !statement.contains("UNNEST")
+                    }
+                    assert pg_unnest_square_rows(model)? == [["9", "81"], ["8", "64"]]
+                }
+            })?
+        }
+    }
+}
