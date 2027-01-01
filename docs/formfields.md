@@ -79,3 +79,7 @@ uv run --project compatibility --frozen python compatibility/port_forms.py \
   "$HOME/.cache/briar/django-source/django-5.2.20" > /tmp/fields.blood
 diff -u framework/forms_django_tests.blood /tmp/fields.blood
 ```
+
+## URL length
+
+Use `FormField { name: "site", kind: .Url, url_validator: UrlValidator { max_length: 4096 } }` to accept URLs up to 4,096 characters. The validator defaults to 2,048 characters and still checks the scheme, host and whitespace. The field’s own `max_length` is an independent constraint on the normalized value. Increasing the field limit alone leaves the validator limit unchanged.
