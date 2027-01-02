@@ -1,0 +1,162 @@
+namespace briar
+
+// pymemcache.serde uses bytes (0), pickle (1), int (2), and UTF-8 (16).
+// Only four-byte CPython protocol 4/5 scalar encodings are accepted as
+// pickle. There is no generic unpickler and no executable opcode dispatch.
+pub const MEMCACHED_PICKLE_PROTOCOL: u8 = 5
+
+@derive(Copy,std.Eq)
+pub struct MemcachedSerde { pub pickle_version: u8 = MEMCACHED_PICKLE_PROTOCOL }
+
+@derive(std.Eq)
+pub struct MemcachedPayload { pub flags: u32, pub data: Vec<u8> }
+
+pub fn MemcachedSerde.dumps(serde: MemcachedSerde,value: CacheValue) -> MemcachedPayload fails { MemcachedError } {
+    let protocol = serde.pickle_version
+    if protocol != 4 && protocol != 5 { fail MemcachedError.Configuration }
+    let payload = match value {
+        .Integer(n) => MemcachedPayload { flags: 2,data: std.bytes.of_str("$n") },
+        .Text(text) => MemcachedPayload { flags: 16,data: std.bytes.of_str(text) },
+        .Binary(bytes) => MemcachedPayload { flags: 0,data: bytes.clone() },
+        .Json(text) => MemcachedPayload { flags: 256,data: std.bytes.of_str(text) },
+        .Null => MemcachedPayload { flags: 1,data: [128,protocol,'N','.'] },
+        .Boolean(v) => MemcachedPayload { flags: 1,data: [128,protocol,if v { 136 } else { 137 },'.'] },
+    }
+    if payload.data.len() > 2097152 { fail MemcachedError.Limit }
+    move payload
+}
+
+pub fn MemcachedSerde.loads(_serde: MemcachedSerde,payload: MemcachedPayload) -> CacheValue fails { MemcachedError } {
+    let body = payload.data.view_of()
+    if body.len() > 2097152 { fail MemcachedError.Limit }
+    match payload.flags {
+        0 => .Binary(payload.data.clone()),
+        16 => .Text(std.text.from_utf8_slice(body) ?? fail MemcachedError.Format),
+        256 => .Json(std.text.from_utf8_slice(body) ?? fail MemcachedError.Format),
+        2 => {
+            let text = std.text.from_utf8_slice(body) ?? fail MemcachedError.Format
+            .Integer(std.num.parse_i64(text) ?? fail MemcachedError.Format)
+        },
+        1 => {
+            if body.len() != 4 || body[0] != 128 || (body[1] != 4 && body[1] != 5) || body[3] != '.' {
+                fail MemcachedError.Format
+            }
+            match body[2] { 'N' => .Null, 136 => .Boolean(true), 137 => .Boolean(false), _ => fail MemcachedError.Format }
+        },
+        _ => fail MemcachedError.Format,
+    }
+}
+
+@derive(Copy,std.Eq)
+priv enum MemcacheVerb { Get, Set, Add, Touch, Delete, Incr, Decr }
+priv struct MemcacheRequest {
+    op: MemcacheVerb,
+    payload: MemcachedPayload = MemcachedPayload { flags: 0,data: [] },
+    timeout: i64 = 0,
+    delta: u64 = 0,
+}
+@derive(std.Eq)
+priv enum MemcacheReply { Miss, Done, Number(u64), Value(MemcachedPayload) }
+
+priv fn memcache_send(fd: i32,data: [u8]) needs { RedisUnix } fails { MemcachedError } {
+    redis_write(fd,data) ?? fail MemcachedError.Connection
+}
+
+priv fn memcache_recv(fd: i32,size: u64) -> Vec<u8> needs { RedisUnix } fails { MemcachedError } {
+    if size > 1048580 { fail MemcachedError.Limit }
+    redis_read(fd,size) ?? fail MemcachedError.Connection
+}
+
+priv fn memcache_line(fd: i32) -> str needs { RedisUnix } fails { MemcachedError } {
+    redis_line(fd) ?? fail MemcachedError.Connection
+}
+
+priv fn memcache_ascii(fd: i32,key: str,request: MemcacheRequest) -> MemcacheReply
+    needs { RedisUnix } fails { MemcachedError } {
+    let op = request.op
+    let verb = match op {
+        .Get => "get", .Set => "set", .Add => "add", .Touch => "touch", .Delete => "delete",
+        .Incr => "incr", .Decr => "decr",
+    }
+    let streaming = op == .Add || op == .Set
+    let header = "$verb $key"
+    if streaming { header.push(" ${request.payload.flags} ${request.timeout} ${request.payload.data.len()}") }
+    if op == .Touch { header.push(" ${request.timeout}") }
+    if op == .Incr || op == .Decr { header.push(" ${request.delta}") }
+    header.push("\r\n")
+    memcache_send(fd,header)?
+    if streaming {
+        memcache_send(fd,request.payload.data)?
+        memcache_send(fd,"\r\n")?
+    }
+    let line = memcache_line(fd)?
+    if line.starts_with("SERVER_ERROR") || line.starts_with("CLIENT_ERROR") { fail MemcachedError.Rejected }
+    if op == .Get {
+        if line == "END" { return .Miss }
+        let parts = line.split(" ")
+        if parts.len() != 4 || parts[0] != "VALUE" || parts[1] != key { fail MemcachedError.Format }
+        let flags = std.num.parse_u64(parts[2]) ?? fail MemcachedError.Format
+        let n = std.num.parse_u64(parts[3]) ?? fail MemcachedError.Format
+        if n > 1048576 || flags > 4294967295 { fail MemcachedError.Limit }
+        let data = memcache_recv(fd,n)?
+        if memcache_line(fd)? != "" || memcache_line(fd)? != "END" { fail MemcachedError.Format }
+        return .Value(MemcachedPayload { flags: flags.to_u32(),data: move data })
+    }
+    if line == "NOT_FOUND" || line == "NOT_STORED" { return .Miss }
+    if op == .Incr || op == .Decr { return .Number(std.num.parse_u64(line) ?? fail MemcachedError.Format) }
+    if (streaming && line == "STORED") || (op == .Delete && line == "DELETED") ||
+        (op == .Touch && line == "TOUCHED") { return .Done }
+    fail MemcachedError.Format
+}
+
+priv fn memcache_be(mut bytes: Vec<u8>,n: u64,count: u64) {
+    for i in 0..count { bytes.push(((n >> ((count-i-1)*8)) & 255).to_u8()) }
+}
+
+priv fn memcache_number(raw: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in raw { n = (n << 8u64) | b.to_u64() }
+    n
+}
+
+priv fn memcache_binary(fd: i32,key: str,request: MemcacheRequest) -> MemcacheReply
+    needs { RedisUnix } fails { MemcachedError } {
+    let opcode: u8 = match request.op { .Get => 0,.Set => 1,.Add => 2,.Delete => 4,.Incr => 5,.Decr => 6,.Touch => 28 }
+    let timeout: u64 = if request.timeout < 0 { 1 } else { request.timeout.to_u64() }
+    let extras: Vec<u8> = []
+    if opcode == 1 || opcode == 2 { memcache_be(mut extras,request.payload.flags.to_u64(),4) }
+    if opcode == 1 || opcode == 2 || opcode == 28 { memcache_be(mut extras,timeout,4) }
+    if opcode == 5 || opcode == 6 {
+        memcache_be(mut extras,request.delta,8)
+        memcache_be(mut extras,0,8)
+        memcache_be(mut extras,4294967295,4)
+    }
+    let header: Vec<u8> = [128,opcode]
+    memcache_be(mut header,key.len(),2)
+    header.push(extras.len().to_u8())
+    memcache_be(mut header,0,3)
+    memcache_be(mut header,extras.len()+key.len()+request.payload.data.len(),4)
+    memcache_be(mut header,0,4)
+    memcache_be(mut header,0,8)
+    for b in extras { header.push(b) }
+    memcache_send(fd,header)?
+    memcache_send(fd,key)?
+    memcache_send(fd,request.payload.data)?
+    let reply = memcache_recv(fd,24)?
+    if reply[0] != 129 || reply[1] != opcode || reply[2] != 0 || reply[3] != 0 { fail MemcachedError.Format }
+    let status = memcache_number(reply.view_of()[6..8])
+    let size = memcache_number(reply.view_of()[8..12])
+    let data = memcache_recv(fd,size)?
+    if status == 1 || (status == 2 && opcode == 2) { return .Miss }
+    if status != 0 { fail MemcachedError.Rejected }
+    if opcode == 0 {
+        if reply[4] != 4 || size < 4 { fail MemcachedError.Format }
+        let flags = memcache_number(data.view_of()[0..4]).to_u32()
+        return .Value(MemcachedPayload { flags,data: data.view_of()[4..size].to_vec() })
+    }
+    if opcode == 5 || opcode == 6 {
+        if size != 8 { fail MemcachedError.Format }
+        return .Number(memcache_number(data))
+    }
+    .Done
+}

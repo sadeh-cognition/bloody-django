@@ -1,0 +1,157 @@
+namespace briar
+
+// Adapted from Django 5.2.20 django/core/cache/backends/memcached.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq,std.Show)
+pub enum MemcachedError { Configuration, InvalidCacheKey(str), Connection, Format, Rejected, Limit, Missing }
+
+/// RequestScoped matches pymemcache. Managed preserves connections across
+/// request_finished boundaries as in Django's pylibmc backend.
+@derive(Copy,std.Eq)
+pub enum MemcachedLifetime { RequestScoped, Managed }
+
+@derive(Copy,std.Eq)
+pub struct MemcachedOptions {
+    pub lifetime: MemcachedLifetime = .RequestScoped,
+    pub binary: bool = false,
+    // Both clients retain this setting. On AF_UNIX there is no TCP layer
+    // and no setsockopt(TCP_NODELAY), as in pymemcache's Unix branch.
+    pub no_delay: bool = false,
+    pub serde: MemcachedSerde = MemcachedSerde {},
+    pub socket_timeout: f64 = 2.0,
+}
+
+pub enum MemcachedLocation { Text(str), Servers(Vec<str>) }
+
+pub struct MemcachedClient {
+    pub server: str,
+    pub options: MemcachedOptions,
+}
+
+@derive(Copy)
+pub struct MemcachedClose {
+    pub requested: bool = false,
+}
+
+priv fn memcached_finish(mut state: MemcachedClose,_sender: str,lifetime: MemcachedLifetime) -> Result<str,str> {
+    state.requested = lifetime == .RequestScoped
+    .Ok("")
+}
+
+pub linear struct MemcachedCache {
+    priv locations: Vec<str>,
+    priv clients: Vec<MemcachedClient>,
+    priv sockets: Vec<i32>,
+    priv options: MemcachedOptions,
+    pub prefix: str = "",
+    pub version: i64 = 1,
+    pub default_timeout: Option<i64> = .Some(300),
+    pub key_function: Option<fn(str,str,i64) -> str> = .None,
+    pub request_finished: Signal<MemcachedLifetime,MemcachedClose>,
+    /// Optional transport implementing set_multi over fully qualified
+    /// keys. Return only the qualified keys refused by the transport.
+    pub set_multi: Option<fn([(str,CacheValue)],i64) -> Vec<str>> = .None,
+}
+
+pub fn MemcachedCache.new(location: MemcachedLocation, options: MemcachedOptions = MemcachedOptions {})
+    -> MemcachedCache fails { MemcachedError } {
+    let servers: Vec<str> = []
+    match location {
+        .Text(text) => {
+            if text.len() > 8192 { fail MemcachedError.Configuration }
+            for item in text.replace(";",",").split(",") { servers.push(item.clone()) }
+        },
+        .Servers(items) => servers = items.clone(),
+    }
+    if servers.is_empty() || servers.len() > 64 || !options.socket_timeout.is_finite() ||
+        options.socket_timeout <= 0.0 || options.socket_timeout > 60.0 ||
+        (options.serde.pickle_version != 4 && options.serde.pickle_version != 5) { fail MemcachedError.Configuration }
+    let clients: Vec<MemcachedClient> = []
+    for server in servers {
+        let path = server.strip_prefix("unix:") ?? server.clone()
+        if path.is_empty() || path.contains("\0") || path.len() > 512 { fail MemcachedError.Configuration }
+        clients.push(MemcachedClient { server: path.clone(),options })
+    }
+    let sockets: Vec<i32> = Vec.filled(servers.len(),-1)
+    let signal = Signal.new<MemcachedLifetime,MemcachedClose>()
+    let _ = signal.connect("close_caches",memcached_finish)
+    MemcachedCache { clients: move clients,locations: move servers,sockets: move sockets,options,
+        request_finished: move signal }
+}
+
+pub fn MemcachedCache.servers(cache: MemcachedCache) -> Vec<str> { cache.locations.clone() }
+pub fn MemcachedCache.clients(cache: MemcachedCache) -> Vec<MemcachedClient> { cache.clients.clone() }
+pub fn MemcachedCache.default_options(cache: MemcachedCache) -> MemcachedOptions { cache.options }
+
+pub fn MemcachedCache.client_servers(cache: MemcachedCache) -> Vec<str> {
+    let servers: Vec<str> = []
+    for c in cache.clients { servers.push(c.server.clone()) }
+    move servers
+}
+
+pub fn MemcachedCache.connected(cache: MemcachedCache) -> bool {
+    for fd in cache.sockets { if fd >= 0 { return true } }
+    false
+}
+
+pub fn MemcachedCache.disconnect_all(mut cache: MemcachedCache) needs { RedisUnix } {
+    for i in 0..cache.sockets.len() {
+        redis_release(cache.sockets[i])
+        cache.sockets[i] = -1
+    }
+}
+
+pub fn MemcachedCache.finish_request(mut cache: MemcachedCache, sender: str) needs { RedisUnix } fails { SignalFailure } {
+    let state = MemcachedClose {}
+    let _ = cache.request_finished.send(sender,cache.options.lifetime,mut state)?
+    if state.requested { cache.disconnect_all() }
+}
+
+pub fn MemcachedCache.dispose(move cache: MemcachedCache) needs { RedisUnix } {
+    let MemcachedCache { sockets,.. } = move cache
+    for fd in sockets { redis_release(fd) }
+}
+
+pub fn MemcachedCache.make_key(cache: MemcachedCache,key: str,version: Option<i64> = .None) -> str from {} {
+    let v = version ?? cache.version
+    if cache.key_function is .Some(build) { return build(key,cache.prefix,v).clone() }
+    "${cache.prefix}:$v:$key"
+}
+
+pub fn MemcachedCache.checked_key(cache: MemcachedCache,key: str,version: Option<i64> = .None) -> str from {} fails { MemcachedError } {
+    let full = cache.make_key(key,version)
+    if full.len() > 250 {
+        fail MemcachedError.InvalidCacheKey("Cache key will cause errors if used with memcached: ${mapping_quote(full)} (longer than 250)")
+    }
+    if full.is_empty() { fail MemcachedError.InvalidCacheKey("Empty memcached key") }
+    for i in 0..full.len() {
+        if full.byte(i) <= 32 || full.byte(i) == 127 {
+            fail MemcachedError.InvalidCacheKey("Cache key contains characters that will cause errors if used with memcached: ${mapping_quote(full)}")
+        }
+    }
+    move full
+}
+
+pub fn MemcachedCache.get_backend_timeout(cache: MemcachedCache,timeout: CacheTimeout = .Default) -> i64
+    needs { std.sys.Clock } fails { MemcachedError } {
+    let seconds: i64 = 0
+    match timeout {
+        .Default => seconds = cache.default_timeout ?? return 0,
+        .Forever => return 0,
+        .Seconds(n) => {
+            if n > 4294967295 { fail MemcachedError.Limit }
+            seconds = n.to_i64()
+        },
+        .Fraction(n) => {
+            if !n.is_finite() || n > 4294967295.0 { fail MemcachedError.Limit }
+            if n < 1.0 { return -1 }
+            seconds = n.to_i64()
+        },
+    }
+    if seconds <= 0 { return -1 }
+    if seconds > 4294967295 { fail MemcachedError.Limit }
+    if seconds > 2592000 { seconds += (cache_wall_ns()/1000000000).to_i64() }
+    if seconds > 4294967295 { fail MemcachedError.Limit }
+    seconds
+}

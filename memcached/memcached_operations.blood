@@ -1,0 +1,138 @@
+namespace briar
+
+priv fn memcache_execute(mut cache: MemcachedCache, key: str, request: MemcacheRequest)
+    -> MemcacheReply needs { RedisUnix } fails { MemcachedError } {
+    let count = cache.clients.len()
+    let index: u64 = 0
+    for i in 0..key.len() { index = (index*31+key.byte(i).to_u64())%count }
+    let endpoint = cache.clients[index].server.clone()
+    // Location parsing accepts host:port for compatibility and inspection.
+    // This transport deliberately opens filesystem sockets only.
+    if !endpoint.starts_with("/") { fail MemcachedError.Configuration }
+    if cache.sockets[index] < 0 {
+        cache.sockets[index] = redis_connect(endpoint,cache.options.socket_timeout) ?? fail MemcachedError.Connection
+    }
+    let fd = cache.sockets[index]
+    errdefer {
+        redis_release(fd)
+        cache.sockets[index] = -1
+    }
+    if cache.options.binary { return memcache_binary(fd,key,request)? }
+    memcache_ascii(fd,key,request)?
+}
+
+priv fn memcache_store(mut cache: MemcachedCache, key: str, value: CacheValue, seconds: i64, add: bool)
+    -> bool needs { RedisUnix } fails { MemcachedError } {
+    let op = if add { MemcacheVerb.Add } else { MemcacheVerb.Set }
+    let request = MemcacheRequest { op,payload: cache.options.serde.dumps(value)?,timeout: seconds }
+    let response: Result<MemcacheReply,MemcachedError> = try memcache_execute(mut cache,key,request)
+    match response {
+        .Ok(.Done) => return true,
+        .Ok(.Miss) | .Err(.Rejected) => {
+            if !add {
+                // Invalidate a stale value after a server-side refusal.
+                let _ = memcache_execute(mut cache,key,MemcacheRequest { op: .Delete })?
+            }
+            return false
+        },
+        .Err(reason) => fail reason,
+        _ => fail MemcachedError.Format,
+    }
+}
+
+pub fn MemcachedCache.set(mut cache: MemcachedCache,key: str,value: CacheValue,timeout: CacheTimeout = .Default,
+    version: Option<i64> = .None) needs { RedisUnix,std.sys.Clock } fails { MemcachedError } {
+    let full = cache.checked_key(key,version)?
+    let seconds = cache.get_backend_timeout(timeout)?
+    if !memcache_store(mut cache,full,value,seconds,false)? { fail MemcachedError.Rejected }
+}
+
+pub fn MemcachedCache.add(mut cache: MemcachedCache,key: str,value: CacheValue,timeout: CacheTimeout = .Default,
+    version: Option<i64> = .None) -> bool needs { RedisUnix,std.sys.Clock } fails { MemcachedError } {
+    let full = cache.checked_key(key,version)?
+    let seconds = cache.get_backend_timeout(timeout)?
+    memcache_store(mut cache,full,value,seconds,true)?
+}
+
+pub fn MemcachedCache.get(mut cache: MemcachedCache,key: str,version: Option<i64> = .None)
+    -> Option<CacheValue> needs { RedisUnix } fails { MemcachedError } {
+    let full = cache.checked_key(key,version)?
+    let reply = memcache_execute(mut cache,full,MemcacheRequest { op: .Get })?
+    if reply == .Miss { return .None }
+    let .Value(payload) = reply else { fail MemcachedError.Format }
+    .Some(cache.options.serde.loads(payload)?)
+}
+
+pub fn MemcachedCache.delete(mut cache: MemcachedCache,key: str,version: Option<i64> = .None)
+    -> bool needs { RedisUnix } fails { MemcachedError } {
+    let full = cache.checked_key(key,version)?
+    memcache_execute(mut cache,full,MemcacheRequest { op: .Delete })? == .Done
+}
+
+pub fn MemcachedCache.touch(mut cache: MemcachedCache,key: str,timeout: CacheTimeout = .Default,
+    version: Option<i64> = .None) -> bool needs { RedisUnix,std.sys.Clock } fails { MemcachedError } {
+    let full = cache.checked_key(key,version)?
+    let seconds = cache.get_backend_timeout(timeout)?
+    if seconds < 0 { return cache.delete(key,version)? }
+    memcache_execute(mut cache,full,MemcacheRequest { op: .Touch,timeout: seconds })? == .Done
+}
+
+pub fn MemcachedCache.incr(mut cache: MemcachedCache,key: str,delta: i64 = 1,version: Option<i64> = .None)
+    -> u64 needs { RedisUnix } fails { MemcachedError } {
+    let full = cache.checked_key(key,version)?
+    let op = if delta < 0 { MemcacheVerb.Decr } else { MemcacheVerb.Incr }
+    let amount = if delta < 0 { (-(delta+1)).to_u64()+1 } else { delta.to_u64() }
+    let reply = memcache_execute(mut cache,full,MemcacheRequest { op,delta: amount })?
+    if reply == .Miss { fail MemcachedError.Missing }
+    let .Number(value) = reply else { fail MemcachedError.Format }
+    value
+}
+
+pub fn MemcachedCache.decr(mut cache: MemcachedCache,key: str,delta: i64 = 1,version: Option<i64> = .None)
+    -> u64 needs { RedisUnix } fails { MemcachedError } {
+    if delta == std.i64.MIN { fail MemcachedError.Limit }
+    cache.incr(key,-delta,version)?
+}
+
+pub fn MemcachedCache.get_many(mut cache: MemcachedCache,keys: [str],version: Option<i64> = .None)
+    -> Vec<(str,CacheValue)> needs { RedisUnix } fails { MemcachedError } {
+    for key in keys { let _ = cache.checked_key(key,version)? }
+    let items: Vec<(str,CacheValue)> = []
+    for key in keys {
+        if cache.get(key,version)? is .Some(value) { items.push((key.clone(),value.clone())) }
+    }
+    move items
+}
+
+pub fn MemcachedCache.delete_many(mut cache: MemcachedCache,keys: [str],version: Option<i64> = .None)
+    needs { RedisUnix } fails { MemcachedError } {
+    for key in keys { let _ = cache.checked_key(key,version)? }
+    for key in keys { let _ = cache.delete(key,version)? }
+}
+
+pub fn MemcachedCache.set_many(mut cache: MemcachedCache,items: [(str,CacheValue)],timeout: CacheTimeout = .Default,
+    version: Option<i64> = .None) -> Vec<str> needs { RedisUnix,std.sys.Clock } fails { MemcachedError } {
+    let safe: Vec<(str,CacheValue)> = []
+    let keys: Map<str,str> = Map.new()
+    for (name,value) in items {
+        let key = cache.checked_key(name,version)?
+        keys.insert(key.clone(),name.clone())
+        safe.push((move key,value.clone()))
+    }
+    let seconds = cache.get_backend_timeout(timeout)?
+    let failed: Vec<str> = []
+    if cache.set_multi is .Some(send) {
+        for key in send(safe,seconds) {
+            let original = keys.get_view(key) ?? fail MemcachedError.Format
+            failed.push(original.to_owned())
+        }
+    } else {
+        for (key,value) in safe {
+            if !memcache_store(mut cache,key,value,seconds,false)? {
+                let original = keys.get_view(key) ?? fail MemcachedError.Format
+                failed.push(original.to_owned())
+            }
+        }
+    }
+    move failed
+}

@@ -1,0 +1,217 @@
+namespace briar
+
+// Django 5.2.20 tests/cache/tests.py BaseMemcachedTests and concrete
+// backends. See compatibility/LICENSE.Django. The same seven base cases
+// run against both request-scoped and managed connection lifetimes.
+priv fn mem_fixture() -> str needs { std.sys.Env } fails { MemcachedError } {
+    std.sys.Env.var("BRIAR_MEMCACHED_SOCKET") ?? fail MemcachedError.Configuration
+}
+
+priv fn mem_backends() -> Vec<MemcachedLifetime> { [.RequestScoped,.Managed] }
+
+priv fn mem_cache(lifetime: MemcachedLifetime) -> MemcachedCache needs { std.sys.Env } fails { MemcachedError } {
+    MemcachedCache.new(.Text(mem_fixture()?),MemcachedOptions { lifetime })?
+}
+
+test "memcached cache.tests.BaseMemcachedTests.test_location_multiple_servers" {
+    provide { RedisUnix } {
+        for lifetime in mem_backends() {
+            let inputs: Vec<MemcachedLocation> = [.Servers(["server1.tld","server2:11211"]),
+                .Text("server1.tld;server2:11211"),.Text("server1.tld,server2:11211")]
+            for location in inputs {
+                let cache = MemcachedCache.new(location,MemcachedOptions { lifetime })?
+                defer MemcachedCache.dispose(move cache)
+                assert cache.servers() == ["server1.tld","server2:11211"]
+            }
+        }
+    }
+}
+
+priv fn mem_rejected<T>(result: Result<T,MemcachedError>,expected: str) -> bool {
+    if result is .Err(.InvalidCacheKey(actual)) { return actual == expected }
+    false
+}
+
+test "memcached cache.tests.BaseMemcachedTests.test_invalid_with_version_key_length" {
+    provide { std.sys.Host, RedisUnix } {
+        for lifetime in mem_backends() {
+            let cache = mem_cache(lifetime)?
+            defer MemcachedCache.dispose(move cache)
+            let key = std.text.repeat("a",248)
+            let expected = "Cache key will cause errors if used with memcached: ':1:$key' (longer than 250)"
+            assert mem_rejected(try cache.add(key,.Integer(1)),expected)
+            assert mem_rejected(try cache.get(key),expected)
+            assert mem_rejected(try cache.set(key,.Integer(1)),expected)
+            assert mem_rejected(try cache.incr(key),expected)
+            assert mem_rejected(try cache.decr(key),expected)
+            assert mem_rejected(try cache.touch(key),expected)
+            assert mem_rejected(try cache.delete(key),expected)
+            assert mem_rejected(try cache.get_many([key.clone(),"b"]),expected)
+            assert mem_rejected(try cache.set_many([(key.clone(),.Integer(1)),("b",.Integer(2))]),expected)
+            assert mem_rejected(try cache.delete_many([key.clone(),"b"]),expected)
+            assert !cache.connected()
+        }
+    }
+}
+
+test "memcached cache.tests.BaseMemcachedTests.test_default_never_expiring_timeout" {
+    provide { std.sys.Host, RedisUnix } {
+        for lifetime in mem_backends() {
+            let cache = mem_cache(lifetime)?
+            defer MemcachedCache.dispose(move cache)
+            cache.default_timeout = .None
+            assert cache.get_backend_timeout()? == 0
+            cache.set("infinite_foo",.Text("bar"))?
+            assert cache.get("infinite_foo")? == .Some(.Text("bar"))
+        }
+    }
+}
+
+test "memcached cache.tests.BaseMemcachedTests.test_default_far_future_timeout" {
+    provide { std.sys.Host, RedisUnix } {
+        for lifetime in mem_backends() {
+            let cache = mem_cache(lifetime)?
+            defer MemcachedCache.dispose(move cache)
+            cache.default_timeout = .Some(31536000)
+            let now = std.sys.Clock.wall().ns/1000000000
+            assert cache.get_backend_timeout()? >= now+31536000
+            cache.set("future_foo",.Text("bar"))?
+            assert cache.get("future_foo")? == .Some(.Text("bar"))
+        }
+    }
+}
+
+test "memcached cache.tests.BaseMemcachedTests.test_memcached_deletes_key_on_failed_set" {
+    provide { std.sys.Host, RedisUnix } {
+        for lifetime in mem_backends() {
+            let cache = mem_cache(lifetime)?
+            defer MemcachedCache.dispose(move cache)
+            cache.set("small_value",.Text("a"))?
+            assert cache.get("small_value")? == .Some(.Text("a"))
+            let value = std.text.repeat("a",1048577)
+            let write: Result<(),MemcachedError> = try cache.set("small_value",.Text(value.clone()))
+            let result = cache.get("small_value")?
+            assert result == .None || result == .Some(.Text(value.clone()))
+            assert write is .Err(.Rejected) && result == .None
+        }
+    }
+}
+
+test "memcached cache.tests.BaseMemcachedTests.test_close" {
+    provide { std.sys.Host, RedisUnix } {
+        for lifetime in mem_backends() {
+            let cache = mem_cache(lifetime)?
+            defer MemcachedCache.dispose(move cache)
+            cache.set("lifecycle",.Text("connected"))?
+            assert cache.connected()
+            cache.finish_request("tests")?
+            assert cache.connected() == (lifetime == .Managed)
+            assert cache.get("lifecycle")? == .Some(.Text("connected"))
+        }
+    }
+}
+
+priv fn mem_refuse_multi(entries: [(str,CacheValue)],_expiry: i64) -> Vec<str> {
+    let rejected: Vec<str> = []
+    for (key,_) in entries { rejected.push(key.clone()) }
+    move rejected
+}
+
+test "memcached cache.tests.BaseMemcachedTests.test_set_many_returns_failing_keys" {
+    provide { std.sys.Host, RedisUnix } {
+        for lifetime in mem_backends() {
+            let cache = mem_cache(lifetime)?
+            defer MemcachedCache.dispose(move cache)
+            cache.set_multi = .Some(mem_refuse_multi)
+            assert cache.set_many([("key",.Text("value"))])? == ["key"]
+            cache.set_multi = .None
+            assert cache.set_many([("key",.Text("value"))])?.is_empty()
+            assert cache.get("key")? == .Some(.Text("value"))
+        }
+    }
+}
+
+test "memcached cache.tests.PyLibMCCacheTests.test_pylibmc_client_servers" {
+    provide { RedisUnix } {
+        let cases = [("unix:/run/memcached/socket","/run/memcached/socket"),
+            ("/run/memcached/socket","/run/memcached/socket"),("localhost","localhost"),
+            ("localhost:11211","localhost:11211"),("[::1]","[::1]"),("[::1]:11211","[::1]:11211"),
+            ("127.0.0.1","127.0.0.1"),("127.0.0.1:11211","127.0.0.1:11211")]
+        for (location,expected) in cases {
+            let cache = MemcachedCache.new(.Text(location.clone()),MemcachedOptions { lifetime: .Managed })?
+            defer MemcachedCache.dispose(move cache)
+            assert cache.client_servers() == [expected.clone()]
+        }
+    }
+}
+
+test "memcached cache.tests.PyLibMCCacheTests.test_pylibmc_options" {
+    provide { std.sys.Host, RedisUnix } {
+        let cache = MemcachedCache.new(.Text(mem_fixture()?),MemcachedOptions { lifetime: .Managed,binary: true,no_delay: true })?
+        defer MemcachedCache.dispose(move cache)
+        let client = cache.clients()[0].clone()
+        assert client.options.binary
+        assert client.options.no_delay
+        cache.set("binary",.Integer(41))?
+        assert cache.incr("binary")? == 42
+        assert cache.get("binary")? == .Some(.Integer(42))
+        assert cache.delete("binary")?
+    }
+}
+
+test "memcached cache.tests.PyMemcacheCacheTests.test_pymemcache_options" {
+    provide { std.sys.Host, RedisUnix } {
+        let cache = MemcachedCache.new(.Text(mem_fixture()?),MemcachedOptions { no_delay: true })?
+        defer MemcachedCache.dispose(move cache)
+        assert cache.default_options().no_delay
+        assert cache.clients()[0].options.no_delay
+        cache.set("options",.Text("ready"))?
+        assert cache.get("options")? == .Some(.Text("ready"))
+    }
+}
+
+priv fn mem_custom_key(key: str,prefix: str,version: i64) -> str { "CUSTOM-$prefix-$version-$key" }
+
+test "memcached cache.tests.PyMemcacheCacheTests.test_pymemcache_highest_pickle_version" {
+    provide { std.sys.Host, RedisUnix } {
+        for alias in ["default","prefix","v2","custom_key","custom_key2"] {
+            let cache = mem_cache(.RequestScoped)?
+            defer MemcachedCache.dispose(move cache)
+            if alias == "prefix" { cache.prefix = "cacheprefix" }
+            if alias == "v2" { cache.version = 2 }
+            if alias == "custom_key" || alias == "custom_key2" { cache.key_function = .Some(mem_custom_key) }
+            assert cache.default_options().serde.pickle_version == 5
+            let clients = cache.clients()
+            assert !clients.is_empty()
+            for client in clients {
+                assert client.options.serde.pickle_version == 5
+                let payload = client.options.serde.dumps(.Boolean(true))?
+                assert payload.flags == 1 && payload.data == [128,5,136,46]
+            }
+            cache.set("typed",.Boolean(true))?
+            assert cache.get("typed")? == .Some(.Boolean(true))
+        }
+    }
+}
+
+test "Memcached supports both protocols, namespaced batches and non-executable scalar reads" {
+    provide { std.sys.Host, RedisUnix } {
+        for binary in [true,false] {
+            let cache = MemcachedCache.new(.Text(mem_fixture()?),MemcachedOptions { binary })?
+            defer MemcachedCache.dispose(move cache)
+            cache.prefix = if binary { "binary-regression" } else { "ascii-regression" }
+            let _ = cache.delete("counter")?
+            assert cache.add("counter",.Integer(50))?
+            assert !cache.add("counter",.Integer(0))?
+            assert cache.decr("counter",8)? == 42
+            assert cache.touch("counter",.Seconds(60))?
+            assert cache.set_many([("raw",.Binary([0,13,10,255])),("bool",.Boolean(false))])?.is_empty()
+            let values = cache.get_many(["raw","bool"])?
+            assert values == [("raw",CacheValue.Binary([0,13,10,255])),("bool",CacheValue.Boolean(false))]
+            cache.delete_many(["raw","bool","counter"])?
+            assert cache.get("raw")? == .None
+            let serde = MemcachedSerde {}
+            assert (try serde.loads(MemcachedPayload { flags: 1,data: [128,5,88,46] })) is .Err(.Format)
+        }
+    }
+}
