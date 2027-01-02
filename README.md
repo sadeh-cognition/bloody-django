@@ -84,6 +84,7 @@ Visit [Notebook](http://127.0.0.1:8000/). The generator requires a new directory
 | GNU gettext | [Catalog compilation and translation verification](docs/gettext.md) |
 | Admin views | [Documentation](docs/admin-docs.md) · [Staff access and user editing](docs/admin-handlers.md) · [Keyed inlines](docs/admin-keyed-inlines.md) · [Query tracing and routing](docs/admin-query-views.md) · [Autocomplete](docs/admin-inline-choices.md#autocomplete) |
 | Optional GIS utilities | [Measurements, envelopes, coordinate lists, geometry validation and GDAL driver lookup](docs/gis.md) |
+| Optional local services | [MariaDB queries and schema plans](docs/mariadb.md) · [Redis](redis/README.md) · [Memcached](memcached/README.md) · [Browser comparisons](docs/changelist.md) |
 | PostgreSQL adapter and verification | [Feature guides, known limits and replay instructions](docs/postgres-ports.md) |
 | Native Django test ports | [Test mapping and remaining work](docs/porting.md) · [Source-by-source results](compatibility/reports/port-status.csv) · [SQLite executions by area](compatibility/reports/runtime-areas.csv) · [Replacement audit](docs/placeholder-audit.md) |
 | Python reference app and HTTP comparisons | [Test harness](compatibility/README.md) · [Recorded results](docs/reference.md) |
@@ -97,6 +98,8 @@ bash scripts/verify.sh
 ```
 
 The combined verification with `--postgres` also runs the [GIS suite](docs/gis.md), which requires `libgdal-dev`, `libgeos-dev`, `libspatialite-dev`, `libsqlite3-dev`, `libsqlite3-mod-spatialite` and `binutils` on Ubuntu 24.04. The [gettext checks](docs/gettext.md) use the Ubuntu `gettext` package. Combined verification also installs the pinned Python dependencies temporarily for the [documentation replay](docs/admin-docs.md) and [local SMTP comparison](docs/smtp.md). For the additional browser and PostgreSQL checks, install the Playwright browser shown in the [compatibility guide](compatibility/README.md) and have local Docker images for `postgres:16` and `postgres:17`. For the loopback proxy test, make Nginx and OpenSSL available on the command path or set `NGINX` to the Nginx binary. Run `bash scripts/verify.sh --browser --postgres --gettext --edge --load` for the complete local checks, including a two-minute read/write test and the [operating checks](docs/operations.md). The [CI workflow](.github/workflows/verify.yml) defines the same checks for a Linux runner.
+
+Combined runs also replay [local service comparisons](docs/optional-ports.md) with a pinned Chrome Headless Shell, private database and cache processes. Run as an ordinary user. They require a writable temporary directory and downloads of verified archives.
 
 ## Package the checked build
 

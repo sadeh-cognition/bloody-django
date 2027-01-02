@@ -11,6 +11,7 @@ python3 scripts/test_gettext_ports.py
 python3 scripts/test_doc_ports.py
 python3 scripts/test_cli_ports.py
 python3 scripts/test_optional_ports.py
+python3 scripts/test_platform_ports.py
 python3 scripts/test_smtp_ports.py
 python3 scripts/test_gettext_controls.py
 python3 scripts/test_repeated_bodies.py
@@ -89,6 +90,12 @@ if [[ " $* " == *"--postgres"* || " $* " == *"--gettext"* ]]; then
   uv run --no-project --python 3.14.2 --with 'asgiref>=3.8.1,<4' --with sqlparse --with oracledb==26.2.0 python -B cli_ports.py
   uv run --locked --with aiosmtpd==1.4.6 python smtp_ports.py
   uv run --locked --with aiosmtpd==1.4.6 python smtp_comparison.py
+  python3 ../scripts/check_browser_fixtures.py
+  uv run --locked --with selenium==4.55.0 python -B changelist_ports.py
+  uv run --locked python -B mariadb_ports.py
+  python3 -B redis_ports.py
+  python3 -B memcached_ports.py
+  uv run --no-project --python 3.13.11 --with Django==5.2.20 --with redis==5.2.1 python3 -B ../scripts/check_redis_interop.py
   python3 ../scripts/postgres_report.py --write
 fi
 if [[ " $* " == *"--load"* ]]; then

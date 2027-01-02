@@ -4,6 +4,8 @@ The executable targets Linux x86-64 on Ubuntu 24.04 with `libsodium.so.23` and `
 
 Review the [runtime and archive limits](python-boundaries.md) and [fixture requirements](fixture-formats.md) before importing data.
 
+The [browser and service test runners](optional-ports.md#local-service-comparisons) use isolated processes. Their MariaDB, Memcached and Redis credentials, test settings, data and disposable sockets belong only to the fixture. The Polls readiness endpoint and load measurements cover the SQLite application. Verify other databases and caches separately.
+
 ## Build and verification
 
 1. Install the pinned [Blood 0.0.26 release](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang 18, its sanitizer runtime and Ubuntu's `libsodium23`, `libssl3t64`, `tzdata`, `xz-utils` and `bzip2` packages. Use Python 3.12 and uv for the compatibility checks.

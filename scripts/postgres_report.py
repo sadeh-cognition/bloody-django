@@ -8,6 +8,10 @@ import outstanding
 from port_report import ports, audit as audit_primary
 import cli_ports
 import optional_ports
+import changelist_ports
+import mariadb_ports
+import redis_ports
+import memcached_ports
 import doc_ports
 import gettext_ports
 import gis_ports
@@ -17,6 +21,16 @@ import replacement_report
 import repeated_bodies
 
 
+SERVICES = {"changelist": changelist_ports, "mariadb": mariadb_ports, "redis": redis_ports,
+            "memcached": memcached_ports}
+TIMEZONE_CASES = {"timezones.tests.ForcedTimeZoneDatabaseTests.test_" + action + "_datetime"
+                  for action in ("read", "write")}
+
+
+def extensions_audit():
+    return {**optional_ports.audit(), **{name: module.audit() for name, module in SERVICES.items()}}
+
+
 def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=None, cli=None, extensions=None):
     gis = gis or {}
     translations = translations or {}
@@ -24,7 +38,7 @@ def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=No
     smtp = smtp or {}
     cli = cli or {}
     extensions = extensions or {}
-    if set(extensions) - optional_ports.PACKAGES.keys():
+    if set(extensions) - optional_ports.PACKAGES.keys() - SERVICES.keys():
         raise ValueError("Unknown optional extension")
     groups = (postgres, gis, translations, docs, smtp, cli, *extensions.values())
     optional_names = set().union(*extensions.values())
@@ -51,7 +65,12 @@ def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=No
             covered.add(name)
             continue
         if name in optional_names:
-            if (row["django_sqlite"] != "skipped" or row["django_postgres"] != "skipped"
+            expected = "skipped"
+            if name in TIMEZONE_CASES:
+                if name not in extensions.get("mariadb", {}):
+                    raise ValueError(f"Incorrect time zone adapter: {name}")
+                expected = "unobserved"
+            if (row["django_sqlite"] != expected or row["django_postgres"] != expected
                     or row["status"] not in ("unreviewed", "partial")):
                 raise ValueError(f"Not an optional original: {name}")
             covered.add(name)
@@ -104,7 +123,7 @@ def verify(write=False):
     docs = doc_ports.audit()
     smtp = smtp_ports.audit()
     cli = cli_ports.audit()
-    extensions = optional_ports.audit()
+    extensions = extensions_audit()
     extra_count = sum(map(len, extensions.values()))
     combined, counts = combine(baseline, labels, gis, translations, docs, smtp, cli, extensions)
     dest = ports.FILES / "combined-outstanding.csv"

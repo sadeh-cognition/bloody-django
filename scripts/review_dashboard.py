@@ -16,7 +16,7 @@ import replay_skips
 
 ROOT = Path(__file__).resolve().parents[1]
 TABLES = ("combined-outstanding", "replacement-status", "repeated-bodies", "port-status")
-SUMMARIES = ("native", "gis-ports", "gettext-ports", "docutils-ports", "smtp-ports", "cli-ports", "images-ports", "jinja-ports", "yaml-ports", "arrays-ports", "docviews-ports", "hashers-ports", "annotations-ports", "postgres-ports-16", "postgres-ports-17")
+SUMMARIES = ("native", "gis-ports", "gettext-ports", "docutils-ports", "smtp-ports", "cli-ports", "images-ports", "jinja-ports", "yaml-ports", "memcached-ports", "redis-ports", "mariadb-ports", "changelist-ports", "arrays-ports", "docviews-ports", "hashers-ports", "annotations-ports", "postgres-ports-16", "postgres-ports-17")
 
 
 def records(directory, name):
@@ -91,13 +91,13 @@ def export_areas(out):
                 counts[row["implementation"]] += 1
                 counts["repeated_bodies"] += row["review"] == "Repeated body"
     keys = ("definitions", "open", "original", "supplement", "unconfirmed", "open_audit_findings",
-            "open_placeholders", "named", "core", "postgres", "gis", "gettext", "docutils", "smtp", "cli", "images", "jinja", "yaml", "arrays", "docviews", "hashers", "annotations", "repeated_bodies")
+            "open_placeholders", "named", "core", "postgres", "gis", "gettext", "docutils", "smtp", "cli", "images", "jinja", "yaml", "memcached", "redis", "mariadb", "changelist", "arrays", "docviews", "hashers", "annotations", "repeated_bodies")
     with (out / "area-summary.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream, lineterminator="\n")
         writer.writerow(("area", *keys))
         for area, counts in sorted(areas.items(), key=lambda item: (-item[1]["open"], item[0])):
             if (counts["open"] != sum(counts[k] for k in ("original", "supplement", "unconfirmed"))
-                    or counts["named"] != sum(counts[k] for k in ("core", "postgres", "gis", "gettext", "docutils", "smtp", "cli", "images", "jinja", "yaml", "arrays", "docviews", "hashers", "annotations"))):
+                    or counts["named"] != sum(counts[k] for k in ("core", "postgres", "gis", "gettext", "docutils", "smtp", "cli", "images", "jinja", "yaml", "memcached", "redis", "mariadb", "changelist", "arrays", "docviews", "hashers", "annotations"))):
                 raise ValueError(f"Unrecognized reference outcome or adapter in {area}")
             writer.writerow((area, *(counts[k] for k in keys)))
 
@@ -159,7 +159,7 @@ def main():
         unresolved = reports.verify()
     remaining, historical, repeated, ports = [records(src, table) for table in TABLES]
     names = list(named_rows(ports, reports.postgres_ports.audit(), reports.gis_ports.audit(), remaining, repeated,
-                            reports.gettext_ports.audit(), reports.doc_ports.audit(), reports.smtp_ports.audit(), reports.cli_ports.audit(), reports.optional_ports.audit()))
+                            reports.gettext_ports.audit(), reports.doc_ports.audit(), reports.smtp_ports.audit(), reports.cli_ports.audit(), reports.extensions_audit()))
     discovery = records(src, "discovery")
     expected = {(r["method"], r["upstream"]) for r in remaining
                 if {"unobserved", "expected failure"} & {r["django_sqlite"], r["django_postgres"]}}
@@ -188,6 +188,13 @@ def main():
         results = replay_skips.supplement(results, [row], environment)
     probes = replay_skips.review(records(audits, baseline), results,
                                  records(src, "django-runtime"), remaining)
+    _, maria_passes = reports.mariadb_ports.baseline()
+    for row in remaining:
+        name = row["method"]
+        if name in maria_passes:
+            _, reason, previous = probes.get(name, ("", "", ""))
+            detail = "MariaDB 10.11.14" + (" · previously " + previous if previous else "")
+            probes[name] = ("passed", reason, detail)
     render(out, rev, remaining, historical, repeated, names, probes)
     for name in (baseline, extended, selenium, py314):
         shutil.copyfile(audits / (name + ".csv"), out / (name + ".csv"))
@@ -217,7 +224,7 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:10px 
 <h1>Remaining Django work</h1>
 <p>COUNTS. A named adaptation links a passing Blood test to a Django method. It does not establish full behavior or production readiness.</p>
 <p>OPENDETAILS <b>STRICTSTATUS</b></p>
-<p><a href="open-methods.csv">Download open methods and evidence</a> · <a href="open-placeholders.csv">Open original placeholders</a> · <a href="area-summary.csv">Summary by area</a> · <a href="discovery.csv">Discovery review</a> · <a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="gettext-ports.json">GNU gettext</a> · <a href="docutils-ports.json">Admin docs</a> · <a href="smtp-ports.json">SMTP</a> · <a href="cli-ports.json">CLI</a> · <a href="images-ports.json">Images</a> · <a href="jinja-ports.json">Jinja</a> · <a href="yaml-ports.json">YAML</a> · <a href="arrays-ports.json">arrays</a> · <a href="docviews-ports.json">docviews</a> · <a href="hashers-ports.json">hashers</a> · <a href="annotations-ports.json">annotations</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="skips-42e6c3b.csv">Original skips</a> · <a href="expanded-42e6c3b.csv">Expanded replay</a> · <a href="selenium-42e6c3b.csv">Selenium</a> · <a href="py314-42e6c3b.csv">Python 3.14</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
+<p><a href="open-methods.csv">Download open methods and evidence</a> · <a href="open-placeholders.csv">Open original placeholders</a> · <a href="area-summary.csv">Summary by area</a> · <a href="discovery.csv">Discovery review</a> · <a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="gettext-ports.json">GNU gettext</a> · <a href="docutils-ports.json">Admin docs</a> · <a href="smtp-ports.json">SMTP</a> · <a href="cli-ports.json">CLI</a> · <a href="images-ports.json">Images</a> · <a href="jinja-ports.json">Jinja</a> · <a href="yaml-ports.json">YAML</a> · <a href="memcached-ports.json">memcached</a> · <a href="redis-ports.json">redis</a> · <a href="mariadb-ports.json">mariadb</a> · <a href="changelist-ports.json">changelist</a> · <a href="arrays-ports.json">arrays</a> · <a href="docviews-ports.json">docviews</a> · <a href="hashers-ports.json">hashers</a> · <a href="annotations-ports.json">annotations</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="skips-42e6c3b.csv">Original skips</a> · <a href="expanded-42e6c3b.csv">Expanded replay</a> · <a href="selenium-42e6c3b.csv">Selenium</a> · <a href="py314-42e6c3b.csv">Python 3.14</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
 <nav aria-label="Report"><button>Open methods</button><button>Original placeholders</button><button>Repeated helpers</button><button>Current body review</button><button>Named adaptations</button><button>Literal checks</button><button>Fixture checks</button><button>Rechecked methods</button></nav>
 <p id="info"></p>
 <div class="line"><input type="search" id="search" aria-label="Search methods" placeholder="Search a test name or Blood file">
@@ -278,7 +285,7 @@ function choose(index){
  review.hidden=index!==0;review.value='';
  search.value='';area.replaceChildren(new Option('All test areas',''));state.replaceChildren(new Option('All results',''));
  for(let s of [...new Set(source.map(r=>r[1].split('.')[0]))].sort())area.add(new Option(s,s));
- state.disabled=index===3; if(index===4){for(const option of ['core','postgres','gis','gettext','docutils','smtp','cli','images','jinja','yaml','arrays','docviews','hashers','annotations','inspect'])state.add(new Option(option==='inspect'?'Needs review':option,option))} else if(index===3){} else if(index){state.add(new Option('Still open','open'));state.add(new Option('Adapted','adapted'))}
+ state.disabled=index===3; if(index===4){for(const option of ['core','postgres','gis','gettext','docutils','smtp','cli','images','jinja','yaml','memcached','redis','mariadb','changelist','arrays','docviews','hashers','annotations','inspect'])state.add(new Option(option==='inspect'?'Needs review':option,option))} else if(index===3){} else if(index){state.add(new Option('Still open','open'));state.add(new Option('Adapted','adapted'))}
  else{state.add(new Option('Passed in Django','observed'));state.add(new Option('Original database passes','original'));state.add(new Option('Passed with extra dependencies','expanded'));state.add(new Option('No passing run','absent'))}
  q('col1').textContent=index===4?'Implementation':index===3?'Body digest':index?'Previous check':'SQLite';q('col2').textContent=index===4?'Body review':index===3?'Uses':index?'Implementation':'PostgreSQL';
  q('download').href=index===4?'named-adaptations.csv':index===3?'repeated-bodies.csv':index?'replacement-status.csv':'combined-outstanding.csv';

@@ -14,6 +14,21 @@ uv run --locked --with bcrypt==5.1.0 --with argon2-cffi==25.1.0 python -B option
 uv run --no-project --python 3.14.2 --with Django==5.2.20 python -B optional_ports.py annotations
 ~~~
 
+## Local service comparisons
+
+These commands run in the same directory on Ubuntu 24.04 x86-64. The [browser suite](changelist.md) uses Chrome Headless Shell with the matching driver and a local HTTP server controlled by Blood. The [MariaDB](mariadb.md), [Redis](../redis/README.md) and [Memcached](../memcached/README.md) runners unpack pinned packages and start local processes on disposable Unix sockets. Use a non-root account with the required browser libraries, apt package lists, binutils and dpkg-deb. Each runner accepts the same archive and reports options. Use a separate output directory per suite.
+
+~~~sh
+python3 ../scripts/check_browser_fixtures.py
+uv run --locked --with selenium==4.55.0 python -B changelist_ports.py
+uv run --locked python -B mariadb_ports.py
+python3 -B redis_ports.py
+python3 -B memcached_ports.py
+uv run --no-project --python 3.13.11 --with Django==5.2.20 --with redis==5.2.1 python3 -B ../scripts/check_redis_interop.py
+~~~
+
+## Inspecting a library extension
+
 To inspect a standalone workspace, use `python3 optional_ports.py yaml --prepare /tmp/briar-yaml-check` with a new destination. Replace `yaml` with any extension name. For application use omit the test sources and test fixtures, and supply your own templates and storage. These extensions are verified independently. Combining multiple providers in a single build needs an application-specific integration check.
 
 ## Image fields
