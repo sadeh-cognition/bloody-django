@@ -1,0 +1,153 @@
+namespace briar
+
+priv fn yaml_escape(value: std.json.Value) -> str {
+    // JSON double-quoted scalars and arrays are legal YAML flow values.
+    // Escape the additional characters that YAML treats as line breaks.
+    std.json.encode(value).replace("\u{85}","\\u0085").replace("\u{2028}","\\u2028").replace("\u{2029}","\\u2029")
+}
+
+priv fn yaml_atom(kind: FixtureKind,value: std.json.Value) -> str fails { FixtureError } {
+    if kind is .Date || kind is .DateTime {
+        if value.as_str() is .Some(text) && text.len() >= 10 && text.byte(4) == '-' && text.byte(7) == '-' {
+            if kind is .Date && text.len() == 10 && (parse_date(text) ?? .None).is_some() { return text.clone() }
+            if kind is .DateTime && text.len() >= 19 && text.byte(10) == 'T' && (parse_datetime(text) ?? .None).is_some() {
+                return text.replace("T"," ")
+            }
+        }
+    }
+    let encoded = yaml_escape(value)
+    if encoded.len() > YAML_MAX_SCALAR { fail FixtureError.Limit }
+    move encoded
+}
+
+priv fn yaml_write(codec: FixtureCodec,nodes: [std.json.Value],omit_null_pk: bool) -> str fails { FixtureError } {
+    if nodes.len > codec.max_objects { fail FixtureError.Limit }
+    let out = if nodes.len == 0 { "[]\n" } else { "" }
+    let limit = std.num.min<u64>(codec.max_bytes,YAML_MAX_BYTES)
+    for node in nodes {
+        let name = (node.get_view("model") ?? fail FixtureError.InvalidJson).as_str() ?? fail FixtureError.InvalidJson
+        let schema = codec.model(name)?
+        let label = std.text.lower(schema.label)
+        out.push("- model: $label\n")
+        if node.get_view("pk") is .Some(pk) && (!omit_null_pk || !pk.is_null()) {
+            let value = yaml_atom(schema.primary_kind,pk)?
+            out.push("  pk: $value\n")
+        }
+        let fields = node.get_view("fields") ?? fail FixtureError.InvalidJson
+        let .Object { keys,values } = fields else { fail FixtureError.InvalidJson }
+        out.push(if keys.len() == 0 { "  fields: {}\n" } else { "  fields:\n" })
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let field = schema.field(key) ?? fail FixtureError.Schema("Unregistered YAML field.")
+            let kind = fixture_storage_kind(codec,field)?
+            let value = yaml_atom(kind,values.get(i))?
+            // Quoting identifiers also preserves names such as 'yes' and 'on'.
+            out.push("    '$key': $value\n")
+            if out.len() > limit { fail FixtureError.Limit }
+        }
+        if out.len() > limit { fail FixtureError.Limit }
+    }
+    if out.len() > limit { fail FixtureError.Limit }
+    move out
+}
+
+/// Emit a single UTF-8 YAML document. Omit null primary keys for natural
+/// primary-key fixtures. Explicit false, zero and empty keys are retained.
+pub fn FixtureCodec.yaml(codec: FixtureCodec,rows: [FixtureRecord],omit_null_pk: bool = true)
+    -> str fails { FixtureError } {
+    yaml_write(codec,codec.python_objects(rows)?,omit_null_pk)?
+}
+
+priv fn yaml_normalize(codec: FixtureCodec,node: std.json.Value) -> std.json.Value fails { FixtureError } {
+    if codec.model_resolver.is_some() { return node.clone() }
+    let label = (node.get_view("model") ?? fail FixtureError.InvalidJson).as_str() ?? fail FixtureError.InvalidJson
+    let resolved = ""
+    for model in codec.models {
+        if !std.text.eq_ignore_ascii_case(label,model.label) { continue }
+        if !resolved.is_empty() { fail FixtureError.Schema("Ambiguous YAML model label.") }
+        resolved = model.label.clone()
+    }
+    if resolved.is_empty() || resolved == label { return node.clone() }
+    let .Object { keys,values } = node else { fail FixtureError.InvalidJson }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if key == "model" { out.push(key,.Str { value: resolved.clone() }) }
+        else { out.push(key,values.get(i)) }
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+pub fn FixtureCodec.yaml_reader(codec: FixtureCodec,source: str,ignore_missing: bool = false)
+    -> FixtureReader fails { FixtureError } {
+    let nodes = codec.yaml_nodes(source)?
+    let resolved: Vec<std.json.Value> = []
+    for node in nodes { resolved.push(yaml_normalize(codec,node)?) }
+    let reader = codec.reader(resolved)?
+    reader.ignore_missing = ignore_missing
+    move reader
+}
+
+pub fn FixtureCodec.yaml_bytes(codec: FixtureCodec,raw: [u8],ignore_missing: bool = false)
+    -> FixtureReader fails { FixtureError } {
+    if raw.len > codec.max_bytes || raw.len > YAML_MAX_BYTES { fail FixtureError.Limit }
+    let text = std.text.from_utf8_slice(raw) ?? fail FixtureError.Invalid("Invalid UTF-8 YAML input.")
+    codec.yaml_reader(text,ignore_missing)?
+}
+
+pub fn FixtureCodec.read_yaml(codec: FixtureCodec,source: str,ignore_missing: bool = false)
+    -> Vec<FixtureRecord> fails { FixtureError } {
+    let reader = codec.yaml_reader(source,ignore_missing)?
+    reader.remaining()?
+}
+
+/// Preserve the command's concrete parent links as natural fields.
+pub fn FixtureCommand.natural_yaml(command: FixtureCommand,mut db: bsqlite.Database,rows: [FixtureRecord])
+    -> str needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    let .Python(nodes) = command.natural_document(mut db,rows,.Python)? else { fail FixtureError.InvalidJson }
+    yaml_write(fixture_project(command,.Natural)?,nodes,true)?
+}
+
+pub fn FixtureCommand.restore_yaml(command: FixtureCommand,mut db: bsqlite.Database,source: str)
+    -> Vec<FixtureRecord> needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    let nodes = command.codec.yaml_nodes(source)?
+    let resolved: Vec<std.json.Value> = []
+    for node in nodes { resolved.push(yaml_normalize(command.codec,node)?) }
+    command.restore_document(mut db,.Python(move resolved))?
+}
+
+/// Look up an uncompressed YAML fixture in trusted fixture directories.
+/// Reuse the core path checks, database suffix handling and atomic installer.
+pub fn FixtureCommand.loaddata_yaml(command: FixtureCommand,mut db: bsqlite.Database,name: str)
+    -> FixtureInstall needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    if name.is_empty() || name.contains("\\") || name.contains("\0") || name.len() > 4096 ||
+        command.directories.len() > 256 { fail FixtureError.Invalid("Invalid YAML fixture name.") }
+    fixture_check_dirs(command)?
+    let _ = db_name(command.database)?
+    let request = if name.ends_with(".yaml") { name.clone() } else { "$name.yaml" }
+    let lookup = command.clone()
+    lookup.modules = FixtureModules { aliases: [("yaml","native")] }
+    let pending = FixtureInstall {}
+    let found = false
+    let budget = std.num.min<u64>(command.codec.max_bytes,YAML_MAX_BYTES)
+    for dir in command.directories {
+        let .Some(path) = fixture_candidate(lookup,dir,request)? else { continue }
+        if !path.ends_with(".yaml") { fail FixtureError.Invalid("Expected uncompressed YAML.") }
+        found = true
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path,budget) ?? fail bsqlite.Error.Io
+        budget -= raw.len()
+        let input = fixture_project(command,.Input)?
+        let reader = input.yaml_bytes(raw.view_of(),command.ignore_missing)?
+        let rows = fixture_local_rows(command,reader.remaining()?)?
+        for row in move rows {
+            let excluded = for label in command.exclude {
+                if fixture_matches(row.model,label) { break true }
+            } else { false }
+            if excluded { continue }
+            if pending.records.len() >= command.codec.max_objects { fail FixtureError.Limit }
+            pending.records.push(move row)
+        }
+    }
+    if !found { fail FixtureError.Invalid("No fixture named '$name' found.") }
+    fixture_commit(command,mut db,move pending)?
+}

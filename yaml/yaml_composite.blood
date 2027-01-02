@@ -1,0 +1,119 @@
+namespace briar
+
+/// Composite identity and its typed scalar fields. Use a virtual primary
+/// column (e.g. "pk") on the fixture model, and register each component as
+/// an ordinary field. Composite objects don't use scalar-key save().
+pub struct YamlComposite {
+    pub row: FixtureRecord,
+    pub pk: Vec<FixtureValue>,
+}
+
+priv fn yaml_components(schema: FixtureModel,parts: [str]) -> Vec<FixtureField> fails { FixtureError } {
+    if parts.len < 2 || parts.len > 32 { fail FixtureError.Schema("Expected 2 to 32 YAML key fields.") }
+    let names: Vec<str> = []
+    let fields: Vec<FixtureField> = []
+    for name in parts {
+        let field = schema.field(name) ?? fail FixtureError.Schema("Unknown composite key field.")
+        if names.contains(name) || field.kind is .Many(_) || field.kind is .Binary {
+            fail FixtureError.Schema("Composite keys require distinct scalar fields.")
+        }
+        names.push(name.clone())
+        fields.push(move field)
+    }
+    move fields
+}
+
+/// Fetch the object identified by all declared key components, using bound
+/// parameters and the application's registered columns.
+pub fn FixtureCodec.yaml_composite_get(codec: FixtureCodec,mut db: bsqlite.Database,label: str,
+    parts: [str],key: [FixtureValue]) -> FixtureRecord needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    let model = codec.model(label)?
+    let components = yaml_components(model,parts)?
+    if components.len() != key.len { fail FixtureError.Invalid("Invalid composite key arity.") }
+    let predicates: Vec<str> = []
+    let args: Vec<bsqlite.OwnedVal> = []
+    for i in 0..key.len {
+        let kind = fixture_storage_kind(codec,components[i])?
+        if !fixture_valid_scalar(kind,key[i]) { fail FixtureError.Invalid("Invalid key component.") }
+        predicates.push("${db_name(components[i].storage())?}=?")
+        args.push(fixture_bound(key[i])?)
+    }
+    let columns: Vec<str> = []
+    let kinds: Vec<FixtureKind> = []
+    for field in model.fields {
+        if field.kind is .Many(_) { fail FixtureError.Schema("Expected scalar fields for composite-key lookup.") }
+        columns.push(db_name(field.storage())?)
+        kinds.push(fixture_storage_kind(codec,field)?)
+    }
+    let sql = "SELECT ${std.text.join(columns,",")} FROM ${db_name(model.table)?} WHERE ${std.text.join(predicates," AND ")} LIMIT 2"
+    let records = db.query_params(sql,args)?
+    if records.rows.is_empty() { fail bsqlite.Error.NotFound }
+    if records.rows.len() != 1 { fail bsqlite.Error.Ambiguous }
+    let row = FixtureRecord { model: model.label.clone() }
+    for i in 0..model.fields.len() {
+        let value = fixture_value(records.rows[0].vals[i],kinds[i])?
+        row.fields.push((model.fields[i].name.clone(),move value))
+    }
+    fixture_check_record(codec,model,row)?
+    move row
+}
+
+pub fn FixtureCodec.composite_yaml(codec: FixtureCodec,rows: [FixtureRecord],parts: [str])
+    -> str fails { FixtureError } {
+    let data = codec.python_objects(rows)?
+    let entries: Vec<std.json.Value> = []
+    for i in 0..rows.len {
+        let row = rows[i]
+        if !(row.pk is .Null) { fail FixtureError.Invalid("Composite objects have no scalar primary key.") }
+        let components = yaml_components(codec.model(row.model)?,parts)?
+        let key = std.buf.new<std.json.Value>()
+        for field in components {
+            let item = row.get(field.name) ?? fail FixtureError.Invalid("Missing composite key component.")
+            if !fixture_valid_scalar(fixture_storage_kind(codec,field)?,item) { fail FixtureError.Invalid("Invalid key component.") }
+            key.push(fixture_primitive(item))
+        }
+        let node = std.json.object()
+        node.push("model",.Str { value: row.model.clone() })
+        node.push("pk",.List { items: move key })
+        node.push("fields",data[i].get_view("fields") ?? fail FixtureError.InvalidJson)
+        entries.push(std.json.ObjectBuilder.finish(move node))
+    }
+    yaml_write(codec,entries,false)?
+}
+
+pub fn FixtureCodec.read_composite_yaml(codec: FixtureCodec,source: str,parts: [str])
+    -> Vec<YamlComposite> fails { FixtureError } {
+    let output: Vec<YamlComposite> = []
+    let nodes = codec.yaml_nodes(source)?
+    for node in nodes {
+        let data = yaml_normalize(codec,node)?
+        if data.len() != 3 { fail FixtureError.Invalid("Expected model, pk and fields.") }
+        let label = (data.get_view("model") ?? fail FixtureError.InvalidJson).as_str() ?? fail FixtureError.InvalidJson
+        let schema = codec.model(label)?
+        let components = yaml_components(schema,parts)?
+        let pk = data.get_view("pk") ?? fail FixtureError.Invalid("Missing composite key.")
+        if !pk.is_array() || pk.len() != parts.len { fail FixtureError.Invalid("Invalid composite key arity.") }
+        let fields = data.get_view("fields") ?? fail FixtureError.InvalidJson
+        let .Object { keys,values } = fields else { fail FixtureError.Invalid("Expected a mapping.") }
+        let row = FixtureRecord { model: label.clone() }
+        for i in 0..keys.len() {
+            let field = schema.field(keys.get(i)) ?? fail FixtureError.Invalid("Unknown fixture field.")
+            let value = fixture_decode_value(codec,field,row,values.get(i))?
+            row.fields.push((field.name.clone(),move value))
+        }
+        let key: Vec<FixtureValue> = []
+        for i in 0..components.len() {
+            let field = components[i]
+            let input = pk.at_view(i) ?? fail FixtureError.InvalidJson
+            let part = fixture_decode_value(codec,field,row,input)?
+            if !fixture_valid_scalar(fixture_storage_kind(codec,field)?,part) { fail FixtureError.Invalid("Invalid key component.") }
+            if row.get(field.name) is .Some(value) {
+                if !db_literal_equal(fixture_bound(value)?,fixture_bound(part)?) { fail FixtureError.Invalid("Conflicting composite key.") }
+            } else { row.fields.push((field.name.clone(),part.clone())) }
+            key.push(move part)
+        }
+        fixture_check_record(codec,schema,row)?
+        output.push(YamlComposite { row: move row,pk: move key })
+    }
+    move output
+}

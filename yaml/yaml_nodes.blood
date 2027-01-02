@@ -1,0 +1,154 @@
+namespace briar
+
+priv fn yaml_scalar(raw: str,line: u64) -> std.json.Value fails { FixtureError } {
+    if raw.is_empty() || raw == "~" { return .Null }
+    if raw == "{}" { return std.json.ObjectBuilder.finish(std.json.object()) }
+    let first = raw.byte(0)
+    if first == '"' {
+        let v = std.json.Value.parse(raw) ?? fail yaml_error(line)
+        if !v.is_str() { fail yaml_error(line) }
+        return move v
+    }
+    if first == '\'' {
+        let end = yaml_quote_end(raw,1,first) ?? fail yaml_error(line)
+        if end != raw.len() { fail yaml_error(line) }
+        return .Str { value: raw[1..end-1].clone().replace("''","'") }
+    }
+    if first == '!' || first == '&' || first == '*' || first == '%' || first == '@' || first == 96 ||
+        first == '|' || first == '>' || first == '{' || first == '}' || first == '[' || first == ']' ||
+        first == ',' || raw.starts_with("? ") || raw.starts_with(": ") || raw.contains(": ") ||
+        raw.ends_with(":") || yaml_is_item(raw) {
+        fail yaml_error(line)
+    }
+    match raw {
+        "null" | "Null" | "NULL" => return .Null,
+        "true" | "True" | "TRUE" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" => return .Bool { value: true },
+        "false" | "False" | "FALSE" | "no" | "No" | "NO" | "off" | "Off" | "OFF" => return .Bool { value: false },
+        _ => {},
+    }
+    let invalid: Vec<str> = [".nan",".inf","-.inf","+.inf"]
+    if raw.len() <= 5 && invalid.contains(std.text.lower(raw)) {
+        fail yaml_error(line)
+    }
+    if first == '-' || std.text.is_ascii_digit(first) {
+        if raw.len() <= 128 {
+            let number: Option<std.json.Value> = try std.json.Value.parse(raw)
+            if number is .Some(n) && n.is_number() {
+                let v = n.as_f64() ?? fail yaml_error(line)
+                if !v.is_finite() { fail yaml_error(line) }
+                return n.clone()
+            }
+        }
+        // PyYAML's native datetime presentation separates date and time
+        // with a space. Preserve date, time and UUID values as fixture text.
+        if raw.len() >= 19 && raw.len() <= 80 && raw.byte(10) == ' ' &&
+            (parse_datetime(raw) ?? .None).is_some() {
+            return .Str { value: raw.replace(" ","T") }
+        }
+    }
+    .Str { value: raw.clone() }
+}
+
+priv fn yaml_spaces(raw: str,mut pos: u64) {
+    while pos < raw.len() && raw.byte(pos) == ' ' { pos += 1 }
+}
+
+priv fn yaml_flow(raw: str,mut pos: u64,depth: u64,line: u64,mut nodes: u64)
+    -> std.json.Value fails { FixtureError } {
+    if depth > YAML_MAX_DEPTH || nodes >= YAML_MAX_NODES { fail FixtureError.Limit }
+    nodes += 1
+    pos += 1
+    let items = std.buf.new<std.json.Value>()
+    loop {
+        yaml_spaces(raw,mut pos)
+        if pos >= raw.len() { fail yaml_error(line) }
+        let c = raw.byte(pos)
+        if c == ']' { pos += 1; break }
+        if c == '[' {
+            items.push(yaml_flow(raw,mut pos,depth+1,line,mut nodes)?)
+        } else {
+            if nodes >= YAML_MAX_NODES { fail FixtureError.Limit }
+            nodes += 1
+            let start = pos
+            if c == '"' || c == '\'' { pos = yaml_quote_end(raw,pos+1,c) ?? fail yaml_error(line) }
+            else {
+                while pos < raw.len() && raw.byte(pos) != ',' && raw.byte(pos) != ']' { pos += 1 }
+            }
+            let token = raw[start..pos].trim()
+            if token.is_empty() { fail yaml_error(line) }
+            items.push(yaml_scalar(token,line)?)
+        }
+        yaml_spaces(raw,mut pos)
+        if pos >= raw.len() { fail yaml_error(line) }
+        if raw.byte(pos) == ']' { pos += 1; break }
+        if raw.byte(pos) != ',' { fail yaml_error(line) }
+        pos += 1
+    }
+    .List { items: move items }
+}
+
+priv fn yaml_block(entries: [YamlEntry],mut pos: u64,depth: u64,mut nodes: u64)
+    -> std.json.Value fails { FixtureError } {
+    if depth > YAML_MAX_DEPTH || nodes >= YAML_MAX_NODES { fail FixtureError.Limit }
+    let indent = entries[pos].indent
+    let list = entries[pos].key.is_empty()
+    let items = std.buf.new<std.json.Value>()
+    let object = std.json.object()
+    let names: Set<str> = Set.new()
+    while pos < entries.len {
+        let item = entries[pos]
+        if item.indent != indent || item.key.is_empty() != list { break }
+        if nodes >= YAML_MAX_NODES { fail FixtureError.Limit }
+        if !list {
+            if names.len() >= 2048 { fail FixtureError.Limit }
+            if names.contains(item.key) { fail yaml_error(item.line) }
+            let _ = names.insert(item.key.clone())
+        }
+        pos += 1
+        nodes += 1
+        let child: std.json.Value = .Null
+        if item.value.starts_with("[") {
+            let at = 0u64
+            child = yaml_flow(item.value,mut at,depth+1,item.line,mut nodes)?
+            let tail = item.value[at..item.value.len()]
+            if !tail.trim().is_empty() && !(tail.starts_with(" ") && tail.trim().starts_with("#")) {
+                fail yaml_error(item.line)
+            }
+        } else if !item.value.is_empty() {
+            child = yaml_scalar(item.value,item.line)?
+        } else if pos < entries.len {
+            let next = entries[pos]
+            // PyYAML permits a sequence directly under a mapping key to
+            // begin at the same indentation as the key.
+            if next.indent > indent || (!list && next.indent == indent && next.key.is_empty()) {
+                child = yaml_block(entries,mut pos,depth+1,mut nodes)?
+            }
+        }
+        if list { items.push(move child) } else { object.push(item.key,child) }
+    }
+    if list { return .List { items: move items } }
+    std.json.ObjectBuilder.finish(move object)
+}
+
+/// Decode one ordinary Django fixture document. The only accepted root is
+/// a sequence of object mappings. Reject trailing documents and duplicate
+/// keys before the schema resolver or database is invoked.
+pub fn FixtureCodec.yaml_nodes(codec: FixtureCodec,source: str) -> Vec<std.json.Value> fails { FixtureError } {
+    if source.len() > codec.max_bytes || source.len() > YAML_MAX_BYTES { fail FixtureError.Limit }
+    let entries = yaml_tokenize(source)?
+    let result: Vec<std.json.Value> = []
+    if entries.is_empty() { return move result }
+    if !entries[0].key.is_empty() { fail yaml_error(entries[0].line) }
+    let pos = 0u64
+    let nodes = 0u64
+    let data = yaml_block(entries,mut pos,1,mut nodes)?
+    if pos != entries.len() { fail yaml_error(entries[pos].line) }
+    let .List { items } = data else { fail yaml_error(1) }
+    if items.len() > codec.max_objects { fail FixtureError.Limit }
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if !item.is_object() { fail yaml_error(1) }
+        result.push(item.clone())
+    }
+    move result
+}
