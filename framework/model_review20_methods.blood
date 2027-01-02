@@ -1,0 +1,224 @@
+namespace briar
+
+// Adapted from django/db/models/{manager,query}.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Data-driven adapters for the built-in get, count and bulk_create methods.
+/// Inspection and invocation both go through the same CallableType entries.
+/// No dynamic language interpreter or untrusted code loading is involved.
+pub enum QueryMethodResult { Count(i64), Object(DbInstance), Bulk(BulkResult) }
+
+@derive(Copy)
+priv enum QueryMethodKind { Get, Count, BulkCreate }
+
+priv struct QueryMethodDeclaration {
+    name: str,
+    documentation: str,
+    parameters: Vec<MethodParameter>,
+    kind: QueryMethodKind,
+}
+
+pub struct BoundQueryMethod {
+    priv selection: QuerySet,
+    priv table: CallableType,
+    priv method: BoundCallable,
+    priv operation: QueryMethodKind,
+    priv help: str,
+}
+
+priv fn bound_get_args(args: CallableArgs) -> DataValue {
+    let filters = args.args.clone()
+    filters.push(.Mapping(args.kwargs.clone()))
+    .List(filters)
+}
+
+priv fn bound_bulk_args(args: CallableArgs) -> DataValue { .Mapping(args.fields.clone()) }
+priv fn bound_count_args(_args: CallableArgs) -> DataValue { .Null }
+
+priv fn query_declarations() -> Vec<QueryMethodDeclaration> {
+    [
+        QueryMethodDeclaration {
+            name: "get",kind: .Get,
+            documentation: "Perform the query and return a single object matching the given keyword arguments.",
+            parameters: [.Args("args"),.Kwargs("kwargs")],
+        },
+        QueryMethodDeclaration {
+            name: "count",kind: .Count,
+            documentation: "Return the number of records matching this query.",
+            parameters: [],
+        },
+        QueryMethodDeclaration {
+            name: "bulk_create",kind: .BulkCreate,
+            documentation: "Insert the supplied objects in batches without calling each object's save method.",
+            parameters: [
+                .Required("objs"),.Default("batch_size",.Null),
+                .Default("ignore_conflicts",.Bool(false)),.Default("update_conflicts",.Bool(false)),
+                .Default("update_fields",.Null),.Default("unique_fields",.Null),
+            ],
+        },
+    ]
+}
+
+priv fn bind_query_method(query: QuerySet, name: str, proxy: bool) -> BoundQueryMethod
+    fails { InvocationError } {
+    let declarations = query_declarations()
+    let candidates: Vec<ProxyCandidate> = []
+    let slots: Vec<u64> = []
+    for i in 0..declarations.len() {
+        candidates.push(ProxyCandidate { name: declarations[i].name.clone() })
+        slots.push(i)
+    }
+    if proxy { slots = manager_proxy_indices([],candidates) }
+    let table = CallableType.new(if proxy { "Manager" } else { "QuerySet" })?
+    for i in slots {
+        let schema = declarations[i]
+        match schema.kind {
+            .Get => table.define(schema.name,schema.parameters,bound_get_args)?,
+            .Count => table.define(schema.name,schema.parameters,bound_count_args)?,
+            .BulkCreate => table.define(schema.name,schema.parameters,bound_bulk_args)?,
+        }
+    }
+    let method = table.method(name,.Some(.Text(query.model.table.clone())))?
+    let source = declarations[slots[method.index]]
+    BoundQueryMethod { selection: query.clone(),table,method,operation: source.kind,help: source.documentation.clone() }
+}
+
+pub fn QuerySet.bind_method(query: QuerySet, name: str) -> BoundQueryMethod fails { InvocationError } {
+    bind_query_method(query,name,false)?
+}
+
+pub fn DbManager.bind_method(manager: DbManager, name: str) -> BoundQueryMethod fails { InvocationError } {
+    if name == "bulk_create" && (manager.parent.is_some() || manager.many.is_some()) {
+        fail InvocationError.InvalidSignature("Cannot bulk insert through a related manager.")
+    }
+    bind_query_method(manager.objects(),name,true)?
+}
+
+pub fn BoundQueryMethod.name(bound: BoundQueryMethod) -> str { bound.method.key.clone() }
+pub fn BoundQueryMethod.documentation(bound: BoundQueryMethod) -> str { bound.help.clone() }
+
+pub fn BoundQueryMethod.parameters(bound: BoundQueryMethod) -> Vec<MethodParameter> fails { InvocationError } {
+    bound.table.parameters(bound.method)?
+}
+
+pub fn BoundQueryMethod.signature(bound: BoundQueryMethod) -> str fails { InvocationError } {
+    let terms: Vec<str> = []
+    for parameter in bound.parameters()? {
+        match parameter {
+            .Required(name) => terms.push(name.clone()),
+            .Default(name,value) => terms.push("$name=${value.repr()}"),
+            .Args(name) => terms.push("*$name"),
+            .Kwargs(name) => terms.push("**$name"),
+        }
+    }
+    let args = std.text.join(terms,", ")
+    "($args)"
+}
+
+priv fn query_method_scalar(value: DataValue) -> str fails { InvocationError } {
+    match value {
+        .Integer(number) => "$number",
+        .Float(number) => "$number",
+        .Text(text) => text.clone(),
+        .Bool(flag) => if flag { "1" } else { "0" },
+        _ => fail InvocationError.InvalidSignature("Expected a text, numeric or boolean field value."),
+    }
+}
+
+priv fn bound_get_query(query: QuerySet, input: DataValue) -> QuerySet fails { InvocationError,OrmBatch9Error } {
+    let .List(filters) = input else { fail InvocationError.WrongClass }
+    let conditions = Q.empty()
+    for arg in filters {
+        let .Mapping(items) = arg else { fail InvocationError.InvalidSignature("get() expects mappings or named fields.") }
+        for (field,value) in items {
+            let name = if field == "pk" { "id" } else { field.clone() }
+            if query.model.field(name).is_none() { fail InvocationError.Unknown(name.clone()) }
+            if value is .Null { conditions.extend(.And,Q.compare(name,.IsNull,"1")) }
+            else { conditions.extend(.And,Q.compare(name,.Eq,query_method_scalar(value)?)) }
+        }
+    }
+    query.filtered(conditions)?
+}
+
+priv fn query_method_fields(value: DataValue) -> Vec<str> fails { InvocationError } {
+    let fields: Vec<str> = []
+    match value {
+        .Null => {},
+        .List(values) | .Tuple(values) => {
+            for item in values {
+                let .Text(name) = item else { fail InvocationError.InvalidSignature("Field names must be strings.") }
+                fields.push(name.clone())
+            }
+        },
+        _ => fail InvocationError.InvalidSignature("Expected a sequence of field names."),
+    }
+    fields
+}
+
+priv fn query_method_row(item: DataValue) -> BulkRow fails { InvocationError } {
+    let .Mapping(items) = item else { fail InvocationError.InvalidSignature("Each object must be a field mapping.") }
+    let row = BulkRow {}
+    let primary = false
+    for (field,value) in items {
+        if field == "pk" || field == "id" {
+            if primary { fail InvocationError.Duplicate("pk") }
+            primary = true
+            if value is .Null { continue }
+            let .Integer(pk) = value else { fail InvocationError.InvalidSignature("Expected an integer primary key.") }
+            row.id = .Some(pk)
+        } else if value is .Null { row.values.push((field.clone(),.Null)) }
+        else { row.values.push((field.clone(),.Value(query_method_scalar(value)?))) }
+    }
+    row
+}
+
+priv fn bound_bulk_insert(query: QuerySet, mut db: bsqlite.Database, input: DataValue) -> BulkResult
+    needs { std.sys.Fs } fails { InvocationError,BulkError,bsqlite.Error } {
+    if !query.condition.is_empty() || !query.subqueries.is_empty() || query.is_sliced() || query.distinct_rows {
+        fail InvocationError.InvalidSignature("Cannot bulk insert through a restricted queryset.")
+    }
+    let .Mapping(fields) = input else { fail InvocationError.WrongClass }
+    let rows: Vec<BulkRow> = []
+    let options = BulkOptions {}
+    for (name,value) in fields {
+        match name {
+            "objs" => match value {
+                .List(objects) | .Tuple(objects) => {
+                    for item in objects { rows.push(query_method_row(item)?) }
+                },
+                _ => fail InvocationError.InvalidSignature("objs must be a sequence of object mappings."),
+            },
+            "batch_size" => {
+                if value is .Null { continue }
+                let .Integer(size) = value else { fail InvocationError.InvalidSignature("batch_size must be an integer.") }
+                options.batch_size = size
+            },
+            "ignore_conflicts" => {
+                let .Bool(ignore) = value else { fail InvocationError.InvalidSignature("ignore_conflicts must be a boolean.") }
+                options.ignore_conflicts = ignore
+            },
+            "update_conflicts" => {
+                let .Bool(update) = value else { fail InvocationError.InvalidSignature("update_conflicts must be a boolean.") }
+                options.update_conflicts = update
+            },
+            "update_fields" => { options.update_fields = query_method_fields(value)? },
+            "unique_fields" => { options.unique_fields = query_method_fields(value)? },
+            _ => fail InvocationError.Extra(name.clone()),
+        }
+    }
+    query.model.bulk_create(mut db,rows,options)?
+}
+
+/// Bind positional and named arguments through the inspected schema before
+/// running any SQL. get() accepts equality mappings and named fields.
+/// bulk_create() accepts data mappings and refuses restricted managers.
+pub fn BoundQueryMethod.call(bound: BoundQueryMethod, mut db: bsqlite.Database,
+    positional: [DataValue] = [], named: [(str,DataValue)] = []) -> QueryMethodResult
+    needs { std.sys.Fs } fails { InvocationError,OrmBatch9Error,InstanceError,DbFunctionError,BulkError,bsqlite.Error } {
+    let frame = bound.table.call(bound.method,positional,named)?
+    match bound.operation {
+        .Count => .Count(bound.selection.count(mut db)?),
+        .Get => .Object(bound_get_query(bound.selection,frame)?.load_plan()?.get(mut db)?),
+        .BulkCreate => .Bulk(bound_bulk_insert(bound.selection,mut db,frame)?),
+    }
+}
