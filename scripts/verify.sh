@@ -41,6 +41,7 @@ cd "$ROOT"
 python3 scripts/check_accounts.py
 python3 scripts/check_storage.py
 (cd compatibility && uv run --locked python ../scripts/check_multivalue.py)
+(cd compatibility && uv run --locked python ../scripts/check_route_segments.py)
 python3 scripts/check_staticfiles.py
 python3 scripts/check_mail.py
 python3 scripts/check_apps.py
