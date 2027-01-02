@@ -1,0 +1,170 @@
+namespace briar
+
+// Adapted from tests/gis_tests/{distapp,geogapp}/tests.py and
+// tests/gis_tests/gis_migrations/test_operations.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn geomysql_db() -> MariaConnection needs { std.sys.Env } fails { MariaError } {
+    MariaConnection {
+        socket: std.sys.Env.var("BRIAR_SOCKET_PATH") ?? fail MariaError.Invalid,
+        user: std.sys.Env.var("BRIAR_SOCKET_USER") ?? fail MariaError.Invalid,
+        database: "briar80",
+    }
+}
+
+@derive(std.Json)
+priv struct GeoMyFixture {
+    pk: i64,
+    model: str,
+    fields: Map<str,std.json.Value>,
+}
+
+// Install every feature in the referenced fixture model using the same
+// SRID-less ST_GeomFromText storage as the Django MySQL backend.
+priv fn geomysql_install(db: MariaConnection,table: str,app: str,model: str,key: str,c: GeoMyColumn)
+    needs { std.sys.Fs,MariaProvider } fails { MariaError } {
+    let source = std.sys.Fs.read_regular_bounded_nofollow("fixtures/$app.json",1048576) ?? fail MariaError.Invalid
+    let records = std.json.decode<Vec<GeoMyFixture>>(std.text.from_utf8_lossy(source)) ?? fail MariaError.Invalid
+    let target = maria_name(table)?
+    let attr = maria_name(key)?
+    let commands: Vec<str> = ["DROP TABLE IF EXISTS $target",
+        "CREATE TABLE $target (id INT PRIMARY KEY, $attr VARCHAR(100), ${c.definition()?}) ENGINE=InnoDB"]
+    for row in records {
+        if row.model != "$app.$model" { continue }
+        let label = row.fields.get_cloned(key) ?? fail MariaError.Invalid
+        let spatial = row.fields.get_cloned(c.name) ?? fail MariaError.Invalid
+        let wkt = spatial.as_str() ?? fail MariaError.Invalid
+        let shape = if wkt.starts_with("SRID=4326;") { wkt[10..wkt.len()].clone() } else { wkt.clone() }
+        let value = maria_text(label.as_str() ?? fail MariaError.Invalid)?
+        commands.push("INSERT INTO $target VALUES (${row.pk},$value,ST_GeomFromText(${maria_text(shape)?}))")
+    }
+    let count = commands.len()-2
+    commands.push("SELECT COUNT(*) FROM $target WHERE ${maria_name(c.name)?} IS NOT NULL")
+    let results = db.batch(commands)?
+    assert count > 0 && results[results.len()-1].value()? == "$count"
+}
+
+priv fn geomysql_unit_distance(table: str) -> GeoMyQuery {
+    GeoMyQuery { table: table.clone(), grid: .Geodetic, expression: .Distance(.Point(0.0,0.0),.Point(0.0,1.0)) }
+}
+
+test "geomysql gis_tests.distapp.tests.DistanceFunctionsTests.test_distance_function_raw_result" {
+    provide { std.sys.Host,MariaProvider } {
+        let db = geomysql_db()?
+        let table = "gm_interstate_raw"
+        geomysql_install(db,table,"distapp","interstate","name",GeoMyColumn {name:"path",kind:.LineString})?
+        let values = geomysql_unit_distance(table).values(db,true)?
+        assert values.len() == 1 && values[0] == 1.0
+        let _ = db.batch(["DROP TABLE $table"])?
+    }
+}
+
+test "geomysql gis_tests.distapp.tests.DistanceFunctionsTests.test_distance_function_raw_result_d_lookup" {
+    provide { std.sys.Host,MariaProvider } {
+        let db = geomysql_db()?
+        let table = "gm_interstate_lookup"
+        geomysql_install(db,table,"distapp","interstate","name",GeoMyColumn {name:"path",kind:.LineString})?
+        let q = geomysql_unit_distance(table)
+        q.predicate = .DistanceEquals(.Metres(1.0))
+        let .Err(.ValueError(msg)) = try q.values(db) else { fail MariaError.Invalid }
+        assert msg == "Distance measure is supplied, but units are unknown for result."
+        q.predicate = .DistanceEquals(.Units(1.0))
+        assert q.values(db)? == [1.0]
+        let _ = db.batch(["DROP TABLE $table"])?
+    }
+}
+
+test "geomysql gis_tests.distapp.tests.DistanceTest.test_mysql_geodetic_distance_error" {
+    provide { std.sys.Host,MariaProvider } {
+        let db = geomysql_db()?
+        let table = "gm_australia"
+        geomysql_install(db,table,"distapp","australiacity","name",GeoMyColumn {name:"point",kind:.Point})?
+        let q = GeoMyQuery { table, grid:.Geodetic, expression:.Distance(.Column("point"),.Point(0.0,0.0)),
+            predicate:.DistanceLte(.Metres(100.0)) }
+        let .Err(.ValueError(msg)) = try q.exists(db) else { fail MariaError.Invalid }
+        assert msg == "Only numeric values of degree units are allowed on geodetic distance queries."
+        q.predicate = .DistanceLte(.Units(200.0))
+        assert q.exists(db)?
+        q.predicate = .DistanceLte(.Units(0.0))
+        assert !q.exists(db)?
+        let _ = db.batch(["DROP TABLE gm_australia"])?
+    }
+}
+
+test "geomysql gis_tests.geogapp.tests.GeographyFunctionTests.test_geodetic_area_raises_if_not_supported" {
+    provide { std.sys.Host,MariaProvider } {
+        let db = geomysql_db()?
+        let table = "gm_zipcode"
+        geomysql_install(db,table,"geogapp","zipcode","code",GeoMyColumn {name:"poly",kind:.Polygon})?
+        let q = GeoMyQuery { table,grid:.Geodetic,expression:.Area(.Column("poly")),predicate:.TextEquals("code","77002") }
+        let .Err(.NotSupportedError(msg)) = try q.values(db) else { fail MariaError.Invalid }
+        assert msg == "Area on geodetic coordinate systems not supported."
+        let present = db.batch(["SELECT COUNT(*) FROM gm_zipcode WHERE code='77002' AND ST_Area(poly)>0"])?
+        assert present[0].value()? == "1"
+        let _ = db.batch(["DROP TABLE gm_zipcode"])?
+    }
+}
+
+priv fn geomysql_neighborhood(db: MariaConnection,name: str)
+    -> GeoMyEditor needs { MariaProvider } fails { MariaError } {
+    let table = maria_name(name)?
+    let _ = db.batch(["DROP TABLE IF EXISTS $table",
+        "CREATE TABLE $table (id INT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(100) NOT NULL UNIQUE,geom MULTIPOLYGON NOT NULL,SPATIAL INDEX (geom)) ENGINE=InnoDB"])?
+    let editor = GeoMyEditor {table:name.clone()}
+    let (exists,nullable,indexed) = editor.describe(db,"geom")?
+    assert exists && !nullable && indexed
+    editor
+}
+
+test "geomysql gis_tests.gis_migrations.test_operations.OperationTests.test_remove_geom_field_nullable_with_index" {
+    provide { std.sys.Host,MariaProvider } {
+        let db = geomysql_db()?
+        let editor = geomysql_neighborhood(db,"gm_remove_neighborhood")?
+        let column = GeoMyColumn {name:"path",kind:.LineString,nullable:true}
+        editor.add(db,column)?
+        assert editor.statements.len() == 1 && !editor.statements[0].contains("CREATE SPATIAL INDEX")
+        let (exists,nullable,indexed) = editor.describe(db,column.name)?
+        assert exists && nullable && !indexed
+        editor.remove(db,column)?
+        assert editor.statements.len() == 2 && editor.errors.is_empty()
+        let (still_present,_,_) = editor.describe(db,column.name)?
+        assert !still_present
+        let _ = db.batch(["DROP TABLE gm_remove_neighborhood"])?
+    }
+}
+
+test "geomysql gis_tests.gis_migrations.test_operations.OperationTests.test_alter_field_nullable_with_spatial_index" {
+    provide { std.sys.Host,MariaProvider } {
+        let db = geomysql_db()?
+        let editor = geomysql_neighborhood(db,"gm_alter_neighborhood")?
+        let point = GeoMyColumn {name:"point",kind:.Point,nullable:true,spatial_index:false}
+        editor.add(db,point)?
+        let (exists,nullable,indexed) = editor.describe(db,"point")?
+        assert exists && nullable && !indexed
+        for request in [true,false] {
+            let next = GeoMyColumn {name:"point",kind:.Point,nullable:true,spatial_index:request}
+            editor.alter(db,point,next)?
+            let (now_present,now_nullable,now_indexed) = editor.describe(db,"point")?
+            assert now_present && now_nullable && !now_indexed
+            point = move next
+        }
+        let _ = db.batch(["DROP TABLE gm_alter_neighborhood"])?
+    }
+}
+
+test "Spatial editor creates a real non-null index and diagnoses a missing one during removal" {
+    provide { std.sys.Host,MariaProvider } {
+        let db = geomysql_db()?
+        let editor = geomysql_neighborhood(db,"gm_index_control")?
+        let plain = GeoMyColumn {name:"point",kind:.Point,spatial_index:false}
+        let indexed = GeoMyColumn {name:"point",kind:.Point}
+        editor.add(db,plain)?
+        editor.alter(db,plain,indexed)?
+        let (exists,nullable,has_index) = editor.describe(db,"point")?
+        assert exists && !nullable && has_index
+        let _ = db.batch(["DROP INDEX gm_index_control_point_id ON gm_index_control"])?
+        editor.remove(db,indexed)?
+        assert editor.errors.len() == 1 && editor.errors[0].contains("Couldn't remove spatial index")
+        let _ = db.batch(["DROP TABLE gm_index_control"])?
+    }
+}

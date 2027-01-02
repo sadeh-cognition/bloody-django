@@ -1,0 +1,120 @@
+namespace briar
+
+// GeoDjango's MySQL backend stores untagged geometries and applies the
+// field's coordinate system at query compilation. Never assign metre units
+// to the raw angular distance returned by ST_Distance.
+@derive(Copy,std.Eq)
+pub enum GeoMyGrid { Geodetic,ProjectedMetres }
+
+pub enum GeoMyOperand { Column(str),Point(f64,f64) }
+pub enum GeoMyExpression { Distance(GeoMyOperand,GeoMyOperand),Area(GeoMyOperand) }
+
+@derive(Copy)
+pub enum GeoMyDistance { Units(f64),Metres(f64) }
+
+pub enum GeoMyPredicate {
+    All,
+    TextEquals(str,str),
+    DistanceEquals(GeoMyDistance),
+    DistanceLte(GeoMyDistance),
+}
+
+@derive(std.Eq)
+pub enum GeoMyError { ValueError(str),NotSupportedError(str),Database(MariaError) }
+
+/// A single-table, numeric spatial annotation with optional filtering.
+/// Grid describes the stored coordinates and every operand, with no reprojection.
+pub struct GeoMyQuery {
+    pub table: str,
+    pub grid: GeoMyGrid,
+    pub expression: GeoMyExpression,
+    pub predicate: GeoMyPredicate = .All,
+}
+
+priv fn geomysql_identifier(name: str) -> str fails { GeoMyError } {
+    let value: Option<str> = try maria_name(name)
+    value ?? fail GeoMyError.ValueError("Invalid column or table name.")
+}
+
+priv fn geomysql_geometry(value: GeoMyOperand) -> str fails { GeoMyError } {
+    match value {
+        .Column(column) => geomysql_identifier(column)?,
+        .Point(x,y) => {
+            if !x.is_finite() || !y.is_finite() { fail GeoMyError.ValueError("Invalid point.") }
+            "POINT($x,$y)"
+        },
+    }
+}
+
+priv fn geomysql_distance(value: GeoMyDistance,grid: GeoMyGrid,lookup: bool) -> f64 fails { GeoMyError } {
+    let n = match value {
+        .Metres(d) => {
+            if grid == .Geodetic {
+                if lookup {
+                    fail GeoMyError.ValueError("Only numeric values of degree units are allowed on geodetic distance queries.")
+                }
+                fail GeoMyError.ValueError("Distance measure is supplied, but units are unknown for result.")
+            }
+            d
+        },
+        .Units(d) => d,
+    }
+    if !n.is_finite() { fail GeoMyError.ValueError("Invalid distance.") }
+    n
+}
+
+pub fn GeoMyQuery.sql(q: GeoMyQuery,first: bool = false) -> str fails { GeoMyError } {
+    let table = geomysql_identifier(q.table)?
+    let expr = match q.expression {
+        .Distance(a,b) => "ST_Distance(${geomysql_geometry(a)?},${geomysql_geometry(b)?})",
+        .Area(g) => {
+            if q.grid == .Geodetic {
+                fail GeoMyError.NotSupportedError("Area on geodetic coordinate systems not supported.")
+            }
+            "ST_Area(${geomysql_geometry(g)?})"
+        },
+    }
+    let sql = "SELECT $expr AS measurement FROM $table"
+    match q.predicate {
+        .All => {},
+        .TextEquals(column,value) => {
+            let quoted = geomysql_identifier(column)?
+            let literal: Option<str> = try maria_text(value)
+            let term = literal ?? fail GeoMyError.ValueError("Invalid query value.")
+            sql.push(" WHERE $quoted = $term")
+        },
+        .DistanceEquals(d) => {
+            if q.expression is .Area(_) { fail GeoMyError.ValueError("Expected distance expression.") }
+            sql.push(" WHERE $expr = ${geomysql_distance(d,q.grid,false)?}")
+        },
+        .DistanceLte(d) => {
+            if q.expression is .Area(_) { fail GeoMyError.ValueError("Expected distance expression.") }
+            sql.push(" WHERE $expr <= ${geomysql_distance(d,q.grid,true)?}")
+        },
+    }
+    sql.push(" ORDER BY `id`")
+    if first { sql.push(" LIMIT 1") }
+    sql
+}
+
+pub fn GeoMyQuery.values(q: GeoMyQuery,db: MariaConnection,first: bool = false)
+    -> Vec<f64> needs { MariaProvider } fails { GeoMyError } {
+    let statement = q.sql(first)?
+    let result = try db.batch([statement])
+    let rows = match result {
+        .Ok(v) => v,
+        .Err(reason) => fail GeoMyError.Database(reason),
+    }
+    let values: Vec<f64> = []
+    for row in rows[0].data {
+        let text = row[0].clone() ?? fail GeoMyError.ValueError("Null measurement.")
+        let n = std.num.parse_f64(text) ?? fail GeoMyError.ValueError("Invalid measurement.")
+        values.push(n)
+    }
+    values
+}
+
+pub fn GeoMyQuery.exists(q: GeoMyQuery,db: MariaConnection)
+    -> bool needs { MariaProvider } fails { GeoMyError } {
+    !q.values(db,true)?.is_empty()
+}
