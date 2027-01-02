@@ -10,7 +10,7 @@ The [lifetime tests](../postgres/pg_aux_iterator_tests.blood) inspect a live Pos
 
 ## Use the legacy driver profile
 
-[PgDriverProfile](../postgres/pg_legacy.blood) exposes the pooling and cursor behavior exercised by the legacy tests. It uses the native Blood PostgreSQL connection. Existing `PgBackend.open` calls keep their current behavior. A connection opened with `PgDriverProfile.Psycopg2.connect` rejects pooling before opening the session and uses client-side parameter binding. Release it with `PgConnection.close`.
+[PgDriverProfile](../postgres/pg_legacy.blood) exposes the pooling and cursor behavior exercised by the legacy tests. It uses the native Blood PostgreSQL connection. Existing `PgBackend.open` calls keep their current behavior. A connection opened with `PgDriverProfile.Psycopg2.connect` rejects pooling before opening the session and selects the ordinary cursor by default. Parameterized queries continue to use Blood’s native PostgreSQL protocol. Release it with `PgConnection.close`.
 
 `backend.copy_to` quotes a single table identifier. Give `backend.copy_expert` only a fixed, trusted COPY TO STDOUT statement. Both append to `PgCopyBuffer`, whose default limit is 8 MiB across operations. On overflow the adapter drains the response, keeps the previous contents and reports the error. Query logging is optional and may expose SQL text.
 
