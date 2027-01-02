@@ -1,0 +1,113 @@
+namespace briar
+
+/// Allow a borrowed reader inside a single owner scope. Release its
+/// in-memory database on both normal return and error propagation.
+@inline
+pub fn GeoIp2.with_owner<T>(mut reader: GeoIp2,body: |GeoIp2| -> T from { body } fails E)
+    -> T fails { GeoIpError,E } {
+    if reader.closed() { fail GeoIpError.Closed }
+    defer reader.close()
+    body(reader)?
+}
+
+pub shareable extern service GeoCellApi {
+    priv fn allocate(kind: u32,token: u64,value: f64,text: [u8]) -> u64 = "briar_geo_cell_new"
+    priv fn kind(handle: u64) -> u32 = "briar_geo_cell_kind"
+    priv fn identity(handle: u64) -> u64 = "briar_geo_cell_identity"
+    priv fn scalar(handle: u64) -> f64 = "briar_geo_cell_float"
+    priv fn release(handle: u64) = "briar_geo_cell_drop"
+}
+
+@derive(Copy,std.Eq)
+pub enum GeoPointerKind { Opaque, Float }
+
+pub enum GeoPointerInput { None, Null(GeoPointerKind), Opaque(u64), Float(f64), Address(i64), CString(str) }
+
+pub enum GeoPointerIssue { NullPointer, TypeError(str), OutOfMemory, ImportError, AttributeError, HandlerError }
+
+/// This token is suitable for identity comparisons. It gives the caller
+/// no way to dereference a pointer or manufacture a typed allocation.
+@derive(Copy)
+pub struct GeoPointerRef {
+    priv identity: u64,
+    pub kind: GeoPointerKind,
+    pub value: Option<f64>,
+}
+
+pub fn GeoPointerRef.same(a: GeoPointerRef,b: GeoPointerRef) -> bool {
+    a.identity == b.identity && a.kind == b.kind
+}
+
+pub struct GeoFinalization {
+    pub calls: Vec<GeoPointerRef> = [],
+    pub ignored: Option<GeoPointerIssue> = .None,
+    pub error: Option<GeoPointerIssue> = .None,
+}
+
+pub linear struct GeoPointerSlot {
+    priv kind: GeoPointerKind,
+    priv handle: u64,
+    priv destructor: Option<fn(mut Vec<GeoPointerRef>,GeoPointerRef) -> Result<(),GeoPointerIssue>>,
+}
+
+priv fn geo_pointer_type_error() -> GeoPointerIssue { .TypeError("Incompatible pointer type") }
+
+pub fn GeoPointerSlot.assign(mut p: GeoPointerSlot, value: GeoPointerInput)
+    needs { GeoCellApi } fails { GeoPointerIssue } {
+    let handle = 0u64
+    match value {
+        .None => {},
+        .Null(kind) => if kind != p.kind { fail geo_pointer_type_error() },
+        .Address(_) => fail geo_pointer_type_error(),
+        .Opaque(id) => {
+            if id == 0 { fail GeoPointerIssue.NullPointer }
+            handle = GeoCellApi.allocate(0,id,0.0,[])
+        },
+        .Float(number) => handle = GeoCellApi.allocate(1,0,number,[]),
+        .CString(text) => handle = GeoCellApi.allocate(2,0,0.0,text),
+    }
+    if !(value is .None || value is .Null(_)) {
+        if handle == 0 { fail GeoPointerIssue.OutOfMemory }
+        let required: u32 = if p.kind == .Float { 1 } else { 0 }
+        if GeoCellApi.kind(handle) != required {
+            GeoCellApi.release(handle)
+            fail geo_pointer_type_error()
+        }
+    }
+    if p.handle != 0 { GeoCellApi.release(p.handle) }
+    p.handle = handle
+}
+
+pub fn GeoPointerSlot.pointer(p: GeoPointerSlot) -> GeoPointerRef
+    needs { GeoCellApi } fails { GeoPointerIssue } {
+    if p.handle == 0 { fail GeoPointerIssue.NullPointer }
+    let value: Option<f64> = if p.kind == .Float { .Some(GeoCellApi.scalar(p.handle)) } else { .None }
+    GeoPointerRef { identity: GeoCellApi.identity(p.handle),kind: p.kind,value }
+}
+
+priv fn release_pointer(move p: GeoPointerSlot, mut record: GeoFinalization) needs { GeoCellApi } {
+    let snapshot = try p.pointer()
+    let GeoPointerSlot { handle,destructor,.. } = move p
+    if handle == 0 { return }
+    defer GeoCellApi.release(handle)
+    if snapshot is .Ok(view) && destructor is .Some(dispose) {
+        let response = dispose(mut record.calls,view)
+        if response is .Err(problem) {
+            match problem {
+                .ImportError | .TypeError(_) | .AttributeError => record.ignored = .Some(problem.clone()),
+                _ => record.error = .Some(problem.clone()),
+            }
+        }
+    }
+}
+
+@inline
+pub fn with_geo_pointer<T>(
+    kind: GeoPointerKind,mut record: GeoFinalization,
+    destructor: Option<fn(mut Vec<GeoPointerRef>,GeoPointerRef) -> Result<(),GeoPointerIssue>>,
+    body: |mut GeoPointerSlot| -> T from { body } fails E,
+) -> T needs { GeoCellApi } fails { GeoPointerIssue,E } {
+    let p = GeoPointerSlot { kind,handle: 0,destructor }
+    defer release_pointer(move p,mut record)
+    body(mut p)?
+}

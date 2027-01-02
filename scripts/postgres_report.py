@@ -15,6 +15,7 @@ import memcached_ports
 import gdal39_ports
 import geomysql_ports
 import postgis_ports
+import georuntime_ports
 import tracing_ports
 import winpaths_ports
 import mysql80_ports
@@ -35,7 +36,7 @@ SERVICES = {"changelist": changelist_ports, "mariadb": mariadb_ports, "redis": r
             "memcached": memcached_ports, "watchman": watchman_ports, "zoned": zoned_ports,
             "oldsqlite": oldsqlite_ports, "gdal39": gdal39_ports, "winpaths": winpaths_ports,
             "maria105": maria105_ports, "mysql80": mysql80_ports, "geomysql": geomysql_ports,
-            "tracing": tracing_ports, "postgis": postgis_ports}
+            "tracing": tracing_ports, "georuntime": georuntime_ports, "postgis": postgis_ports}
 TIMEZONE_CASES = {"timezones.tests.ForcedTimeZoneDatabaseTests.test_" + action + "_datetime"
                   for action in ("read", "write")}
 
@@ -64,6 +65,8 @@ def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=No
         raise ValueError("Unexpected GDAL version-specific case")
     if not set(extensions.get("geomysql", {})) <= set(geomysql_ports.labels()):
         raise ValueError("Unexpected spatial MySQL case")
+    if not set(extensions.get("georuntime", {})) <= georuntime_ports.CASES:
+        raise ValueError("Unexpected GIS runtime case")
     tracing = set(tracing_ports.CASES.values())
     if not set(extensions.get("tracing", {})) <= tracing:
         raise ValueError("Unexpected tracing case")
@@ -102,6 +105,10 @@ def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=No
             continue
         if name in optional_names:
             expected = "skipped"
+            if name in georuntime_ports.CASES:
+                if name not in extensions.get("georuntime", {}) or row["status"] != "unreviewed":
+                    raise ValueError(f"Incorrect GIS runtime adapter: {name}")
+                expected = "unobserved"
             if name in tracing:
                 if name not in extensions.get("tracing", {}) or row["status"] != "unreviewed":
                     raise ValueError(f"Incorrect tracing adapter: {name}")

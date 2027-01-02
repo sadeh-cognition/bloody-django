@@ -99,6 +99,8 @@ python3 scripts/check_blood_pool.py /tmp/briar-pool-check --jobs 10 --attempts 1
 | 0.0.26, 9278c48e | 4 reports in 12,000 runs | 0 in 12,000 |
 | [0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), b47e811c | 6 reports in 12,000 runs | 0 in 12,000 |
 
+A [standalone follow-up](worker-pool.md) on 0.0.26 produced eight reports in 12,000 threaded runs and zero in 12,000 deterministic controls. The process-exit issue remains open.
+
 Every failure reported one 112-byte allocation. The resolved stacks point to `std.rt.pool_rescue_loop` at `std/rt/sync.blood` line 3931 on 0.0.26 and line 4446 on 0.0.30. The rescue thread allocates a `TelemetrySnapshot` there. In the generated `pool` directory, run `blood show std.rt.pool_rescue_loop std.rt.pool_rescue_main std.rt.pool_rescue_free_snap` with the corresponding compiler to inspect allocation and cleanup. The failed cache test had no source symbols. These results isolate a matching failure outside the application. They leave the exact shutdown sequence and the original allocation identity uncertain.
 
 The command exits unsuccessfully if any process fails. Preserve `summary.json`, `attempts.csv`, the two binaries, logs and symbolized stacks. A clean rerun alone cannot rule out the intermittent failure. The experiment measures fresh process exits. It cannot determine memory growth per request in a long-lived service. The deterministic scheduler is an experimental control and does not replace threaded execution in Briar.

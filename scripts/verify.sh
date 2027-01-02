@@ -25,6 +25,7 @@ python3 scripts/test_doc_ports.py
 python3 scripts/test_cli_ports.py
 python3 scripts/test_optional_ports.py
 python3 scripts/test_platform_ports.py
+python3 scripts/test_control_pairs.py
 python3 scripts/test_smtp_ports.py
 python3 scripts/test_gettext_controls.py
 python3 scripts/test_repeated_bodies.py
@@ -84,6 +85,7 @@ if (( postgres )); then
   python3 ../postgres/test_pg.py --upstream --version 17
   export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
   uv run --locked --extra postgres --extra gis python gis_ports.py
+  uv run --locked --extra postgres --extra gis python -B georuntime_ports.py
 fi
 if (( postgres || gettext )); then
   export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
@@ -110,6 +112,7 @@ if (( postgres || gettext )); then
     uv run --locked python -B gdal39_ports.py
   fi
   uv run --locked python -B tracing_ports.py
+  uv run --locked python -B control_pairs.py
   python3 -B winpaths_ports.py
   if (( postgres )); then
     uv run --locked python -B mysql80_ports.py

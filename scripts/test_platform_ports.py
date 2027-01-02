@@ -40,6 +40,26 @@ class Services(unittest.TestCase):
         with self.assertRaises(ValueError):
             reports.combine(source, {}, extensions={"images": entry})
 
+    def test_gis_runtime_requires_unobserved_baseline_and_correct_observer(self):
+        suite = reports.georuntime_ports
+        self.assertEqual(len(suite.CASES), 7)
+        data = json.loads(suite.EVIDENCE.read_bytes())
+        self.assertEqual(data["python_passed"], 13)
+        trace = data["observations"]["release"]
+        suite.validate_observations(trace)
+        del trace["polygon"]
+        with self.assertRaises(ValueError):
+            suite.validate_observations(trace)
+        name = sorted(suite.CASES)[0]
+        source = "method,status,django_sqlite,django_postgres\n"
+        row = name + ",unreviewed,unobserved,unobserved\n"
+        entry = {name: ("geo_runtime_tests.blood", 1)}
+        self.assertEqual(reports.combine(source + row, {}, extensions={"georuntime": entry})[0], source)
+        with self.assertRaises(ValueError):
+            reports.combine(source + row.replace("unobserved", "skipped"), {}, extensions={"georuntime": entry})
+        with self.assertRaises(ValueError):
+            reports.combine(source + row, {}, extensions={"images": entry})
+
     def test_browser_scope(self):
         names = browser.names()
         rows = [dict(runtime_name=case, defining_method=name, python="passed")
