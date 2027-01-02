@@ -94,3 +94,51 @@ the installed upstream library. The experiment alone cannot establish
 the allocation identity in the original unsymbolized cache-test failure,
 prove absence of other leaks, establish performance under sustained load
 or certify other compiler versions and targets.
+
+## Local qualification of the application
+
+Use a fresh Linux workspace for each executable. The patched executable uses
+a private sysroot and compiler cache. It leaves the installed toolchain and
+the packaged executable alone. Run from a clean checkout with the native
+dependencies installed. Keep the previous Polls executable and its previously
+recorded SHA-256 digest available as `$previous` and `$pin`.
+
+```sh
+python3 scripts/build_worker_candidate.py "$work/build" --archive "$blood_archive"
+git archive HEAD | tar -xf - -C "$work/app"
+cp "$work/build/polls" "$work/app/framework/polls"
+cd "$work/app"
+mkdir -p "$work/results"
+python3 scripts/check_apps.py --skip-project
+python3 scripts/check_snapshot.py
+python3 scripts/check_deployment.py
+for check in recovery health_events supervision
+do
+  python3 "scripts/check_$check.py" --report "$work/results/$check.json" || exit 1
+done
+python3 scripts/check_binary_rollback.py "$previous" --previous-sha256 "$pin" --report "$work/results/rollback.json"
+(
+  set -e
+  cd compatibility
+  BRIAR_WORKERS=0 uv run --locked python check.py --upstream --report reports/comparison.json
+  BRIAR_WORKERS=4 uv run --locked python compare.py --concurrency 16 --report reports/workercomparison.json
+  python3 ../scripts/check_comparisons.py
+  python3 ../scripts/check_load.py --seconds 120 --report reports/load.json
+)
+python3 scripts/qualify_local.py . "$work/results" --previous-sha256 "$pin" --patched "$work/build"
+```
+
+Set `work` to an absolute path and create the empty `app` subdirectory
+before extraction. For the stock executable repeat in another workspace,
+use `blood pkg fetch` and `blood build --frozen -o polls` inside
+`framework` in place of copying the patched executable, and omit
+`--patched` in the last step. The supervisor exercise uses a Linux
+systemd user manager. The checker binds the HTTP, health, recovery, load
+and rollback records to their respective executable hashes. The patched
+profile also checks the runtime receipt and the contents of the private
+sysroot. The build directory must still be present for that step.
+
+These exercises cover the local Linux and SQLite sample application.
+They grant no approval for deployment. An upstream runtime fix, an
+independent operational review and target-specific service objectives
+remain separate from the local results.

@@ -35,6 +35,7 @@ python3 scripts/test_review_matches.py
 python3 scripts/test_review_discovery.py
 python3 scripts/test_remaining.py
 python3 scripts/test_redis_startup.py
+python3 scripts/test_qualify_local.py
 python3 scripts/test_unconditional.py
 python3 scripts/test_project_workflow.py
 python3 compatibility/port_status.py --check-index
