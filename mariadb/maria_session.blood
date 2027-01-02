@@ -1,0 +1,116 @@
+namespace briar
+
+// Optional Linux x86-64 local socket adapter. Only submit trusted SQL.
+// Use the typed plans to bind application data. No implicit autocommit
+// recovery or retry after an error on the server.
+pub shareable extern service MariaProvider {
+    priv fn run(@ptr path: [u8],path_len: u64,@ptr user: [u8],user_len: u64,
+        @ptr database: [u8],database_len: u64,@ptr input: [u8],size: u64,
+        @ptr mut out: [u8],capacity: u64,@ptr mut length: [u64]) -> i32 = "briar_mysql_batch"
+}
+
+@derive(Copy,std.Show,std.Eq)
+pub enum MariaError { Invalid, Limit, Transport, Server(i32), Unsupported, Target, ZeroId, NonText, Query }
+
+pub struct MariaConnection {
+    pub socket: str,
+    pub user: str,
+    pub database: str,
+}
+
+pub struct MariaRows {
+    pub changed: u64,
+    pub inserted_id: u64,
+    pub columns: u64,
+    pub data: Vec<Vec<Option<str>>> = [],
+}
+
+pub fn MariaRows.value(r: MariaRows,row: u64 = 0,column: u64 = 0) -> str fails { MariaError } {
+    if row >= r.data.len() || column >= r.columns { fail MariaError.Invalid }
+    r.data[row][column].clone() ?? fail MariaError.Invalid
+}
+
+priv struct MariaReader {
+    priv bytes: Vec<u8>,
+    priv offset: u64 = 0,
+}
+
+priv fn MariaReader.number(mut parser: MariaReader) -> u64 fails { MariaError } {
+    if parser.offset + 8 > parser.bytes.len() { fail MariaError.Transport }
+    let n: u64 = 0
+    for i in 0..8 {
+        n = n | (parser.bytes[parser.offset+i].to_u64() << (8u64*i))
+    }
+    parser.offset += 8
+    n
+}
+
+priv fn MariaReader.field(mut parser: MariaReader) -> Option<str> fails { MariaError } {
+    let n = parser.number()?
+    if n == 0xffff_ffff_ffff_ffffu64 { return .None }
+    let pos = parser.offset
+    if n > parser.bytes.len()-pos { fail MariaError.Transport }
+    let text = std.text.from_utf8_slice(parser.bytes.view_of()[pos..pos+n]) ?? fail MariaError.NonText
+    parser.offset += n
+    .Some(text)
+}
+
+priv fn MariaReader.block(mut parser: MariaReader) -> MariaRows fails { MariaError } {
+    let changed = parser.number()?
+    let inserted_id = parser.number()?
+    let columns = parser.number()?
+    let count = parser.number()?
+    if count > 65536 || columns > 1024 || (columns == 0 && count != 0) { fail MariaError.Transport }
+    let result = MariaRows { changed,inserted_id,columns }
+    for _i in 0..count {
+        let data: Vec<Option<str>> = []
+        for _j in 0..columns { data.push(parser.field()?) }
+        result.data.push(move data)
+    }
+    result
+}
+
+/// All statements in a call use the same connection. Transactions require
+/// explicit START TRANSACTION and COMMIT. Use only UTF-8 result columns.
+pub fn MariaConnection.batch(conn: MariaConnection,sql: [str]) -> Vec<MariaRows>
+    needs { MariaProvider } fails { MariaError } {
+    if sql.is_empty() || sql.len > 256 || !conn.socket.starts_with("/") ||
+        conn.socket.len() > 107 || conn.user.is_empty() || conn.database.is_empty() { fail MariaError.Invalid }
+    let input: Vec<u8> = []
+    for query in sql {
+        if query.is_empty() || query.contains("\0") { fail MariaError.Query }
+        if query.len() + input.len() >= 1048576 { fail MariaError.Limit }
+        for i in 0..query.len() { input.push(query.byte(i)) }
+        input.push(0)
+    }
+    let size: u64 = 4194304
+    let bytes: Vec<u8> = Vec.filled(size,0)
+    let written: Vec<u64> = [0]
+    let status = MariaProvider.run(conn.socket,conn.socket.len(),conn.user,conn.user.len(),
+        conn.database,conn.database.len(),input,input.len(),mut bytes.items.slice_mut(0,size),
+        size,mut written.items.slice_mut(0,1))
+    if status == -2 { fail MariaError.Limit }
+    if status < 0 || written[0] > size { fail MariaError.Transport }
+    if status > 0 { fail MariaError.Server(status) }
+    bytes.resize_u8(written[0],0)
+    let parser = MariaReader { bytes: move bytes }
+    let blocks: Vec<MariaRows> = []
+    for _i in 0..sql.len { blocks.push(parser.block()?) }
+    if parser.offset != written[0] { fail MariaError.Transport }
+    blocks
+}
+
+pub fn maria_text(value: str) -> str fails { MariaError } {
+    if value.len() > 262144 { fail MariaError.Limit }
+    let bytes = std.enc.hex_str(value)
+    "CONVERT(X'$bytes' USING utf8mb4)"
+}
+
+pub fn maria_name(name: str) -> str fails { MariaError } {
+    if name.is_empty() || name.len() > 64 { fail MariaError.Invalid }
+    for i in 0..name.len() {
+        let ch = name.byte(i)
+        if ch != '_' && !std.text.is_ascii_alnum(ch) { fail MariaError.Invalid }
+    }
+    "`$name`"
+}

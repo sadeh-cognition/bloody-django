@@ -1,0 +1,180 @@
+namespace briar
+
+// Adapted from django/db/backends/mysql/{features,operations,introspection,validation}.py
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// An explicit snapshot of connection settings for Django-style feature checks
+/// and SQL generation. Rebuild when server settings or storage engine change.
+pub struct MySQLProfile {
+    pub maria: bool = false,
+    pub sql_mode: str = "",
+    pub storage_engine: str = "InnoDB",
+    pub alias: str = "default",
+}
+
+pub fn MySQLProfile.display_name(db: MySQLProfile) -> str {
+    if db.maria { "MariaDB" } else { "MySQL" }
+}
+
+pub fn MySQLProfile.has_mode(db: MySQLProfile, mode: str) -> bool {
+    if mode.is_empty() { return false }
+    for option in db.sql_mode.split(",") {
+        if std.text.eq_ignore_ascii_case(option.trim(), mode) { return true }
+    }
+    false
+}
+
+pub fn MySQLProfile.allows_auto_pk_0(db: MySQLProfile) -> bool {
+    db.has_mode("NO_AUTO_VALUE_ON_ZERO")
+}
+
+pub fn MySQLProfile.allows_group_by_selected_pks(db: MySQLProfile) -> bool {
+    !db.maria || !db.has_mode("ONLY_FULL_GROUP_BY")
+}
+
+// Match Django's backend feature test. This is not a guarantee of
+// transaction support for every table within a mixed-engine database.
+pub fn MySQLProfile.supports_transactions(db: MySQLProfile) -> bool {
+    !std.text.eq_ignore_ascii_case(db.storage_engine, "MyISAM")
+}
+
+priv fn mysql_version_text(parts: [u64]) -> str {
+    let labels: Vec<str> = []
+    for part in parts { labels.push("$part") }
+    std.text.join(labels, ".")
+}
+
+@inline
+pub fn MySQLProfile.check_version(db: MySQLProfile, version: || -> Vec<u64> from { version })
+        fails { DatabaseBackendError } {
+    let current = version()
+    let required: Vec<u64> = if db.maria { [10,5] } else { [8,0,11] }
+    for i in 0..required.len() {
+        let n = if i < current.len() { current[i] } else { 0u64 }
+        if n > required[i] { return }
+        if n < required[i] {
+            let backend = db.display_name()
+            let minimum = mysql_version_text(required)
+            let found = mysql_version_text(current)
+            fail DatabaseBackendError.NotSupported("$backend $minimum or later is required (found $found).")
+        }
+    }
+}
+
+/// One strict-mode warning per connection missing both flags.
+pub fn check_mysql_connections(profiles: [MySQLProfile]) -> Vec<CheckMessage> {
+    let issues: Vec<CheckMessage> = []
+    for db in profiles {
+        if db.has_mode("STRICT_TRANS_TABLES") || db.has_mode("STRICT_ALL_TABLES") { continue }
+        let name = db.display_name()
+        let alias = db.alias.clone()
+        let hint = "$name's Strict Mode fixes many data integrity problems in $name, such as data truncation upon insertion, by "
+        hint.push("escalating warnings into errors. It is strongly recommended you activate it. See: ")
+        hint.push("https://docs.djangoproject.com/en/5.2/ref/databases/#mysql-sql-mode")
+        issues.push(CheckMessage { level: .Warning, id: "mysql.W002", hint: move hint,
+            msg: "$name Strict Mode is not set for database connection '$alias'" })
+    }
+    issues
+}
+
+/// Return only backend-specific field diagnostics. Combine with FieldSpec.check
+/// when validating declarations. The field owner is the model's dotted name.
+pub fn MySQLProfile.check_field(db: MySQLProfile, field: FieldSpec, owner: str) -> Vec<ModelCheck> {
+    let issues: Vec<ModelCheck> = []
+    if !field.creates_column { return issues }
+    let backend = db.display_name()
+    let name = field.name.clone()
+    let obj = "$owner.$name"
+    if field.kind == .Char && field.unique {
+        let long = match field.max_length {
+            .Integer(n) => n > 255,
+            .Omitted | .Null => true,
+            _ => false,
+        }
+        if long {
+            issues.push(model_warning(obj, "mysql.W003",
+                "$backend may not allow unique CharFields to have a max_length > 255.",
+                .Some("See: https://docs.djangoproject.com/en/5.2/ref/databases/#mysql-character-fields")))
+        }
+    }
+    if field.indexed is .Flag(true) {
+        let sql_type = match field.kind {
+            .Text => "longtext", .Binary => "longblob", .Json => "json", _ => "",
+        }
+        if !sql_type.is_empty() {
+            issues.push(model_warning(obj, "fields.W162",
+                "$backend does not support a database index on $sql_type columns.",
+                .Some("An index won't be created. Silence this warning if you don't care about it.")))
+        }
+    }
+    issues
+}
+
+@derive(Copy)
+pub struct MySQLFlushOptions {
+    pub reset_sequences: bool = false,
+    pub allow_cascade: bool = false,
+}
+
+/// Generate only. Use a disposable connection, because foreign key checks
+/// are session-scoped and TRUNCATE can commit implicitly. Only simple model
+/// table names are accepted. Both cascade options use the same SQL.
+pub fn MySQLProfile.sql_flush(db: MySQLProfile, tables: [str],
+        options: MySQLFlushOptions = MySQLFlushOptions {})
+        -> Vec<str> fails { DatabaseBackendError } {
+    if tables.len == 0 { return [] }
+    let plan: Vec<str> = ["SET FOREIGN_KEY_CHECKS = 0;"]
+    let action = if options.reset_sequences { "TRUNCATE" } else { "DELETE FROM" }
+    for table in tables {
+        if table.len() > 64 || (try db_name(table)).is_err() {
+            let backend = db.display_name()
+            fail DatabaseBackendError.Invalid("Invalid $backend table name.")
+        }
+        plan.push("$action `$table`;")
+    }
+    plan.push("SET FOREIGN_KEY_CHECKS = 1;")
+    plan
+}
+
+/// Read quoted identifiers from an information_schema CHECK clause.
+/// Preserve first-use order and ignore function names, strings and comments.
+/// No SQL is executed. The accepted format uses backticks for identifiers.
+pub fn mysql_constraint_columns(clause: str, columns: [str]) -> Vec<str> {
+    let result: Vec<str> = []
+    let i = 0u64
+    let size = clause.len()
+    while i < size {
+        let token = clause.byte(i)
+        i += 1
+        if token == '#' || (token == '-' && i+1 < size && clause.byte(i) == '-' && clause.byte(i+1) <= 32) {
+            while i < size && clause.byte(i) != 10 { i += 1 }
+            continue
+        }
+        if token == '/' && i < size && clause.byte(i) == '*' {
+            i += 1
+            while i+1 < size && !(clause.byte(i) == '*' && clause.byte(i+1) == '/') { i += 1 }
+            i += 2
+            continue
+        }
+        if token != 96 && token != 39 && token != 34 { continue }
+        let start = i
+        while i < size {
+            let ch = clause.byte(i)
+            i += 1
+            if token != 96 && ch == 92 && i < size { i += 1; continue }
+            if ch != token { continue }
+            if i < size && clause.byte(i) == token { i += 1; continue }
+            if token == 96 {
+                let name = clause[start..i-1].clone().replace("``", "`")
+                if !result.contains(name) {
+                    for column in columns {
+                        if column == name { result.push(move name); break }
+                    }
+                }
+            }
+            break
+        }
+    }
+    result
+}

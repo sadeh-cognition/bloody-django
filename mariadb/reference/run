@@ -1,0 +1,82 @@
+#!/bin/bash
+# Non-root MariaDB fixture using only a local Unix socket.
+set -euo pipefail
+umask 077
+[[ $(id -u) != 0 ]] || { echo 'Run as an ordinary Linux user.' >&2; exit 1; }
+here="$(cd "$(dirname "$0")" && pwd)"
+usr="$(realpath "${BRIAR_MARIADB_SYSROOT:-$here/sysroot}")/usr"
+tests="$(realpath "${BRIAR_DJANGO_SOURCE:?}")/tests"
+bridge="$(realpath "${BRIAR_COMPATIBILITY:?}")"
+python="${BRIAR_PYTHON:?}"
+selection="$(realpath "${2:?supply labels}")"
+mapfile -t labels < "$selection"
+[[ "${#labels[@]}" -gt 0 ]]
+for name in "${labels[@]}"; do grep -Fxq "$name" "$here/labels" || exit 2;done
+out="$(realpath -m "${1:?supply a new output directory}")"
+mkdir "$out"
+db="$(mktemp -d /tmp/briar-tz.XXXXXXXX)"
+pid=''
+stopdb(){
+    local code=$?
+    if [[ -n "$pid" ]]; then
+        kill -TERM "$pid" 2>/dev/null || true
+        wait "$pid" || code=1
+    fi
+    if [[ "$db" == /tmp/briar-tz.???????? && -d "$db" && ! -L "$db" ]]; then
+        rm -rf -- "$db"
+    fi
+    exit "$code"
+}
+trap stopdb EXIT
+trap 'exit 1' INT TERM
+saved_path="$PATH"
+saved_home="$HOME"
+export PATH="$usr/bin:/usr/bin:/bin" HOME="$db" LD_LIBRARY_PATH="$usr/lib/x86_64-linux-gnu" TMPDIR="$db"
+unset MYSQL_PWD MYSQL_HOST MYSQL_TEST_LOGIN_FILE MYSQL_UNIX_PORT MYSQL_HOME MARIADB_HOME
+who="$(id -un)"
+[[ "$who" =~ ^[a-zA-Z0-9._-]+$ ]] || exit 1
+sock="$db/db.sock"
+cd "$db"
+"$usr/bin/mariadb-install-db" --no-defaults --basedir="$usr" --datadir="$db/data" \
+    --auth-root-authentication-method=socket --auth-root-socket-user="$who" \
+    --skip-test-db --skip-networking --skip-name-resolve --force >"$out/bootstrap.log" 2>&1
+"$usr/sbin/mariadbd" --no-defaults --basedir="$usr" --datadir="$db/data" --socket="$sock" \
+    --skip-networking --skip-name-resolve --local-infile=0 --secure-file-priv="$db" \
+    --innodb-buffer-pool-size=64M --pid-file="$db/db.pid" --tmpdir="$db" >"$out/server.log" 2>&1 &
+pid=$!
+env -i HOME="$db" PATH="$PATH" LANG=C.UTF-8 LD_LIBRARY_PATH="$LD_LIBRARY_PATH" TMPDIR="$db" \
+    PYTHONPATH="$usr/lib/python3/dist-packages" "$python" -B "$here/bootstrap.py" "$who" "$sock" >"$out/server.tsv"
+if [[ -n "${BRIAR_NATIVE:-}" ]];then
+    cd "$BRIAR_NATIVE"
+    export BRIAR_SOCKET_PATH="$sock" BRIAR_SOCKET_USER="$who" PATH="$saved_path" HOME="$saved_home"
+    unset TMPDIR
+    export BLOOD_NO_VERDICT_CACHE=1
+    for mode in ${BRIAR_TEST_MODES:-release asan};do
+        case "$mode" in release|asan) ;; *) exit 2 ;; esac
+        blood test --frozen --engine native "--$mode" --json >"$out/$mode.json"
+    done
+    exit 0
+fi
+cat >"$db/dbtimezone_settings.py" <<'PY'
+"""Standard MariaDB driver on a disposable private Unix socket."""
+import os
+from replay_settings import DEFAULT_AUTO_FIELD, PASSWORD_HASHERS, SECRET_KEY, USE_TZ, TEST_RUNNER
+DATABASES = {
+    alias: {
+        "ENGINE": "django.db.backends.mysql",
+        "NAME": name,
+        "USER": os.environ["BRIAR_SOCKET_USER"],
+        "HOST": os.environ["BRIAR_SOCKET_PATH"],
+        "OPTIONS": {"charset": "utf8mb4"},
+    }
+    for alias, name in (("default", "briar_tz"), ("other", "briar_tz_other"))
+}
+PY
+cd "$tests"
+env -i HOME="$db" PATH="$PATH" LANG=C.UTF-8 LD_LIBRARY_PATH="$LD_LIBRARY_PATH" TMPDIR="$db" \
+    PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 \
+    PYTHONPATH="$db:$tests/..:$bridge:$bridge/../scripts:$usr/lib/python3/dist-packages" \
+    BRIAR_REASONS="$out/skip-reasons.json" BRIAR_SOCKET_PATH="$sock" BRIAR_SOCKET_USER="$who" BRIAR_RUNTIME_CSV="$out/runtime.csv" \
+    "$python" -B -u runtests.py --parallel=1 --verbosity=2 --settings=dbtimezone_settings \
+    "${labels[@]}" > "$out/replay.log" 2>&1
+tail -10 "$out/replay.log"
