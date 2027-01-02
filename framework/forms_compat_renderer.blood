@@ -1,0 +1,160 @@
+namespace briar
+
+// Adapted from django/forms/{renderers,models}.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Directory selection for trusted installed applications. Jinja2 selects
+/// the jinja2/ tree. Templates still use the native Django syntax engine,
+/// so only shared syntax is supported, not arbitrary Jinja2 expressions.
+pub enum FormTemplateSource {
+    DjangoTemplates,
+    TemplatesSetting(TemplateBackendConfig),
+    Jinja2,
+}
+
+pub fn FormRenderer.installed(source: FormTemplateSource, applications: [str]) -> FormRenderer
+    needs { std.sys.Fs } fails { TemplateLoadError,TemplateError,std.sys.IoError,std.Malformed } {
+    let roots: Vec<str> = []
+    for path in applications {
+        if !std.path.is_abs(path) { fail TemplateLoadError { failure: .Configuration,
+            message: "Expected absolute installed application directories." } }
+        roots.push(std.path.normalize(path))
+    }
+    if source is .Jinja2 {
+        let directories: Vec<str> = []
+        for app in roots {
+            let path = std.path.join(app,"jinja2")
+            if std.sys.Fs.exists(path)? { directories.push(move path) }
+        }
+        let engine = Templates.new()
+        let _ = engine.load_directories(directories,.AppDirectories)?
+        return FormRenderer { engine: move engine }
+    }
+    let settings = if source is .TemplatesSetting(config) { config.clone() } else { TemplateBackendConfig { app_dirs: true } }
+    if settings.kind != .Django { fail TemplateLoadError { failure: .Configuration,
+        message: "A Django-compatible form template engine is required." } }
+    let backend = settings.build(roots)?
+    FormRenderer { engine: move backend.templates }
+}
+
+pub fn FormRenderer.get_template(mut renderer: FormRenderer,name: str) -> LoadedTemplate fails { TemplateError } {
+    renderer.engine.get_template(name)?
+}
+
+// Template engines may carry application callbacks. Keep the immutable
+// engine snapshot local and share only the renderer's mutable configuration.
+priv struct SharedRendererConfig {
+    form: str,
+    formset: str,
+    field: str,
+    errors: str,
+    error_dict: str,
+}
+
+/// A factory shares the actual renderer configuration with every opened
+/// formset. Rendering takes a consistent snapshot once per call.
+pub linear struct SharedFormRenderer {
+    priv state: std.sync.Shared<std.sync.Mutex<SharedRendererConfig>>,
+    priv engine: Templates,
+}
+
+pub fn SharedFormRenderer.new(move renderer: FormRenderer) -> SharedFormRenderer {
+    let names = SharedRendererConfig { form: move renderer.form_template_name,formset: move renderer.formset_template_name,
+        field: move renderer.field_template_name,errors: move renderer.error_template_name,error_dict: move renderer.error_dict_template_name }
+    SharedFormRenderer { state: std.sync.Shared.new_mutex<SharedRendererConfig>(move names),engine: move renderer.engine }
+}
+
+pub fn SharedFormRenderer.share(renderer: SharedFormRenderer) -> SharedFormRenderer {
+    SharedFormRenderer { state: renderer.state.share(),engine: renderer.engine.clone() }
+}
+
+pub fn SharedFormRenderer.references(renderer: SharedFormRenderer) -> u64 { renderer.state.strong_count() }
+
+pub fn SharedFormRenderer.snapshot(renderer: SharedFormRenderer) -> FormRenderer {
+    let cfg = renderer.state.with_mutex(|mut value: SharedRendererConfig| -> SharedRendererConfig { value.clone() })
+    FormRenderer { engine: renderer.engine.clone(),form_template_name: move cfg.form,formset_template_name: move cfg.formset,
+        field_template_name: move cfg.field,error_template_name: move cfg.errors,error_dict_template_name: move cfg.error_dict }
+}
+
+pub fn SharedFormRenderer.use_form_template(renderer: SharedFormRenderer,name: str) fails { TemplateError } {
+    if !name.is_empty() {
+        let engine = renderer.engine.clone()
+        let _ = engine.get_template(name)?
+    }
+    renderer.state.with_mutex(|mut value: SharedRendererConfig| { value.form = name.clone() })
+}
+
+pub fn SharedFormRenderer.close(move renderer: SharedFormRenderer) {
+    let SharedFormRenderer { state,.. } = move renderer
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub linear struct SharedModelForm {
+    pub form: ModelForm,
+    pub renderer: SharedFormRenderer,
+}
+
+pub fn ModelForm.using_renderer(model: Model, options: ModelFormOptions,renderer: SharedFormRenderer)
+    -> SharedModelForm fails { ModelFormError } {
+    let form = ModelForm.new(model,options)?
+    SharedModelForm { form: move form,renderer: renderer.share() }
+}
+
+pub fn SharedModelForm.present(binding: SharedModelForm) -> RenderedForm {
+    let form = binding.form
+    let presented = PresentedForm { name: form.config.name.clone(),prefix: form.config.prefix.clone(),
+        fields: form.bound_fields(),uploads: Map.new(),cleaned: Map.new(),bound: form.fields.bound,
+        non_field_errors: form.fields.error_list("") }
+    presented.with_renderer(FormRenderOptions {},.Some(binding.renderer.snapshot()))
+}
+
+pub fn SharedModelForm.close(move binding: SharedModelForm) {
+    let SharedModelForm { renderer,.. } = move binding
+    SharedFormRenderer.close(move renderer)
+}
+
+pub linear struct SharedFormSetFactory {
+    pub factory: ModelFormSetFactory,
+    pub renderer: SharedFormRenderer,
+}
+
+pub fn SharedFormRenderer.modelformset_factory(renderer: SharedFormRenderer,model: Model,fields: ModelFormOptions,
+    options: FormSetOptions = FormSetOptions {},edit_only: bool = false) -> SharedFormSetFactory fails { ModelFormError } {
+    let factory = modelformset_factory(model,fields,options,edit_only)?
+    SharedFormSetFactory { factory: move factory,renderer: renderer.share() }
+}
+
+pub fn SharedFormRenderer.inlineformset_factory(renderer: SharedFormRenderer,parent: Model,child: Model,fields: ModelFormOptions,
+    options: FormSetOptions = FormSetOptions { extra: 3,can_delete: true },fk_name: str = "",edit_only: bool = false,
+    app_label: str = "") -> SharedFormSetFactory fails { ModelFormError } {
+    let factory = inlineformset_factory(parent,child,fields,options,fk_name,edit_only,app_label)?
+    SharedFormSetFactory { factory: move factory,renderer: renderer.share() }
+}
+
+pub linear struct SharedModelBatch {
+    pub batch: ModelBatch,
+    pub renderer: SharedFormRenderer,
+}
+
+pub fn SharedFormSetFactory.open(factory: SharedFormSetFactory,mut db: bsqlite.Database,
+    parent_id: Option<i64> = .None,queryset: Option<QuerySet> = .None,
+    initial: [Vec<(str,str)>] = [],save_as_new: bool = false) -> SharedModelBatch
+    needs { std.sys.Fs } fails { bsqlite.Error,FormSetError } {
+    let batch = factory.factory.open(mut db,parent_id,queryset,initial,save_as_new)?
+    SharedModelBatch { batch: move batch,renderer: factory.renderer.share() }
+}
+
+pub fn SharedFormSetFactory.close(move factory: SharedFormSetFactory) {
+    let SharedFormSetFactory { renderer,.. } = move factory
+    SharedFormRenderer.close(move renderer)
+}
+
+pub fn SharedModelBatch.present(binding: SharedModelBatch,mut db: bsqlite.Database,children: FormRenderOptions = FormRenderOptions {})
+    -> RenderedModelBatch needs { std.sys.Fs } fails { bsqlite.Error,FormSetViewError } {
+    binding.batch.with_renderers(mut db,children,.Some(binding.renderer.snapshot()))?
+}
+
+pub fn SharedModelBatch.close(move binding: SharedModelBatch) {
+    let SharedModelBatch { renderer,.. } = move binding
+    SharedFormRenderer.close(move renderer)
+}
