@@ -36,6 +36,11 @@ python3 scripts/test_review_discovery.py
 python3 scripts/test_remaining.py
 python3 scripts/test_redis_startup.py
 python3 scripts/test_qualify_local.py
+python3 scripts/test_oracle_union.py
+python3 scripts/test_runner_evidence.py
+python3 scripts/check_runner_evidence.py
+python3 scripts/test_depth_screen.py
+python3 scripts/audit_test_depth.py
 python3 scripts/test_unconditional.py
 python3 scripts/test_project_workflow.py
 python3 compatibility/port_status.py --check-index

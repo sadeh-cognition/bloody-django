@@ -10,6 +10,8 @@ Briar is an experimental web framework written in Blood. It comes with a local P
 
 ## Inspect the Django comparison
 
+The [test depth review](docs/test-depth.md) tracks 41 replacements outside the historical shared pairs and a separate list of 905 cases selected for review. The [static asset guide](docs/static-postprocessing.md) describes the optional Django-compatible content naming mode.
+
 The [verification checkpoint](docs/verification-checkpoint.md) separates test results and local deployment exercises from release approval. The [application review](docs/application-surface.md) links twelve feature areas to Blood APIs and outstanding limits. The [Oracle project helper](docs/oracle.md#use-the-public-driver-in-a-generated-project) and [spatial consumer](docs/spatial-project.md) are optional.
 
 The [open list](compatibility/reports/combined-outstanding.csv) and
@@ -90,7 +92,7 @@ Visit [Notebook](http://127.0.0.1:8000/). The generator requires a new directory
 | Optional GIS utilities | [Measurements, envelopes, coordinate lists, geometry validation and GDAL driver lookup](docs/gis.md) |
 | Time zones and reloading | [Date rendering and decorated forms](docs/zone-rendering.md) · [Watchman](docs/watchman.md) |
 | Optional local services | [MariaDB queries and schema plans](docs/mariadb.md) · [Redis](redis/README.md) · [Memcached](memcached/README.md) · [Browser comparisons](docs/changelist.md) |
-| Oracle backend comparisons | [Run the disposable XE profiles](docs/oracle.md) · [OCI sessions](docs/oracle-driver.md) · [SQL and schema operations](docs/oracle-operations.md) |
+| Oracle backend comparisons | [Run the XE and Free profiles](docs/oracle.md) · [OCI sessions](docs/oracle-driver.md) · [SQL and schema operations](docs/oracle-operations.md) |
 | PostgreSQL adapter and verification | [Feature guides, known limits and replay instructions](docs/postgres-ports.md) |
 | Native Django test ports | [Test mapping and remaining work](docs/porting.md) · [Source-by-source results](compatibility/reports/port-status.csv) · [SQLite executions by area](compatibility/reports/runtime-areas.csv) · [Replacement audit](docs/placeholder-audit.md) |
 | Python reference app and HTTP comparisons | [Test harness](compatibility/README.md) · [Recorded results](docs/reference.md) |
@@ -103,11 +105,11 @@ Use Python 3.12 and [uv](https://docs.astral.sh/uv/) in addition to the build to
 bash scripts/verify.sh
 ```
 
-The [tracing](docs/runtime-tracing.md) and [GIS runtime](docs/gis-runtime.md) comparisons require GDB with Python and permission to debug a child process. The [paired controls](docs/control-pairs.md) replay all 14 shared-body originals and compare additional independent inputs.
+The [tracing](docs/runtime-tracing.md) and [GIS runtime](docs/gis-runtime.md) comparisons require GDB with Python and permission to debug a child process. The [paired controls](docs/control-pairs.md) replay 14 formerly shared tests. The negative controls distinguish opposite members of each pair. The [skip replay](docs/unconditional-skips.md) checks five explicit skips and their underlying contracts.
 
 The combined verification with `--postgres` also runs the [GIS suite](docs/gis.md), which requires `libgdal-dev`, `libgeos-dev`, `libspatialite-dev`, `libsqlite3-dev`, `libsqlite3-mod-spatialite` and `binutils` on Ubuntu 24.04. The [gettext checks](docs/gettext.md) use the Ubuntu `gettext` package. Combined verification also installs the pinned Python dependencies temporarily for the [documentation replay](docs/admin-docs.md) and [local SMTP comparison](docs/smtp.md). For the additional browser and PostgreSQL checks, install the Playwright browser shown in the [compatibility guide](compatibility/README.md) and have local Docker images for `postgres:16` and `postgres:17`. For the loopback proxy test, make Nginx and OpenSSL available on the command path or set `NGINX` to the Nginx binary. Run `bash scripts/verify.sh --browser --postgres --gettext --edge --load` for the complete local checks, including a two-minute read/write test and the [operating checks](docs/operations.md). The [CI workflow](.github/workflows/verify.yml) defines the same checks for a Linux runner.
 
-Combined runs also replay [local service comparisons](docs/optional-ports.md) with a pinned Chrome Headless Shell, private database and cache processes. Run as an ordinary user. They require a writable temporary directory and downloads of verified archives. The [older SQLite build](docs/sqlite-reference.md) requires GCC and Ubuntu’s system Python. The [GDAL 3.10](gdal39/README.md) profile requires `libseccomp2`. The [Firebird and ClickHouse checks](thirdparty/README.md) use two additional pinned containers. The [Oracle comparisons](docs/oracle.md) use a disposable full XE 21.3 image and a local OCI client extracted only for the run. The [PostGIS runner](docs/postgis.md) retrieves a pinned image if absent. See [database versions](docs/database-versions.md) for private socket checks and [Windows paths](docs/windows-paths.md) for reproducing the Windows reference separately.
+Combined runs also replay [local service comparisons](docs/optional-ports.md) with a pinned Chrome Headless Shell, private database and cache processes. Run as an ordinary user. They require a writable temporary directory and downloads of verified archives. The [older SQLite build](docs/sqlite-reference.md) requires GCC and Ubuntu’s system Python. The [GDAL 3.10](gdal39/README.md) profile requires `libseccomp2`. The [Firebird and ClickHouse checks](thirdparty/README.md) use two additional pinned containers. The [Oracle comparisons](docs/oracle.md) use disposable XE 21.3 and Free 23.26.3 images (about 17 GB combined) and an OCI 21.3 client extracted only for the run. The [PostGIS runner](docs/postgis.md) retrieves a pinned image if absent. See [database versions](docs/database-versions.md) for private socket checks and [Windows paths](docs/windows-paths.md) for reproducing the Windows reference separately.
 
 ## Package the checked build
 
