@@ -1,0 +1,252 @@
+namespace migrationwriter
+
+// Adapted from django/db/migrations/writer.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See ../compatibility/LICENSE.Django.
+
+@derive(std.Eq, std.Show)
+pub enum WriterError {
+    Identifier(str),
+    Signature(str),
+    Argument(str),
+    Depth,
+}
+
+/// A custom module and the public django.db.migrations namespace are distinct,
+/// even when both provide a class with the same name.
+pub enum Origin { Custom(str), Django }
+
+/// Declare the Python constructor in order. Optional parameters are omitted
+/// when absent. An explicit Value.Null is different from an omitted argument.
+pub struct Parameter {
+    pub name: str,
+    pub optional: bool = false,
+    pub keyword_only: bool = false,
+    pub expand: bool = false,
+}
+
+pub struct Signature {
+    pub origin: Origin,
+    pub name: str,
+    pub parameters: Vec<Parameter> = [],
+}
+
+/// Values have no raw Python source variant. Module paths identify trusted
+/// application classes. Text and dictionary keys are serialized as literals.
+pub enum Value {
+    Null,
+    Boolean(bool),
+    Integer(i64),
+    Text(str),
+    List(Vec<Value>),
+    Tuple(Vec<Value>),
+    Dict(Vec<(str, Value)>),
+    Operation(Operation),
+}
+
+pub struct Operation {
+    pub signature: Signature,
+    pub args: Vec<Value> = [],
+    pub kwargs: Vec<(str, Value)> = [],
+}
+
+pub struct Serialized {
+    pub source: str,
+    pub imports: Vec<str>,
+}
+
+pub struct Migration {
+    pub operations: Vec<Operation> = [],
+    pub dependencies: Vec<(str, str)> = [],
+    pub initial: bool = false,
+}
+
+priv fn identifier(name: str) fails { WriterError } {
+    if name.is_empty() { fail WriterError.Identifier(name.clone()) }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '_' && !std.text.is_ascii_alpha(c) && !(i > 0 && std.text.is_ascii_digit(c)) {
+            fail WriterError.Identifier(name.clone())
+        }
+    }
+    for word in ["False", "None", "True", "and", "as", "assert", "async", "await", "break",
+        "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from",
+        "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass",
+        "raise", "return", "try", "while", "with", "yield"] {
+        if name == word { fail WriterError.Identifier(name.clone()) }
+    }
+}
+
+priv fn qualified(signature: Signature, mut imports: Vec<str>) -> str fails { WriterError } {
+    identifier(signature.name)?
+    if signature.origin is .Custom(module) {
+        if module.is_empty() || module == "migrations" || module.starts_with("migrations.") {
+            fail WriterError.Identifier(module.clone())
+        }
+        for part in module.split(".") { identifier(part)? }
+        let line = "import $module"
+        if !imports.contains(line) { imports.push(move line) }
+        return "$module.${signature.name}"
+    }
+    "migrations.${signature.name}"
+}
+
+// Bind by constructor position before emission. Iterate the signature to
+// render keywords in declaration order, independent of the caller's order.
+priv fn bind(operation: Operation) -> Vec<(Parameter, Value)> fails { WriterError } {
+    let names: Vec<str> = []
+    let named_only = false
+    let has_default = false
+    let result: Vec<(Parameter, Value)> = []
+    let params = operation.signature.parameters
+    if operation.args.len() > params.len() { fail WriterError.Argument("Too many positional arguments.") }
+    for i in 0..params.len() {
+        let param = params[i]
+        let name = param.name
+        identifier(name)?
+        if names.contains(name) || (!param.keyword_only && (named_only || (!param.optional && has_default))) {
+            fail WriterError.Signature(name.clone())
+        }
+        names.push(name.clone())
+        if param.keyword_only { named_only = true }
+        if param.optional { has_default = true }
+        let value: Option<Value> = .None
+        if i < operation.args.len() {
+            if param.keyword_only { fail WriterError.Argument("Keyword-only parameter '$name'.") }
+            value = .Some(operation.args[i].clone())
+        }
+        for (key, argument) in operation.kwargs {
+            if key != name { continue }
+            if value.is_some() { fail WriterError.Argument("Multiple values for '$name'.") }
+            value = .Some(argument.clone())
+        }
+        if value is .Some(item) { result.push((param.clone(), item.clone())) }
+        else if !param.optional { fail WriterError.Argument("Missing argument '$name'.") }
+    }
+    for (key, _) in operation.kwargs {
+        if !names.contains(key) { fail WriterError.Argument("Unknown argument '$key'.") }
+    }
+    result
+}
+
+priv fn quoted(text: str) -> str {
+    let mark = if text.contains("'") && !text.contains("\"") { "\"" } else { "'" }
+    let out = mark.clone()
+    let hex = "0123456789abcdef"
+    for ch in text.chars() {
+        let point: u32 = ch
+        let n = point.to_u64()
+        if n == 9 { out.push("\\t") }
+        else if n == 10 { out.push("\\n") }
+        else if n == 13 { out.push("\\r") }
+        else if n < 32 || (n >= 127 && n <= 160) || n == 173 {
+            let a = n / 16
+            let b = n % 16
+            out.push("\\x${hex[a..a+1]}${hex[b..b+1]}")
+        } else {
+            if n == 92 || (n == 39 && mark == "'") || (n == 34 && mark == "\"") { out.push("\\") }
+            std.text.push_char(mut out, ch)
+        }
+    }
+    out.push(mark)
+    out
+}
+
+priv fn collection(items: Vec<str>, left: str, right: str, expand: bool, level: u64) -> str {
+    if !expand { return "$left${std.text.join(items, ", ")}$right" }
+    let pad = "    ".repeat(level)
+    let out = "$left\n"
+    for item in items { out.push("${pad}    $item,\n") }
+    out.push("$pad$right")
+    out
+}
+
+priv fn sequence(values: [Value], tuple: bool, expand: bool, level: u64, depth: u64, mut imports: Vec<str>)
+    -> str fails { WriterError } {
+    let parts: Vec<str> = []
+    let next = if expand { level + 1 } else { level }
+    for item in values { parts.push(literal(item, false, next, depth+1, mut imports)?) }
+    if tuple && !expand {
+        let end = if values.len == 1 { ",)" } else { ")" }
+        return collection(parts, "(", end, false, level)
+    }
+    collection(parts, "[", "]", expand, level)
+}
+
+priv fn literal(value: Value, expand: bool, level: u64, depth: u64, mut imports: Vec<str>)
+    -> str fails { WriterError } {
+    if depth > 64 { fail WriterError.Depth }
+    match value {
+        .Null => "None",
+        .Boolean(flag) => if flag { "True" } else { "False" },
+        .Integer(number) => "$number",
+        .Text(text) => quoted(text),
+        .Operation(item) => call_source(item, level, depth+1, mut imports)?,
+        .List(values) => sequence(values, false, expand, level, depth, mut imports)?,
+        .Tuple(values) => sequence(values, true, expand, level, depth, mut imports)?,
+        .Dict(entries) => {
+            let keys: Vec<str> = []
+            let parts: Vec<str> = []
+            let next = if expand { level + 1 } else { level }
+            for (key, item) in entries {
+                if keys.contains(key) { fail WriterError.Argument("Duplicate dictionary key.") }
+                keys.push(key.clone())
+                let text = literal(item, false, next, depth+1, mut imports)?
+                parts.push("${quoted(key)}: $text")
+            }
+            if !expand { parts.sort() }
+            collection(parts, "{", "}", expand, level)
+        },
+    }
+}
+
+priv fn call_source(operation: Operation, level: u64, depth: u64, mut imports: Vec<str>)
+    -> str fails { WriterError } {
+    if depth > 64 { fail WriterError.Depth }
+    let name = qualified(operation.signature, mut imports)?
+    let arguments = bind(operation)?
+    let pad = "    ".repeat(level)
+    let output = "$name(\n"
+    for (param, item) in arguments {
+        let text = literal(item, param.expand, level+1, depth+1, mut imports)?
+        output.push("${pad}    ${param.name}=$text,\n")
+    }
+    output.push("$pad)")
+    output
+}
+
+/// Serialize a single operation including its trailing comma and the set of
+/// required custom imports, sorted for deterministic output.
+pub fn Operation.serialize(operation: Operation, indentation: u64 = 2) -> Serialized fails { WriterError } {
+    if indentation > 64 { fail WriterError.Depth }
+    let imports: Vec<str> = []
+    let call = call_source(operation, indentation, 0, mut imports)?
+    let pad = "    ".repeat(indentation)
+    imports.sort()
+    Serialized { source: "$pad$call,", imports: move imports }
+}
+
+/// Headerless migration module. Avoids reading the system clock or executing
+/// Python. Operations retain input order. Dependencies have a stable order.
+pub fn Migration.render(migration: Migration) -> str fails { WriterError } {
+    let imports: Vec<str> = []
+    let body = ""
+    for operation in migration.operations {
+        let call = call_source(operation, 2, 0, mut imports)?
+        body.push("        $call,\n")
+    }
+    imports.sort()
+    let output = ""
+    for line in imports { output.push("$line\n") }
+    output.push("from django.db import migrations\n\n\nclass Migration(migrations.Migration):\n\n")
+    if migration.initial { output.push("    initial = True\n\n") }
+    output.push("    dependencies = [\n")
+    let deps: Vec<str> = []
+    for (app, name) in migration.dependencies {
+        if app == "__setting__" { fail WriterError.Argument("Swappable dependencies require settings.") }
+        deps.push("        (${quoted(app)}, ${quoted(name)}),\n")
+    }
+    deps.sort()
+    for line in deps { output.push(line) }
+    output.push("    ]\n\n    operations = [\n${body}    ]\n")
+    output
+}

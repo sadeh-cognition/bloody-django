@@ -43,4 +43,4 @@ Use a fresh output directory. The four checks run in native release and AddressS
 python3 scripts/check_migration_depth.py --reports /tmp/briar-migration-evidence
 ~~~
 
-This runs 24 release and 24 AddressSanitizer probes against a private copy of the framework. The generated `cases.csv` links them to 34 of 44 screened migration writer examples. It identifies ten cases that require custom signatures or imports outside this suite. `summary.json` binds both reports to their sources. Keep these observations separate from the original named adaptations.
+This runs 24 release and 24 AddressSanitizer probes against a private copy of the framework. The generated `cases.csv` links them to 34 of 44 screened migration writer examples. The other ten cases use the separate [typed migration writer](../migrationwriter/README.md). Its consumer checks exact source text and imports against the pinned Django fixtures. The report lists each separate comparison by name. `summary.json` binds both reports to their sources. Keep these observations separate from the original named adaptations.

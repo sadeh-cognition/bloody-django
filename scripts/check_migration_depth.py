@@ -100,17 +100,17 @@ CASES = {
         "renamed_referenced_m2m_model_case",
         "Resolve the canonical referenced target after applying a model rename."),
 }
-UNSUPPORTED = {
-    "args_kwargs_signature": "A custom signature must bind positional arguments to names and deduplicate import paths.",
-    "args_signature": "No reflection over a custom operation constructor or module import.",
-    "empty_signature": "Custom zero-argument operations need a qualified module and multiline formatting.",
-    "expand_args_signature": "No expand_args list handling or custom module import.",
-    "keyword_only_args_signature": "No positional and keyword-only constructor introspection.",
-    "kwargs_signature": "No custom constructor defaults or qualified import resolution.",
-    "multiline_args_signature": "No custom constructor string escaping and named multiline argument handling.",
-    "nested_args_signature": "Nested custom operations and their import sets are not represented.",
-    "nested_operation_expand_args_signature": "No recursive list expansion for custom operations and imports.",
-    "custom_operation": "The typed MigrationProgram renderer cannot import arbitrary custom operation classes.",
+CUSTOM_WRITER = {
+    "args_kwargs_signature",
+    "args_signature",
+    "empty_signature",
+    "expand_args_signature",
+    "keyword_only_args_signature",
+    "kwargs_signature",
+    "multiline_args_signature",
+    "nested_args_signature",
+    "nested_operation_expand_args_signature",
+    "custom_operation",
 }
 
 
@@ -122,7 +122,7 @@ def coverage():
     mapping = {}
     for probe, (short_names, note) in CASES.items():
         for key in short_names.split():
-            if key in mapping or key in UNSUPPORTED:
+            if key in mapping or key in CUSTOM_WRITER:
                 raise ValueError("Duplicate case " + key)
             mapping[key] = (PREFIX + probe, note)
     with SCREEN.open(encoding="utf-8", newline="") as stream:
@@ -130,8 +130,9 @@ def coverage():
     result = []
     for row in rows:
         key = row["method"].rsplit(".test_", 1)[-1]
-        if key in UNSUPPORTED:
-            result.append((row["method"], "", "unsupported", UNSUPPORTED[key]))
+        if key in CUSTOM_WRITER:
+            result.append((row["method"], "scripts/check_custom_writer.py", "separate suite",
+                           "Explicit typed signatures. See comparisons.csv from the custom writer replay."))
         else:
             probe, note = mapping.pop(key)
             result.append((row["method"], probe, "supplemental", note))
@@ -166,7 +167,7 @@ def run(folder):
         writer.writerow(("method", "probe", "scope", "evidence_limit"))
         writer.writerows(rows)
     summary = {"source_sha256": ports.evidence_hash(), "probe_sha256": hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
-               "parity_credit": 0, "screened_rows": len(rows), "unsupported": len(UNSUPPORTED), "modes": {}}
+               "parity_credit": 0, "screened_rows": len(rows), "separate_writer_comparisons": len(CUSTOM_WRITER), "modes": {}}
     env = {**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}
     with tempfile.TemporaryDirectory(prefix="briar-migration-probes-") as tmp:
         work = Path(tmp)
