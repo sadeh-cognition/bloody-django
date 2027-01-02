@@ -61,6 +61,7 @@ PATTERNS = (
     "yaml/*.blood", "compatibility/reports/yaml-ports.json",
     "smtp/*.blood", "smtp/manifest/package.blood", "smtp/manifest/package.lock", "compatibility/reports/smtp-ports.json",
     "postgres/*.blood", "postgres/package.lock", "postgres/test_pg.py",
+    "scripts/library_site.blood", "scripts/library_tests.blood",
     "scripts/*.py", "scripts/*.sh", "scripts/consumer_tests.blood", "scripts/consumer_upload_tests.blood", "scripts/consumer_admin_site_tests.blood", "scripts/serializer_wire_probe.blood", "scripts/redis_wire_probe.blood", "scripts/popup_probe.blood", "docs/*.md", "docs/benchmark.json",
     "notices/blood/LICENSE", "notices/blood/THIRD-PARTY-NOTICES.md", "notices/blood/UNICODE-LICENSE.txt",
     "compatibility/.python-version", "compatibility/LICENSE.Unicode",

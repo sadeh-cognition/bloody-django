@@ -34,6 +34,7 @@ python3 scripts/test_replay_skips.py
 python3 scripts/test_review_matches.py
 python3 scripts/test_review_discovery.py
 python3 scripts/test_remaining.py
+python3 scripts/test_project_workflow.py
 python3 compatibility/port_status.py --check-index
 python3 scripts/outstanding.py
 cd "$ROOT/framework"
@@ -62,6 +63,7 @@ python3 scripts/check_serializer_data.py
 python3 scripts/check_staticfiles.py
 python3 scripts/check_mail.py
 python3 scripts/check_apps.py
+(cd compatibility && uv run --locked python -B ../scripts/check_project_workflow.py)
 python3 -B scripts/test_snapshot.py
 python3 -B scripts/check_snapshot.py
 if (( edge )); then

@@ -24,9 +24,13 @@ See [verification scope and remaining limitations](verification-scope.md) for th
 - [The HTTPS test](../scripts/check_deployment.py) checks redirects, allowed hosts, session protection, rate limiting, database integrity and recovery on loopback. [The load test](../scripts/check_load.py) compares confirmed writes with persisted votes.
 - [HTTP account checks](../scripts/check_accounts.py) exercise a member account across password changes, two sessions, administrative activation and revocation, a server restart and worker mode.
 - [Application checks](../scripts/check_apps.py) cover migration generation, local mail, task dispatch, content negotiation, asset caching, XML publication, invalid input handling, restoring a database to a separate file and an independent Notebook server.
-- [GIS utilities](gis.md) add unit conversions, bounding boxes, coordinate lists, geometry fields, WKT and WKB conversion, GeoJSON handling, GEOS topology operations, GDAL driver lookup and point transformations. Spatial database behavior is still unverified.
+- [GIS utilities](gis.md) add unit conversions, bounding boxes, coordinate lists, geometry fields, WKT and WKB conversion, GeoJSON handling, GEOS topology operations, GDAL driver lookup and point transformations. See the [application review](application-surface.md) for the limits of SpatiaLite, [PostGIS](postgis.md) and [Oracle Spatial](oracle.md) evidence.
 - [PostgreSQL tests](../postgres/postgres_tests.blood) exercise the optional adapter against disposable servers. The [runner](../postgres/test_pg.py) runs every linked PostgreSQL-only Django definition plus the compound query, aggregation and decimal field reference cases when passed `--upstream`. The HTTP comparison uses separate SQLite databases.
 - [Full Django runs on SQLite and PostgreSQL](reference.md) measure the reference implementation. The runner imports Python classes, settings and backend internals. Python object identity, pickling and Python-only plugin hooks are outside the compatibility target.
+
+## Public interfaces
+
+The [application review and executable library workflow](application-surface.md) map Django entry points to public Blood APIs, supported configurations and remaining limits in each of the 12 feature groups.
 
 ## Rules for extending the comparison suite
 

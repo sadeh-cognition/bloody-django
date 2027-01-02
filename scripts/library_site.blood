@@ -1,0 +1,168 @@
+namespace site
+
+// This is an external application test. Only the generated project's public
+// dependencies are available here. The runner owns the temporary directory.
+priv fn shelf_model() -> briar.Model {
+    briar.Model { table: "shelf", fields: [briar.Field { name: "title",kind: .Text,max_length: 60 }] }
+}
+
+priv fn entry_model() -> briar.Model {
+    briar.Model { table: "entry", fields: [
+        briar.Field { name: "shelf_id",kind: .Foreign("shelf") },
+        briar.Field { name: "owner_id",kind: .Foreign("auth_user") },
+        briar.Field { name: "title",kind: .Text,max_length: 60 },
+        briar.Field { name: "attachment",kind: .Text,max_length: 120 },
+    ] }
+}
+
+priv fn upload_page(req: briar.WebRequest,mut db: bsqlite.Database,root: str) -> http.Response
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error } {
+    let chain = briar.AuthBackends.new([briar.AuthBackend.database()]) ?? return http.Response.status(500)
+    let user = chain.current_user(mut db,req.cookie("sessionid") ?? "")?
+    if !user.is_authenticated() { return http.Response.status(403) }
+    if req.method == .Get {
+        let catalog = briar.Catalog.new()
+        catalog.add("fr","Add a book","Ajouter un livre")
+        let ctx = briar.Context.new()
+        ctx.localize(catalog,"fr")
+        ctx.set("csrf_token",req.csrf_token)
+        let html = briar.render_template(r#"{% load i18n %}<form method="post" enctype="multipart/form-data">{% csrf_token %}<label>{% translate "Add a book" %}</label><input name="title"><input name="attachment" type="file"></form>"#,ctx) ?? return http.Response.status(500)
+        return briar.add_csrf_cookie(briar.page(200,move html),req.csrf_secret,req.secure)
+    }
+    let form = briar.Form.new()
+    form.add(briar.FormField { name: "title",max_length: 60 })
+    form.bind(req.post.entries())
+    if !form.is_valid() || req.files.len() != 1 || req.files[0].field != "attachment" {
+        return http.Response.status(400)
+    }
+    let file = req.files[0]
+    let store = briar.FileStorage.new("$root/media") ?? return http.Response.status(500)
+    let content = briar.ContentFile.new(file.data) ?? return http.Response.status(400)
+    let name = store.save(.Some(file.name.clone()),content) ?? return http.Response.status(400)
+    let _ = entry_model().insert(mut db,[("shelf_id","9"),("owner_id",user.id.clone()),
+        ("title",form.cleaned("title")),("attachment",name)])?
+    briar.redirect_to("/catalog/")
+}
+
+priv layer Library(move root: str): briar.Site
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,briar.PasswordEngine } {
+    fn patterns() -> Vec<briar.Route> {
+        [briar.route("login","/login/",[.Get,.Post]),
+         briar.route("catalog","/catalog/",[.Get]),
+         briar.route("upload","/fr/upload/",[.Get,.Post]),
+         briar.route("member","/staff/auth/user/<int:id>/change/",[.Get,.Post])]
+    }
+    fn respond(req: briar.WebRequest) -> http.Response {
+        let db = briar.open_database("$root/library.sqlite3") ?? return http.Response.status(500)
+        defer bsqlite.Database.close(move db)
+        if req.match_info.name == "login" {
+            if req.method == .Get {
+                let ctx = briar.Context.new()
+                ctx.set("csrf_token",req.csrf_token)
+                let html = briar.render_template("<form method=post>{% csrf_token %}</form>",ctx) ?? return http.Response.status(500)
+                return briar.add_csrf_cookie(briar.page(200,move html),req.csrf_secret,req.secure)
+            }
+            let chain = briar.AuthBackends.new([briar.AuthBackend.database()]) ?? return http.Response.status(500)
+            let user = req.post.get("username") ?? return http.Response.status(400)
+            let password = req.post.get("password") ?? return http.Response.status(400)
+            let key = chain.login(mut db,user,password,req.cookie("sessionid") ?? "") ?? return http.Response.status(500)
+            return briar.session_redirect("/fr/upload/",key ?? return http.Response.status(403),req.secure)
+        }
+        if req.match_info.name == "catalog" {
+            let html = render_catalog(mut db) ?? return http.Response.status(500)
+            return briar.page(200,move html)
+        }
+        if req.match_info.name == "upload" {
+            return upload_page(req,mut db,root) ?? http.Response.status(500)
+        }
+        let site = briar.UserAdminPortal.new("/staff/","staff") ?? return http.Response.status(500)
+        let connection = briar.DatabaseWrapper.sqlite("default",true)
+        let result = site.dispatch(req,mut db,mut connection) ?? return http.Response.status(500)
+        let response = result.response
+        if req.method == .Get && response.status == 200 {
+            return briar.add_csrf_cookie(move response,req.csrf_secret,req.secure)
+        }
+        response
+    }
+}
+
+priv fn prepare_library(root: str,mut db: bsqlite.Database) -> str
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Env,std.sys.Process,briar.PasswordEngine }
+    fails { bsqlite.Error,briar.AdminError,briar.AuthCatalogError,briar.UserManagerError,briar.FixtureError } {
+    let models = briar.auth_models()
+    models.push(briar.backend_session_model())
+    models.push(briar.auth_user_profile_model())
+    models.push(briar.admin_user_dates())
+    models.append_cloned(briar.auth_catalog_models())
+    models.push(shelf_model())
+    models.push(entry_model())
+    briar.db_migrate(mut db,[briar.Migration { version: 1,models }],1)?
+    briar.ensure_catalog_indexes(mut db)?
+    briar.install_admin_log(mut db)?
+    let admin = briar.UserAdminPortal.new("/staff/","staff")?
+    let _ = admin.catalog.create_permissions(mut db)?
+    let codec = briar.FixtureCodec.new([briar.FixtureModel.from_model(shelf_model(),"library.shelf")])?
+    let fixture = briar.FixtureCommand { codec: move codec,directories: [
+        briar.FixtureDirectory { app: "library",root: root.clone() }
+    ] }
+    assert fixture.loaddata(mut db,["shelves"])?.records.len() == 1
+    let manager = briar.UserManager {}
+    let _ = manager.create_superuser(mut db,"curator",.None,.Some("sample curator credential"))?
+    let member = manager.create_user(mut db,"reader",.None,.Some("sample reader credential"))?
+    member.user.id.clone()
+}
+
+priv fn check_rollback(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rolled = try briar.db_atomic(mut db,|mut tx: bsqlite.Database| {
+        assert briar.db_exec(mut tx,"UPDATE entry SET title = ?",["must roll back"])? == 1
+        assert briar.db_rows(mut tx,"SELECT title FROM entry",[])? == [["must roll back"]]
+        let _ = briar.db_exec(mut tx,"INSERT INTO shelf (id,title) VALUES (9,'duplicate')",[])?
+    })
+    assert rolled is .Err(_)
+}
+
+priv fn render_catalog(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let query = "SELECT s.title,e.title,e.attachment,u.username FROM entry e JOIN shelf s ON e.shelf_id=s.id JOIN auth_user u ON e.owner_id=u.id"
+    let rows = briar.db_rows(mut db,query,[])?
+    if rows.len() != 1 { fail bsqlite.Error.NotFound }
+    let ctx = briar.Context.new()
+    ctx.set("shelf",rows[0][0])
+    ctx.set("title",rows[0][1])
+    ctx.set("member",rows[0][3])
+    let html = briar.render_template("<p>{{ shelf }} / {{ title }} / {{ member }}</p>",ctx) ?? fail bsqlite.Error.NotFound
+    html
+}
+
+pub fn main() -> u8 fails { std.sys.IoError,http.RouteConflict,http.WorkerLimitExceeded,bsqlite.Error } {
+    provide { std.sys.Host,briar.PasswordEngine } {
+        let root = std.sys.Env.var("BRIAR_LIBRARY_RUN") ?? return 2
+        let command = std.sys.Env.arg(0) ?? return 2
+        if command == "serve" {
+            let port = std.num.parse_u16(std.sys.Env.arg(1) ?? "") ?? return 2
+            let workers = std.num.parse_u64(std.sys.Env.arg(2) ?? "") ?? return 2
+            let settings = briar.Settings { allowed_hosts: ["library.example"] }
+            provide { Library(move root) } {
+                if workers == 0 { briar.run_server(port,settings)? }
+                else {
+                    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                        briar.run_concurrent(port,settings,workers)?
+                    }
+                }
+            }
+            return 0
+        }
+        let db = briar.open_database("$root/library.sqlite3")?
+        defer bsqlite.Database.close(move db)
+        if command == "seed" {
+            let id = prepare_library(root,mut db) ?? return 3
+            std.sys.Fs.write_atomic("$root/member.txt",std.bytes.of_str(id))?
+            return 0
+        }
+        if command == "rollback" {
+            check_rollback(mut db)?
+            assert briar.admin_log_model().objects().count(mut db)? == 1
+            return 0
+        }
+        2
+    }
+}
