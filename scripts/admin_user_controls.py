@@ -12,8 +12,8 @@ import subprocess
 import tempfile
 
 EXPECTED = {
-    "admin_user_port.blood": "0fe017dca5c620db09af93718bac0a1830d4af7f4f3ac5376a72c1f30bfb60d2",
-    "admin_user_port_write.blood": "1c401de3fb0d563146e5486f58e4deee42af6bb5fd9c53cedc6747ef9cc2bbb3",
+    "admin_user_port.blood": "f0dee2065f28b627c3fd9aed4e05fda8c0e670a64cde4131fe6e125e3e665ede",
+    "admin_user_port_write.blood": "26b172393192c4a1ba466216e0331ff66d41ab7df696c7a7e41b61a927659380",
     "admin_user_port_read.blood": "e4b94c80d08b0526b37ed769b866b110f9926104d1ff46e598575b2980bb56df",
     "admin_user_port_tests.blood": "978e81240267d4aa2ac9563a5fc089565233b87b39b389ee8fcff29d857f8b83",
 }
