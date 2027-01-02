@@ -1,0 +1,544 @@
+namespace briar
+
+/// SQLite table with an ordered tuple key. Field names are physical names.
+/// Aliases map public names (including foreign-key attnames) to columns.
+pub struct CompoundModel {
+    pub table: str,
+    pub fields: Vec<Field>,
+    pub key: Vec<str>,
+    pub aliases: Vec<(str,str)> = [],
+}
+
+pub struct CompoundRelation {
+    pub target: CompoundModel,
+    pub local: Vec<str>,
+    pub remote: Vec<str>,
+}
+
+pub struct CompoundSet {
+    priv model: CompoundModel,
+    priv relation: Option<CompoundRelation> = .None,
+    priv clauses: Vec<str> = [],
+    priv params: Vec<str> = [],
+    priv empty: bool = false,
+    priv order: Vec<str> = [],
+    priv maximum: Option<u64> = .None,
+}
+
+pub struct CompoundResult {
+    pub rows: Vec<Vec<str>>,
+    pub statements: Vec<str>,
+}
+
+pub struct CompoundProjection {
+    pub names: Vec<str>,
+    pub values: Vec<Vec<str>>,
+}
+
+pub fn CompoundProjection.field(row: CompoundProjection, name: str) -> Vec<str> fails { bsqlite.Error } {
+    for i in 0..row.names.len() {
+        if row.names[i] == name { return row.values[i].clone() }
+    }
+    fail bsqlite.Error.NotFound
+}
+
+priv fn ck_physical(m: CompoundModel, name: str) -> str fails { bsqlite.Error } {
+    let candidate = name.clone()
+    for (alias,column) in m.aliases {
+        if alias == name { candidate = column.clone(); break }
+    }
+    for f in m.fields { if f.name == candidate { return move candidate } }
+    fail bsqlite.Error.Usage
+}
+
+priv fn ck_name(m: CompoundModel,name: str) -> str fails { bsqlite.Error } {
+    db_name(ck_physical(m,name)?)?
+}
+
+priv fn ck_key(m: CompoundModel) -> Vec<str> fails { bsqlite.Error } {
+    if m.key.is_empty() { fail bsqlite.Error.Usage }
+    let names: Vec<str> = []
+    for field in m.key {
+        let quoted = ck_name(m,field)?
+        if names.contains(quoted) { fail bsqlite.Error.Usage }
+        names.push(move quoted)
+    }
+    names
+}
+
+pub fn CompoundModel.create_table(m: CompoundModel,mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let fields: Vec<str> = []
+    let key = ck_key(m)?
+    for f in m.fields {
+        if f.nullable && key.contains(db_name(f.name)?) { fail bsqlite.Error.Usage }
+        fields.push(f.definition()?)
+    }
+    fields.push("PRIMARY KEY (${std.text.join(key,", ")})")
+    let _ = db.exec("CREATE TABLE ${db_name(m.table)?} (${std.text.join(fields,", ")})")?
+}
+
+pub fn CompoundModel.objects(m: CompoundModel) -> CompoundSet {
+    CompoundSet { model: m.clone() }
+}
+
+pub fn CompoundSet.related(set: CompoundSet, relation: CompoundRelation) -> CompoundSet fails { bsqlite.Error } {
+    if set.relation.is_some() || relation.local.is_empty() || relation.local.len() != relation.remote.len() {
+        fail bsqlite.Error.Usage
+    }
+    for i in 0..relation.local.len() {
+        let _ = ck_name(set.model,relation.local[i])?
+        let _ = ck_name(relation.target,relation.remote[i])?
+    }
+    let result = set.clone()
+    result.relation = .Some(relation.clone())
+    result
+}
+
+priv fn ck_ref(set: CompoundSet, field: str, related: bool) -> str fails { bsqlite.Error } {
+    if related {
+        let rel = set.relation.clone() ?? fail bsqlite.Error.Usage
+        return "peer.${ck_name(rel.target,field)?}"
+    }
+    "base.${ck_name(set.model,field)?}"
+}
+
+priv fn ck_sequence(set: CompoundSet, fields: [str], related: bool) -> Vec<str> fails { bsqlite.Error } {
+    let cols: Vec<str> = []
+    for name in fields {
+        if name == "pk" {
+            if related {
+                let .Some(rel) = set.relation else { fail bsqlite.Error.Usage }
+                for field in ck_key(rel.target)? { cols.push("peer.$field") }
+            } else {
+                for field in ck_key(set.model)? { cols.push("base.$field") }
+            }
+        } else if name == "related" {
+            let .Some(rel) = set.relation else { fail bsqlite.Error.Usage }
+            for field in rel.local { cols.push(ck_ref(set,field,false)?) }
+        } else {
+            cols.push(ck_ref(set,name,related)?)
+        }
+    }
+    if cols.is_empty() { fail bsqlite.Error.Usage }
+    move cols
+}
+
+priv fn ck_clause(set: CompoundSet, clause: str, params: [str]) -> CompoundSet {
+    let result = set.clone()
+    result.clauses.push("($clause)")
+    for value in params { result.params.push(value.clone()) }
+    result
+}
+
+/// Lexicographic comparisons, expanded for engines without tuple lookup support.
+priv fn ck_compare(cols: [str],op: Lookup,values: [str],mut args: Vec<str>)
+    -> str fails { bsqlite.Error } {
+    if cols.len != values.len || cols.is_empty() { fail bsqlite.Error.Usage }
+    let terms: Vec<str> = []
+    let equality = op == .Eq || op == .Ne
+    for i in 0..cols.len {
+        let parts: Vec<str> = []
+        if !equality {
+            for j in 0..i {
+                parts.push("${cols[j]} = ?")
+                args.push(values[j].clone())
+            }
+        }
+        let comparison = if equality { "=" } else if i + 1 == cols.len { db_comparison(op)? }
+            else if op == .Lt || op == .Lte { "<" } else { ">" }
+        parts.push("${cols[i]} $comparison ?")
+        args.push(values[i].clone())
+        terms.push("(${std.text.join(parts," AND ")})")
+    }
+    let expr = std.text.join(terms, if equality { " AND " } else { " OR " })
+    if op == .Ne { "NOT ($expr)" } else { move expr }
+}
+
+pub fn CompoundSet.compare(set: CompoundSet,op: Lookup,key: [str],related: bool = false)
+    -> CompoundSet fails { bsqlite.Error } {
+    let cols = ck_sequence(set,["pk"],related)?
+    let args: Vec<str> = []
+    let expression = ck_compare(cols,op,key,mut args)?
+    ck_clause(set,expression,args)
+}
+
+pub fn CompoundSet.filter(set: CompoundSet,field: str,op: Lookup,value: str,related: bool = false,
+    exclude: bool = false) -> CompoundSet fails { bsqlite.Error } {
+    let col = ck_ref(set,field,related)?
+    if op == .IContains || op == .EndsWith {
+        let escaped = value.replace("!","!!").replace("%","!%").replace("_","!_")
+        let pattern = if op == .IContains { "%$escaped%" } else { "%$escaped" }
+        let condition = "$col LIKE ? ESCAPE '!'"
+        return ck_clause(set, if exclude { "NOT ($condition) OR $col IS NULL" } else { condition.clone() }, [pattern])
+    }
+    let cmp = db_comparison(op)?
+    let condition = "$col $cmp ?"
+    ck_clause(set, if exclude { "NOT ($condition) OR $col IS NULL" } else { condition.clone() }, [value.clone()])
+}
+
+pub fn CompoundSet.foreign_key(set: CompoundSet,key: [str]) -> CompoundSet fails { bsqlite.Error } {
+    let cols = ck_sequence(set,["related"],false)?
+    let args: Vec<str> = []
+    let expr = ck_compare(cols,.Eq,key,mut args)?
+    ck_clause(set,expr,args)
+}
+
+pub fn CompoundSet.is_null(set: CompoundSet,yes: bool,related: bool = false) -> CompoundSet fails { bsqlite.Error } {
+    let cols = ck_sequence(set,["pk"],related)?
+    let tests: Vec<str> = []
+    for col in cols { tests.push(if yes { "$col IS NULL" } else { "$col IS NOT NULL" }) }
+    ck_clause(set,std.text.join(tests,if yes { " OR " } else { " AND " }),[])
+}
+
+pub fn CompoundSet.one_of(set: CompoundSet,keys: [Vec<str>],related: bool = false)
+    -> CompoundSet fails { bsqlite.Error } {
+    let cols = ck_sequence(set,["pk"],related)?
+    if keys.is_empty() {
+        let result = set.clone()
+        result.empty = true
+        return result
+    }
+    let terms: Vec<str> = []
+    let args: Vec<str> = []
+    for key in keys { terms.push("(${ck_compare(cols,.Eq,key,mut args)?})") }
+    ck_clause(set,std.text.join(terms," OR "),args)
+}
+
+pub fn CompoundSet.one_of_nullable(set: CompoundSet,keys: [Vec<Option<str>>])
+    -> CompoundSet fails { bsqlite.Error } {
+    let keep: Vec<Vec<str>> = []
+    for key in keys {
+        if key.len() != set.model.key.len() { fail bsqlite.Error.Usage }
+        let parts: Vec<str> = []
+        for v in key { if v is .Some(value) { parts.push(value.clone()) } }
+        if parts.len() == key.len() { keep.push(move parts) }
+    }
+    set.one_of(keep)?
+}
+
+pub fn CompoundSet.order_by(set: CompoundSet,name: str,descending: bool = false,nulls_last: bool = false)
+    -> CompoundSet fails { bsqlite.Error } {
+    let result = set.clone()
+    for col in ck_sequence(set,[name.clone()],false)? {
+        let dir = if descending { "DESC" } else { "ASC" }
+        let nulls = if nulls_last { " NULLS LAST" } else { "" }
+        result.order.push("$col $dir$nulls")
+    }
+    result
+}
+
+pub fn CompoundSet.limit(set: CompoundSet,n: u64) -> CompoundSet {
+    let result = set.clone()
+    result.maximum = .Some(n)
+    result
+}
+
+priv fn ck_from(set: CompoundSet) -> str fails { bsqlite.Error } {
+    let sql = " FROM ${db_name(set.model.table)?} base"
+    if set.relation is .Some(rel) {
+        let join: Vec<str> = []
+        for i in 0..rel.local.len() {
+            join.push("base.${ck_name(set.model,rel.local[i])?} = peer.${ck_name(rel.target,rel.remote[i])?}")
+        }
+        sql = "$sql LEFT JOIN ${db_name(rel.target.table)?} peer ON ${std.text.join(join," AND ")}"
+    }
+    if set.empty { return "$sql WHERE 0" }
+    if !set.clauses.is_empty() { sql = "$sql WHERE ${std.text.join(set.clauses," AND ")}" }
+    move sql
+}
+
+priv fn ck_order(set: CompoundSet) -> str {
+    let sql = ""
+    if !set.order.is_empty() { sql = " ORDER BY ${std.text.join(set.order,", ")}" }
+    if set.maximum is .Some(n) { sql = "$sql LIMIT $n" }
+    move sql
+}
+
+pub fn CompoundSet.sql(set: CompoundSet,fields: [str]) -> str fails { bsqlite.Error } {
+    let cols = ck_sequence(set,fields,false)?
+    "SELECT ${std.text.join(cols,", ")}${ck_from(set)?}${ck_order(set)}"
+}
+
+pub fn CompoundSet.fetch(set: CompoundSet,mut db: bsqlite.Database,fields: [str])
+    -> CompoundResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = set.sql(fields)?
+    if set.empty { return CompoundResult { rows: [], statements: [] } }
+    let rows = db_rows(mut db,sql,set.params)?
+    CompoundResult { rows: move rows, statements: [move sql] }
+}
+
+pub fn CompoundSet.keys(set: CompoundSet,mut db: bsqlite.Database)
+    -> Vec<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    set.fetch(mut db,["pk"])?.rows
+}
+
+pub fn CompoundSet.count(set: CompoundSet,mut db: bsqlite.Database)
+    -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if set.empty { return 0 }
+    let sql = if set.maximum.is_none() {
+        "SELECT COUNT(*)${ck_from(set)?}"
+    } else { "SELECT COUNT(*) FROM (${set.sql(["pk"])?}) counted" }
+    let rows = db_rows(mut db,sql,set.params)?
+    db_integer(rows[0][0])?
+}
+
+pub fn CompoundSet.get(set: CompoundSet,mut db: bsqlite.Database,fields: [str])
+    -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let result = set.limit(2).fetch(mut db,fields)?
+    if result.rows.is_empty() { fail bsqlite.Error.NotFound }
+    if result.rows.len() > 1 { fail bsqlite.Error.Ambiguous }
+    result.rows[0].clone()
+}
+
+pub fn CompoundSet.contains(set: CompoundSet,mut db: bsqlite.Database,key: [str])
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    set.compare(.Eq,key)?.limit(1).count(mut db)? == 1
+}
+
+pub fn CompoundSet.order_expression(set: CompoundSet,field: FExpr,descending: bool = false,
+    nulls_last: bool = false) -> CompoundSet fails { bsqlite.Error } {
+    if field.is_outer_ref { fail bsqlite.Error.Usage }
+    set.order_by(field.name,descending,nulls_last)?
+}
+
+pub fn CompoundSet.project(set: CompoundSet,mut db: bsqlite.Database,fields: [str],named: bool = true)
+    -> Vec<CompoundProjection> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let names: Vec<str> = []
+    let widths: Vec<u64> = []
+    for field in fields {
+        if named && names.contains(field) { continue }
+        widths.push(ck_sequence(set,[field.clone()],false)?.len())
+        names.push(field.clone())
+    }
+    let rows = set.fetch(mut db,names)?
+    let result: Vec<CompoundProjection> = []
+    for row in rows.rows {
+        let start: u64 = 0
+        let cells: Vec<Vec<str>> = []
+        for n in widths {
+            cells.push(row.slice(start,start+n))
+            start += n
+        }
+        result.push(CompoundProjection { names: names.clone(),values: move cells })
+    }
+    move result
+}
+
+/// Execute a single left join including all selected parent and child columns.
+/// A NULL joined key is an absent related object, even for partially set foreign keys.
+pub struct CompoundRelatedRow {
+    pub key: Vec<str>,
+    pub related_key: Option<Vec<str>>,
+}
+
+pub struct CompoundJoined {
+    pub rows: Vec<CompoundRelatedRow>,
+    pub statements: Vec<str>,
+}
+
+pub fn CompoundSet.select_related(set: CompoundSet,mut db: bsqlite.Database)
+    -> CompoundJoined needs { std.sys.Fs } fails { bsqlite.Error } {
+    let result = CompoundJoined { rows: [], statements: [] }
+    let left = ck_sequence(set,["pk"],false)?
+    let right = ck_sequence(set,["pk"],true)?
+    if set.empty { return result }
+    let sql = "SELECT ${std.text.join(left,", ")}, ${std.text.join(right,", ")}${ck_from(set)?}${ck_order(set)}"
+    let raw = db.query_params(sql,db_text_args(set.params))?
+    let rows = db_strings(raw)?
+    result.statements.push(move sql)
+    for i in 0..rows.len() {
+        let missing = false
+        for j in left.len()..rows[i].len() {
+            if raw.cell(i,j) is .Some(.Null) { missing = true }
+        }
+        let other: Option<Vec<str>> = if missing { .None } else { .Some(rows[i].slice(left.len(),rows[i].len())) }
+        result.rows.push(CompoundRelatedRow { key: rows[i].slice(0,left.len()), related_key: move other })
+    }
+    move result
+}
+
+/// SQLite supports multi-column scalar and membership subqueries, including slices.
+pub fn CompoundSet.subquery(set: CompoundSet,field: str,inner: CompoundSet,
+    selected: [str],exact: bool = false,related: bool = false) -> CompoundSet fails { bsqlite.Error } {
+    let lhs = ck_sequence(set,[field.clone()],related)?
+    let targets = ck_sequence(inner,selected,false)?
+    if lhs.len() != targets.len() || (exact && inner.maximum != .Some(1)) { fail bsqlite.Error.Usage }
+    if inner.empty { let copy = set.clone(); copy.empty = true; return move copy }
+    let operator = if exact { "=" } else { "IN" }
+    let sql = inner.sql(selected)?
+    ck_clause(set,"(${std.text.join(lhs,", ")}) $operator ($sql)",inner.params)
+}
+
+pub fn CompoundSet.correlated(set: CompoundSet,field: str,op: Lookup,model: CompoundModel,
+    outer: str,selected: str) -> CompoundSet fails { bsqlite.Error, OrmBatch8Error } {
+    let fields = ck_sequence(set,[outer.clone()],false)?
+    let key = ck_key(model)?
+    if key.len() != fields.len() {
+        fail OrmBatch8Error.ValueError("Composite field lookups only work with composite expressions.")
+    }
+    // A scalar lookup by an entire unique key is a single-valued left join.
+    // NULLs compare as unknown when a matching row is absent.
+    if set.relation.is_some() { fail bsqlite.Error.Usage }
+    let names: Vec<str> = if outer == "pk" { set.model.key.clone() } else { [outer.clone()] }
+    let joined = set.related(CompoundRelation { target: model.clone(),local: move names,remote: model.key.clone() })?
+    let comparison = "${ck_ref(set,field,false)?} ${db_comparison(op)?} ${ck_ref(joined,selected,true)?}"
+    ck_clause(joined,comparison,[])
+}
+
+pub enum CompoundOperand { Literal(str), AddSubtract(i64,i64,i64) }
+
+pub fn CompoundSet.expression_keys(set: CompoundSet, keys: [Vec<CompoundOperand>],exact: bool = false)
+    -> CompoundSet fails { bsqlite.Error } {
+    if exact && keys.len != 1 { fail bsqlite.Error.Usage }
+    let columns = ck_sequence(set,["pk"],false)?
+    let clauses: Vec<str> = []
+    let args: Vec<str> = []
+    for key in keys {
+        if key.len() != columns.len() { fail bsqlite.Error.Usage }
+        let terms: Vec<str> = []
+        for i in 0..key.len() {
+            let expression = match key[i] {
+                .Literal(value) => { args.push(value.clone()); "?" },
+                .AddSubtract(a,b,c) => {
+                    args.push("$a"); args.push("$b"); args.push("$c")
+                    "((CAST(? AS INTEGER) + ?) - ?)"
+                },
+            }
+            terms.push("${columns[i]} = $expression")
+        }
+        clauses.push("(${std.text.join(terms," AND ")})")
+    }
+    if clauses.is_empty() { return set.one_of([])? }
+    ck_clause(set,std.text.join(clauses," OR "),args)
+}
+
+pub enum CompoundScalar {
+    Field(str),
+    Add(str,Vec<str>,bool),
+    Conditional(str,str,str),
+    Outer(str),
+}
+
+priv fn ck_scalar(set: CompoundSet,field: str,related: bool,message: str) -> str fails { OrmBatch8Error } {
+    let columns = ck_sequence(set,[field.clone()],related) catch {
+        _ => fail OrmBatch8Error.FieldError("Unknown field.")
+    }
+    if columns.len() != 1 { fail OrmBatch8Error.ValueError(message.clone()) }
+    columns[0].clone()
+}
+
+/// Compile an expression against a scalar column. Composite fields are expanded
+/// before type checks so aliases and single-column primary keys are valid.
+pub fn CompoundSet.scalar_lookup(set: CompoundSet,field: str,value: CompoundScalar,
+    op: Lookup = .Eq,related: bool = false) -> CompoundSet fails { OrmBatch8Error } {
+    let lhs = ck_sequence(set,[field.clone()],related) catch {
+        _ => fail OrmBatch8Error.FieldError("Unknown field.")
+    }
+    let operator = db_comparison(op) catch {
+        _ => fail OrmBatch8Error.FieldError("Unsupported comparison.")
+    }
+    let args: Vec<str> = []
+    let expression = match value {
+        .Field(name) => ck_scalar(set,name,related,"CompositePrimaryKey cannot be used as a lookup value.")?,
+        .Add(name,values,reverse) => {
+            let item = ck_scalar(set,name,related,"CombinedExpression expression does not support composite primary keys.")?
+            if values.len() != 1 { fail OrmBatch8Error.ValueError("Expected a single literal.") }
+            args.push(values[0].clone())
+            if reverse { "(? + $item)" } else { "($item + ?)" }
+        },
+        .Conditional(compare,then_field,otherwise) => {
+            let yes = ck_scalar(set,then_field,related,"When expression does not support composite primary keys.")?
+            let no = ck_scalar(set,otherwise,related,"Case expression does not support composite primary keys.")?
+            args.push(compare.clone())
+            "CASE WHEN ${lhs[0]} = ? THEN $yes ELSE $no END"
+        },
+        .Outer(_) => fail OrmBatch8Error.ValueError("This queryset contains a reference to an outer query and may only be used in a subquery."),
+    }
+    if lhs.len() != 1 { fail OrmBatch8Error.ValueError("Expected a single column.") }
+    ck_clause(set,"${lhs[0]} $operator $expression",args)
+}
+
+pub enum CompoundCountFilter { All, Keys(Vec<Vec<str>>), Contains(str,str) }
+
+pub struct CompoundCount {
+    pub relation: str,
+    pub field: str = "pk",
+    pub alias: str = "",
+    pub condition: CompoundCountFilter = .All,
+}
+
+/// Project grouped keys with an automatically named or explicitly named count.
+/// The predicate is applied inside the reduction so nonmatching parents retain a zero.
+pub fn CompoundSet.annotate_count(set: CompoundSet,mut db: bsqlite.Database,metric: CompoundCount,
+    by_count: bool = false,descending: bool = false)
+    -> Vec<CompoundProjection> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let projections: Vec<CompoundProjection> = []
+    let columns = ck_sequence(set,["pk"],false)?
+    let field = ck_sequence(set,[metric.field.clone()],true)?[0]
+    let name = if !metric.alias.is_empty() { metric.alias.clone() }
+        else if metric.field == "pk" { "${metric.relation}__count" }
+        else { "${metric.relation}__${metric.field}__count" }
+    let alias = db_name(name)?
+    if set.empty { return projections }
+    let group = std.text.join(columns,", ")
+    let args: Vec<str> = []
+    let expression = field.clone()
+    match metric.condition {
+        .All => {},
+        .Contains(column,value) => {
+            let quoted = ck_ref(set,column,true)?
+            let escaped = value.replace("!","!!").replace("%","!%").replace("_","!_")
+            expression = "CASE WHEN $quoted LIKE ? ESCAPE '!' THEN $field ELSE NULL END"
+            args.push("%$escaped%")
+        },
+        .Keys(keys) => {
+            let expr: Vec<str> = []
+            for key in keys { expr.push("(${ck_compare(columns,.Eq,key,mut args)?})") }
+            let pred = if keys.is_empty() { "0" } else { std.text.join(expr," OR ") }
+            expression = "CASE WHEN $pred THEN $field ELSE NULL END"
+        },
+    }
+    args.append_cloned(set.params)
+    let suffix = if by_count {
+        let dir = if descending { "DESC" } else { "ASC" }
+        let limit = if set.maximum is .Some(n) { " LIMIT $n" } else { "" }
+        " ORDER BY $alias $dir$limit"
+    } else { ck_order(set) }
+    let sql = "SELECT $group, COUNT($expression) AS $alias${ck_from(set)?} GROUP BY $group$suffix"
+    let rows = db_rows(mut db,sql,args)?
+    for row in rows {
+        projections.push(CompoundProjection { names: ["pk",name.clone()],
+            values: [row.slice(0,columns.len()),[row[columns.len()].clone()]] })
+    }
+    move projections
+}
+
+pub fn CompoundSet.first_maximum(set: CompoundSet,mut db: bsqlite.Database,fields: [str],field: str)
+    -> CompoundProjection needs { std.sys.Fs } fails { bsqlite.Error,OrmBatch8Error } {
+    let cols = ck_sequence(set,fields,false)?
+    let query = set.clone()
+    if set.order.is_empty() {
+        for col in ck_sequence(set,["pk"],false)? {
+            if !cols.contains(col) {
+                fail OrmBatch8Error.TypeError("Cannot use QuerySet.first() on an unordered queryset performing aggregation. Add an ordering with order_by().")
+            }
+        }
+        query = set.order_by("pk")?
+    }
+    if set.empty || set.maximum == .Some(0) { fail bsqlite.Error.NotFound }
+    let group = std.text.join(cols,", ")
+    let sql = "SELECT $group, MAX(${ck_ref(set,field,false)?})${ck_from(set)?} GROUP BY $group${ck_order(query.limit(1))}"
+    let rows = db_rows(mut db,sql,set.params)?
+    if rows.is_empty() { fail bsqlite.Error.NotFound }
+    let result = CompoundProjection { names: fields.to_vec(),values: [] }
+    let start: u64 = 0
+    for part in fields {
+        let width = ck_sequence(set,[part.clone()],false)?.len()
+        result.values.push(rows[0].slice(start,start+width))
+        start += width
+    }
+    result.names.push("max")
+    result.values.push([rows[0][start].clone()])
+    move result
+}

@@ -78,3 +78,25 @@ directory with `--reports /tmp/briar-sql-runs`. This compiles the full
 library and the replacement suites, verifies each name, path and outcome,
 and saves separate release and ASan results. This focused run does not
 replace the full workspace checks.
+
+[Compound keys](../framework/sql_composite_tests.blood) covers all 79
+composite_pk methods in this review. CompoundModel declares physical fields,
+aliases and the key's component order. Its queryset binds ordered tuple
+components, supports null-sensitive relation lookups, and reads and writes
+the SQLite rows. The Blood API represents keys as ordered vectors of
+strings. The projection tests check key shape and deferred reads.
+
+[Expressions and windows](../framework/sql_expressions_tests.blood) covers
+62 expression cases and four window cases. ExprTable binds fields to model
+metadata and aliases. The query compiler handles nested expressions,
+annotations and correlated references. ExprRecord assigns database
+expressions and refreshes saved values. The window cases inspect the
+compiled statements and eager results. They do not measure Django's Python
+cache. For SQLite plans that reject a correlated expression, the
+[rebinding implementation](../framework/expr_rebind.blood) evaluates the
+expression with bound keys in a transaction. The first implementation
+has a 256-key limit. Raw SQL is restricted to fixture preparation and
+tests of explicit raw SQL expressions.
+
+The combined 180 replacements at this step passed fresh Linux SQLite
+release and ASan runs with zero skipped, cached or refused cases.

@@ -1,0 +1,115 @@
+namespace briar
+
+/// Validate declared column types, length, foreign references and uniqueness.
+/// Excluding a key component disables the tuple uniqueness check. A persisted
+/// row does not need to be checked against its own immutable key components.
+pub fn CompoundModel.full_clean(m: CompoundModel,mut db: bsqlite.Database,key: [str],
+    values: [(str,str)],exclude: [str] = [],persisted: bool = false)
+    -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let keys = ck_key(m)?
+    if keys.len() != key.len { fail bsqlite.Error.Usage }
+    let columns = keys.clone()
+    let inputs = key.to_vec()
+    let skip: Vec<str> = []
+    let skip_primary = persisted
+    for field in exclude {
+        let quoted = ck_name(m,field)?
+        if keys.contains(quoted) { skip_primary = true }
+        skip.push(move quoted)
+    }
+    for (field,value) in values {
+        let quoted = ck_name(m,field)?
+        if columns.contains(quoted) { fail bsqlite.Error.Usage }
+        columns.push(move quoted)
+        inputs.push(value.clone())
+    }
+    let statements: Vec<str> = []
+    for field in m.fields {
+        let column = db_name(field.name)?
+        if skip.contains(column) { continue }
+        let supplied = field.default_value.clone()
+        for i in 0..columns.len() { if column == columns[i] { supplied = .Some(inputs[i].clone()) } }
+        let .Some(value) = supplied else {
+            if field.nullable { continue }
+            fail bsqlite.Error.Constraint
+        }
+        let _ = db_bound(field.kind,value)?
+        if field.max_length > 0 && value.len() > field.max_length { fail bsqlite.Error.Constraint }
+        if field.kind is .Foreign(table) {
+            let sql = "SELECT 1 FROM ${db_name(table)?} WHERE id = ? LIMIT 1"
+            let results = db_rows(mut db,sql,[value.clone()])?
+            statements.push(move sql)
+            if results.is_empty() { fail bsqlite.Error.Constraint }
+        }
+        if field.unique && !(persisted && keys.contains(column)) {
+            let query = m.objects().filter(field.name,.Eq,value)?
+            if persisted { query = query.compare(.Ne,key)? }
+            let check = query.limit(1).fetch(mut db,["pk"])?
+            statements.append_cloned(check.statements)
+            if !check.rows.is_empty() { fail bsqlite.Error.Constraint }
+        }
+    }
+    if !skip_primary {
+        let check = m.objects().compare(.Eq,key)?.limit(1).fetch(mut db,["pk"])?
+        statements.append_cloned(check.statements)
+        if !check.rows.is_empty() { fail bsqlite.Error.Constraint }
+    }
+    move statements
+}
+
+priv fn ck_fixture_scalar(value: std.json.Value) -> str fails { bsqlite.Error } {
+    if value.is_null() || value is .List { items: _ } || value is .Object { keys: _,values: _ } {
+        fail bsqlite.Error.Mismatch
+    }
+    value.as_str() ?? std.json.encode(value)
+}
+
+/// Import Django JSON records with scalar or array keys. Missing component
+/// fields come from pk and vice versa. Conflicting declarations abort the batch.
+pub fn load_compound_fixture(mut db: bsqlite.Database,source: str,registry: [(str,CompoundModel)])
+    -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let doc = std.json.Value.parse(source) ?? fail bsqlite.Error.Mismatch
+    let .List { items } = doc else { fail bsqlite.Error.Mismatch }
+    let _ = db.exec("SAVEPOINT compound_fixture")?
+    errdefer { let _ = try db.exec("ROLLBACK TO compound_fixture; RELEASE compound_fixture") }
+    let count: i64 = 0
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let model = row.get_view("model") ?? fail bsqlite.Error.Mismatch
+        let label = model.as_str() ?? fail bsqlite.Error.Mismatch
+        let found: Option<CompoundModel> = .None
+        for (name,target) in registry {
+            if name == label { found = .Some(target.clone()) }
+        }
+        let target = found ?? fail bsqlite.Error.NotFound
+        let key: Vec<str> = []
+        if row.get_view("pk") is .Some(pk) && !pk.is_null() {
+            if pk is .List { items: parts } {
+                for j in 0..parts.len() { key.push(ck_fixture_scalar(parts.get(j))?) }
+            } else { key.push(ck_fixture_scalar(pk)?) }
+            if key.len() != target.key.len() { fail bsqlite.Error.Mismatch }
+        }
+        let columns = ck_key(target)?
+        let fields = row.get_view("fields") ?? fail bsqlite.Error.Mismatch
+        let .Object { keys: names,values } = fields else { fail bsqlite.Error.Mismatch }
+        let identity: Vec<(str,str)> = []
+        let extra: Vec<(str,str)> = []
+        for j in 0..names.len() {
+            let name = names.get(j)
+            let column = ck_name(target,name)?
+            let value = ck_fixture_scalar(values.get(j))?
+            if columns.contains(column) {
+                if key.is_empty() { identity.push((name.clone(),move value)) }
+                else {
+                    for k in 0..columns.len() {
+                        if column == columns[k] && key[k] != value { fail bsqlite.Error.Mismatch }
+                    }
+                }
+            } else { extra.push((name.clone(),move value)) }
+        }
+        if key.is_empty() { key = target.identity(identity)? }
+        count += target.create(mut db,key,extra)?.affected
+    }
+    let _ = db.exec("RELEASE compound_fixture")?
+    count
+}

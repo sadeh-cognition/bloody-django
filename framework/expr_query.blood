@@ -1,0 +1,281 @@
+namespace briar
+
+/// Explicit scopes distinguish an outer reference from the same model
+/// selected in an inner query. The alias is checked when the scope is made.
+pub struct ExprTable {
+    priv model: Model,
+    priv name: str,
+}
+
+pub fn Model.scope(model: Model, alias: str) -> ExprTable fails { bsqlite.Error } {
+    let _ = db_name(model.table)?
+    let _ = db_name(alias)?
+    ExprTable { model: model.clone(), name: alias.clone() }
+}
+
+pub fn ExprTable.column(t: ExprTable, name: str) -> ExprValue fails { bsqlite.Error } {
+    let field = t.model.field(name) ?? fail bsqlite.Error.Usage
+    let alias = db_name(t.name)?
+    let col = db_name(field.name)?
+    let pointer = ExprRef { alias: t.name.clone(), text: "$alias.$col", offset: 0, slot: 0 }
+    ExprValue { sql: "$alias.$col", kind: field.kind.clone(), refs: [pointer],
+        sources: [(t.name.clone(), t.model.table.clone())] }
+}
+
+pub fn ExprTable.pk(t: ExprTable) -> ExprValue fails { bsqlite.Error } { t.column("id")? }
+
+priv struct ExprEdge {
+    table: ExprTable,
+    predicate: ExprValue,
+    optional: bool,
+}
+
+pub struct ExprQuery {
+    priv base: ExprTable,
+    priv joins: Vec<ExprEdge> = [],
+    priv tests: Vec<ExprValue> = [],
+    priv groups: Vec<ExprValue> = [],
+    priv keys: Vec<(ExprValue, bool)> = [],
+    priv annotations: Vec<(str, ExprValue)> = [],
+    priv unique: bool = false,
+    priv maximum: Option<u64> = .None,
+}
+
+pub fn ExprTable.expressions(t: ExprTable) -> ExprQuery { ExprQuery { base: t.clone() } }
+
+pub fn ExprQuery.join(mut q: ExprQuery, target: ExprTable, predicate: ExprValue, optional: bool = false)
+    fails { bsqlite.Error } {
+    if q.base.name == target.name || predicate.kind != .Boolean || predicate.aggregate ||
+        !predicate.sources.contains((target.name.clone(),target.model.table.clone())) {
+        fail bsqlite.Error.Usage
+    }
+    for edge in q.joins {
+        if edge.table.name == target.name { fail bsqlite.Error.Usage }
+    }
+    q.joins.push(ExprEdge { table: target.clone(), predicate: predicate.clone(), optional })
+}
+
+pub fn ExprQuery.related(mut q: ExprQuery, fk: str, target: ExprTable, optional: bool = false)
+    fails { bsqlite.Error } {
+    let source = q.base.column(fk)?
+    if source.kind != .Foreign(target.model.table.clone()) { fail bsqlite.Error.Mismatch }
+    q.join(target,source.eq(target.pk()?), optional)?
+}
+
+pub fn ExprQuery.annotate(mut q: ExprQuery, name: str, value: ExprValue) fails { bsqlite.Error } {
+    let _ = db_name(name)?
+    if q.base.model.field(name).is_some() || value.sql.is_empty() { fail bsqlite.Error.Usage }
+    for (alias,_) in q.annotations { if alias == name { fail bsqlite.Error.Usage } }
+    q.annotations.push((name.clone(),value.clone()))
+}
+
+pub fn ExprQuery.ref(q: ExprQuery, name: str) -> ExprValue fails { bsqlite.Error } {
+    for (key,value) in q.annotations { if key == name { return value.clone() } }
+    q.base.column(name)?
+}
+
+pub fn ExprQuery.filter(mut q: ExprQuery, predicate: ExprValue) fails { bsqlite.Error } {
+    if predicate.kind != .Boolean { fail bsqlite.Error.Mismatch }
+    if !predicate.sql.is_empty() { q.tests.push(predicate.clone()) }
+}
+
+pub fn ExprQuery.exclude(mut q: ExprQuery, condition: ExprValue) fails { bsqlite.Error } {
+    q.filter(condition.negate())?
+}
+
+pub fn ExprQuery.group_by(mut q: ExprQuery, value: ExprValue) fails { bsqlite.Error } {
+    if value.aggregate || value.sql.is_empty() { fail bsqlite.Error.Usage }
+    q.groups.push(value.clone())
+}
+
+pub fn ExprQuery.order_by(mut q: ExprQuery, value: ExprValue, descending: bool = false) {
+    q.keys.push((value.clone(), descending))
+}
+
+pub fn ExprQuery.distinct(mut q: ExprQuery) { q.unique = true }
+pub fn ExprQuery.limit(mut q: ExprQuery, rows: u64) { q.maximum = .Some(rows) }
+
+priv fn ex_table(source: ExprTable) -> str fails { bsqlite.Error } {
+    let table = db_name(source.model.table)?
+    let alias = db_name(source.name)?
+    "$table AS $alias"
+}
+
+priv fn ex_predicates(mut result: ExprValue, items: [ExprValue], aggregate: bool) {
+    let seen = false
+    for value in items {
+        if value.aggregate != aggregate { continue }
+        if seen { result.sql.push(" AND ") }
+        else { result.sql.push(if aggregate { " HAVING " } else { " WHERE " }) }
+        seen = true
+        ex_append(mut result,value)
+    }
+}
+
+priv fn ex_select(q: ExprQuery, columns: [ExprValue], existence: bool = false)
+    -> ExprValue fails { bsqlite.Error } {
+    if !existence && columns.is_empty() { fail bsqlite.Error.Usage }
+    let out = ExprValue { sql: "SELECT " }
+    if q.unique && !existence { out.sql.push("DISTINCT ") }
+    if existence { out.sql.push("1") }
+    else {
+        for i in 0..columns.len() {
+            if columns[i].sql.is_empty() { fail bsqlite.Error.Usage }
+            if i != 0 { out.sql.push(", ") }
+            ex_append(mut out,columns[i])
+            out.sql.push(" AS c$i")
+        }
+    }
+    out.sql.push(" FROM ")
+    out.sql.push(ex_table(q.base)?)
+    for edge in q.joins {
+        out.sql.push(if edge.optional { " LEFT OUTER JOIN " } else { " INNER JOIN " })
+        out.sql.push(ex_table(edge.table)?)
+        out.sql.push(" ON ")
+        ex_append(mut out,edge.predicate)
+    }
+    ex_predicates(mut out,q.tests,false)
+    if !q.groups.is_empty() {
+        out.sql.push(" GROUP BY ")
+        for i in 0..q.groups.len() {
+            if i > 0 { out.sql.push(", ") }
+            ex_append(mut out,q.groups[i])
+        }
+    }
+    ex_predicates(mut out,q.tests,true)
+    if !existence && !q.keys.is_empty() {
+        out.sql.push(" ORDER BY ")
+        for i in 0..q.keys.len() {
+            if i > 0 { out.sql.push(", ") }
+            let (item,desc) = q.keys[i]
+            // Ordering by the projected alias avoids re-evaluating a correlated expression.
+            let index: Option<u64> = .None
+            for j in 0..columns.len() {
+                if columns[j].sql == item.sql && item.params.is_empty() {
+                    index = .Some(j)
+                    break
+                }
+            }
+            if index is .Some(j) { out.sql.push("c$j") }
+            else { ex_append(mut out,item) }
+            if desc { out.sql.push(" DESC") }
+        }
+    }
+    if q.maximum is .Some(n) { out.sql.push(" LIMIT $n") }
+    let outside: Vec<(str,str)> = []
+    for (alias,table) in out.sources {
+        if alias == q.base.name {
+            if table != q.base.model.table { fail bsqlite.Error.Usage }
+            continue
+        }
+        let local = false
+        for edge in q.joins {
+            if alias == edge.table.name {
+                if table != edge.table.model.table { fail bsqlite.Error.Usage }
+                local = true
+            }
+        }
+        if !local { outside.push((alias.clone(),table.clone())) }
+    }
+    let refs: Vec<ExprRef> = []
+    for item in out.refs {
+        for (alias,_) in outside {
+            if item.alias == alias { refs.push(item.clone()) }
+        }
+    }
+    out.refs = move refs
+    out.correlated = !outside.is_empty()
+    out.sources = move outside
+    out.aggregate = false
+    out
+}
+
+pub fn ExprQuery.scalar(q: ExprQuery, column: ExprValue) -> ExprValue fails { bsqlite.Error } {
+    ex_wrap(ex_select(q,[column.clone()])?,"(",")",column.kind)
+}
+
+pub fn ExprQuery.exists(q: ExprQuery) -> ExprValue fails { bsqlite.Error } {
+    ex_wrap(ex_select(q,[],true)?,"EXISTS (",")",.Boolean)
+}
+
+pub fn ExprValue.in_query(value: ExprValue, q: ExprQuery, selected: ExprValue)
+    -> ExprValue fails { bsqlite.Error } {
+    ex_pair(value," IN ",q.scalar(selected)?,.Boolean)
+}
+
+pub struct ExprStatement {
+    priv sql: str,
+    priv params: Vec<bsqlite.OwnedVal>,
+    priv fallback: Option<ExprQuery> = .None,
+    priv projection: Vec<ExprValue> = [],
+}
+
+pub fn ExprStatement.text(stmt: ExprStatement) -> str { stmt.sql.clone() }
+pub fn ExprStatement.bindings(stmt: ExprStatement) -> u64 { stmt.params.len() }
+
+priv fn ex_finish(expr: ExprValue) -> ExprStatement fails { bsqlite.Error } {
+    if !expr.sources.is_empty() { fail bsqlite.Error.Usage }
+    ExprStatement { sql: expr.sql.clone(), params: expr.params.clone() }
+}
+
+pub fn ExprQuery.compile(q: ExprQuery, columns: [ExprValue]) -> ExprStatement fails { bsqlite.Error } {
+    let stmt = ex_finish(ex_select(q,columns)?)?
+    if ex_rebind_required(q,columns) {
+        stmt.fallback = .Some(q.clone())
+        stmt.projection = columns.to_vec()
+    }
+    move stmt
+}
+
+pub fn ExprStatement.select(stmt: ExprStatement, mut db: bsqlite.Database) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.query_params(stmt.sql, stmt.params) catch {
+        bsqlite.Error.Unsupported => {
+            let plan = stmt.fallback ?? fail bsqlite.Error.Unsupported
+            db_atomic(mut db, |mut tx: bsqlite.Database| -> bsqlite.RowSet {
+                ex_rebind(mut tx,plan,stmt.projection)?
+            })?
+        },
+        _ => ?
+    }
+}
+
+pub fn ExprStatement.values(stmt: ExprStatement, mut db: bsqlite.Database) -> Vec<Vec<str>>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    db_strings(stmt.select(mut db)?)?
+}
+
+pub fn ExprQuery.values(q: ExprQuery, mut db: bsqlite.Database, projections: [ExprValue]) -> Vec<Vec<str>>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    q.compile(projections)?.values(mut db)?
+}
+
+pub fn ExprQuery.project(q: ExprQuery, mut db: bsqlite.Database, names: [str]) -> Vec<Vec<str>>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let fields: Vec<ExprValue> = []
+    for name in names { fields.push(q.ref(name)?) }
+    q.values(mut db, fields)?
+}
+
+pub fn ExprQuery.any(q: ExprQuery, mut db: bsqlite.Database) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = ex_wrap(q.exists()?,"SELECT ","",.Boolean)
+    if ex_rebind_required(q,[]) {
+        let limited = q.clone()
+        if limited.maximum != .Some(0) { limited.limit(1) }
+        limited.keys = []
+        return !limited.compile([ExprValue.integer(1)])?.select(mut db)?.rows.is_empty()
+    }
+    let rows = ex_finish(out)?.select(mut db)?
+    let .Some(.Int(n)) = rows.cell(0,0) else { fail bsqlite.Error.Mismatch }
+    n != 0
+}
+
+pub fn ExprQuery.count(q: ExprQuery, mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let inner = ex_select(q,[q.base.pk()?])?
+    let out = ex_wrap(inner,"SELECT COUNT(*) FROM (",") AS counted",.Integer)
+    let rows = ex_finish(out)?.select(mut db)?
+    let .Some(.Int(n)) = rows.cell(0,0) else { fail bsqlite.Error.Mismatch }
+    n
+}

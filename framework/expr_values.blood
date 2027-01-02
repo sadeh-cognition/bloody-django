@@ -1,0 +1,236 @@
+namespace briar
+
+/// A SQLite expression with bound parameters and explicit table dependencies.
+/// This also tracks references to outer queries through nested scalar expressions.
+pub struct ExprValue {
+    priv sql: str,
+    priv params: Vec<bsqlite.OwnedVal> = [],
+    priv sources: Vec<(str, str)> = [],
+    priv kind: FieldKind = .Integer,
+    priv aggregate: bool = false,
+    priv correlated: bool = false,
+    priv refs: Vec<ExprRef> = [],
+    priv is_null: bool = false,
+}
+
+pub fn ExprValue.output_field(value: ExprValue) -> FieldKind { value.kind.clone() }
+pub fn ExprValue.integer(n: i64) -> ExprValue { ExprValue { sql: "?", params: [.Int(n)] } }
+pub fn ExprValue.text(s: str) -> ExprValue {
+    ExprValue { sql: "?", params: [.Text(std.bytes.of_str(s))], kind: .Text }
+}
+pub fn ExprValue.boolean(b: bool) -> ExprValue {
+    ExprValue { sql: "?", params: [.Int(if b { 1 } else { 0 })], kind: .Boolean }
+}
+pub fn ExprValue.null(kind: FieldKind) -> ExprValue {
+    ExprValue { sql: "?", params: [.Null], kind: kind.clone(), is_null: true }
+}
+
+/// Trusted developer-authored expressions only. Untrusted values belong in params.
+/// Anonymous placeholders only. Deliberately rejects comments and statement boundaries.
+pub fn ExprValue.trusted(sql: str, params: [bsqlite.OwnedVal], kind: FieldKind)
+    -> ExprValue fails { bsqlite.Error } {
+    if sql.is_empty() || sql.contains("\0") || sql.contains(";") || sql.contains("--") || sql.contains("/*") {
+        fail bsqlite.Error.Usage
+    }
+    let count: u64 = 0
+    for i in 0..sql.len() {
+        let c = sql.byte(i)
+        if c == '?' {
+            if i + 1 < sql.len() && std.text.is_ascii_digit(sql.byte(i+1)) { fail bsqlite.Error.Usage }
+            count += 1
+        }
+        if c == ':' || c == '@' || c == '$' || c == '\'' || c == '"' { fail bsqlite.Error.Usage }
+    }
+    if count != params.len() { fail bsqlite.Error.Usage }
+    let result = ExprValue { sql: "($sql)", kind: kind.clone() }
+    for p in params { result.params.push(p.clone()) }
+    result
+}
+
+priv fn ex_append(mut result: ExprValue, operand: ExprValue) {
+    for item in operand.refs {
+        let shifted = item.clone()
+        shifted.offset += result.sql.len()
+        shifted.slot += result.params.len()
+        result.refs.push(move shifted)
+    }
+    result.correlated = result.correlated || operand.correlated
+    result.sql.push(operand.sql)
+    for p in operand.params { result.params.push(p.clone()) }
+    for source in operand.sources {
+        if !result.sources.contains(source) { result.sources.push(source.clone()) }
+    }
+    result.aggregate = result.aggregate || operand.aggregate
+}
+
+priv fn ex_wrap(value: ExprValue, prefix: str, suffix: str, kind: FieldKind) -> ExprValue {
+    let result = ExprValue { sql: prefix.clone(), kind: kind.clone() }
+    ex_append(mut result, value)
+    result.sql.push(suffix)
+    result
+}
+
+priv fn ex_pair(left: ExprValue, separator: str, right: ExprValue, kind: FieldKind) -> ExprValue {
+    let result = ex_wrap(left, "(", separator, kind)
+    ex_append(mut result, right)
+    result.sql.push(")")
+    result
+}
+
+pub fn ExprValue.plus(left: ExprValue, right: ExprValue) -> ExprValue { ex_pair(left," + ",right,.Integer) }
+pub fn ExprValue.minus(left: ExprValue, right: ExprValue) -> ExprValue { ex_pair(left," - ",right,.Integer) }
+pub fn ExprValue.times(left: ExprValue, right: ExprValue) -> ExprValue { ex_pair(left," * ",right,.Integer) }
+pub fn ExprValue.concat(left: ExprValue, right: ExprValue) -> ExprValue { ex_pair(left," || ",right,.Text) }
+pub fn ExprValue.lower(value: ExprValue) -> ExprValue { ex_wrap(value,"LOWER(",")",.Text) }
+pub fn ExprValue.date(value: ExprValue) -> ExprValue { ex_wrap(value,"STRFTIME('%Y-%m-%d',",")",.Text) }
+pub fn ExprValue.month(value: ExprValue) -> ExprValue {
+    ex_wrap(value,"CAST(STRFTIME('%m',",") AS INTEGER)",.Integer)
+}
+pub fn ExprValue.slice(value: ExprValue, start: u64, length: u64) -> ExprValue fails { bsqlite.Error } {
+    if start >= 2147483647 || length > 2147483647 { fail bsqlite.Error.Usage }
+    ex_wrap(value,"SUBSTR(",", ${start + 1}, $length)",.Text)
+}
+pub fn ExprValue.isnull(value: ExprValue, yes: bool = true) -> ExprValue {
+    ex_wrap(value,"(",if yes { " IS NULL)" } else { " IS NOT NULL)" },.Boolean)
+}
+pub fn ExprValue.json_null(value: ExprValue, key: str) -> ExprValue fails { bsqlite.Error } {
+    let _ = db_name(key)?
+    let result = ex_wrap(value,"(JSON_TYPE(",", ?) = 'null')",.Boolean)
+    result.params.push(.Text(std.bytes.of_str("$.$key")))
+    result
+}
+
+pub fn ExprValue.eq(left: ExprValue, right: ExprValue) -> ExprValue {
+    if right.is_null { return left.isnull() }
+    ex_pair(left," = ",right,.Boolean)
+}
+pub fn ExprValue.lt(left: ExprValue, right: ExprValue) -> ExprValue { ex_pair(left," < ",right,.Boolean) }
+pub fn ExprValue.gt(left: ExprValue, right: ExprValue) -> ExprValue { ex_pair(left," > ",right,.Boolean) }
+pub fn ExprValue.ge(left: ExprValue, right: ExprValue) -> ExprValue { ex_pair(left," >= ",right,.Boolean) }
+pub fn ExprValue.le(left: ExprValue, right: ExprValue) -> ExprValue { ex_pair(left," <= ",right,.Boolean) }
+pub fn ExprValue.iexact(left: ExprValue, right: ExprValue) -> ExprValue {
+    left.lower().eq(right.lower())
+}
+pub fn ExprValue.starts_with(left: ExprValue, right: ExprValue, insensitive: bool = false) -> ExprValue {
+    // Escape the expression at execution, including the escape character itself.
+    let lhs = if insensitive { left.lower() } else { left.clone() }
+    let rhs = if insensitive { right.lower() } else { right.clone() }
+    let escaped = ex_wrap(rhs,"REPLACE(REPLACE(REPLACE(",", '\\', '\\\\'), '%', '\\%'), '_', '\\_')",.Text)
+    let result = ex_wrap(lhs,"("," LIKE (",.Boolean)
+    ex_append(mut result,escaped)
+    result.sql.push(" || '%') ESCAPE '\\')")
+    result
+}
+
+/// An empty Q has no filtering effect, including on either side of OR.
+pub fn ExprValue.empty_q() -> ExprValue { ExprValue { sql: "", kind: .Boolean } }
+
+pub fn ExprValue.and_q(left: ExprValue, right: ExprValue) -> ExprValue {
+    if left.sql.is_empty() { return right.clone() }
+    if right.sql.is_empty() { return left.clone() }
+    ex_pair(left," AND ",right,.Boolean)
+}
+pub fn ExprValue.or_q(left: ExprValue, right: ExprValue) -> ExprValue {
+    if left.sql.is_empty() { return right.clone() }
+    if right.sql.is_empty() { return left.clone() }
+    ex_pair(left," OR ",right,.Boolean)
+}
+pub fn ExprValue.negate(value: ExprValue) -> ExprValue {
+    if value.sql.is_empty() { return value.clone() }
+    ex_wrap(value,"(NOT ",")",.Boolean)
+}
+pub fn ExprValue.wrapped(value: ExprValue, kind: FieldKind) -> ExprValue {
+    ex_wrap(value,"(",")",kind)
+}
+
+pub fn ExprValue.cases(clauses: [(ExprValue, ExprValue)], fallback: ExprValue) -> ExprValue
+    fails { bsqlite.Error } {
+    if clauses.is_empty() { return fallback.clone() }
+    let result = ExprValue { sql: "(CASE", kind: fallback.kind.clone() }
+    for (condition,value) in clauses {
+        if condition.kind != .Boolean || condition.sql.is_empty() || value.kind != fallback.kind {
+            fail bsqlite.Error.Mismatch
+        }
+        result.sql.push(" WHEN ")
+        ex_append(mut result,condition)
+        result.sql.push(" THEN ")
+        ex_append(mut result,value)
+    }
+    result.sql.push(" ELSE ")
+    ex_append(mut result,fallback)
+    result.sql.push(" END)")
+    result
+}
+
+pub struct ExprBounds { pub minimum: ExprValue, pub maximum: ExprValue }
+
+pub fn ExprValue.between(value: ExprValue, limits: ExprBounds) -> ExprValue {
+    // bsqlite rejects BETWEEN with transformed dates across joined tables.
+    if value.kind == .Text { return value.ge(limits.minimum).and_q(value.le(limits.maximum)) }
+    let out = ex_wrap(value,"("," BETWEEN ",.Boolean)
+    ex_append(mut out, limits.minimum)
+    out.sql.push(" AND ")
+    ex_append(mut out, limits.maximum)
+    out.sql.push(")")
+    out
+}
+
+pub fn ExprValue.in_values(value: ExprValue, expressions: [ExprValue]) -> ExprValue {
+    let out = ex_wrap(value,"("," IN (",.Boolean)
+    let count: u64 = 0
+    for item in expressions {
+        if item.is_null { continue }
+        if count > 0 { out.sql.push(", ") }
+        ex_append(mut out,item)
+        count += 1
+    }
+    if count == 0 { return ExprValue.boolean(false) }
+    out.sql.push("))")
+    out
+}
+
+/// Explicit per-item transformation for a bilateral IN lookup. Reject a
+/// parameter-changing null transform before partitioning or executing chunks.
+pub fn ExprValue.lower_in(value: ExprValue, items: [Option<str>], limit: u64)
+    -> ExprValue fails { DbFunctionError } {
+    if limit == 0 { fail DbFunctionError.Invalid("Positive chunk size required") }
+    let condition = ExprValue.empty_q()
+    let chunk: Vec<ExprValue> = []
+    for item in items {
+        if item is .Some(text) { chunk.push(ExprValue.text(text).lower()) }
+        else { fail DbFunctionError.Invalid("Bilateral IN requires one parameter per value") }
+        if chunk.len() == limit {
+            condition = condition.or_q(value.lower().in_values(chunk))
+            chunk = []
+        }
+    }
+    if !chunk.is_empty() { condition = condition.or_q(value.lower().in_values(chunk)) }
+    if condition.sql.is_empty() { return ExprValue.boolean(false) }
+    condition
+}
+
+@derive(Copy, std.Eq)
+pub enum ExprMeasure { Count, Max, Min, Sum }
+pub fn ExprValue.measure(value: ExprValue, op: ExprMeasure) -> ExprValue fails { bsqlite.Error } {
+    if value.aggregate { fail bsqlite.Error.Usage }
+    let prefix = match op { .Count => "COUNT(", .Sum => "SUM(", .Max => "MAX(", .Min => "MIN(" }
+    let kind = if op == .Count { FieldKind.Integer } else { value.kind.clone() }
+    let result = ex_wrap(value,prefix,")",kind)
+    result.aggregate = true
+    result
+}
+pub fn ExprValue.filtered(value: ExprValue, condition: ExprValue) -> ExprValue fails { bsqlite.Error } {
+    if !value.aggregate || condition.aggregate || condition.kind != .Boolean { fail bsqlite.Error.Usage }
+    let result = value.clone()
+    result.sql.push(" FILTER (WHERE ")
+    ex_append(mut result, condition)
+    result.sql.push(")")
+    result
+}
+
+pub fn ExprValue.json_key(value: ExprValue, key: str, kind: FieldKind = .Text) -> ExprValue fails { bsqlite.Error } {
+    let _ = db_name(key)?
+    let result = ex_wrap(value,"JSON_EXTRACT(",", ?)",kind)
+    result.params.push(.Text(std.bytes.of_str("$.$key")))
+    result
+}

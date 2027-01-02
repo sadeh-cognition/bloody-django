@@ -1,0 +1,177 @@
+namespace briar
+
+/// A model instance always stores its full identity. Other fields can be
+/// deferred, fetched once on access, or set without an implicit read.
+pub struct CompoundInstance {
+    pub key: Vec<str>,
+    pub statements: Vec<str>,
+    priv model: CompoundModel,
+    priv loaded: Vec<str>,
+    priv values: Vec<str>,
+    priv changed: Vec<str> = [],
+}
+
+pub fn CompoundSet.only(set: CompoundSet,mut db: bsqlite.Database,fields: [str])
+    -> CompoundInstance needs { std.sys.Fs } fails { bsqlite.Error } {
+    let names: Vec<str> = []
+    for field in set.model.key { names.push(ck_physical(set.model,field)?) }
+    for field in fields {
+        if field == "pk" { continue }
+        let name = ck_physical(set.model,field)?
+        if !names.contains(name) { names.push(move name) }
+    }
+    let result = set.limit(2).fetch(mut db,names)?
+    if result.rows.is_empty() { fail bsqlite.Error.NotFound }
+    if result.rows.len() > 1 { fail bsqlite.Error.Ambiguous }
+    CompoundInstance { model: set.model.clone(),key: result.rows[0].slice(0,set.model.key.len()),
+        loaded: move names,values: result.rows[0].clone(),statements: result.statements.clone() }
+}
+
+pub fn CompoundSet.defer_fields(set: CompoundSet,mut db: bsqlite.Database,excluded: [str])
+    -> CompoundInstance needs { std.sys.Fs } fails { bsqlite.Error } {
+    let skip: Vec<str> = []
+    for field in excluded { skip.push(ck_physical(set.model,field)?) }
+    let names: Vec<str> = []
+    for field in set.model.fields {
+        if !skip.contains(field.name) { names.push(field.name.clone()) }
+    }
+    set.only(mut db,names)?
+}
+
+pub fn CompoundInstance.refresh(mut row: CompoundInstance,mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let query = row.model.objects().compare(.Eq,row.key)?
+    let result = query.fetch(mut db,row.loaded)?
+    if result.rows.is_empty() { fail bsqlite.Error.NotFound }
+    row.values = result.rows[0].clone()
+    row.statements.append_cloned(result.statements)
+    row.changed = []
+}
+
+pub fn CompoundInstance.read(mut row: CompoundInstance,mut db: bsqlite.Database,field: str)
+    -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let name = ck_physical(row.model,field)?
+    for i in 0..row.loaded.len() {
+        if row.loaded[i] == name { return row.values[i].clone() }
+    }
+    let query = row.model.objects().compare(.Eq,row.key)?
+    let result = query.fetch(mut db,[name.clone()])?
+    if result.rows.is_empty() { fail bsqlite.Error.NotFound }
+    row.loaded.push(move name)
+    row.values.push(result.rows[0][0].clone())
+    row.statements.append_cloned(result.statements)
+    result.rows[0][0].clone()
+}
+
+pub fn CompoundInstance.assign(mut row: CompoundInstance,field: str,value: str)
+    fails { bsqlite.Error } {
+    let name = ck_physical(row.model,field)?
+    if ck_key(row.model)?.contains(db_name(name)?) { fail bsqlite.Error.Usage }
+    if !row.changed.contains(name) { row.changed.push(name.clone()) }
+    for i in 0..row.loaded.len() {
+        if row.loaded[i] == name { row.values[i] = value.clone(); return }
+    }
+    row.loaded.push(move name)
+    row.values.push(value.clone())
+}
+
+pub fn CompoundInstance.save(mut row: CompoundInstance,mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if row.changed.is_empty() { return }
+    let values: Vec<(str,str)> = []
+    for i in 0..row.loaded.len() {
+        if row.changed.contains(row.loaded[i]) { values.push((row.loaded[i].clone(),row.values[i].clone())) }
+    }
+    let result = row.model.objects().compare(.Eq,row.key)?.update(mut db,values)?
+    if result.affected != 1 { fail bsqlite.Error.NotFound }
+    row.statements.push(result.statement.clone())
+    row.changed = []
+}
+
+pub struct CompoundIndex {
+    pub keys: Vec<Vec<str>> = [],
+    pub records: Vec<CompoundProjection> = [],
+    pub statements: Vec<str> = [],
+}
+
+pub fn CompoundIndex.lookup(index: CompoundIndex,key: [str]) -> Option<CompoundProjection> {
+    for i in 0..index.keys.len() {
+        if index.keys[i] == key.to_vec() { return .Some(index.records[i].clone()) }
+    }
+    .None
+}
+
+priv fn ck_index_batch(mut index: CompoundIndex,set: CompoundSet,mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let fields: Vec<str> = ["pk"]
+    for field in set.model.fields { fields.push(field.name.clone()) }
+    let result = set.fetch(mut db,fields)?
+    index.statements.append_cloned(result.statements)
+    let width = set.model.key.len()
+    for row in result.rows {
+        let key = row.slice(0,width)
+        if index.keys.contains(key) { continue }
+        let record = CompoundProjection { names: fields.clone(),values: [key.clone()] }
+        for i in width..row.len() { record.values.push([row[i].clone()]) }
+        index.keys.push(move key)
+        index.records.push(move record)
+    }
+}
+
+/// Apply the backend bind limit to the expanded width of each tuple.
+pub fn CompoundSet.in_bulk(set: CompoundSet,mut db: bsqlite.Database,
+    ids: Option<Vec<Vec<str>>> = .None,maximum: u64 = 999)
+    -> CompoundIndex needs { std.sys.Fs } fails { bsqlite.Error } {
+    if set.maximum.is_some() || maximum < set.params.len() { fail bsqlite.Error.Usage }
+    let index = CompoundIndex {}
+    if ids is .Some(keys) {
+        let width = ck_key(set.model)?.len()
+        let batch = (maximum - set.params.len()) / width
+        if batch == 0 { fail bsqlite.Error.Usage }
+        let start: u64 = 0
+        while start < keys.len() {
+            let end = if keys.len()-start > batch { start+batch } else { keys.len() }
+            ck_index_batch(mut index,set.one_of(keys.slice(start,end))?,mut db)?
+            start = end
+        }
+    } else {
+        ck_index_batch(mut index,set,mut db)?
+    }
+    move index
+}
+
+pub struct CompoundIterator {
+    priv query: CompoundSet,
+    priv size: u64,
+    priv offset: u64 = 0,
+    priv batch: Vec<Vec<str>> = [],
+    priv position: u64 = 0,
+    priv finished: bool = false,
+}
+
+/// Stream ordered primary keys with bounded per-page memory.
+pub fn CompoundSet.iterator(set: CompoundSet,size: u64 = 2000) -> CompoundIterator fails { bsqlite.Error } {
+    if size == 0 { fail bsqlite.Error.Usage }
+    let query = if set.order.is_empty() { set.order_by("pk")? } else { set.clone() }
+    CompoundIterator { query: move query,size }
+}
+
+pub fn CompoundIterator.next(mut cursor: CompoundIterator,mut db: bsqlite.Database)
+    -> Option<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if cursor.position >= cursor.batch.len() {
+        if cursor.finished || cursor.query.empty { return .None }
+        let size = cursor.size
+        if cursor.query.maximum is .Some(n) {
+            if n <= cursor.offset { return .None }
+            if size > n-cursor.offset { size = n-cursor.offset }
+        }
+        let sql = "${cursor.query.limit(size).sql(["pk"])?} OFFSET ${cursor.offset}"
+        cursor.batch = db_rows(mut db,sql,cursor.query.params)?
+        cursor.position = 0
+        cursor.offset += cursor.batch.len()
+        cursor.finished = cursor.batch.len() < size
+        if cursor.batch.is_empty() { return .None }
+    }
+    cursor.position += 1
+    .Some(cursor.batch[cursor.position-1].clone())
+}
