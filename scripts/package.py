@@ -43,6 +43,8 @@ PATTERNS = (
     "geomysql/*.blood", "compatibility/reports/geomysql-ports.json",
     "postgis/*.blood", "postgis/reference.py", "postgis/labels", "postgis/fixtures/geo3_geogapp.json",
     "compatibility/reports/postgis-ports.json",
+    "tracing/*.blood", "tracing/support/trace_entry.blood", "tracing/trace.py",
+    "compatibility/reports/tracing-ports.json",
     "zoned/*.blood", "zoned/labels", "compatibility/reports/zoned-ports.json",
     "changelist/*.blood", "changelist/selenium_driver.py", "compatibility/reports/changelist-ports.json",
     "memcached/*.blood", "memcached/README.md", "memcached/replay.py", "compatibility/reports/memcached-ports.json",

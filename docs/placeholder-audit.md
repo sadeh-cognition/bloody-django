@@ -6,33 +6,34 @@ and verification outcomes. The audit lists describe different reviews.
 Use the [combined open list](../compatibility/reports/combined-outstanding.csv)
 for the number of unresolved methods across the whole project. The [remaining work guide](remaining.md) explains the evidence and conditions for each group.
 
-The verified checkpoint has **16,661 named adaptations out of 16,802**.
+The verified checkpoint has **16,664 named adaptations out of 16,802**.
 That includes 14,671 core, 859 PostgreSQL, 571 GIS, 88 GNU gettext,
 49 admin documentation, 34 SMTP, eight command-line and 106 [optional extension](optional-ports.md) methods.
 The local service workspaces add 58 [MariaDB](mariadb.md), 88 [browser](changelist.md),
 eight [Redis](../redis/README.md), 11 [Memcached](../memcached/README.md) and
 13 [Watchman](watchman.md) methods. The [decorated class runner](zone-rendering.md)
 pairs 31 time zone and custom form input format cases. Additional profiles cover four [SQLite 3.34](sqlite-reference.md) methods, two [GDAL 3.10](../gdal39/README.md) methods and one [Windows path](windows-paths.md) method. [Version-specific database checks](database-versions.md) add two query methods and six MySQL spatial methods. The [PostGIS suite](postgis.md) adds 51 methods.
-**141 definitions remain open.** The strict gate fails while any definition is unresolved or a repeated body awaits review.
+The [tracing suite](runtime-tracing.md) pairs three methods.
+**138 definitions remain open.** The strict gate fails while any definition is unresolved or a repeated body awaits review.
 
 | Review | Adapted | Open |
 | --- | ---: | ---: |
-| 1,929 original placeholders | 1,926 | 3 |
+| 1,929 original placeholders | 1,929 | 0 |
 | 1,843 repeated checks | 1,782 | 61 |
 | 176 literal-only checks | 176 | 0 |
 | 129 fixture checks | 129 | 0 |
 | 387 rechecked methods | 387 | 0 |
 
-The 131 open audit findings already contribute to the combined list.
+The 61 open audit findings already contribute to the combined list.
 A replacement means the framework has a named test and paired results.
 Review the source and linked Django assertions before inferring behavioral
 equivalence.
 
 ## Which cases have a reference result?
 
-The 141 open definitions all carry pending markers.
-The three remaining original placeholders require [live tracing or caught assertion frames](python-boundaries.md).
-All three passed the original SQLite comparison. The [supplemental replay](reference-replay.md) now pairs all 88 browser methods, including both executions of the time zone shortcut test.
+The 138 open definitions all carry pending markers.
+The three previously outstanding placeholders now have [paired Linux tracing checks](runtime-tracing.md).
+The [supplemental replay](reference-replay.md) now pairs all 88 browser methods, including both executions of the time zone shortcut test.
 Another 48 definitions skipped on both databases lack a pass in those runs.
 
 The [discovery review](../compatibility/reports/discovery.csv) covers the other 90 definitions.
@@ -43,10 +44,10 @@ These categories describe the source. They do not determine applicability.
 
 | Open findings | Passed on an original database | Passed only in a supplemental run | No passing run | Total |
 | --- | ---: | ---: | ---: | ---: |
-| Original placeholders | 3 | 0 | 0 | 3 |
+| Original placeholders | 0 | 0 | 0 | 0 |
 | Repeated checks | 0 | 0 | 61 | 61 |
 | Outside these five reviews | 0 | 0 | 77 | 77 |
-| **Distinct open definitions** | **3** | **0** | **138** | **141** |
+| **Distinct open definitions** | **0** | **0** | **138** | **138** |
 
 For a breakdown by Django test area, run
 `python3 scripts/review_dashboard.py /tmp/briar-review` in a clean checkout

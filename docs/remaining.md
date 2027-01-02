@@ -1,16 +1,15 @@
 # Remaining Django comparisons
 
-The [ordered parity plan](parity-plan.md) maps the 3,386 original gaps to 12 feature areas. It separates checks for the 3,245 named adaptations, the 141 open definitions and production readiness.
+The [ordered parity plan](parity-plan.md) maps the 3,386 original gaps to 12 feature areas. The [native tracing comparison](runtime-tracing.md) brings that cohort to 3,248 named adaptations and 138 open definitions. Production readiness has separate requirements.
 
 [Review every open definition](../compatibility/audits/remaining-review.csv). The table joins the pinned Django 5.2.20 source to the observed baseline results, the relevant condition or behavior, and any consuming test methods. [The combined report](../compatibility/reports/combined-outstanding.csv) also gives the current Blood marker. Run `python3 scripts/check_remaining.py` to verify the two lists agree and all named parents have verified core tests. A parent link grants no additional credit.
 
 | Open group | Definitions | Evidence and missing work |
 | --- | ---: | --- |
-| Native runtime | 3 | Both original databases passed. Two assertions inspect the stack after the test runner filters frames. One hook examines live locals during lazy construction. See [runtime tracing](python-boundaries.md). |
 | GIS | 13 | The spatial backends, Python runtime behavior and factory below remain outside paired verification. |
 | Database and unconditional skips | 48 | Both original inventories skipped these. Each entry gives the SQLite skip reason and an interpretation of the backend or decorator requirement. |
 | Discovery and expected failures | 77 | Seventy definitions participate in other tests. Seven are expected failures in Django. |
-| **Total** | **141** | These groups are disjoint. |
+| **Total** | **138** | These groups are disjoint. |
 
 ## Spatial cases
 

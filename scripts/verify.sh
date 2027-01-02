@@ -109,6 +109,7 @@ if (( postgres || gettext )); then
     python3 -B oldsqlite_ports.py
     uv run --locked python -B gdal39_ports.py
   fi
+  uv run --locked python -B tracing_ports.py
   python3 -B winpaths_ports.py
   if (( postgres )); then
     uv run --locked python -B mysql80_ports.py

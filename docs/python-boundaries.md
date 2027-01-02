@@ -4,12 +4,12 @@ The [coverage guide](verification-scope.md) explains how the test runners count 
 
 ## Runtime tracing
 
-Three methods that passed in the original SQLite suite still require runtime functionality.
+Three methods that passed in the original SQLite suite now have [paired Linux diagnostic tests](runtime-tracing.md).
 
 * [JSONEqualTests.test_method_frames_ignored_by_unittest](https://github.com/django/django/blob/5.2.20/tests/test_utils/tests.py) and [AssertMessagesTest.test_method_frames_ignored_by_unittest](https://github.com/django/django/blob/5.2.20/tests/messages_tests/tests.py) examine an actual exception traceback after `unittest.TestResult.addFailure()`. They require a single surviving application frame and verify its name.
 * [SimpleLazyObjectTestCase.test_trace](https://github.com/django/django/blob/5.2.20/tests/utils_tests/test_lazyobject.py) installs a process trace hook during construction. It inspects the receiver's class through the live frame's local variables, forwards any earlier hook and restores it afterwards.
 
-The Blood 0.0.26 native test recorder exits on a failed assertion. The immediate site information available to `std.dbg_site` cannot reconstruct a caught exception's stack or expose live frame locals. The VM tracing option has different semantics. To inspect these interfaces, run `blood show std.dbg_site std.test.RecordAsserts std.test.Asserts` and `blood test --help`. An equivalent test would need a native facility for observing recoverable assertion failures, filtering internal frames and inspecting live local variables at construction. These source methods stay in the [open list](../compatibility/reports/combined-outstanding.csv).
+The Blood 0.0.26 native test recorder exits on a failed assertion. The immediate site information available to `std.dbg_site` cannot reconstruct a caught exception's stack or expose live frame locals. The VM tracing option has different semantics. To inspect these interfaces, run `blood show std.dbg_site std.test.RecordAsserts std.test.Asserts` and `blood test --help`. The adapter observes a symbolized subprocess through GDB at explicit points in typed, recoverable assertions and lazy construction. It cannot catch arbitrary fatal assertions or inspect uninstrumented calls.
 
 The same four diagnostic probes on Blood 0.0.30 also stopped at the failed leaf for the default and custom assertion checks. Direct service calls and typed recoverable failures continued without exposing the caught stack. The framework remains pinned to 0.0.26.
 

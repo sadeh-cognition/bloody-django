@@ -18,6 +18,28 @@ def outcome(name, status="passed"):
 
 
 class Services(unittest.TestCase):
+    def test_trace_scope_and_live_receiver(self):
+        suite = reports.tracing_ports
+        names = sorted(suite.CASES.values())
+        cases = [outcome(n) for n in names]
+        suite.validate_reference(cases)
+        for bad in (cases[:-1], cases + cases[:1], [outcome(names[0], "skipped"), *cases[1:]]):
+            with self.assertRaises(ValueError):
+                suite.validate_reference(bad)
+        trace = json.loads(suite.opt.report("tracing").read_bytes())["observations"]["release"]
+        suite.validate_observations(trace)
+        trace["lazy"]["raw"][0][1][3] = ""
+        with self.assertRaises(ValueError):
+            suite.validate_observations(trace)
+        header = "method,status,django_sqlite,django_postgres\n"
+        source = header + f"{names[0]},unreviewed,passed,passed\n"
+        entry = {names[0]: ("trace_tests.blood", 1)}
+        self.assertEqual(reports.combine(source, {}, extensions={"tracing": entry})[0], header)
+        with self.assertRaises(ValueError):
+            reports.combine(source.replace("passed", "skipped"), {}, extensions={"tracing": entry})
+        with self.assertRaises(ValueError):
+            reports.combine(source, {}, extensions={"images": entry})
+
     def test_browser_scope(self):
         names = browser.names()
         rows = [dict(runtime_name=case, defining_method=name, python="passed")

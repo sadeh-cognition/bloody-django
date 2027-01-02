@@ -1,5 +1,7 @@
 # Django 5.2.20 parity plan
 
+For the latest results, see the [live gap register](remaining.md) and [runtime tracing checks](runtime-tracing.md). The tables below preserve the planning baseline.
+
 **Start two investigations now.** Prototype recoverable assertion frames and live locals in Blood, then check warning attribution and object lifetimes. In parallel, prepare a disposable Oracle 19–22 environment with Spatial. These two dependencies determine whether 55 definitions can be paired. The rest of the review can proceed while they are being resolved.
 
 The [original 3,386 definitions](https://github.com/sadeh-cognition/bloody-django/blob/e977d0a/compatibility/reports/combined-outstanding.csv) are the scope of this plan. At [1c09a84](https://github.com/sadeh-cognition/bloody-django/tree/1c09a84), **3,245 have named Blood adaptations and 141 remain open**. Across Django, the corresponding totals are 16,661 named and 141 open out of 16,802 definitions. A name and a passing run are evidence for one comparison. Full feature parity also requires checking what applications can actually do.
