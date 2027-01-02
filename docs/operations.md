@@ -2,9 +2,11 @@
 
 The executable targets Linux x86-64 on Ubuntu 24.04 with `libsodium.so.23` and `libcrypto.so.3`. HTTP servers bind to loopback. Keep them local and use synthetic credentials and data. Deployment to an external service is outside this release.
 
+Review the [runtime and archive limits](python-boundaries.md) and [fixture requirements](fixture-formats.md) before importing data.
+
 ## Build and verification
 
-1. Install the pinned [Blood 0.0.26 release](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang 18, its sanitizer runtime and Ubuntu's `libsodium23`, `libssl3t64` and `tzdata` packages. Use Python 3.12 and uv for the compatibility checks.
+1. Install the pinned [Blood 0.0.26 release](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang 18, its sanitizer runtime and Ubuntu's `libsodium23`, `libssl3t64`, `tzdata`, `xz-utils` and `bzip2` packages. Use Python 3.12 and uv for the compatibility checks.
 2. Run `bash scripts/verify.sh` in Linux or WSL. This checks types and lint, tests release and native AddressSanitizer builds, compiles the Polls executable, builds a separate generated workspace and runs the compatibility suite. The [optional checks](../compatibility/README.md) require Chromium and local Docker images.
 3. The combined verification with `--postgres` includes [GIS](gis.md). On Ubuntu 24.04 install `libgdal-dev`, `libgeos-dev`, `libspatialite-dev`, `libsqlite3-dev`, `libsqlite3-mod-spatialite` and `binutils`. Install `gettext` and run as a regular user for [translation command checks](gettext.md). For PostgreSQL, supply the local Docker images `postgres:16` and `postgres:17`. The test uses a new container with temporary storage, a random password and an ephemeral loopback port per run. It does not use a pre-existing application database.
 4. For browser tests, run `cd compatibility && uv run --locked --extra browser playwright install --only-shell chromium` first. The command `bash scripts/verify.sh --browser --postgres --gettext --edge --load` runs the combined verification from the project root.

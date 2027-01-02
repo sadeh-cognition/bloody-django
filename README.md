@@ -13,11 +13,13 @@ The [open list](compatibility/reports/combined-outstanding.csv) and
 cover separate sets of methods. The [verification guide](docs/verification-scope.md)
 explains the evidence and deployment limits. The [replacement audit](docs/placeholder-audit.md)
 tracks historical findings and how to inspect shared test bodies.
+See [Python runtime differences](docs/python-boundaries.md) and
+[fixture interchange](docs/fixture-formats.md) before porting an application.
 
 Run `python3 scripts/review_dashboard.py /tmp/briar-review` from a verified
 Git checkout with a new output directory. Open `index.html` there to filter
 by Django app, method, source file, adapter or review status. The report
-checks the core, PostgreSQL, GIS, gettext, documentation and SMTP evidence before exporting. A generated
+checks the core, PostgreSQL, GIS, gettext, documentation, SMTP and command-line evidence before exporting. A generated
 report can show incomplete coverage. Use
 `python3 scripts/postgres_report.py --require-complete` for the strict check.
 
@@ -43,7 +45,7 @@ The example uses Unix seconds for publication times. Newer published questions a
 
 ## Build and create an application
 
-Run these commands in Linux or WSL from the project root. Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang 18 and Ubuntu's `libsodium23`, `libssl3t64` and `tzdata` packages. The first-party Blood packages are pinned in [package.lock](framework/package.lock). Keep both [libsodium.so](framework/native/libsodium.so) and [libbriar_crypto.so](framework/native/libbriar_crypto.so) with the source. These text linker scripts locate the system libraries for libsodium and OpenSSL 3.
+Run these commands in Linux or WSL from the project root. Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang 18 and Ubuntu's `libsodium23`, `libssl3t64`, `tzdata`, `xz-utils` and `bzip2` packages. The first-party Blood packages are pinned in [package.lock](framework/package.lock). Keep both [libsodium.so](framework/native/libsodium.so) and [libbriar_crypto.so](framework/native/libbriar_crypto.so) with the source. These text linker scripts locate the system libraries for libsodium and OpenSSL 3.
 
 ```sh
 cd framework

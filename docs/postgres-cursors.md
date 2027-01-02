@@ -1,5 +1,7 @@
 # PostgreSQL query iterators
 
+See [shared cursor ownership](postgres-lifecycle.md) for overlapping consumers in the same transaction.
+
 Use [QuerySet.pg_iterator](../postgres/pg_cursor.blood) to read rows in batches on a transaction-bound connection. Build the query first and consume the cursor inside `sql.tx` with the PostgreSQL adapter providing `sql.Db`.
 
 ```blood
