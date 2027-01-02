@@ -1,0 +1,121 @@
+namespace briar
+
+// Adapted from django/utils/decorators.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// An application object can implement the same contract as a function
+/// view. The request carries the resolved route and its captured arguments.
+pub trait DecoratorView {
+    fn invoke(view: Self,request: WebRequest) -> MiddlewareReply from {}
+}
+
+@derive(Copy)
+priv struct DecoratorFunction { callback: fn(WebRequest) -> MiddlewareReply }
+
+impl DecoratorView for DecoratorFunction {
+    fn invoke(view: DecoratorFunction,request: WebRequest) -> MiddlewareReply {
+        (view.callback)(request).clone()
+    }
+}
+
+pub struct MiddlewareDecorator { priv hook: MiddlewareHook }
+
+pub fn decorator_from_middleware(hook: MiddlewareHook) -> MiddlewareDecorator fails { MiddlewareError } {
+    hook.check()?
+    MiddlewareDecorator { hook: hook.clone() }
+}
+
+/// Each call owns its request-local state. For deferred results, the
+/// response hook runs once, after all template rendering callbacks.
+pub struct DecoratorResponse {
+    pub state: MiddlewareState,
+    pub cookies: ResponseCookies = ResponseCookies {},
+    priv reply: MiddlewareReply,
+    priv after: Option<fn(mut MiddlewareState,mut HttpResponse) -> Option<MiddlewareFault>> = .None,
+}
+
+pub fn DecoratorResponse.is_rendered(result: DecoratorResponse) -> bool {
+    if result.reply is .Deferred(template) { return template.is_rendered() }
+    result.reply is .Ready(_)
+}
+
+pub fn DecoratorResponse.content(result: DecoratorResponse) -> Vec<u8>
+    fails { TemplateResponseError,MiddlewareFault } {
+    match result.reply {
+        .Ready(response) => response.content(),
+        .Deferred(template) => template.content()?,
+        .Error(fault) => fail fault,
+        .Missing => fail MiddlewareFault.Internal,
+    }
+}
+
+priv fn decorator_response_hook(mut result: DecoratorResponse,move reply: HttpResponse)
+    -> HttpResponse fails { MiddlewareFault } {
+    if result.after is .Some(after) {
+        result.after = .None
+        if after(mut result.state,mut reply) is .Some(fault) {
+            result.reply = .Error(fault)
+            fail fault
+        }
+    }
+    result.reply = .Ready(reply.clone())
+    move reply
+}
+
+pub fn DecoratorResponse.render(mut result: DecoratorResponse,engines: TemplateEngines = TemplateEngines.new())
+    -> HttpResponse fails { TemplateResponseError,TemplateError,ContextError,ResponseError,MiddlewareFault } {
+    let output = match result.reply {
+        .Ready(response) => return response.clone(),
+        .Deferred(template) => {
+            let pending = template.clone()
+            let reply = pending.render(engines)?
+            result.cookies = pending.cookies.clone()
+            reply
+        },
+        .Error(fault) => fail fault,
+        .Missing => fail MiddlewareFault.Internal,
+    }
+    decorator_response_hook(mut result,move output)?
+}
+
+pub fn MiddlewareDecorator.call_view<V: DecoratorView>(decorator: MiddlewareDecorator,request: WebRequest,
+    view: V) -> DecoratorResponse fails { MiddlewareError,MiddlewareFault } {
+    let hook = decorator.hook
+    let state = MiddlewareState { request: request.clone() }
+    if hook.process_request is .Some(before) && before(mut state).clone() is .Some(reply) {
+        return DecoratorResponse { state,reply: reply.clone() }
+    }
+    if hook.process_view is .Some(check) && check(mut state).clone() is .Some(reply) {
+        return DecoratorResponse { state,reply: reply.clone() }
+    }
+    let outcome = view.invoke(state.request)
+    if outcome is .Error(fault) {
+        if hook.process_exception is .Some(handle) && handle(mut state,fault).clone() is .Some(reply) {
+            return DecoratorResponse { state,reply: reply.clone() }
+        }
+        fail fault
+    }
+    let result = DecoratorResponse { state,reply: .Missing,after: hook.process_response }
+    match outcome {
+        .Ready(response) => { let _ = decorator_response_hook(mut result,response.clone())? },
+        .Deferred(template) => {
+            let body = template.clone()
+            if hook.process_template_response is .Some(transform) {
+                let updated = transform(mut result.state,body).clone()
+                body = updated ?? fail MiddlewareError.MissingResponse("Middleware returned no template response.")
+            }
+            result.cookies = body.cookies.clone()
+            if body.is_rendered() {
+                let reply = body.render() ?? fail MiddlewareFault.Render
+                let _ = decorator_response_hook(mut result,move reply)?
+            } else { result.reply = .Deferred(move body) }
+        },
+        _ => fail MiddlewareError.MissingResponse("The decorated view did not return a response."),
+    }
+    result
+}
+
+pub fn MiddlewareDecorator.call(decorator: MiddlewareDecorator,request: WebRequest,
+    view: fn(WebRequest) -> MiddlewareReply) -> DecoratorResponse fails { MiddlewareError,MiddlewareFault } {
+    decorator.call_view(request,DecoratorFunction { callback: view })?
+}

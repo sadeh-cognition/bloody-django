@@ -1,0 +1,182 @@
+namespace briar
+
+// Adapted from django/utils/module_loading.py and django/utils/autoreload.py
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+@derive(std.Eq,std.Show)
+pub enum ModuleImportError {
+    Missing(str), Duplicate(str), Invalid(str), Circular(str),
+    Syntax(str), Application(str), Io(str), Archive(str), Limit,
+}
+
+pub fn ModuleImportError.message(error: ModuleImportError) -> str {
+    match error {
+        .Missing(name) => "No module named '$name'",
+        .Duplicate(name) => "Duplicate module '$name'",
+        .Invalid(name) => "Invalid module name '$name'",
+        .Circular(name) => "Circular import of '$name'",
+        .Syntax(reason) | .Application(reason) => reason.clone(),
+        .Io(path) => "Cannot read '$path'",
+        .Archive(path) => "Invalid ZIP module '$path'",
+        .Limit => "Module limit exceeded",
+    }
+}
+
+/// Register trusted native initializers with optional application data.
+/// Data from a file or archive is passed to the initializer as bytes. The
+/// loader never runs code from disk or extracts an archive to the filesystem.
+pub struct AppModule<T: std.Storable + std.Clone> {
+    pub name: str,
+    pub package: bool = false,
+    pub initialize: fn(mut T,[u8]) -> Result<(),ModuleImportError>,
+    pub imports: Vec<str> = [],
+    pub origin: Option<ReloadOrigin> = .None,
+}
+
+pub struct AppModules<T: std.Storable + std.Clone> {
+    priv sources: Vec<AppModule<T>> = [],
+    priv loaded: Vec<ReloadModule> = [],
+    priv failed: ReloadFailures<ModuleImportError>,
+}
+
+pub fn AppModules.new<T: std.Storable + std.Clone>() -> AppModules<T> { AppModules<T> { failed: ReloadFailures<ModuleImportError> {} } }
+
+pub fn AppModules.contains<T: std.Storable + std.Clone>(modules: AppModules<T>,name: str) -> bool {
+    for entry in modules.sources { if entry.name == name { return true } }
+    false
+}
+
+pub fn AppModules.register<T: std.Storable + std.Clone>(mut modules: AppModules<T>,entry: AppModule<T>)
+    fails { ModuleImportError } {
+    if modules.sources.len() >= 4096 { fail ModuleImportError.Limit }
+    let name = entry.name
+    if name.is_empty() || name.contains("\0") || name.contains("/") ||
+        name.starts_with(".") || name.ends_with(".") || name.contains("..") {
+        fail ModuleImportError.Invalid(name.clone())
+    }
+    if modules.contains(name) { fail ModuleImportError.Duplicate(name.clone()) }
+    modules.sources.push(entry.clone())
+}
+
+priv fn app_module_read(origin: Option<ReloadOrigin>) -> Vec<u8>
+    needs { std.sys.Fs } fails { ModuleImportError } {
+    let source = origin ?? return []
+    let path = match source {
+        .File(file) | .Bytecode(file) | .Archive { path: file,.. } => file.clone(),
+        .Unlocated => return [],
+    }
+    let limit = 1048576u64
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path,limit) ?? fail ModuleImportError.Io(path.clone())
+    let data = raw.view_of()
+    if source is .Archive { member,.. } {
+        let content = fixture_unzip(data,limit) ?? fail ModuleImportError.Archive(path.clone())
+        let n = fixture_u16(data,26)
+        let actual = std.text.from_utf8_slice(data[30..30+n]) ?? fail ModuleImportError.Archive(path.clone())
+        if actual != member { fail ModuleImportError.Missing(member.clone()) }
+        return content
+    }
+    data.to_vec()
+}
+
+priv fn app_module_run<T: std.Storable + std.Clone>(entry: AppModule<T>,mut site: T)
+    needs { std.sys.Fs } fails { ModuleImportError } {
+    let data = app_module_read(entry.origin)?
+    let apply = entry.initialize
+    apply(mut site,data).clone()?
+}
+
+priv fn AppModules.load<T: std.Storable + std.Clone>(mut modules: AppModules<T>,name: str,
+    mut site: T,parents: [str]) needs { std.sys.Fs } fails { ModuleImportError } {
+    for item in modules.loaded { if item.name == name { return } }
+    if parents.len >= 64 { fail ModuleImportError.Limit }
+    for parent in parents { if parent == name { fail ModuleImportError.Circular(name.clone()) } }
+    let found = for entry in modules.sources {
+        if entry.name == name { break Option.Some(entry.clone()) }
+    } else { .None }
+    let source = found ?? fail ModuleImportError.Missing(name.clone())
+    let stack = parents.to_vec()
+    stack.push(name.clone())
+    for dep in source.imports { modules.load(dep,mut site,stack)? }
+    let origin = ReloadModule { name: name.clone(),origin: source.origin.clone() }
+    let file = origin.filename() ?? ""
+    modules.failed.check_errors(file,|| -> Result<(),ModuleImportError> { try app_module_run(source,mut site) })?
+    modules.loaded.push(move origin)
+}
+
+/// The registry and import cache commit together per top-level import.
+/// Use a registry with value semantics so that a clone isolates its writes.
+pub fn AppModules.import_module<T: std.Storable + std.Clone>(mut modules: AppModules<T>,name: str,mut site: T)
+    needs { std.sys.Fs } fails { ModuleImportError } {
+    let pending = site.clone()
+    let previous = modules.loaded.clone()
+    errdefer { modules.loaded = move previous }
+    modules.load(name,mut pending,[])?
+    site = move pending
+}
+
+pub fn AppModules.autodiscover_modules<T: std.Storable + std.Clone>(mut modules: AppModules<T>,
+    apps: AppRegistryState,keys: [str],mut site: T)
+    needs { std.sys.Fs } fails { ModuleImportError } {
+    for app in apps.configs {
+        for key in keys {
+            let prefix = app.name
+            let name = "$prefix.$key"
+            if modules.contains(name) { modules.import_module(name,mut site)? }
+        }
+    }
+}
+
+pub fn AppModules.initialized<T: std.Storable + std.Clone>(modules: AppModules<T>) -> Vec<ReloadModule> {
+    modules.loaded.clone()
+}
+
+pub fn AppModules.watched_files<T: std.Storable + std.Clone>(modules: AppModules<T>,mut registry: ReloadRegistry)
+    -> Vec<std.path.OsPath> needs { std.sys.Fs } fails { ReloadError } {
+    registry.files(modules.loaded,modules.failed.files())?
+}
+
+/// Resolve a registered module without running any initializers. A grandchild
+/// is visible only if the intermediate components are themselves packages.
+pub fn AppModules.module_has_submodule<T: std.Storable + std.Clone>(
+    modules: AppModules<T>,parent: str,child: str) -> bool {
+    let path = parent.clone()
+    for part in child.split(".") {
+        if part.is_empty() { return false }
+        let is_package = for entry in modules.sources {
+            if entry.name == path { break entry.package }
+        } else { false }
+        if !is_package { return false }
+        path.push(".")
+        path.push(part)
+    }
+    modules.contains(path) && !child.is_empty()
+}
+
+/// Trusted host exports. Dotted lookups cannot load code from user input.
+/// T can contain a factory function, a class descriptor or plain data.
+pub struct ModuleSymbols<T: std.Clone> {
+    priv exports: Vec<(str,T)> = [],
+}
+
+pub fn ModuleSymbols.register<T: std.Clone>(
+    mut symbols: ModuleSymbols<T>,path: str,value: T) fails { ModuleImportError } {
+    if path.starts_with(".") || path.ends_with(".") || path.contains("..") || !path.contains(".") {
+        fail ModuleImportError.Invalid(path.clone())
+    }
+    for (name,_) in symbols.exports {
+        if name == path { fail ModuleImportError.Duplicate(path.clone()) }
+    }
+    symbols.exports.push((path.clone(),value.clone()))
+}
+
+pub fn ModuleSymbols.import_string<T: std.Clone>(
+    symbols: ModuleSymbols<T>,path: str) -> T fails { ModuleImportError } {
+    let dot = path.rfind(".") ?? fail ModuleImportError.Invalid(path.clone())
+    let module = path[0..dot]
+    let name = path[dot+1..]
+    for (registered,value) in symbols.exports {
+        if path == registered { return value.clone() }
+    }
+    fail ModuleImportError.Application("Module \"$module\" does not define a \"$name\" attribute")
+}

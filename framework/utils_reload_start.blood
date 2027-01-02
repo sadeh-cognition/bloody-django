@@ -1,0 +1,130 @@
+namespace briar
+
+// Adapted from django/utils/autoreload.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(Copy,std.Eq)
+pub enum WatchmanUnavailable { Missing,Version,Unreachable }
+
+/// A host adapter supplies one batch of Watchman changes. File names
+/// returned by the adapter are notifications, never commands or imports.
+pub struct WatchmanReloader {
+    pub cwd: str,
+    pub changes: fn(str) -> Result<Vec<str>,ReloadError>,
+    pub max_entries: u64 = 65536,
+}
+
+pub enum ReloadBackend { Watchman(WatchmanReloader), Stat(StatReloader) }
+
+pub fn get_reloader(cwd: str,
+    check_availability: || -> Result<(),WatchmanUnavailable> from { check_availability },
+    changes: fn(str) -> Result<Vec<str>,ReloadError>) -> ReloadBackend fails { ReloadError } {
+    let root = reload_absolute(cwd,".") ?? fail ReloadError.Path
+    if check_availability().is_ok() { return .Watchman(WatchmanReloader { cwd: root.clone(),changes }) }
+    .Stat(StatReloader { cwd: root.clone() })
+}
+
+pub fn WatchmanReloader.tick(source: WatchmanReloader) -> Vec<str> fails { ReloadError } {
+    let updates = (source.changes)(source.cwd).clone()?
+    if updates.len() > source.max_entries { fail ReloadError.Limit }
+    let seen = Map.new<str,bool>()
+    let changes: Vec<str> = []
+    for item in updates {
+        let path = reload_absolute(source.cwd,item) ?? fail ReloadError.Path
+        if seen.contains(path) { continue }
+        seen.insert(path.clone(),true)
+        changes.push(path.clone())
+    }
+    changes
+}
+
+pub fn ReloadBackend.tick(mut backend: ReloadBackend) -> Vec<str> needs { std.sys.Fs } fails { ReloadError } {
+    match backend {
+        .Watchman(source) => source.tick()?,
+        .Stat(source) => {
+            let state = source.clone()
+            let changes = state.tick()?
+            backend = .Stat(move state)
+            changes
+        },
+    }
+}
+
+@derive(std.Eq)
+pub struct ReloadArguments {
+    pub positional: Vec<DataValue> = [],
+    pub named: Vec<(str,DataValue)> = [],
+}
+
+/// Only a trusted host decides what entry point a name designates.
+/// Neither a function pointer nor executable code is sent across tasks.
+@derive(std.Eq)
+pub struct ReloadMain {
+    pub source: str,
+    pub target: str,
+}
+
+pub shareable service ReloadApplication {
+    fn invoke(main: ReloadMain,args: ReloadArguments) -> Result<(),ModuleImportError>
+}
+
+pub struct CheckedReloadMain { priv main: ReloadMain }
+
+pub fn ReloadMain.check_errors(main: ReloadMain) -> CheckedReloadMain {
+    CheckedReloadMain { main: main.clone() }
+}
+
+pub struct ReloadThread {
+    pub name: str,
+    pub daemon: bool,
+    pub arguments: ReloadArguments,
+    pub target: CheckedReloadMain,
+}
+
+pub struct ReloadExecution {
+    pub error: Option<ModuleImportError> = .None,
+    pub error_files: Vec<str> = [],
+    pub changed: Vec<str> = [],
+}
+
+pub fn ReloadThread.run(thread: ReloadThread) -> ReloadExecution needs { ReloadApplication } {
+    let errors = ReloadFailures<ModuleImportError> {}
+    let response = errors.check_errors(thread.target.main.source,|| -> Result<(),ModuleImportError> {
+        ReloadApplication.invoke(thread.target.main,thread.arguments)
+    })
+    let output = ReloadExecution { error_files: errors.files() }
+    if response is .Err(problem) { output.error = .Some(problem.clone()) }
+    output
+}
+
+/// Execute one bounded development cycle. A scoped Blood job is joined
+/// even if polling fails. Host adapters needing a persistent process can
+/// instead use start_django() with their own launch function.
+pub fn ReloadThread.run_scoped(thread: ReloadThread,mut backend: ReloadBackend)
+    -> Result<ReloadExecution,ReloadError> needs { std.sys.Fs,std.tasks.Tasks,ReloadApplication } {
+    let entry = thread.clone()
+    let (result,batch) = scope {
+        let job = fork { entry.run() }
+        let updates = try backend.tick()
+        (job.join_ok(),updates)
+    }
+    if batch is .Err(error) { return .Err(error.clone()) }
+    let .Ok(changes) = batch else { return .Err(.Child) }
+    result.changed = changes.clone()
+    .Ok(result)
+}
+
+/// Terminal handling and worker lifetime belong to the development host.
+/// The start function receives an error-checked target, arguments, daemon
+/// policy and thread name together. No host state is changed implicitly.
+pub fn start_django(mut backend: ReloadBackend,main: ReloadMain,arguments: ReloadArguments,
+    ensure_echo_on: || -> Result<(),ReloadError> from { ensure_echo_on },
+    check_errors: |ReloadMain| -> CheckedReloadMain from { check_errors },
+    start: |ReloadThread,mut ReloadBackend| -> Result<ReloadExecution,ReloadError> from { start })
+    -> ReloadExecution fails { ReloadError } {
+    ensure_echo_on()?
+    let checked = check_errors(main).clone()
+    let thread = ReloadThread { name: "django-main-thread",daemon: true,
+        arguments: arguments.clone(),target: move checked }
+    start(thread,mut backend).clone()?
+}

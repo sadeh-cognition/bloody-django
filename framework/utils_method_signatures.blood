@@ -1,0 +1,240 @@
+namespace briar
+
+// Adapted from django/utils/inspect.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// An argument schema is used for both inspection and invocation.
+/// Arguments after a variadic positional parameter are keyword-only.
+@derive(std.Eq,std.Show)
+pub enum MethodParameter { Required(str),Default(str,DataValue),Args(str),Kwargs(str) }
+
+pub fn MethodParameter.name(parameter: MethodParameter) -> str {
+    match parameter {
+        .Required(key) | .Default(key,_) | .Args(key) | .Kwargs(key) => key.clone(),
+    }
+}
+
+@derive(std.Eq,std.Show)
+pub enum InvocationError {
+    Unknown(str), InvalidSignature(str), Unbound, Missing(str), Duplicate(str),
+    Extra(str), ExcessPositional, WrongClass, Limit,
+}
+
+pub struct CallableArgs {
+    pub receiver: DataValue,
+    pub fields: Vec<(str,DataValue)> = [],
+    pub args: Vec<DataValue> = [],
+    pub kwargs: Vec<(str,DataValue)> = [],
+}
+
+pub fn CallableArgs.get(args: CallableArgs,key: str) -> Option<DataValue> {
+    for (name,value) in args.fields { if name == key { return .Some(value.clone()) } }
+    .None
+}
+
+priv struct RegisteredCallable {
+    name: str,
+    class_method: bool,
+    invoke: fn(CallableArgs) -> DataValue,
+    unbound: u64,
+    bound: u64,
+}
+
+/// A method handle selects a validated entry. Saved handles keep pointing
+/// to that definition when a method is overridden. Rebinding reuses the parameter list.
+pub struct BoundCallable {
+    priv owner: str,
+    priv key: str,
+    priv index: u64,
+    priv receiver: Option<DataValue>,
+}
+
+/// Runtime type for application callbacks. Inheritance copies the registered
+/// definitions. A later override takes priority on that type only.
+pub struct CallableType {
+    priv name: str,
+    priv bases: Vec<str> = [],
+    priv methods: Vec<RegisteredCallable> = [],
+    priv parameter_lists: Vec<Vec<MethodParameter>> = [],
+    priv properties: Vec<(str,CachedProperty)> = [],
+}
+
+pub fn CallableType.new(name: str) -> CallableType fails { InvocationError } {
+    if name.is_empty() { fail InvocationError.WrongClass }
+    CallableType { name: name.clone() }
+}
+
+pub fn CallableType.is_subclass(cls: CallableType,base: str) -> bool {
+    cls.name == base || cls.bases.contains(base)
+}
+
+pub fn CallableType.subclass(cls: CallableType,name: str) -> CallableType fails { InvocationError } {
+    if name.is_empty() || cls.is_subclass(name) { fail InvocationError.WrongClass }
+    let child = cls.clone()
+    child.bases.push(cls.name.clone())
+    child.name = name.clone()
+    child
+}
+
+priv fn validate_parameters(parameters: [MethodParameter],receiver: str) fails { InvocationError } {
+    if parameters.len > 256 { fail InvocationError.Limit }
+    let keys: Vec<str> = [receiver.clone()]
+    let optional = false
+    let varargs = false
+    let kwargs = false
+    for parameter in parameters {
+        let key = parameter.name()
+        if kwargs || key.is_empty() || key.starts_with("*") || keys.contains(key) {
+            fail InvocationError.InvalidSignature(key.clone())
+        }
+        keys.push(key.clone())
+        match parameter {
+            .Required(_) => if optional && !varargs { fail InvocationError.InvalidSignature(key.clone()) },
+            .Default(_,_) => { optional = true },
+            .Args(_) => {
+                if varargs { fail InvocationError.InvalidSignature(key.clone()) }
+                varargs = true
+            },
+            .Kwargs(_) => { kwargs = true },
+        }
+    }
+}
+
+pub fn CallableType.define(mut cls: CallableType,name: str,parameters: [MethodParameter],
+    invoke: fn(CallableArgs) -> DataValue,class_method: bool = false) fails { InvocationError } {
+    if name.is_empty() { fail InvocationError.InvalidSignature(name.clone()) }
+    for (key,_) in cls.properties { if key == name { fail InvocationError.Duplicate(name.clone()) } }
+    let receiver = if class_method { "cls" } else { "self" }
+    validate_parameters(parameters,receiver)?
+    let all: Vec<MethodParameter> = [.Required(receiver)]
+    for param in parameters { all.push(param.clone()) }
+    let slot = cls.parameter_lists.len()
+    cls.parameter_lists.push(move all)
+    cls.parameter_lists.push(parameters.to_vec())
+    cls.methods.push(RegisteredCallable { name: name.clone(),class_method,invoke,unbound: slot,bound: slot+1 })
+}
+
+pub fn CallableType.method(cls: CallableType,name: str,instance: Option<DataValue> = .None)
+    -> BoundCallable fails { InvocationError } {
+    let count = cls.methods.len()
+    for i in 0..count {
+        let index = count-i-1
+        let definition = cls.methods[index]
+        if definition.name != name { continue }
+        let receiver = if definition.class_method { Option.Some(DataValue.Text(cls.name.clone())) }
+            else { instance.clone() }
+        return BoundCallable { owner: cls.name.clone(),key: name.clone(),index,receiver }
+    }
+    fail InvocationError.Unknown(name.clone())
+}
+
+/// The returned handle addresses one immutable parameter vector of this
+/// table. It stays valid across repeated bound-method lookups.
+pub fn CallableType.get_callable_parameters(cls: CallableType,method: BoundCallable) -> u64
+    fails { InvocationError } {
+    if method.owner != cls.name || method.index >= cls.methods.len() ||
+        cls.methods[method.index].name != method.key { fail InvocationError.WrongClass }
+    let entry = cls.methods[method.index]
+    if method.receiver.is_some() { entry.bound } else { entry.unbound }
+}
+
+pub fn CallableType.parameters(cls: CallableType,method: BoundCallable)
+    -> Vec<MethodParameter> fails { InvocationError } {
+    cls.parameter_lists[cls.get_callable_parameters(method)?].clone()
+}
+
+pub fn CallableType.get_func_full_args(cls: CallableType,method: BoundCallable)
+    -> Vec<DataValue> fails { InvocationError } {
+    let out: Vec<DataValue> = []
+    for parameter in cls.parameters(method)? {
+        let key = parameter.name()
+        if key == "self" { continue }
+        match parameter {
+            .Args(_) => out.push(.Tuple([.Text("*$key")])),
+            .Kwargs(_) => out.push(.Tuple([.Text("**$key")])),
+            .Default(_,value) => out.push(.Tuple([.Text(key.clone()),value.clone()])),
+            .Required(_) => out.push(.Tuple([.Text(key.clone())])),
+        }
+    }
+    out
+}
+
+pub fn CallableType.func_accepts_kwargs(cls: CallableType,method: BoundCallable) -> bool fails { InvocationError } {
+    for parameter in cls.parameters(method)? { if parameter is .Kwargs(_) { return true } }
+    false
+}
+
+pub fn CallableType.func_accepts_var_args(cls: CallableType,method: BoundCallable) -> bool fails { InvocationError } {
+    for parameter in cls.parameters(method)? { if parameter is .Args(_) { return true } }
+    false
+}
+
+pub fn CallableType.func_supports_parameter(cls: CallableType,method: BoundCallable,key: str) -> bool
+    fails { InvocationError } {
+    for parameter in cls.parameters(method)? { if parameter.name() == key { return true } }
+    false
+}
+
+pub fn CallableType.method_has_no_args(cls: CallableType,method: BoundCallable) -> bool fails { InvocationError } {
+    let count = 0u64
+    for parameter in cls.parameters(method)? {
+        if parameter is .Required(_) || parameter is .Default(_,_) { count += 1 }
+    }
+    if method.receiver.is_some() { count == 0 } else { count == 1 }
+}
+
+priv fn callable_keyword(args: [(str,DataValue)],key: str) -> Option<DataValue> {
+    for (name,value) in args { if name == key { return .Some(value.clone()) } }
+    .None
+}
+
+pub fn CallableType.call(cls: CallableType,method: BoundCallable,positional: [DataValue] = [],
+    named: [(str,DataValue)] = []) -> DataValue fails { InvocationError } {
+    let slot = cls.get_callable_parameters(method)?
+    let index = 0u64
+    let receiver = method.receiver ?? {
+        if positional.len == 0 { fail InvocationError.Unbound }
+        index += 1
+        positional[0].clone()
+    }
+    let frame = CallableArgs { receiver: receiver.clone() }
+    let keys: Vec<str> = []
+    for (name,_) in named {
+        if keys.contains(name) || name == "self" && !cls.methods[method.index].class_method ||
+            name == "cls" && cls.methods[method.index].class_method { fail InvocationError.Duplicate(name.clone()) }
+        keys.push(name.clone())
+    }
+    let keywords = false
+    let extra = false
+    for parameter in cls.parameter_lists[slot] {
+        let key = parameter.name()
+        if method.receiver.is_none() && key == "self" { continue }
+        match parameter {
+            .Args(_) => {
+                while index < positional.len { frame.args.push(positional[index].clone()); index += 1 }
+                keywords = true
+            },
+            .Kwargs(_) => { extra = true },
+            .Required(_) | .Default(_,_) => {
+                let supplied = callable_keyword(named,key)
+                let value = if !keywords && index < positional.len {
+                    if supplied.is_some() { fail InvocationError.Duplicate(key.clone()) }
+                    let arg = positional[index].clone()
+                    index += 1
+                    arg
+                } else if supplied is .Some(arg) { arg.clone() }
+                else if parameter is .Default(_,initial) { initial.clone() }
+                else { fail InvocationError.Missing(key.clone()) }
+                frame.fields.push((key.clone(),move value))
+            },
+        }
+    }
+    if index < positional.len { fail InvocationError.ExcessPositional }
+    for (name,value) in named {
+        if frame.get(name).is_some() { continue }
+        if !extra { fail InvocationError.Extra(name.clone()) }
+        frame.kwargs.push((name.clone(),value.clone()))
+    }
+    let run = cls.methods[method.index].invoke
+    run(frame).clone()
+}
