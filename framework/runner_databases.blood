@@ -1,0 +1,266 @@
+namespace briar
+
+// Adapted from django/test/utils.py setup_databases() and teardown_databases().
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Optional, trusted schema and seed rows for a canonical SQLite alias.
+/// Serialization uses the same codec for capture and restore.
+pub struct RunnerDatabaseFixture {
+    pub alias: str,
+    pub models: Vec<Model> = [],
+    pub snapshot: DatabaseSnapshot,
+    pub initial: Option<str> = .None,
+}
+
+pub struct RunnerDatabaseOptions {
+    pub interactive: bool = true,
+    pub settings: Vec<RunnerDatabaseAlias> = [],
+    pub fixtures: Vec<RunnerDatabaseFixture> = [],
+    pub aliases: Option<Vec<str>> = .None,
+    pub serialized_aliases: Option<Vec<str>> = .None,
+}
+
+@derive(std.Eq,std.Show)
+pub enum RunnerDbEvent {
+    Create(str,u64,bool,bool,bool),
+    Serialize(str),
+    Destroy(str,str,u64,bool),
+}
+
+priv struct RunnerDatabaseSlot {
+    aliases: Vec<str>,
+    original: str,
+    file: Option<str> = .None,
+    snapshot: Option<DatabaseSnapshot> = .None,
+    serialized: Option<str> = .None,
+    active: bool = true,
+}
+
+pub struct RunnerDatabaseReport {
+    pub settings: ConnectionHandler,
+    pub events: Vec<RunnerDbEvent>,
+    pub retained_directory: Option<str> = .None,
+}
+
+/// A runner owns a private temporary directory. Original database names
+/// and TEST.NAME participate in grouping only. Never open or unlink them.
+pub linear struct RunnerDatabases {
+    priv directory: std.r#test.TempDir,
+    priv connections: ConnectionHandler,
+    priv original: ConnectionHandler,
+    priv slots: Vec<RunnerDatabaseSlot> = [],
+    priv history: Vec<RunnerDbEvent> = [],
+}
+
+pub fn RunnerDatabases.new(handler: ConnectionHandler) -> RunnerDatabases
+    needs { std.sys.Fs,std.sys.Env } fails { std.sys.IoError } {
+    let directory = std.r#test.TempDir.with_prefix("briar-tests")?
+    RunnerDatabases { directory: move directory,connections: handler.clone(),original: handler.clone() }
+}
+
+pub fn RunnerDatabases.close(move run: RunnerDatabases) needs { std.sys.Fs } {
+    let RunnerDatabases { directory,.. } = move run
+    std.r#test.TempDir.close_quiet(move directory)
+}
+
+pub fn RunnerDatabases.settings(run: RunnerDatabases) -> ConnectionHandler { run.connections.clone() }
+
+pub fn RunnerDatabases.events(run: RunnerDatabases) -> Vec<RunnerDbEvent> { run.history.clone() }
+
+priv fn RunnerDatabases.slot(run: RunnerDatabases,alias: str) -> u64 fails { DbConnectionError } {
+    for i in 0..run.slots.len() {
+        if run.slots[i].active && run.slots[i].aliases.contains(alias) { return i }
+    }
+    fail DbConnectionError.ConnectionDoesNotExist("No active test database for '$alias'.")
+}
+
+pub fn RunnerDatabases.serialized(run: RunnerDatabases,alias: str = "default") -> Option<str>
+    fails { DbConnectionError } {
+    run.slots[run.slot(alias)?].serialized.clone()
+}
+
+priv fn runner_db_name(mut handler: ConnectionHandler,alias: str,value: str) {
+    for (key,settings) in mut handler.configured {
+        if key == alias { settings.name = value.clone(); return }
+    }
+}
+
+priv fn RunnerDatabases.create_test_db(mut run: RunnerDatabases,group: RunnerDbGroup,
+    fixtures: [RunnerDatabaseFixture],verbosity: u64,autoclobber: bool,serialize: bool = false,keepdb: bool = false)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random }
+    fails { DbConnectionError,bsqlite.Error,std.sys.IoError,FixtureError } {
+    let alias = group.aliases[0].clone()
+    let entry = run.original.get(alias)?
+    let slot = RunnerDatabaseSlot { aliases: group.aliases.clone(),original: group.name.clone() }
+    if runner_db_sqlite(entry.engine) {
+        let n = run.slots.len()
+        let file = run.directory.join("db_$n.sqlite")?
+        let db = open_database(file)?
+        defer bsqlite.Database.close(move db)
+        let config = DatabaseSnapshot { codec: FixtureCodec.new([])?,migrated_apps: [],alias: alias.clone() }
+        for fixture in fixtures {
+            if fixture.alias != alias { continue }
+            config = fixture.snapshot.clone()
+            config.alias = alias.clone()
+            for model in fixture.models { model.create(mut db)? }
+            if fixture.initial is .Some(seed) { config.deserialize_db_from_string(mut db,seed)? }
+        }
+        slot.file = .Some(file.clone())
+        slot.snapshot = .Some(move config)
+        for key in group.aliases { runner_db_name(mut run.connections,key,file) }
+    } else if entry.engine != "django.db.backends.dummy" {
+        fail DbConnectionError.ImproperlyConfigured("Test databases require the SQLite or dummy backend.")
+    }
+    run.slots.push(move slot)
+    run.history.push(.Create(alias,verbosity,autoclobber,serialize,keepdb))
+}
+
+priv fn RunnerDatabases.serialize_db_to_string(mut run: RunnerDatabases,index: u64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random }
+    fails { bsqlite.Error,FixtureError,PrefetchError } {
+    let key = run.slots[index].aliases[0].clone()
+    if run.slots[index].file is .Some(path) {
+        let config = run.slots[index].snapshot ?? fail bsqlite.Error.Usage
+        let db = open_database(path)?
+        defer bsqlite.Database.close(move db)
+        let text = config.serialize_db_to_string(mut db)?
+        run.slots[index].serialized = .Some(move text)
+    }
+    run.history.push(.Serialize(key))
+}
+
+/// Create once per signature, configure mirrors, and then take snapshots.
+/// Dummy backend creation and serialization are deliberately no-ops.
+pub fn SuiteRunner.setup_databases(runner: SuiteRunner,handler: ConnectionHandler,
+    options: RunnerDatabaseOptions = RunnerDatabaseOptions {}) -> RunnerDatabases
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Env }
+    fails { DbConnectionError,bsqlite.Error,std.sys.IoError,FixtureError,PrefetchError } {
+    let plan = handler.get_unique_databases_and_mirrors(options.settings,options.aliases)?
+    let prepared: Vec<str> = []
+    for fixture in options.fixtures {
+        let alias = fixture.alias
+        let owner = for group in plan.groups { if group.aliases[0] == alias { break true } } else { false }
+        if !owner || prepared.contains(alias) || !runner_db_sqlite(handler.get(alias)?.engine) {
+            fail DbConnectionError.ImproperlyConfigured("Fixtures require a unique canonical SQLite alias.")
+        }
+        prepared.push(alias.clone())
+    }
+    let run = RunnerDatabases.new(handler)?
+    errdefer RunnerDatabases.close(move run)
+    for group in plan.groups {
+        run.create_test_db(group,options.fixtures,runner.verbosity,!options.interactive,false,false)?
+    }
+    for (mirror,target) in plan.mirrors {
+        if options.aliases is .Some(selected) && !selected.contains(mirror) && !selected.contains(target) {
+            continue
+        }
+        let i = run.slot(target)?
+        run.slots[i].aliases.push(mirror.clone())
+        let source = run.connections.get(target)?
+        runner_db_name(mut run.connections,mirror,source.name)
+    }
+    for i in 0..run.slots.len() {
+        let alias = run.slots[i].aliases[0].clone()
+        if options.serialized_aliases is .Some(allowed) && !allowed.contains(alias) { continue }
+        run.serialize_db_to_string(i)?
+    }
+    move run
+}
+
+/// Opens only an owned test database. Alias and mirror names select the
+/// same file. The connection is closed even when the callback fails.
+pub fn RunnerDatabases.using<T>(run: RunnerDatabases,alias: str,
+    body: |mut bsqlite.Database| -> T from { body } fails E) -> T
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { DbConnectionError,bsqlite.Error,E } {
+    let file = run.slots[run.slot(alias)?].file ?? fail DbConnectionError.ImproperlyConfigured("Dummy database.")
+    let db = open_database(file)?
+    defer bsqlite.Database.close(move db)
+    body(mut db)?
+}
+
+/// Restore the configured name even for keepdb. Only paths allocated by
+/// this run can be destroyed, never a configured or caller-supplied path.
+pub fn RunnerDatabases.destroy_test_db(mut run: RunnerDatabases,alias: str,old_name: str,
+    verbosity: u64 = 1,keepdb: bool = false) needs { std.sys.Fs }
+    fails { DbConnectionError,std.sys.IoError } {
+    let _ = run.connections.get(alias)?
+    if run.slots.is_empty() && keepdb {
+        runner_db_name(mut run.connections,alias,old_name)
+    } else {
+        let i = run.slot(alias)?
+        if run.slots[i].aliases[0] != alias {
+            fail DbConnectionError.ImproperlyConfigured("A mirror cannot destroy its test database.")
+        }
+        if !keepdb && run.slots[i].file is .Some(file) { std.sys.Fs.remove(file)? }
+        for name in run.slots[i].aliases {
+            let source = run.original.get(name)?
+            if name == alias { runner_db_name(mut run.connections,name,old_name) }
+            else { runner_db_name(mut run.connections,name,source.name) }
+        }
+        run.slots[i].active = false
+    }
+    run.history.push(.Destroy(alias.clone(),old_name.clone(),verbosity,keepdb))
+}
+
+/// Consume the run. keepdb retains the isolated directory for inspection
+/// and returns its path. No directory is ever automatically reused.
+pub fn SuiteRunner.teardown_databases(runner: SuiteRunner,move run: RunnerDatabases,keepdb: bool = false)
+    -> RunnerDatabaseReport needs { std.sys.Fs } fails { DbConnectionError,std.sys.IoError } {
+    errdefer RunnerDatabases.close(move run)
+    for i in 0..run.slots.len() {
+        if !run.slots[i].active { continue }
+        let alias = run.slots[i].aliases[0].clone()
+        let old = run.slots[i].original.clone()
+        run.destroy_test_db(alias,old,runner.verbosity,keepdb)?
+    }
+    let RunnerDatabases { directory,connections,history,.. } = move run
+    let retained: Option<str> = if keepdb { Option.Some(std.r#test.TempDir.keep(move directory)) }
+        else { std.r#test.TempDir.close_quiet(move directory); .None }
+    RunnerDatabaseReport { settings: connections,events: history,retained_directory: retained }
+}
+
+/// Test teardown and setup are separate operations. Flushing does not by
+/// itself reset an AUTOINCREMENT sequence. A reset covers reverse relations
+/// and inherited tables, including implicit join tables.
+pub fn RunnerDatabases.flush_case(run: RunnerDatabases,alias: str,models: [Model])
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random }
+    fails { DbConnectionError,bsqlite.Error,DatabaseBackendError,SqliteSchemaError } {
+    let targets: Vec<str> = []
+    for model in models { targets.push(model.table.clone()) }
+    run.using(alias,|mut db: bsqlite.Database| {
+        DatabaseOperations.sqlite().execute_sql_flush(mut db,targets,SqliteFlushOptions { allow_cascade: true })?
+    })?
+}
+
+@derive(Copy)
+pub struct RunnerCaseOptions {
+    pub reset_sequences: bool = false,
+    pub serialized_rollback: bool = false,
+}
+
+pub fn RunnerDatabases.prepare_case(run: RunnerDatabases,alias: str,models: [Model],
+    options: RunnerCaseOptions = RunnerCaseOptions {})
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random }
+    fails { DbConnectionError,bsqlite.Error,FixtureError } {
+    let i = run.slot(alias)?
+    let snapshot = run.slots[i].snapshot.clone()
+    let serialized = run.slots[i].serialized.clone()
+    let targets: Vec<str> = []
+    for model in models { targets.push(model.table.clone()) }
+    run.using(alias,|mut db: bsqlite.Database| {
+        db_atomic(mut db,|mut tx: bsqlite.Database| {
+            if options.reset_sequences && !targets.is_empty() {
+                let tables = sqlite_flush_references(mut tx,targets)?
+                let ops = DatabaseOperations.sqlite()
+                for sql in ops.sequence_reset_by_name_sql(tables)? {
+                    let _ = tx.exec(sql)?
+                }
+            }
+            if options.serialized_rollback {
+                let cfg = snapshot ?? fail bsqlite.Error.Usage
+                let body = serialized ?? fail bsqlite.Error.Usage
+                cfg.deserialize_db_from_string(mut tx,body)?
+            }
+        })?
+    })?
+}

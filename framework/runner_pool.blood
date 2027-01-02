@@ -1,0 +1,198 @@
+namespace briar
+
+// Adapted from django/test/runner.py of Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+priv fn runner_default_connections() -> ConnectionHandler from {} { ConnectionHandler.new() }
+
+
+/// Initial database settings and serialized data belong to the test host.
+/// Pass RunnerDatabases.settings() and serialized() for a prepared test run.
+/// The native executor transfers only data to workers. The optional setup
+/// hook prepares a logical worker in the coordinator before dispatch.
+pub struct RunnerPoolConfig {
+    pub start_method: str = "spawn",
+    pub connections: ConnectionHandler = runner_default_connections(),
+    pub serialized_contents: Vec<(str,str)> = [],
+    pub process_setup: Option<fn([str]) -> Result<(),str>> = .None,
+    pub process_setup_args: Vec<str> = [],
+    pub cpus: i64 = 1,
+}
+
+pub struct RunnerWorkerArguments {
+    pub counter: u64 = 0,
+    pub initial_settings: Option<Vec<(str,DatabaseEntry)>> = .None,
+    pub serialized_contents: Vec<(str,str)> = [],
+    pub process_setup: Option<fn([str]) -> Result<(),str>> = .None,
+    pub process_setup_args: Vec<str> = [],
+    pub debug_mode: bool,
+    pub used_aliases: Vec<str>,
+}
+
+pub struct RunnerWorker {
+    pub id: u64,
+    pub initial_settings: Option<Vec<(str,DatabaseEntry)>>,
+    pub serialized_contents: Vec<(str,str)>,
+    pub debug_mode: bool,
+    pub used_aliases: Vec<str>,
+}
+
+pub fn runner_init_worker(mut counter: u64,settings: Option<Vec<(str,DatabaseEntry)>>,
+    contents: [(str,str)],setup: Option<fn([str]) -> Result<(),str>>,args: [str],
+    debug_mode: bool,aliases: [str]) -> Result<RunnerWorker,RunnerError> {
+    if counter >= 64 { return .Err(.Usage("At most 64 test workers are supported.")) }
+    if settings.is_some() && setup is .Some(prepare) {
+        if prepare(args) is .Err(reason) { return .Err(.Execution(reason.clone())) }
+    }
+    counter += 1
+    .Ok(RunnerWorker { id: counter,initial_settings: settings.clone(),serialized_contents: contents.to_vec(),
+        debug_mode,used_aliases: aliases.to_vec() })
+}
+
+pub struct RunnerPool {
+    pub processes: u64,
+    pub groups: Vec<Vec<RunnerCase>>,
+    pub initargs: RunnerWorkerArguments,
+    pub initializer: fn(mut u64,Option<Vec<(str,DatabaseEntry)>>,[(str,str)],
+        Option<fn([str]) -> Result<(),str>>,[str],bool,[str]) -> Result<RunnerWorker,RunnerError>,
+}
+
+pub fn RunnerPool.start_worker(mut pool: RunnerPool) -> RunnerWorker fails { RunnerError } {
+    if pool.initargs.counter >= pool.processes { fail RunnerError.InvalidSuite }
+    let params = pool.initargs.clone()
+    let count = params.counter
+    let answer = (pool.initializer)(mut count,params.initial_settings,params.serialized_contents,
+        params.process_setup,params.process_setup_args,params.debug_mode,params.used_aliases).clone()
+    let item = answer?
+    if count != params.counter+1 || item.id != count { fail RunnerError.InvalidSuite }
+    pool.initargs.counter = count
+    item
+}
+
+priv fn RunnerPool.initialize_suite(mut pool: RunnerPool,configuration: RunnerPoolConfig,
+    serialize: [str],initialized: |RunnerWorkerArguments| -> Result<(),RunnerError> from { initialized })
+    fails { RunnerError } {
+    if configuration.start_method == "spawn" {
+        pool.initargs.initial_settings = .Some(configuration.connections.settings())
+        for alias in serialize {
+            let data = for (key,value) in configuration.serialized_contents {
+                if key == alias { break Option.Some(value.clone()) }
+            } else { .None }
+            let content = data ?? fail RunnerError.Usage("Missing initial data for '$alias'.")
+            pool.initargs.serialized_contents.push((alias.clone(),content))
+        }
+    }
+    initialized(pool.initargs)?
+}
+
+/// The suite itself initializes the worker arguments, even if a custom
+/// launcher bypasses the normal environment and database setup hooks.
+pub fn SuiteRunner.run_with_pool(mut runner: SuiteRunner,catalog: RunnerCatalog,labels: [str],
+    configuration: RunnerPoolConfig,
+    initialized: |RunnerWorkerArguments| -> Result<(),RunnerError> from { initialized },
+    launch: |mut RunnerPool| -> Result<RunnerSummary,RunnerError> from { launch })
+    -> RunnerSummary needs { std.sys.Clock } fails { RunnerError } {
+    if configuration.start_method != "spawn" && configuration.start_method != "fork" {
+        fail RunnerError.Usage("Expected spawn or fork worker settings.")
+    }
+    let schedule = runner.schedule(catalog,labels,configuration.start_method,configuration.cpus)?
+    let .Parallel(count,groups) = schedule else {
+        let .Serial(cases) = schedule else { fail RunnerError.InvalidSuite }
+        return runner.run_suite(cases)
+    }
+    if count > 64 { fail RunnerError.Usage("At most 64 test workers are supported.") }
+    let aliases: Vec<str> = []
+    for (name,_) in configuration.connections.settings() { aliases.push(name.clone()) }
+    let items: Vec<RunnerCase> = []
+    for group in groups { items.append_cloned(group) }
+    let used: Vec<str> = []
+    let serialize: Vec<str> = []
+    for (alias,required) in runner.get_databases(items,aliases)? {
+        used.push(alias.clone())
+        if required { serialize.push(alias.clone()) }
+    }
+    let params = RunnerWorkerArguments { debug_mode: runner.debug_mode,used_aliases: move used,
+        process_setup: configuration.process_setup,process_setup_args: configuration.process_setup_args.clone() }
+    let pool = RunnerPool { processes: count.to_u64(),groups: groups.clone(),initargs: params,initializer: runner_init_worker }
+    pool.initialize_suite(configuration,serialize,initialized)?
+    launch(mut pool)?
+}
+
+/// Trusted modules resolve test IDs locally. Worker code is never shipped
+/// as part of a task or loaded dynamically from a serialized message.
+pub shareable service RunnerWorkerCatalog {
+    fn cases(worker: RunnerWorker) -> RunnerCatalog
+}
+
+priv struct RunnerAssignment {
+    worker: RunnerWorker,
+    batches: Vec<(u64,Vec<str>)> = [],
+}
+
+priv fn run_assignment(assignment: RunnerAssignment) -> Vec<(u64,str)>
+    needs { std.sys.Clock,RunnerWorkerCatalog } fails { RunnerError } {
+    let catalog = RunnerWorkerCatalog.cases(assignment.worker)
+    let output: Vec<(u64,str)> = []
+    for (number,packets) in assignment.batches {
+        let cases: Vec<RunnerCase> = []
+        for packet in packets { cases.push(catalog.restore_case(packet)?.item.clone()) }
+        let result = run_worker_batch(cases)?
+        output.push((number,result.serialize()?))
+    }
+    output
+}
+
+priv fn runner_pool_slice(work: [RunnerAssignment])
+    -> Vec<(u64,str)> needs { std.tasks.Tasks,std.sys.Clock,RunnerWorkerCatalog } fails { RunnerError } {
+    let results: Vec<(u64,str)> = []
+    let index = 0u64
+    while index < work.len {
+        if index+1 == work.len {
+            results.append_move(run_assignment(work[index])?)
+            break
+        }
+        let left = work[index].clone()
+        let right = work[index+1].clone()
+        let (a,b) = scope {
+            let first = fork { try run_assignment(left) }
+            let second = fork { try run_assignment(right) }
+            (first.join_ok(),second.join_ok())
+        }
+        results.append_move(a?)
+        results.append_move(b?)
+        index += 2
+    }
+    results
+}
+
+/// Execute independent case classes as scoped jobs on the Blood task
+/// provider in pairs and replay their events in discovery order.
+/// Use run_with_pool() to supply another scheduling policy.
+pub fn RunnerPool.execute(mut pool: RunnerPool)
+    -> RunnerSummary needs { std.tasks.Tasks,std.sys.Clock,RunnerWorkerCatalog } fails { RunnerError } {
+    if pool.processes < 1 || pool.processes > 64 || pool.initargs.counter != 0 { fail RunnerError.InvalidSuite }
+    let assignments: Vec<RunnerAssignment> = []
+    for _ in 0..pool.processes { assignments.push(RunnerAssignment { worker: pool.start_worker()? }) }
+    for i in 0..pool.groups.len() {
+        let packets: Vec<str> = []
+        for item in pool.groups[i] { packets.push(RunnerCaseState { item: item.clone() }.serialize()?) }
+        assignments[i%pool.processes].batches.push((i,move packets))
+    }
+    let replies = runner_pool_slice(assignments)?
+    let replay = WorkerReplay {}
+    for i in 0..pool.groups.len() {
+        let reply = for (index,data) in replies {
+            if index == i { break Option.Some(data.clone()) }
+        } else { .None }
+        let result = RemoteTestResult.deserialize(reply ?? fail RunnerError.InvalidSuite)?
+        for event in result.events { replay.handle_event(pool.groups[i],event)? }
+    }
+    replay.summary
+}
+
+pub fn SuiteRunner.run_parallel(mut runner: SuiteRunner,catalog: RunnerCatalog,labels: [str],
+    configuration: RunnerPoolConfig = RunnerPoolConfig {})
+    -> RunnerSummary needs { std.tasks.Tasks,std.sys.Clock,RunnerWorkerCatalog } fails { RunnerError } {
+    runner.run_with_pool(catalog,labels,configuration,
+        |_params: RunnerWorkerArguments| -> Result<(),RunnerError> { .Ok(()) },
+        |mut pool: RunnerPool| -> Result<RunnerSummary,RunnerError> { try pool.execute() })?
+}

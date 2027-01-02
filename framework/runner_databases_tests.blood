@@ -1,0 +1,176 @@
+namespace briar
+
+// Adapted from tests/test_runner/tests.py of Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+test "django test_runner.tests.AliasedDefaultTestSetupTest.test_setup_aliased_default_database" {
+    provide { std.sys.Host } {
+        let handler = ConnectionHandler.new([
+            ("default",DatabaseEntry { name: "dummy" }),
+            ("aliased",DatabaseEntry { name: "dummy" }),
+        ])
+        let runner = SuiteRunner { verbosity: 0 }
+        let run = runner.setup_databases(handler)?
+        let report = runner.teardown_databases(move run)?
+        assert report.settings.databases() == handler.databases()
+        assert report.events == [RunnerDbEvent.Create("default",0,false,false,false),
+            .Serialize("default"),.Destroy("default","dummy",0,false)]
+    }
+}
+
+test "django test_runner.tests.DummyBackendTest.test_setup_databases" {
+    provide { std.sys.Host } {
+        let handler = ConnectionHandler.new()
+        let runner = SuiteRunner { verbosity: 0 }
+        let run = runner.setup_databases(handler)?
+        let report = runner.teardown_databases(move run)?
+        assert report.settings.databases() == handler.databases()
+        assert report.settings.get("default")?.engine == "django.db.backends.dummy"
+    }
+}
+
+test "django test_runner.tests.EmptyDefaultDatabaseTest.test_empty_default_database" {
+    let handler = ConnectionHandler.new([("default",DatabaseEntry {})])
+    assert handler.get("default")?.engine == "django.db.backends.dummy"
+    assert !handler.connections_support_transactions()?
+    assert handler.connections_support_transactions(.Some([]))?
+}
+
+test "django test_runner.tests.SetupDatabasesTests.test_setup_aliased_databases" {
+    provide { std.sys.Host } {
+        let dummy = DatabaseEntry { engine: "django.db.backends.dummy",name: "dbname" }
+        let handler = ConnectionHandler.new([("default",dummy.clone()),("other",dummy.clone())])
+        let runner = SuiteRunner { verbosity: 0 }
+        let run = runner.setup_databases(handler)?
+        let report = runner.teardown_databases(move run)?
+        let destroyed: Vec<RunnerDbEvent> = []
+        for event in report.events {
+            if event is .Destroy(_,_,_,_) { destroyed.push(event.clone()) }
+        }
+        assert destroyed == [RunnerDbEvent.Destroy("default","dbname",0,false)]
+    }
+}
+
+test "django test_runner.tests.SetupDatabasesTests.test_setup_test_database_aliases" {
+    let dummy = DatabaseEntry { engine: "django.db.backends.dummy",name: "dbname" }
+    let handler = ConnectionHandler.new([("other",dummy.clone()),("default",dummy.clone())])
+    let plan = handler.get_unique_databases_and_mirrors()?
+    assert plan.groups == [RunnerDbGroup {
+        signature: .Backend("","","django.db.backends.dummy","test_dbname"),
+        name: "dbname",aliases: ["default","other"],
+    }]
+    assert plan.mirrors.is_empty()
+}
+
+test "django test_runner.tests.SetupDatabasesTests.test_destroy_test_db_restores_db_name" {
+    provide { std.sys.Host } {
+        let dbdir = std.r#test.TempDir.with_prefix("db-settings")?
+        defer std.r#test.TempDir.close_quiet(move dbdir)
+        let old_name = dbdir.join("old.sqlite")?
+        let db = open_database(old_name)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE untouched (id INTEGER PRIMARY KEY)")?
+        let handler = ConnectionHandler.new([("default",DatabaseEntry {
+            engine: "django.db.backends.sqlite3",name: "xxx_test_database",
+        })])
+        let run = RunnerDatabases.new(handler)?
+        defer RunnerDatabases.close(move run)
+        run.destroy_test_db("default",old_name,0,true)?
+        assert run.settings().get("default")?.name == old_name
+        assert std.sys.Fs.exists(old_name)? && table_names(mut db)?.contains("untouched")
+    }
+}
+
+test "django test_runner.tests.SetupDatabasesTests.test_serialization" {
+    provide { std.sys.Host } {
+        let handler = ConnectionHandler.new([("default",DatabaseEntry { engine: "django.db.backends.dummy" })])
+        let runner = SuiteRunner { verbosity: 0 }
+        let run = runner.setup_databases(handler)?
+        let history = run.events()
+        let _ = runner.teardown_databases(move run)?
+        assert history == [RunnerDbEvent.Create("default",0,false,false,false),.Serialize("default")]
+    }
+}
+
+priv fn runner_inspect_snapshot(run: RunnerDatabases,person: Model,untouched: str) -> str
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { DbConnectionError,bsqlite.Error,std.sys.IoError,FixtureError,DatabaseBackendError,SqliteSchemaError } {
+    let shared = run.settings().get("default")?.name
+    assert shared != untouched && std.sys.Fs.exists(shared)?
+    assert run.settings().get("mirror")?.name == shared
+    assert run.settings().get("secondary")?.name == shared
+    assert run.serialized("mirror")? == run.serialized("default")?
+    assert run.serialized("default")? is .Some(data) && data.contains("Jess")
+    run.using("secondary",|mut db: bsqlite.Database| {
+        assert person.insert(mut db,[("name","Tina")])? == 4
+    })?
+    let rows = run.using("mirror",|mut db: bsqlite.Database| -> Vec<Vec<str>> {
+        db_rows(mut db,"SELECT name FROM test_person ORDER BY id",[])?
+    })?
+    assert rows == [["Jess"],["Tina"]]
+    run.flush_case("secondary",[person.clone()])?
+    run.prepare_case("mirror",[person.clone()],RunnerCaseOptions {
+        reset_sequences: true,serialized_rollback: true,
+    })?
+    let restored = run.using("default",|mut db: bsqlite.Database| -> Vec<Vec<str>> {
+        db_rows(mut db,"SELECT id,name FROM test_person ORDER BY id",[])?
+    })?
+    assert restored == [["3","Jess"]]
+    shared
+}
+
+test "two aliases and a mirror share a private SQLite snapshot and restore their original names" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("db-source")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let untouched = dir.join("source.sqlite")?
+        let entry = DatabaseEntry { engine: "django.db.backends.sqlite3",name: untouched.clone() }
+        let handler = ConnectionHandler.new([("secondary",entry.clone()),("default",entry.clone()),("mirror",entry.clone())])
+        let person = Model { table: "test_person",fields: [Field { name: "name",kind: .Text }] }
+        let initial = r#"[{"model":"test.person","pk":3,"fields":{"name":"Jess"}}]"#
+        let fixture = RunnerDatabaseFixture { alias: "default",models: [person.clone()],initial: .Some(initial),
+            snapshot: DatabaseSnapshot { migrated_apps: ["test"],codec: FixtureCodec.new([
+                FixtureModel.from_model(person,"test.person"),
+            ])? } }
+        let opts = RunnerDatabaseOptions { interactive: false,fixtures: [fixture],
+            settings: [
+                RunnerDatabaseAlias { alias: "secondary",name: .Some(untouched.clone()) },
+                RunnerDatabaseAlias { alias: "default",name: .Some(untouched.clone()) },
+                RunnerDatabaseAlias { alias: "mirror",mirror: .Some("secondary") },
+            ] }
+        let runner = SuiteRunner { verbosity: 2 }
+        let run = runner.setup_databases(handler,opts)?
+        let inspected: Option<str> = try runner_inspect_snapshot(run,person,untouched)
+        let report = runner.teardown_databases(move run)?
+        let shared = inspected ?? fail bsqlite.Error.Corrupt
+        assert report.settings.databases() == handler.databases()
+        assert report.events == [RunnerDbEvent.Create("default",2,true,false,false),
+            .Serialize("default"),.Destroy("default",untouched.clone(),2,false)]
+        assert !std.sys.Fs.exists(shared)? && !std.sys.Fs.exists(untouched)?
+    }
+}
+
+test "test database signature, dependency and mirror validation" {
+    let db = DatabaseEntry { engine: "django.db.backends.sqlite3",name: "real" }
+    let handler = ConnectionHandler.new([("other",db.clone()),("default",db.clone())])
+    let plan = handler.get_unique_databases_and_mirrors()?
+    assert plan.groups.len() == 2 && plan.groups[0].aliases == ["default"]
+    assert handler.connections_support_transactions()?
+    let circular = RunnerDatabaseAlias { alias: "default",dependencies: .Some(["other"]) }
+    assert (try handler.get_unique_databases_and_mirrors([circular])) ==
+        .Err(DbConnectionError.ImproperlyConfigured("Circular dependency in TEST[DEPENDENCIES]"))
+    let cycle = RunnerDatabaseAlias { alias: "other",mirror: .Some("other") }
+    assert (try handler.get_unique_databases_and_mirrors([cycle])).is_err()
+}
+
+test "unused mirrors never force open the configured database" {
+    provide { std.sys.Host } {
+        let db = DatabaseEntry { engine: "django.db.backends.sqlite3",name: "production" }
+        let handler = ConnectionHandler.new([("default",db.clone()),("replica",db.clone())])
+        let runner = SuiteRunner {}
+        let options = RunnerDatabaseOptions { aliases: .Some([]),
+            settings: [RunnerDatabaseAlias { alias: "replica",mirror: .Some("default") }] }
+        let run = runner.setup_databases(handler,options)?
+        let report = runner.teardown_databases(move run)?
+        assert report.events.is_empty() && report.settings.databases() == handler.databases()
+    }
+}

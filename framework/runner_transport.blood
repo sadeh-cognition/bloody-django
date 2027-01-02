@@ -1,0 +1,177 @@
+namespace briar
+
+// Portable runner transport inspired by django/test/{runner,testcases}.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+// Messages are bounded JSON data. No executable callback or runtime
+// object is deserialized from a worker.
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RunnerEventPacket {
+    version: u64,
+    events: Vec<WorkerEvent>,
+}
+
+priv fn runner_wire_limit(data: str) fails { RunnerError } {
+    if data.len() > 4194304 { fail RunnerError.Execution("Worker result exceeds four MiB.") }
+}
+
+pub fn RemoteTestResult.serialize(result: RemoteTestResult) -> str fails { RunnerError } {
+    if result.events.len() > 100000 { fail RunnerError.InvalidSuite }
+    let body = std.json.encode(RunnerEventPacket { version: 1,events: result.events.clone() })
+    runner_wire_limit(body)?
+    body
+}
+
+pub fn RemoteTestResult.deserialize(data: str) -> RemoteTestResult fails { RunnerError } {
+    runner_wire_limit(data)?
+    let packet = std.json.decode<RunnerEventPacket>(data) ?? fail RunnerError.InvalidSuite
+    if packet.version != 1 || packet.events.len() > 100000 { fail RunnerError.InvalidSuite }
+    let result = RemoteTestResult {}
+    for event in packet.events {
+        match event {
+            .Start(index) => {
+                if index != result.started { fail RunnerError.InvalidSuite }
+                result.start_test()?
+            },
+            .Stop(index) => {
+                if result.current != .Some(index) { fail RunnerError.InvalidSuite }
+                result.stop_test()?
+            },
+            .Duration(label,elapsed) => result.add_duration(.Some(label.clone()),elapsed)?,
+            .Success(index) | .Failure(index,_) | .Error(index,_) | .Skip(index,_) |
+            .Subtest(index,_,_) | .ExpectedFailure(index,_) | .UnexpectedSuccess(index) => {
+                if result.current != .Some(index) { fail RunnerError.InvalidSuite }
+                result.events.push(event.clone())
+            },
+        }
+    }
+    result
+}
+
+/// An exception may be encodable by the worker but impossible to reconstruct
+/// in the parent. Callers register any non-standard reducers at both ends.
+/// The kind comes from trusted application configuration.
+pub struct RunnerExceptionAdapter {
+    pub kind: str,
+    pub required: Vec<str> = [],
+    pub reduce: fn(RunnerException) -> Vec<str>,
+    pub rebuild: fn([str]) -> Result<RunnerException,str>,
+}
+
+pub fn RunnerExceptionAdapter.construct(adapter: RunnerExceptionAdapter,args: [str])
+    -> RunnerException fails { RunnerError } {
+    if args.len < adapter.required.len() {
+        let n = adapter.required.len()-args.len
+        let first = adapter.required[args.len].clone()
+        let suffix = if n == 1 { "" } else { "s" }
+        fail RunnerError.Execution("__init__() missing $n required positional argument$suffix: '$first'")
+    }
+    match (adapter.rebuild)(args) {
+        .Err(reason) => fail RunnerError.Execution(reason.clone()),
+        .Ok(error) => {
+            if error.kind != adapter.kind { fail RunnerError.InvalidSuite }
+            error.clone()
+        },
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RunnerExceptionPacket {
+    kind: str,
+    arguments: Vec<str>,
+    frames: Vec<str>,
+}
+
+pub fn RunnerException.serialize(error: RunnerException,adapters: [RunnerExceptionAdapter] = [])
+    -> str fails { RunnerError } {
+    if error.kind.is_empty() { fail RunnerError.InvalidSuite }
+    let args = for adapter in adapters {
+        if adapter.kind == error.kind { break (adapter.reduce)(error).clone() }
+    } else { [error.message.clone()] }
+    let body = std.json.encode(RunnerExceptionPacket {
+        kind: error.kind.clone(),arguments: args,frames: error.frames.clone(),
+    })
+    runner_wire_limit(body)?
+    body
+}
+
+pub fn RunnerException.deserialize(data: str,adapters: [RunnerExceptionAdapter] = [])
+    -> RunnerException fails { RunnerError } {
+    runner_wire_limit(data)?
+    let packet = std.json.decode<RunnerExceptionPacket>(data) ?? fail RunnerError.InvalidSuite
+    for adapter in adapters {
+        if packet.kind != adapter.kind { continue }
+        let detail = adapter.construct(packet.arguments)?
+        detail.frames = packet.frames.clone()
+        return detail
+    }
+    if packet.kind.is_empty() || packet.arguments.len() != 1 { fail RunnerError.InvalidSuite }
+    RunnerException { kind: packet.kind.clone(),message: packet.arguments[0].clone(),frames: packet.frames.clone() }
+}
+
+pub fn RemoteTestResult.confirm_serializable(_result: RemoteTestResult,error: RunnerException,
+    adapters: [RunnerExceptionAdapter] = []) fails { RunnerError } {
+    let _ = RunnerException.deserialize(error.serialize(adapters)?,adapters)?
+}
+
+/// Local callbacks stay in the application process. An exporter can refuse
+/// to serialize runtime-dependent state without dropping the case itself.
+pub enum RunnerAttribute {
+    Text(str),
+    Local(fn() -> str),
+    Export(fn() -> Result<str,str>),
+}
+
+pub fn RunnerAttribute.export(attr: RunnerAttribute) -> str fails { RunnerError } {
+    match attr {
+        .Text(value) => value.clone(),
+        .Local(_) => fail RunnerError.Execution("A local callback cannot be serialized."),
+        .Export(callback) => match callback() {
+            .Ok(value) => value.clone(),
+            .Err(reason) => fail RunnerError.Execution(reason.clone()),
+        },
+    }
+}
+
+pub fn RunnerAttribute.is_serializable(attr: RunnerAttribute) -> bool { (try attr.export()).is_ok() }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RunnerCasePacket {
+    id: str, attributes: Map<str,str>,
+}
+
+pub struct RunnerCaseState {
+    pub item: RunnerCase,
+    pub attributes: Vec<(str,RunnerAttribute)> = [],
+}
+
+pub fn RunnerCaseState.serialize(state: RunnerCaseState) -> str fails { RunnerError } {
+    let values = Map.new<str,str>()
+    for (name,attr) in state.attributes {
+        if values.lookup(name).is_some() { fail RunnerError.InvalidSuite }
+        if (try attr.export()) is .Ok(value) { values.insert(name.clone(),value.clone()) }
+    }
+    let text = std.json.encode(RunnerCasePacket { id: state.item.id(),attributes: values })
+    runner_wire_limit(text)?
+    text
+}
+
+/// Resolve executable code only through the worker's own trusted catalog.
+/// Reject missing or ambiguous registrations instead of importing a name.
+pub fn RunnerCatalog.restore_case(catalog: RunnerCatalog,source: str) -> RunnerCaseState fails { RunnerError } {
+    runner_wire_limit(source)?
+    let packet = std.json.decode<RunnerCasePacket>(source) ?? fail RunnerError.InvalidSuite
+    let selected: Option<RunnerCase> = .None
+    for item in catalog.cases {
+        if item.id() != packet.id { continue }
+        if selected.is_some() { fail RunnerError.InvalidSuite }
+        selected = .Some(item.clone())
+    }
+    let found = selected ?? fail RunnerError.InvalidSuite
+    let state = RunnerCaseState { item: found }
+    for (key,value) in packet.attributes.entries() { state.attributes.push((key.clone(),.Text(value.clone()))) }
+    state
+}

@@ -1,0 +1,186 @@
+namespace briar
+
+// Adapted from django/test/utils.py and django/db/backends/sqlite3/creation.py,
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// TEST settings are configuration, never paths that the runner opens.
+/// A named test database is an identity shared by aliases. SQLite's default
+/// in-memory signature is per alias.
+pub struct RunnerDatabaseAlias {
+    pub alias: str,
+    pub name: Option<str> = .None,
+    pub mirror: Option<str> = .None,
+    pub dependencies: Option<Vec<str>> = .None,
+    pub host: str = "",
+    pub port: str = "",
+}
+
+@derive(std.Eq,std.Show)
+pub enum RunnerDbSignature {
+    Backend(str,str,str,str),
+    SQLite(Option<str>,str),
+}
+
+@derive(std.Eq,std.Show)
+pub struct RunnerDbGroup {
+    pub signature: RunnerDbSignature,
+    pub name: str,
+    pub aliases: Vec<str>,
+}
+
+@derive(std.Eq,std.Show)
+pub struct RunnerDatabasePlan {
+    pub groups: Vec<RunnerDbGroup> = [],
+    pub mirrors: Vec<(str,str)> = [],
+}
+
+priv fn runner_db_sqlite(engine: str) -> bool {
+    engine == "django.db.backends.sqlite3" || engine == "sqlite3"
+}
+
+pub fn ConnectionHandler.connections_support_transactions(handler: ConnectionHandler,
+    aliases: Option<Vec<str>> = .None) -> bool fails { DbConnectionError } {
+    if aliases is .Some(keys) {
+        for alias in keys {
+            if !runner_db_sqlite(handler.get(alias)?.engine) { return false }
+        }
+        return true
+    }
+    for (_,entry) in handler.configured {
+        if !runner_db_sqlite(entry.engine) { return false }
+    }
+    true
+}
+
+priv fn runner_db_config(settings: [RunnerDatabaseAlias],alias: str) -> RunnerDatabaseAlias {
+    for spec in settings { if spec.alias == alias { return spec.clone() } }
+    RunnerDatabaseAlias { alias: alias.clone() }
+}
+
+priv fn runner_db_signature(entry: DatabaseEntry,options: RunnerDatabaseAlias) -> RunnerDbSignature {
+    let names = BackendDbNames { alias: options.alias.clone(),name: .Some(entry.name.clone()),
+        engine: entry.engine.clone(),host: options.host.clone(),port: options.port.clone(),test_name: options.name.clone() }
+    if runner_db_sqlite(entry.engine) {
+        let (original,identity) = names.sqlite_signature()
+        return .SQLite(original,identity)
+    }
+    let (host,port,engine,target) = names.signature()
+    .Backend(host,port,engine,target)
+}
+
+priv fn runner_db_dependencies(group: RunnerDbGroup,settings: [RunnerDatabaseAlias],primary: Option<RunnerDbSignature>) -> Vec<str> fails { DbConnectionError } {
+    let needs_alias: Vec<str> = []
+    for alias in group.aliases {
+        let spec = runner_db_config(settings,alias)
+        if spec.dependencies is .Some(deps) {
+            for dep in deps {
+                if group.aliases.contains(dep) {
+                    fail DbConnectionError.ImproperlyConfigured("Circular dependency between aliases of the same test database.")
+                }
+                if !needs_alias.contains(dep) { needs_alias.push(dep.clone()) }
+            }
+        } else if primary is .Some(target) && alias != "default" && group.signature != target &&
+            !needs_alias.contains("default") {
+            needs_alias.push("default")
+        }
+    }
+    needs_alias
+}
+
+priv fn runner_db_order(groups: [RunnerDbGroup],settings: [RunnerDatabaseAlias],primary: Option<RunnerDbSignature>) -> Vec<RunnerDbGroup> fails { DbConnectionError } {
+    let order: Vec<RunnerDbGroup> = []
+    let seen: Vec<str> = []
+    let dependencies: Vec<Vec<str>> = []
+    for group in groups { dependencies.push(runner_db_dependencies(group,settings,primary)?) }
+    while order.len() < groups.len {
+        let before = order.len()
+        for i in 0..groups.len {
+            if seen.contains(groups[i].aliases[0]) { continue }
+            let ready = for dep in dependencies[i] { if !seen.contains(dep) { break false } } else { true }
+            if !ready { continue }
+            seen.append_cloned(groups[i].aliases)
+            order.push(groups[i].clone())
+        }
+        if before == order.len() {
+            fail DbConnectionError.ImproperlyConfigured("Circular dependency in TEST[DEPENDENCIES]")
+        }
+    }
+    order
+}
+
+pub fn ConnectionHandler.get_unique_databases_and_mirrors(handler: ConnectionHandler,
+    settings: [RunnerDatabaseAlias] = [],aliases: Option<Vec<str>> = .None)
+    -> RunnerDatabasePlan fails { DbConnectionError } {
+    let base = handler.get("default")?
+    let primary = runner_db_signature(base,runner_db_config(settings,"default"))
+    let keys: Vec<str> = []
+    for spec in settings {
+        let _ = handler.get(spec.alias)?
+        if keys.contains(spec.alias) { fail DbConnectionError.ImproperlyConfigured("Duplicate TEST settings.") }
+        keys.push(spec.alias.clone())
+        if spec.dependencies is .Some(deps) { for dep in deps { let _ = handler.get(dep)? } }
+    }
+    if aliases is .Some(selected) { for alias in selected { let _ = handler.get(alias)? } }
+    let groups: Vec<RunnerDbGroup> = []
+    let mirrors: Vec<(str,str)> = []
+    let configured: Vec<str> = []
+    for (alias,entry) in handler.configured {
+        if alias.is_empty() || configured.contains(alias) {
+            fail DbConnectionError.ImproperlyConfigured("Invalid or duplicate database alias.")
+        }
+        configured.push(alias.clone())
+        let config = runner_db_config(settings,alias)
+        if config.mirror is .Some(target) {
+            let other = handler.get(target)?
+            if other.engine != entry.engine || runner_db_config(settings,target).mirror.is_some() {
+                fail DbConnectionError.ImproperlyConfigured("Expected a primary database of the same engine.")
+            }
+            mirrors.push((alias.clone(),target.clone()))
+            continue
+        }
+        if aliases is .Some(selected) && !selected.contains(alias) { continue }
+        let signature = runner_db_signature(entry,config)
+        let found: Option<u64> = for i in 0..groups.len() {
+            if groups[i].signature == signature { break Option.Some(i) }
+        } else { .None }
+        if found is .Some(i) {
+            if alias == "default" {
+                let names: Vec<str> = ["default"]
+                names.append_cloned(groups[i].aliases)
+                groups[i].aliases = move names
+            } else { groups[i].aliases.push(alias.clone()) }
+        } else {
+            groups.push(RunnerDbGroup { signature,name: entry.name.clone(),aliases: [alias.clone()] })
+        }
+    }
+    RunnerDatabasePlan { groups: runner_db_order(groups,settings,.Some(primary))?,mirrors }
+}
+
+/// Resolve dependencies of an already grouped set of test database
+/// signatures. A dependency on an alias in one's own group is a cycle.
+pub fn dependency_ordered(groups: [RunnerDbGroup],dependencies: [(str,Vec<str>)])
+    -> Vec<RunnerDbGroup> fails { DbConnectionError } {
+    let aliases: Vec<str> = []
+    let signatures: Vec<RunnerDbSignature> = []
+    for group in groups {
+        if group.aliases.is_empty() || signatures.contains(group.signature) {
+            fail DbConnectionError.ImproperlyConfigured("Each signature requires one nonempty group.")
+        }
+        signatures.push(group.signature.clone())
+        for alias in group.aliases {
+            if aliases.contains(alias) { fail DbConnectionError.ImproperlyConfigured("Duplicate database alias.") }
+            aliases.push(alias.clone())
+        }
+    }
+    let settings: Vec<RunnerDatabaseAlias> = []
+    let keys: Vec<str> = []
+    for (alias,deps) in dependencies {
+        if keys.contains(alias) || !aliases.contains(alias) {
+            fail DbConnectionError.ImproperlyConfigured("Unknown or duplicate dependency key.")
+        }
+        keys.push(alias.clone())
+        settings.push(RunnerDatabaseAlias { alias: alias.clone(),dependencies: .Some(deps.clone()) })
+    }
+    runner_db_order(groups,settings,.None)?
+}

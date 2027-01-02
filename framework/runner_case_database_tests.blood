@@ -1,0 +1,112 @@
+namespace briar
+
+// Adapted from tests/test_runner/{tests,models}.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv struct RunnerGraph {
+    person: Model, b: Model, friends: ManyToMany, link: ManyToMany, through: Model,
+}
+
+priv fn runner_graph() -> RunnerGraph fails { bsqlite.Error } {
+    let person = Model { table: "test_runner_person",fields: [
+        Field { name: "first_name",kind: .Text,max_length: 20 },
+        Field { name: "last_name",kind: .Text,max_length: 20 },
+    ] }
+    let b = Model { table: "test_runner_b",fields: [] }
+    let base = Model { table: "test_runner_throughbase",fields: [
+        Field { name: "person_id",kind: .Foreign(person.table.clone()) },
+        Field { name: "b_id",kind: .Foreign(b.table.clone()) },
+    ] }
+    let through = Model { table: "test_runner_through",fields: [
+        Field { name: "extra",kind: .Text,max_length: 20,default_value: .Some("") },
+    ] }
+    let friends = ManyToMany.new(person,person,"test_runner_person_friends")?
+    let link = ManyToMany.via(b,person,base,"b_id","person_id")?
+    RunnerGraph { person,b,friends,link,through }
+}
+
+priv fn RunnerGraph.install(g: RunnerGraph,mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    g.person.create(mut db)?
+    g.b.create(mut db)?
+    g.friends.through().create(mut db)?
+    g.friends.ensure_indexes(mut db)?
+    g.link.through().create(mut db)?
+    AdminSharedKey { parent: g.link.through() }.create(mut db,g.through)?
+}
+
+priv fn RunnerGraph.exercise(g: RunnerGraph,mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p = g.person.insert(mut db,[("first_name","Jack"),("last_name","Smith")])?
+    assert p == 1
+    let friend = g.person.insert(mut db,[("first_name","Jacky"),("last_name","Smith")])?
+    assert g.friends.add(mut db,p,[friend])? == 1
+    assert g.friends.add(mut db,friend,[p])? == 1
+    let query = g.friends.through().objects()
+    query.order_by("id",false)
+    query.limit(1)
+    assert query.all(mut db)? == [["1","1","2"]]
+    let b = g.b.insert(mut db,[])?
+    let through_id = db_atomic(mut db,|mut tx: bsqlite.Database| -> i64 {
+        let base_id = g.link.through().insert(mut tx,[("person_id","$p"),("b_id","$b")])?
+        resolve_insert(g.through,mut tx,WriteDefaults.new([("id","$base_id"),("extra","")]))?
+    })?
+    assert through_id == 1
+    assert g.link.ids(mut db,b)? == [p]
+    assert g.through.get(mut db,through_id)?.is_some()
+}
+
+priv fn runner_reset_sequences(rounds: u64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Env }
+    fails { DbConnectionError,std.sys.IoError,FixtureError,PrefetchError,bsqlite.Error,DatabaseBackendError,SqliteSchemaError } {
+    let connections = ConnectionHandler.new([("default",DatabaseEntry { engine: "django.db.backends.sqlite3" })])
+    let runner = SuiteRunner { verbosity: 0 }
+    let run = runner.setup_databases(connections,RunnerDatabaseOptions { serialized_aliases: .Some([]) })?
+    defer RunnerDatabases.close(move run)
+    let graph = runner_graph()?
+    run.using("default",|mut db: bsqlite.Database| {
+        graph.install(mut db)?
+        // Prove each reset changes the outcome even if Blood runs each
+        // method in its own process. Preload all four sequences first.
+        graph.exercise(mut db)?
+    })?
+    runner_sequence_round(run,graph)?
+    if rounds > 1 { runner_sequence_round(run,graph)? }
+}
+
+priv fn runner_sequence_round(run: RunnerDatabases,graph: RunnerGraph)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random }
+    fails { DbConnectionError,FixtureError,bsqlite.Error,DatabaseBackendError,SqliteSchemaError } {
+    let tables = [graph.person.clone(),graph.b.clone()]
+    run.flush_case("default",tables)?
+    run.using("default",|mut db: bsqlite.Database| {
+        let previous = db_rows(mut db,"SELECT name FROM sqlite_sequence WHERE seq > 0",[])?
+        assert previous.len() == 4
+    })?
+    run.prepare_case("default",tables,RunnerCaseOptions { reset_sequences: true })?
+    run.using("default",|mut db: bsqlite.Database| { graph.exercise(mut db)? })?
+}
+
+test "django test_runner.tests.AutoIncrementResetTest.test_autoincrement_reset1" {
+    provide { std.sys.Host } { runner_reset_sequences(1)? }
+}
+
+test "django test_runner.tests.AutoIncrementResetTest.test_autoincrement_reset2" {
+    provide { std.sys.Host } { runner_reset_sequences(2)? }
+}
+
+test "django test_runner.tests.Ticket17477RegressionTests.test_ticket_17477" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("help-test")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings = dir.join("settings.json")?
+        std.sys.write_text(settings,std.json.encode(ProjectCommandSettings { installed_apps: [] }))?
+        let registry = CommandRegistry.new("0.4.0")
+        registry.install(CommandApp { label: "testing",name: "briar.testing",commands: [TestCommand.definition()] })?
+        let project = ManagementWorkspace { project: "example",core: registry }
+        project.load_json("example/settings.json",settings)?
+        let result = project.invoke(.Project,["manage.py","help","test"])
+        assert result.stderr.is_empty() && result.code == 0
+        assert result.stdout.contains("manage.py test") && result.stdout.contains("--testrunner")
+    }
+}
