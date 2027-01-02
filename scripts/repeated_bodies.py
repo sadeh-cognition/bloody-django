@@ -9,7 +9,7 @@ import hashlib
 import io
 import re
 
-DECLARATION = re.compile(r'^test "(django|postgres|related) ([\w.]+)"\s*\{', re.MULTILINE)
+DECLARATION = re.compile(r'^test "(django|postgres|related|images|jinja|yaml|arrays|docviews|hashers|annotations) ([\w.]+)"\s*\{', re.MULTILINE)
 END = re.compile(r'^\}[ \t]*$', re.MULTILINE)
 HEADER = ("body_sha256", "group_size", "method", "source", "line", "upstream")
 
@@ -98,14 +98,16 @@ def inventory(sources, upstream, expected, reviewed=(), retired=None, additional
     return out.getvalue(), count
 
 
-def verify(files, postgres, gis, write=False, translations=None, docs=None, smtp=None, cli=None):
+def verify(files, postgres, gis, write=False, translations=None, docs=None, smtp=None, cli=None, extensions=None):
+    extensions = extensions or {}
     root = files.parent.parent
     sources = ((p.relative_to(root).as_posix(), p.read_text(encoding="utf-8"))
-               for directory in ("framework", "postgres", "gis", "gettext", "smtp")
+               for directory in ("framework", "postgres", "gis", "gettext", "smtp", *extensions)
                for p in sorted((root / directory).glob("*_tests.blood")))
     with (files / "port-status.csv").open(encoding="utf-8", newline="") as stream:
         index = {row["source_name"]: row for row in csv.DictReader(stream)}
     expected = {key for key, row in index.items() if row["status"] == "ported"} | set(postgres) | set(gis) | set(translations or {}) | set(docs or {}) | set(smtp or {}) | set(cli or {})
+    expected.update(set().union(*extensions.values()))
     reviewed = set()
     findings = files.parent / "audits" / "fixtures-09cfa47.csv"
     if findings.is_file():

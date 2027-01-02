@@ -7,6 +7,7 @@ import io
 import outstanding
 from port_report import ports, audit as audit_primary
 import cli_ports
+import optional_ports
 import doc_ports
 import gettext_ports
 import gis_ports
@@ -16,13 +17,17 @@ import replacement_report
 import repeated_bodies
 
 
-def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=None, cli=None):
+def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=None, cli=None, extensions=None):
     gis = gis or {}
     translations = translations or {}
     docs = docs or {}
     smtp = smtp or {}
     cli = cli or {}
-    groups = (postgres, gis, translations, docs, smtp, cli)
+    extensions = extensions or {}
+    if set(extensions) - optional_ports.PACKAGES.keys():
+        raise ValueError("Unknown optional extension")
+    groups = (postgres, gis, translations, docs, smtp, cli, *extensions.values())
+    optional_names = set().union(*extensions.values())
     all_labels = set().union(*groups)
     if len(all_labels) != sum(map(len, groups)):
         raise ValueError("Duplicate method across adapters")
@@ -43,6 +48,12 @@ def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=No
         if name in postgres:
             if row["django_sqlite"] == "passed" or row["django_postgres"] != "passed":
                 raise ValueError(f"Not a PostgreSQL-only passing original: {name}")
+            covered.add(name)
+            continue
+        if name in optional_names:
+            if (row["django_sqlite"] != "skipped" or row["django_postgres"] != "skipped"
+                    or row["status"] not in ("unreviewed", "partial")):
+                raise ValueError(f"Not an optional original: {name}")
             covered.add(name)
             continue
         if name in cli:
@@ -93,20 +104,22 @@ def verify(write=False):
     docs = doc_ports.audit()
     smtp = smtp_ports.audit()
     cli = cli_ports.audit()
-    combined, counts = combine(baseline, labels, gis, translations, docs, smtp, cli)
+    extensions = optional_ports.audit()
+    extra_count = sum(map(len, extensions.values()))
+    combined, counts = combine(baseline, labels, gis, translations, docs, smtp, cli, extensions)
     dest = ports.FILES / "combined-outstanding.csv"
     if write:
         dest.write_text(combined, encoding="utf-8", newline="")
     elif dest.read_text(encoding="utf-8") != combined:
         raise ValueError("Stale combined list. Run python3 scripts/postgres_report.py --write")
-    replacement_report.verify(ports.FILES, labels, combined, write, gis, translations, docs, smtp, cli)
+    replacement_report.verify(ports.FILES, labels, combined, write, gis, translations, docs, smtp, cli, extensions)
     totals = sum(primary.values(), Counter())
-    direct = totals["ported"] + len(labels) + len(gis) + len(translations) + len(docs) + len(smtp) + len(cli)
+    direct = totals["ported"] + len(labels) + len(gis) + len(translations) + len(docs) + len(smtp) + len(cli) + extra_count
     if direct + counts["open"] != sum(totals.values()):
         raise ValueError("Combined port accounting mismatch")
-    print(f"{direct:,} named adaptations, including {len(labels):,} PostgreSQL-only, {len(gis):,} GIS, {len(translations):,} gettext, {len(docs):,} admin documentation, {len(smtp):,} SMTP and {len(cli):,} CLI cases. "
+    print(f"{direct:,} named adaptations, including {len(labels):,} PostgreSQL-only, {len(gis):,} GIS, {len(translations):,} gettext, {len(docs):,} admin documentation, {len(smtp):,} SMTP, {len(cli):,} CLI and {extra_count:,} additional optional cases. "
           f"{counts['open']:,} unresolved, of which {counts['applicable']:,} passed in the original SQLite or PostgreSQL inventories.")
-    repeated = repeated_bodies.verify(ports.FILES, labels, gis, write, translations, docs, smtp, cli)
+    repeated = repeated_bodies.verify(ports.FILES, labels, gis, write, translations, docs, smtp, cli, extensions)
     print(f"{repeated:,} named methods share test bodies. Review compatibility/reports/repeated-bodies.csv")
     return counts["open"] + repeated
 

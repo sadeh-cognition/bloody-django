@@ -40,7 +40,7 @@ The reader accepts a single sequence of fixture mappings. It handles block seque
 
 ## Password imports
 
-The [hashers](../hashers) build adds `libargon2.so.1` and `libcrypt.so.1` from Ubuntu packages `libargon2-1` and `libcrypt1`. Its separate manifest registers the extra provider symbols. Use a private, trusted database and bound concurrency. The default [login policy](django-passwords.md) is unchanged.
+The [interchange check](../scripts/check_account_interop.py) verifies fresh synthetic credentials in both directions. The [hashers](../hashers) build adds `libargon2.so.1` and `libcrypt.so.1` from Ubuntu packages `libargon2-1` and `libcrypt1`. Its separate manifest registers the extra provider symbols. Use a private, trusted database and bound concurrency. The default [login policy](django-passwords.md) is unchanged.
 
 * `AccountArgon.new()` writes Argon2id through libargon2 and verifies supported Argon2i and Argon2id records. Inputs must use valid UTF-8 salts of 8 to 64 bytes, digests of 16 to 64 bytes, one to eight lanes, at most four passes and at most 128 MiB of configured memory.
 * `AccountBcrypt.sha256()` uses the Django SHA-256 preprocessing convention. `AccountBcrypt.legacy()` is for raw historical records. The adapter accepts `$2b$` records with cost 4 to 12. Raw inputs over 72 bytes or containing NUL are rejected. The SHA-256 profile accepts up to 4,096 bytes.

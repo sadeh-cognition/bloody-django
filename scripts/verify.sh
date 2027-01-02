@@ -10,12 +10,14 @@ python3 scripts/test_gis_ports.py
 python3 scripts/test_gettext_ports.py
 python3 scripts/test_doc_ports.py
 python3 scripts/test_cli_ports.py
+python3 scripts/test_optional_ports.py
 python3 scripts/test_smtp_ports.py
 python3 scripts/test_gettext_controls.py
 python3 scripts/test_repeated_bodies.py
 python3 scripts/test_review_dashboard.py
 python3 scripts/test_replay_skips.py
 python3 scripts/test_review_matches.py
+python3 scripts/test_review_discovery.py
 python3 compatibility/port_status.py --check-index
 python3 scripts/outstanding.py
 cd "$ROOT/framework"
@@ -76,6 +78,14 @@ fi
 if [[ " $* " == *"--postgres"* || " $* " == *"--gettext"* ]]; then
   export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
   uv run --locked --with docutils==0.23.2 python doc_ports.py
+  uv run --locked --with Pillow==13.0.0 python optional_ports.py images
+  uv run --locked --with Jinja2==3.1.6 python optional_ports.py jinja
+  uv run --locked --with PyYAML==6.0.5 python optional_ports.py yaml
+  uv run --no-project --python 3.14.2 --with Django==5.2.20 --with numpy==2.6.0 python -B optional_ports.py arrays
+  uv run --locked --with docutils==0.23.2 python -B optional_ports.py docviews
+  uv run --locked --with bcrypt==5.1.0 --with argon2-cffi==25.1.0 python -B optional_ports.py hashers
+  uv run --locked --with bcrypt==5.1.0 --with argon2-cffi==25.1.0 python -B ../scripts/check_account_interop.py
+  uv run --no-project --python 3.14.2 --with Django==5.2.20 python -B optional_ports.py annotations
   uv run --no-project --python 3.14.2 --with 'asgiref>=3.8.1,<4' --with sqlparse --with oracledb==26.2.0 python -B cli_ports.py
   uv run --locked --with aiosmtpd==1.4.6 python smtp_ports.py
   uv run --locked --with aiosmtpd==1.4.6 python smtp_comparison.py

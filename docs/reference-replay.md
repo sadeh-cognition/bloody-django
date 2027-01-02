@@ -26,10 +26,13 @@ The [probe](../scripts/replay_skips.py) validates Django and the source archive 
 
 The [dashboard](../scripts/review_dashboard.py) shows both original database columns and the results of this replay. Search a skip reason, or select **Passed with extra dependencies** to see newly confirmed work. Download `open-methods.csv` for a single row per unresolved definition, including each historical audit that flagged it. Its `reference_pass` column distinguishes original passes, supplemental passes and cases still unconfirmed in these runs. The dashboard checks the historical files against their recorded digests and hides replay entries for methods that have since been ported.
 
-The [GNU gettext](gettext.md), [admin documentation](admin-docs.md)
-and [SMTP](smtp.md) checks now pair 88, 49 and 34 of those 372 definitions
-with executable Blood tests. That leaves 201 of these passing definitions
-open. For the original placeholder findings that still need a port,
+The [GNU gettext](gettext.md), [admin documentation](admin-docs.md),
+[SMTP](smtp.md) and [command-line](python-boundaries.md) checks now pair
+88, 49, 34 and 7 of those 372 definitions with executable Blood tests.
+The [optional extensions](optional-ports.md) pair another 105 definitions
+covering image fields, Jinja templates, YAML fixtures, typed arrays, deferred
+annotations, documentation indexes and password encodings. That leaves 89
+of these passing definitions open. For the original placeholder findings that still need a port,
 choose **Original placeholders** under audit history or download
 `open-placeholders.csv` from the dashboard.
 

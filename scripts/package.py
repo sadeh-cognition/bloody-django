@@ -25,6 +25,14 @@ PATTERNS = (
     "gis/fixtures/texas.dbf", "gis/fixtures/*/*", "gis/*.c", "gis/package.lock", "compatibility/reports/gis-ports.json",
     "gettext/*.blood", "gettext/cli/main.blood", "gettext/package.lock", "compatibility/reports/gettext-ports.json",
     "compatibility/reports/docutils-ports.json",
+    "images/*.blood", "images/fixtures/**/*.*", "compatibility/reports/images-ports.json",
+    "jinja/*.blood", "jinja/fixtures/**/*.html", "compatibility/reports/jinja-ports.json",
+    "hashers/manifest/package.blood", "hashers/native/libbriar_passwords.so",
+    "arrays/*.blood", "compatibility/reports/arrays-ports.json",
+    "docviews/*.blood", "compatibility/reports/docviews-ports.json",
+    "hashers/*.blood", "compatibility/reports/hashers-ports.json",
+    "annotations/*.blood", "compatibility/reports/annotations-ports.json",
+    "yaml/*.blood", "compatibility/reports/yaml-ports.json",
     "smtp/*.blood", "smtp/manifest/package.blood", "smtp/manifest/package.lock", "compatibility/reports/smtp-ports.json",
     "postgres/*.blood", "postgres/package.lock", "postgres/test_pg.py",
     "scripts/*.py", "scripts/*.sh", "scripts/consumer_tests.blood", "scripts/consumer_upload_tests.blood", "scripts/consumer_admin_site_tests.blood", "scripts/serializer_wire_probe.blood", "scripts/popup_probe.blood", "docs/*.md", "docs/benchmark.json",
@@ -38,7 +46,7 @@ PATTERNS = (
     "compatibility/reports/django-tests.csv", "compatibility/reports/django-ports.json",
     "compatibility/reports/django-runtime.csv", "compatibility/reports/postgres-changes.csv", "compatibility/reports/runtime-areas.csv",
     "compatibility/reports/replacement-status.csv", "compatibility/reports/repeated-bodies.csv",
-    "compatibility/reports/combined-outstanding.csv", "compatibility/reports/cli-ports.json", "compatibility/reports/postgres-ports-*.json",
+    "compatibility/reports/discovery.csv", "compatibility/reports/combined-outstanding.csv", "compatibility/reports/cli-ports.json", "compatibility/reports/postgres-ports-*.json",
     "compatibility/reports/outstanding.csv", "compatibility/audits/*.csv", "compatibility/audits/expanded-42e6c3b.txt",
     "compatibility/reports/port-areas.csv", "compatibility/reports/port-status.csv", "compatibility/reports/template-audit.csv",
     "compatibility/reports/native.json", "compatibility/reports/load.json", "compatibility/reports/recovery.json",
@@ -57,11 +65,12 @@ def inputs():
             if not path.is_file() or path.is_symlink() or path.resolve() != path:
                 raise SystemExit(f"Expected a local regular file at {path}")
             files.add(path.relative_to(ROOT).as_posix())
-    missing = sorted(path.relative_to(ROOT).as_posix()
-                     for path in (ROOT / "gis/fixtures").rglob("*")
-                     if path.is_file() and path.relative_to(ROOT).as_posix() not in files)
-    if missing:
-        raise SystemExit(f"Unpackaged GIS fixtures: {missing}")
+    for extension in ("gis", "jinja", "images", "yaml"):
+        missing = sorted(path.relative_to(ROOT).as_posix()
+                         for path in (ROOT / extension / "fixtures").rglob("*")
+                         if path.is_file() and path.relative_to(ROOT).as_posix() not in files)
+        if missing:
+            raise SystemExit(f"Unpackaged {extension} fixtures: {missing}")
     return sorted(files)
 
 

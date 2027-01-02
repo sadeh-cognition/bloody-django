@@ -60,7 +60,7 @@ def compare(rows, inventory, sources):
             yield {"django_syntax": state, **row}
 
 
-def load_sources(archive, paths):
+def load_sources(archive, paths, inspect=signatures):
     lock = tomllib.loads((ROOT / "compatibility/uv.lock").read_text(encoding="utf-8"))
     package = next(p for p in lock["package"] if p["name"] == "django")
     with archive.open("rb") as stream:
@@ -75,7 +75,7 @@ def load_sources(archive, paths):
                     continue
                 path = member.name[len(prefix):]
                 if path in paths:
-                    sources[path] = signatures(tar.extractfile(member).read())
+                    sources[path] = inspect(tar.extractfile(member).read())
     if sources.keys() != paths:
         raise ValueError("Missing Django source files")
     return sources
