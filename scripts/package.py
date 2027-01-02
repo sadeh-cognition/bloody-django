@@ -20,6 +20,8 @@ PATTERNS = (
     "framework/*.blood", "framework/package.lock", "framework/blood-lint.json",
     "framework/native/libsodium.so", "framework/native/libbriar_crypto.so", "framework/starter/*.in", "framework/polls",
     "framework/fixtures/common-passwords.txt.gz",
+    "examples/spatial/*.blood", "examples/spatial/app/*.blood", "examples/spatial/package.lock",
+    "examples/spatial/*.json", "examples/spatial/reference.py",
     "gis/*.blood", "gis/fixtures/raster.tif", "gis/fixtures/raster.u8",
     "gis/fixtures/geoapp.json", "gis/fixtures/distapp.json", "gis/fixtures/geogapp.json", "gis/fixtures/relatedapp.json",
     "gis/fixtures/texas.dbf", "gis/fixtures/*/*", "gis/*.c", "gis/package.lock", "compatibility/reports/gis-ports.json",

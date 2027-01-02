@@ -2,6 +2,8 @@
 
 The optional GIS workspace reuses the [core point, geometry and bounding box types](../framework/gis_engine_ext.blood). The [test runner](../compatibility/gis_ports.py) assembles the core file and the [adapter sources](../gis) in a new directory. The regular polls service does not depend on GDAL.
 
+See the [Places application](spatial-project.md) for a standalone consumer that compares persisted geometries, rollback and raster results with GeoDjango.
+
 ## Build and verify
 
 Use the project's Blood 0.0.26 toolchain on Linux x86-64. On Ubuntu 24.04, install `libgdal-dev`, `libgeos-dev`, `libspatialite-dev`, `libsqlite3-dev`, `libsqlite3-mod-spatialite`, `binutils` and `clang-18` alongside the standard build dependencies. Run these commands from a checkout.

@@ -89,6 +89,9 @@ if (( postgres )); then
   export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
   uv run --locked --extra postgres --extra gis python gis_ports.py
   uv run --locked --extra postgres --extra gis python -B georuntime_ports.py
+  spatial_work=$(mktemp -d)
+  uv run --locked --extra postgres --extra gis python -B ../scripts/check_spatial_project.py --reports "$spatial_work/results"
+  cp "$spatial_work/results/spatial-project.json" ../examples/spatial/observations.json
 fi
 if (( postgres || gettext )); then
   export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"

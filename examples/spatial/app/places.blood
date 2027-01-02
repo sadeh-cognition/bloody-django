@@ -1,0 +1,158 @@
+namespace places
+
+// Independent client of Briar's public GIS package and bsqlite.
+@derive(std.Json)
+priv struct Site {
+    pub id: i64,
+    pub name: str,
+    pub shape: str,
+}
+
+@derive(std.Json)
+priv struct Plan {
+    pub sites: Vec<Site>,
+    pub area: str,
+    pub target: str,
+    pub move_to: str,
+    pub wrong_type: str,
+}
+
+priv fn point(source: str) -> briar.Topology
+    needs { briar.TopologyApi,briar.GeosCodecApi,briar.OgrJsonApi }
+    fails { briar.GisError,briar.SpatialInputError,briar.SpatialError } {
+    let shape = briar.Topology.from_ewkt(source)?
+    let field = briar.GeometryField { kind: .Point,srid: 4326 }
+    let draft = briar.SpatialDraft { id: 0,name: "point",value: .Shape(move shape) }
+    let value = draft.clean(field)?.geometry()?
+    if value.srid != .Some(4326) { fail briar.SpatialError.Invalid("Expected EPSG:4326.") }
+    move value
+}
+
+priv fn create(mut db: bsqlite.Database,plan: Plan)
+    needs { std.sys.Fs,briar.TopologyApi,briar.GeosCodecApi,briar.OgrJsonApi }
+    fails { bsqlite.Error,briar.GisError,briar.SpatialInputError,briar.SpatialError } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let _ = tx.exec("CREATE TABLE sites (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, shape TEXT NOT NULL)")?
+        for item in plan.sites {
+            let encoded = point(item.shape)?.hexewkb()?
+            let n = tx.exec_params("INSERT INTO sites(id,name,shape) VALUES (?,?,?)",
+                [.Int(item.id),.Text(std.bytes.of_str(item.name)),.Text(std.bytes.of_str(encoded))])?
+            if n != 1 { fail bsqlite.Error.Mismatch }
+        }
+    })?
+}
+
+priv fn move_point(mut db: bsqlite.Database,plan: Plan,conflict: bool)
+    needs { std.sys.Fs,briar.TopologyApi,briar.GeosCodecApi,briar.OgrJsonApi }
+    fails { bsqlite.Error,briar.GisError,briar.SpatialInputError,briar.SpatialError } {
+    let encoded = point(plan.move_to)?.hexewkb()?
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let n = tx.exec_params("UPDATE sites SET shape=? WHERE name=?",
+            [.Text(std.bytes.of_str(encoded)),.Text(std.bytes.of_str(plan.target))])?
+        if n != 1 { fail bsqlite.Error.Mismatch }
+        if conflict {
+            let _ = tx.exec_params("INSERT INTO sites(id,name,shape) VALUES (?,?,?)",
+                [.Int(plan.sites[0].id),.Text(std.bytes.of_str("Collision")),.Text(std.bytes.of_str(encoded))])?
+        }
+    })?
+}
+
+priv fn load(mut db: bsqlite.Database) -> briar.SpatialTable
+    needs { std.sys.Fs,briar.TopologyApi } fails { bsqlite.Error,briar.GisError } {
+    let rows = db.query("SELECT id,name,shape FROM sites ORDER BY id")?
+    let table = briar.SpatialTable {}
+    for i in 0..rows.len() {
+        let .Some(.Int(id)) = rows.cell(i,0) else { fail bsqlite.Error.Mismatch }
+        let .Some(.Text(name)) = rows.cell(i,1) else { fail bsqlite.Error.Mismatch }
+        let .Some(.Text(value)) = rows.cell(i,2) else { fail bsqlite.Error.Mismatch }
+        let text = std.text.from_utf8_lossy(value)
+        let shape = briar.Topology.from_hex(text)?
+        if shape.geom_type != "Point" || shape.srid != .Some(4326) { fail bsqlite.Error.Mismatch }
+        table.rows.push(briar.SpatialRow { id,name: std.text.from_utf8_lossy(name),geom: .Some(move shape) })
+    }
+    move table
+}
+
+priv fn snapshot(table: briar.SpatialTable,plan: Plan) -> Vec<Vec<str>>
+    needs { briar.TopologyApi,briar.SpatialSql } fails { briar.GisError,briar.SpatialError } {
+    let rows: Vec<Vec<str>> = []
+    for site in table.rows {
+        let id = site.id
+        rows.push(["site","$id",site.name.clone(),site.geometry()?.hexewkb()?])
+    }
+    let area = briar.Topology.from_ewkt(plan.area)?
+    for (name,op) in [("within",briar.SpatialPredicate.Within),("intersects",.Intersects),
+                      ("touches",.Touches),("disjoint",.Disjoint)] {
+        let selection = briar.SpatialQuery { predicate: op,rhs: .Shape(area.clone()),order_by_name: true }
+        let matches = table.query(selection)?.table.names()
+        let row: Vec<str> = [name.clone()]
+        row.append_cloned(matches)
+        rows.push(move row)
+    }
+    move rows
+}
+
+priv fn raster(path: str) -> Vec<Vec<str>>
+    needs { std.sys.Fs,briar.RasterApi,briar.SrsApi } fails { briar.GisError } {
+    let image = briar.ByteRaster.open(path)?
+    let w = image.width()
+    let h = image.height()
+    let count = image.bands.len()
+    let srid = image.srid()? ?? fail briar.GisError.ValueError("Missing raster SRID.")
+    let rows: Vec<Vec<str>> = [[image.driver.clone(),"$w","$h","$srid","$count"]]
+    for band in image.bands {
+        let bytes = band.data()
+        let sum = 0u64
+        for b in bytes { sum += b.to_u64() }
+        let n = bytes.len()
+        rows.push(["band","$n","$sum"])
+    }
+    move rows
+}
+
+priv fn run(command: str,path: str,fixture: str) -> Vec<Vec<str>>
+    needs { std.sys.Fs,briar.TopologyApi,briar.GeosCodecApi,briar.OgrJsonApi,briar.SpatialSql,briar.RasterApi,briar.SrsApi }
+    fails { bsqlite.Error,std.sys.IoError,std.Malformed,std.json.Bad,briar.GisError,briar.SpatialInputError,briar.SpatialError } {
+    if command == "raster" { return raster(path)? }
+    let plan = std.json.decode<Plan>(std.sys.Fs.read_text(fixture)?)?
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    match command {
+        "seed" => create(mut db,plan)?,
+        "read" => {},
+        "move" => move_point(mut db,plan,false)?,
+        "conflict" => {
+            move_point(mut db,plan,true) catch {
+                bsqlite.Error.Constraint => {
+                    if db.last_constraint_kind() != .Some(.PrimaryKey) { fail bsqlite.Error.Constraint }
+                    return [["rejected","duplicate primary key"]]
+                },
+                err => fail err,
+            }
+            fail bsqlite.Error.Mismatch
+        },
+        "wrong" => {
+            let _ = point(plan.wrong_type) catch {
+                briar.SpatialInputError.Type(message) => {
+                    if message != "Cannot set Point with LineString." { fail briar.SpatialInputError.Type(message.clone()) }
+                    return [["rejected","LineString in Point field"]]
+                },
+                err => fail err,
+            }
+            fail bsqlite.Error.Mismatch
+        },
+        _ => fail bsqlite.Error.Usage,
+    }
+    snapshot(load(mut db)?,plan)?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host,briar.TopologyApi,briar.GeosCodecApi,briar.OgrJsonApi,briar.SpatialSql,briar.RasterApi,briar.SrsApi } {
+        let command = std.sys.Env.arg(0) ?? return 2
+        let path = std.sys.Env.arg(1) ?? return 2
+        let fixture = std.sys.Env.arg(2) ?? return 2
+        let rows = run(command,path,fixture) ?? return 3
+        std.sys.Stdio.write_out(std.json.encode(rows))?
+        0
+    }
+}
