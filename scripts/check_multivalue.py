@@ -12,8 +12,13 @@ from check_storage import copy_framework
 
 PROBE = """namespace probe
 
-pub fn main() -> u8 fails { std.sys.IoError,briar.MultiValueCodecError } {
+pub fn main() -> u8 fails { std.sys.IoError,briar.MultiValueCodecError,briar.PickleError } {
     provide { std.sys.Host } {
+        let data = briar.PickleValue.Mapping([("users",briar.PickleValue.List([
+            briar.PickleValue.Text("東京"),briar.PickleValue.Bool(false),briar.PickleValue.Null])),
+            ("enabled",briar.PickleValue.Bool(true))])
+        std.sys.Fs.write("state4",briar.pickle_dumps(data,4)?)?
+        std.sys.Fs.write("state5",briar.pickle_dumps(data,5)?)?
         for entry in std.sys.Fs.list("cases")? {
             let path = std.path.join("cases",entry.name)
             let raw = std.sys.Fs.read_regular_bounded_nofollow(path,65535)?
@@ -66,6 +71,12 @@ def run(root):
             payload = pickle.dumps(MultiValueDict(example), protocol=protocol)
             (root / "cases" / name).write_bytes(payload)
     subprocess.run(["./probe"], cwd=root, check=True)
+    for protocol in (4, 5):
+        raw = (root / f"state{protocol}").read_bytes()
+        value = OnlyMapping(io.BytesIO(raw)).load()
+        if raw[:2] != bytes([128, protocol]) or value != {"users": ["東京", False, None], "enabled": True}:
+            raise ValueError(f"Data-only protocol {protocol} export mismatch")
+    print("Both data-only exports matched CPython")
     for name, entries in expected.items():
         raw = (root / "results" / name).read_bytes()
         value = OnlyMapping(io.BytesIO(raw)).load()
