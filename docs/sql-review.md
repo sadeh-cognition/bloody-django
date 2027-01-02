@@ -94,8 +94,9 @@ expressions and refreshes saved values. The window cases inspect the
 compiled statements and eager results. They do not measure Django's Python
 cache. For SQLite plans that reject a correlated expression, the
 [rebinding implementation](../framework/expr_rebind.blood) evaluates the
-expression with bound keys in a transaction. The first implementation
-has a 256-key limit. Raw SQL is restricted to fixture preparation and
+expression with bound keys in a transaction. The first implementation had a 256-key limit. The current
+version removes that cap but still executes a query per distinct binding
+and remains subject to SQLite resource limits. Raw SQL is restricted to fixture preparation and
 tests of explicit raw SQL expressions.
 
 The combined 180 replacements at this step passed fresh Linux SQLite
@@ -110,3 +111,22 @@ nanosecond durations. These conversions test the selected results, leaving
 arbitrary decimal precision and other backends outside this evidence.
 All 271 replacements through this batch passed fresh release and ASan
 runs. A full workspace type check also passed.
+
+[Lookups and ordering](../framework/sql_lookup_tests.blood) covers 33
+methods using typed transforms, registered lookups and sort keys.
+[Query combinators](../framework/sql_combinators_tests.blood) covers 19
+more, including aliases, correlated membership and empty unions.
+The 323 replacements through this step passed fresh release and ASan runs.
+Two [local regressions](../framework/expr_rebind_tests.blood) separately
+exercise 321 distinct bindings and a caller-owned transaction and savepoint.
+These regressions are outside the 817.
+
+[Relations](../framework/sql_relations_tests.blood) covers 26 more cases.
+FilteredQuery.either() combines compatible branches before rendering.
+The exclusions use a correlated NOT EXISTS so a second nonmatching
+child cannot reintroduce a parent. The reverse_to() and via_fields()
+mappings allow unique scalar keys and explicit intermediary columns.
+The tests compare linked rows, multiplicities and generated join types.
+These additions do not supply automatic model introspection.
+The 26 relation cases and 80 other join checks passed in fresh release
+and ASan runs.

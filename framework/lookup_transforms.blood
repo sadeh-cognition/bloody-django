@@ -1,0 +1,164 @@
+namespace briar
+
+/// SQL expressions compose through ordinary Blood functions. Transform
+/// and lookup names are local to the field's registry, never SQL fragments.
+pub fn ExprValue.upper(value: ExprValue) -> ExprValue { ex_wrap(value,"UPPER(",")",.Text) }
+pub fn ExprValue.length(value: ExprValue) -> ExprValue { ex_wrap(value,"LENGTH(",")",.Integer) }
+pub fn ExprValue.year(value: ExprValue) -> ExprValue {
+    ex_wrap(value,"CAST(STRFTIME('%Y',",") AS INTEGER)",.Integer)
+}
+pub fn ExprValue.remainder(value: ExprValue, divisor: ExprValue) -> ExprValue {
+    ex_pair(value," % ",divisor,.Integer)
+}
+pub fn ExprValue.character(value: ExprValue, position: i64) -> ExprValue {
+    let cast = ex_wrap(value,"SUBSTR(CAST("," AS TEXT), ?, 1)",.Text)
+    cast.params.push(.Int(position))
+    cast
+}
+
+priv struct ExprTransformRule {
+    name: str,
+    apply: fn(ExprValue) -> ExprValue,
+    bilateral: bool,
+}
+
+priv struct ExprCompareRule {
+    name: str,
+    apply: fn(ExprValue,ExprValue) -> ExprValue,
+    accepts_null: bool,
+}
+
+pub struct ExprLookups {
+    priv transforms: Vec<ExprTransformRule> = [],
+    priv lookups: Vec<ExprCompareRule> = [],
+}
+
+pub fn ExprLookups.register_transform(mut rules: ExprLookups, name: str,
+    apply: fn(ExprValue) -> ExprValue, bilateral: bool = false) fails { bsqlite.Error } {
+    let _ = db_name(name)?
+    if name.contains("__") { fail bsqlite.Error.Usage }
+    let item = ExprTransformRule { name: name.clone(), apply, bilateral }
+    for i in 0..rules.transforms.len() {
+        if rules.transforms[i].name == name {
+            rules.transforms[i] = item
+            return
+        }
+    }
+    rules.transforms.push(move item)
+}
+
+pub fn ExprLookups.register_lookup(mut rules: ExprLookups, name: str,
+    apply: fn(ExprValue,ExprValue) -> ExprValue, accepts_null: bool = false) fails { bsqlite.Error } {
+    let _ = db_name(name)?
+    if name.contains("__") { fail bsqlite.Error.Usage }
+    let item = ExprCompareRule { name: name.clone(), apply, accepts_null }
+    for i in 0..rules.lookups.len() {
+        if rules.lookups[i].name == name {
+            rules.lookups[i] = item
+            return
+        }
+    }
+    rules.lookups.push(move item)
+}
+
+pub struct ExprLookup {
+    priv value: ExprValue,
+    priv bilateral: Vec<ExprTransformRule> = [],
+    priv custom: Option<ExprCompareRule> = .None,
+    priv op: str = "exact",
+}
+
+pub fn ExprLookup.custom_name(rule: ExprLookup) -> Option<str> {
+    if rule.custom is .Some(handler) { return .Some(handler.name.clone()) }
+    .None
+}
+
+pub fn ExprLookups.resolve(rules: ExprLookups, lhs: ExprValue, path: str) -> ExprLookup fails { bsqlite.Error } {
+    let result = ExprLookup { value: lhs.clone() }
+    let parts = path.split("__")
+    for i in 0..parts.len() {
+        let term = parts[i]
+        let last = i + 1 == parts.len()
+        if last {
+            for op in rules.lookups {
+                if op.name == term {
+                    result.custom = .Some(op.clone())
+                    result.op = term.clone()
+                    return result
+                }
+            }
+        }
+        let found = for transform in rules.transforms {
+            if transform.name != term { continue }
+            result.value = (transform.apply)(result.value).clone()
+            if transform.bilateral { result.bilateral.push(transform.clone()) }
+            break true
+        } else { false }
+        if !found {
+            let supported: Vec<str> = ["exact","contains","lt","lte","gt","gte","in","range","isnull"]
+            if !last || !supported.contains(term) {
+                fail bsqlite.Error.Usage
+            }
+            result.op = term.clone()
+        }
+    }
+    result
+}
+
+pub fn ExprLookups.transform(rules: ExprLookups, lhs: ExprValue, path: str) -> ExprValue fails { bsqlite.Error } {
+    let resolved = rules.resolve(lhs,path)?
+    if resolved.op != "exact" || resolved.custom.is_some() { fail bsqlite.Error.Usage }
+    resolved.value.clone()
+}
+
+pub fn ExprLookup.compare(rule: ExprLookup, values: [ExprValue]) -> ExprValue fails { bsqlite.Error } {
+    let lhs = rule.value.clone()
+    let items: Vec<ExprValue> = []
+    for value in values {
+        let rhs = value.clone()
+        for transform in rule.bilateral {
+            if rhs.is_null { break }
+            rhs = (transform.apply)(rhs).clone()
+        }
+        items.push(rhs.clone())
+    }
+    if rule.custom.is_none() {
+        if rule.op == "in" { return lhs.in_values(items) }
+        if rule.op == "range" {
+            if items.len() != 2 { fail bsqlite.Error.Usage }
+            return lhs.between(ExprBounds { minimum: items[0].clone(), maximum: items[1].clone() })
+        }
+    }
+    if items.len() != 1 { fail bsqlite.Error.Usage }
+    let rhs = items[0]
+    if rule.custom is .Some(handler) {
+        if !rhs.is_null || handler.accepts_null { return (handler.apply)(lhs,rhs).clone() }
+    }
+    if rule.op == "exact" { return lhs.eq(rhs) }
+    if rhs.is_null { fail bsqlite.Error.Usage }
+    if rule.op == "isnull" {
+        if rhs.kind != .Boolean || rhs.params.len() != 1 { fail bsqlite.Error.Mismatch }
+        let .Int(bit) = rhs.params[0] else { fail bsqlite.Error.Mismatch }
+        return lhs.isnull(bit != 0)
+    }
+    if rule.op == "contains" {
+        let pair = ex_pair(lhs,", ",rhs,.Text)
+        return ex_wrap(pair,"INSTR","",.Integer).gt(ExprValue.integer(0))
+    }
+    if rule.op == "lt" { return lhs.lt(rhs) }
+    if rule.op == "lte" { return lhs.le(rhs) }
+    if rule.op == "gt" { return lhs.gt(rhs) }
+    if rule.op == "gte" { return lhs.ge(rhs) }
+    fail bsqlite.Error.Usage
+}
+
+pub fn ExprLookups.predicate(rules: ExprLookups, lhs: ExprValue, path: str, values: [ExprValue])
+    -> ExprValue fails { bsqlite.Error } {
+    rules.resolve(lhs,path)?.compare(values)?
+}
+
+/// Diagnostic output only. May include sensitive parameter values.
+pub fn ExprStatement.debug_sql(stmt: ExprStatement, mut db: bsqlite.Database) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    sqlite_last_executed_query(mut db,stmt.sql.replace("%","%%").replace("?","%s"),stmt.params)?
+}

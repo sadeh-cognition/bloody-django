@@ -1,0 +1,95 @@
+namespace briar
+
+@derive(Copy, std.Eq)
+pub enum ExprNulls { Native, First, Last }
+
+pub fn ExprQuery.order_key(mut q: ExprQuery, field: ExprValue, descending: bool = false,
+    nulls: ExprNulls = .Native) {
+    // A separate boolean key also supports engines without NULLS FIRST/LAST.
+    if nulls != .Native { q.order_by(field.isnull(),nulls == .First) }
+    q.order_by(field,descending)
+}
+
+pub fn ExprQuery.random_order(mut q: ExprQuery) {
+    q.order_by(ExprValue { sql: "RANDOM()" })
+}
+
+pub fn ExprQuery.reversed(q: ExprQuery) -> ExprQuery fails { bsqlite.Error } {
+    if q.maximum.is_some() { fail bsqlite.Error.Usage }
+    let copy = q.clone()
+    copy.keys = []
+    for (field,desc) in q.keys { copy.order_by(field,!desc) }
+    copy
+}
+
+pub struct ExprSortKey {
+    pub path: str,
+    pub descending: bool = false,
+    pub nulls: ExprNulls = .Native,
+    pub apply: Option<fn(ExprValue) -> ExprValue> = .None,
+    // Traversal differs from directly ordering by the stored FK value.
+    pub follow: bool = false,
+}
+
+pub struct ExprOrdering {
+    pub models: Vec<(Model,Vec<ExprSortKey>)> = [],
+}
+
+priv fn lk_model(ordering: ExprOrdering, name: str) -> (Model,Vec<ExprSortKey>) fails { bsqlite.Error } {
+    for (model,keys) in ordering.models {
+        if model.table == name { return (model.clone(),keys.clone()) }
+    }
+    fail bsqlite.Error.Usage
+}
+
+// Track only ancestors on this path. Sibling FKs to the same table must
+// have separate aliases and do not constitute a cycle.
+priv fn lk_order(ordering: ExprOrdering, mut q: ExprQuery, root: ExprTable, keys: [ExprSortKey],
+    ancestors: [str], reversed: bool, nullable: bool) fails { bsqlite.Error } {
+    if ancestors.len() >= 32 { fail bsqlite.Error.Usage }
+    let visited = ancestors.to_vec()
+    if visited.contains(root.model.table) { fail bsqlite.Error.Usage }
+    visited.push(root.model.table.clone())
+    for key in keys {
+        let path = key.path.split("__")
+        let current = root.clone()
+        let optional = nullable
+        for i in 0..path.len() {
+            let field = current.model.field(path[i]) ?? fail bsqlite.Error.Usage
+            let lhs = current.column(path[i])?
+            let last = i + 1 == path.len()
+            let descending = key.descending != reversed
+            if !last || key.follow {
+                let .Foreign(table) = field.kind else { fail bsqlite.Error.Mismatch }
+                let (model,defaults) = lk_model(ordering,table)?
+                let target = model.scope("ordered_${q.joins.len()}")?
+                optional = optional || field.nullable
+                q.join(target,lhs.eq(target.pk()?),optional)?
+                if last {
+                    if defaults.is_empty() { q.order_key(target.pk()?,descending,key.nulls) }
+                    else { lk_order(ordering,mut q,target,defaults,visited,descending,optional)? }
+                } else { current = target.clone() }
+            } else {
+                let value = if key.apply is .Some(transform) { transform(lhs).clone() } else { lhs.clone() }
+                let placement = if !reversed || key.nulls == .Native { key.nulls }
+                    else if key.nulls == .First { ExprNulls.Last } else { ExprNulls.First }
+                q.order_key(value,descending,placement)
+            }
+        }
+    }
+}
+
+pub fn ExprOrdering.sort(ordering: ExprOrdering, q: ExprQuery, keys: [ExprSortKey]) -> ExprQuery
+    fails { bsqlite.Error } {
+    let ordered = q.clone()
+    ordered.keys = []
+    lk_order(ordering,mut ordered,q.base,keys,[],false,false)?
+    ordered
+}
+
+/// Resolve defaults after grouping and explicit orderings have been applied.
+pub fn ExprOrdering.defaults(ordering: ExprOrdering, q: ExprQuery) -> ExprQuery fails { bsqlite.Error } {
+    if !q.keys.is_empty() || !q.groups.is_empty() { return q.clone() }
+    let (_,defaults) = lk_model(ordering,q.base.model.table)?
+    ordering.sort(q,defaults)?
+}

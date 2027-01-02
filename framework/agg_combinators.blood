@@ -1,0 +1,181 @@
+namespace briar
+
+/// Delay projection until ordering is resolved. This allows ordering by
+/// a hidden field while applying the same SELECT list to both operands.
+pub struct CombinedQuery {
+    priv left: SummaryQuery,
+    priv right: SummaryQuery,
+    priv mask: Vec<str> = [],
+    priv ordering: Vec<str> = [],
+    priv empty: bool = false,
+    priv limit: Option<i64> = .None,
+    priv sort_expression: Option<DbExpr> = .None,
+}
+
+pub fn SummaryQuery.union_plan(left: SummaryQuery,right: SummaryQuery) -> CombinedQuery {
+    CombinedQuery { left:left.clone(),right:right.clone() }
+}
+
+priv fn comb_no_rows(q: QuerySet) -> bool {
+    if q.max_rows == .Some(0) { return true }
+    if q.condition.code.len() != 1 { return false }
+    if q.condition.code[0] is .OneOf(_,values) { return values.is_empty() }
+    false
+}
+
+pub fn QuerySet.union_plan(left: QuerySet,right: QuerySet) -> CombinedQuery fails { bsqlite.Error } {
+    CombinedQuery { left:left.summaries()?,right:right.summaries()?,empty:comb_no_rows(left) && comb_no_rows(right) }
+}
+
+pub fn CombinedQuery.values(q: CombinedQuery, names: [str]) -> CombinedQuery {
+    let out = q.clone()
+    out.mask = names.to_vec()
+    out
+}
+
+pub fn CombinedQuery.take(q: CombinedQuery, limit: i64) -> CombinedQuery fails { bsqlite.Error } {
+    if limit < 0 { fail bsqlite.Error.Usage }
+    let out = q.clone()
+    if q.limit.is_none() || limit < (q.limit ?? limit) { out.limit = .Some(limit) }
+    out
+}
+
+pub fn CombinedQuery.order_by(q: CombinedQuery, keys: [str]) -> CombinedQuery {
+    let out = q.clone()
+    out.ordering = keys.to_vec()
+    out.sort_expression = .None
+    out
+}
+
+pub fn CombinedQuery.order_expression(q: CombinedQuery, value: DbExpr, then_by: [str] = []) -> CombinedQuery {
+    let out = q.order_by(then_by)
+    out.sort_expression = .Some(value.clone())
+    out
+}
+
+pub enum CombinedQueryError { NotImplemented(str) }
+
+/// Django rejects registered transforms in compound ordering, as distinct
+/// from explicit expression ordering. Validate the registered path first.
+pub fn CombinedQuery.order_transform(q: CombinedQuery, path: str, column: str, name: str,
+    operation: DbFn, argument: DbExpr) -> CombinedQuery fails { bsqlite.Error,DbFunctionError,CombinedQueryError } {
+    let _ = q.left.order_transform(path,column,name,operation,argument)?
+    fail CombinedQueryError.NotImplemented("Ordering combined queries by transforms is not implemented.")
+}
+
+pub fn CombinedQuery.result(q: CombinedQuery) -> SummaryQuery fails { bsqlite.Error,DbFunctionError } {
+    let names = q.mask.clone()
+    let keys = q.ordering.clone()
+    let left = q.left.clone()
+    let right = q.right.clone()
+    if q.sort_expression is .Some(expr) {
+        let label = "_combined_order"
+        left = left.compute(label,expr)?
+        right = right.compute(label,expr)?
+        keys = [label.clone()]
+        keys.append_cloned(q.ordering)
+        if names.is_empty() { names = q.left.columns() }
+    }
+    let fields = names.clone()
+    if !fields.is_empty() {
+        for key in keys {
+            let (field,_) = window_key(key)
+            let column = summary_column(left,field)?
+            if !fields.contains(column) && !(column == "id" && fields.contains("pk")) { fields.push(column.clone()) }
+        }
+        left = left.project(fields)?
+        right = right.project(fields)?
+    }
+    let combined = left.union_rows(right)?.order_by(keys)?
+    if !names.is_empty() { combined = combined.project(names)? }
+    if q.limit is .Some(n) { combined = combined.take_rows(n)? }
+    combined
+}
+
+pub fn CombinedQuery.read(q: CombinedQuery,mut conn: DatabaseWrapper,mut db: bsqlite.Database)
+    -> Vec<Vec<str>> needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,DbFunctionError } {
+    let result = q.result()?
+    if q.empty || q.limit == .Some(0) { return [] }
+    result.execute_on(mut conn,mut db)?
+}
+
+/// For unsliced UNION operands, existence depends only on whether a row
+/// survives either predicate. Preserve sliced operands before projection.
+pub fn QuerySet.union_exists(q: QuerySet,other: QuerySet,mut conn: DatabaseWrapper,mut db: bsqlite.Database)
+    -> bool needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,DbFunctionError } {
+    if comb_no_rows(q) && comb_no_rows(other) { return false }
+    if q.max_rows.is_some() || other.max_rows.is_some() || q.skip_rows > 0 || other.skip_rows > 0 {
+        return !q.union_plan(other)?.take(1)?.read(mut conn,mut db)?.is_empty()
+    }
+    let a = q.project_f([("present",F.number(1))])?
+    let b = other.project_f([("present",F.number(1))])?
+    let combined = a.combine(.Union,[b])?.slice(0,.Some(1))?
+    let sql = summary_slots(db_selection_statement(combined,.SQLite),0,combined.args.len())?
+    let result = SummaryQuery { sql:sql.clone(),args:combined.args.clone() }
+    !result.execute_on(mut conn,mut db)?.is_empty()
+}
+
+priv fn comb_correlation(outer: SummaryQuery, inner: SummaryQuery, selected: str,
+    condition: (str,Lookup,str), mut args: Vec<bsqlite.OwnedVal>) -> str fails { bsqlite.Error } {
+    let a = summary_field(inner,condition.0)?
+    let b = summary_field(outer,condition.2)?
+    if (a.kind == .Text) != (b.kind == .Text) { fail bsqlite.Error.Mismatch }
+    let cmp = db_comparison(condition.1)?
+    let left = db_name(a.name)?
+    let right = db_name(b.name)?
+    let nested = summary_nested(inner,mut args)?
+    let value = db_name(summary_column(inner,selected)?)?
+    "SELECT i.$value FROM ($nested) AS i WHERE i.$left $cmp s.$right"
+}
+
+/// Correlations on the two UNION branches can target different columns,
+/// including fields already joined onto the outer relation.
+pub fn SummaryQuery.lookup_union(q: SummaryQuery, name: str, selected: str,
+    first: SummaryQuery, first_on: (str,Lookup,str), second: SummaryQuery, second_on: (str,Lookup,str))
+    -> SummaryQuery fails { bsqlite.Error } {
+    let out = q.clone()
+    let label = db_name(name)?
+    let field = summary_field(first,selected)?
+    let other = summary_field(second,selected)?
+    if (field.kind == .Text) != (other.kind == .Text) { fail bsqlite.Error.Mismatch }
+    let a = comb_correlation(q,first,selected,first_on,mut out.args)?
+    let b = comb_correlation(q,second,selected,second_on,mut out.args)?
+    summary_register(mut out,Field { name:name.clone(),kind:field.kind.clone(),nullable:true },first.reals.contains(field.name))?
+    out.sql = "SELECT s.*, ($a UNION $b LIMIT 1) AS $label FROM (${q.sql}) AS s"
+    if !out.roots.is_empty() { out.roots.push(name.clone()) }
+    summary_scalar_count(mut out,q)
+    out
+}
+
+/// Correlate an existence check with the same keys on both operands of
+/// an intersection. Pushing the common links into the projections
+/// preserves the two distinct outer-reference scopes, including NULLs.
+pub fn SummaryQuery.exists_intersection(q: SummaryQuery, middle: SummaryQuery, inner: SummaryQuery,
+    on: [(str,str)], key: str, middle_key: str, outer_key: str) -> SummaryQuery fails { bsqlite.Error } {
+    if on.len == 0 { fail bsqlite.Error.Usage }
+    let out = q.clone()
+    let left = db_name(summary_column(middle,middle_key)?)?
+    let right = db_name(summary_column(q,outer_key)?)?
+    let value = db_name(summary_column(inner,key)?)?
+    let source = summary_nested(middle,mut out.args)?
+    let nested = summary_nested(inner,mut out.args)?
+    let x_columns: Vec<str> = ["n.$value AS matched_value"]
+    let y_columns: Vec<str> = ["n.$value AS matched_value"]
+    let predicates: Vec<str> = ["s.$right = m.matched_value"]
+    for (x,y) in on {
+        let _ = agg_outer_equality(q,x,middle,y,false,false)?
+        let parent = db_name(summary_column(q,x)?)?
+        let child = db_name(summary_column(middle,y)?)?
+        let alias = "match_${x_columns.len()}"
+        x_columns.push("i.$child AS $alias")
+        y_columns.push("o.$parent AS $alias")
+        predicates.push("s.$parent = m.$alias")
+    }
+    let join = std.text.join(predicates," AND ")
+    let x_terms = std.text.join(x_columns,", ")
+    let y_terms = std.text.join(y_columns,", ")
+    let a = "SELECT $x_terms FROM ($source) AS i JOIN ($nested) AS n ON n.$value = i.$left"
+    let b = "SELECT $y_terms FROM (${q.sql}) AS o JOIN ($nested) AS n ON n.$value = o.$right"
+    out.sql = "SELECT s.* FROM (${q.sql}) AS s JOIN ($a INTERSECT $b) AS m ON $join"
+    out
+}
