@@ -133,6 +133,26 @@ class TestReview(unittest.TestCase):
         self.assertEqual(cases[-1]["status"], "consumed definition")
         self.assertNotIn("<tag>", plan.panel([dict(totals[0], feature="<tag>")]))
 
+    def test_strict_result_is_visible_in_the_job_summary(self):
+        plan = dashboard.plan_progress
+        baseline, groups = plan.cohort()
+        named = [(r["method"], "core", "example.blood", 1, "url", "") for r in baseline]
+        revision = "1234567890abcdef"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            plan.export(root, named, {})
+            (root / "remaining-review.csv").write_text("classification\n")
+            plan.summary(root, revision, named, [], [], 0)
+            report = (root / "summary.md").read_text()
+            self.assertIn("Strict method check passed", report)
+            self.assertIn("no deployment approval", report)
+            plan.summary(root, revision, named, [], named[:2], 2)
+            self.assertIn("Strict method check failed", (root / "summary.md").read_text())
+            with self.assertRaises(ValueError):
+                plan.summary(root, revision, named, [], named[:2], 1)
+            with self.assertRaises(ValueError):
+                plan.summary(root, revision, named[:-1], [1], [], 1)
+
     def test_html_data_is_inert_and_bad_revisions_fail(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

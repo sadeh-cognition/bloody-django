@@ -10,6 +10,8 @@ Briar is an experimental web framework written in Blood. It comes with a local P
 
 ## Inspect the Django comparison
 
+The [verification checkpoint](docs/verification-checkpoint.md) separates test results and local deployment exercises from release approval. The [application review](docs/application-surface.md) links twelve feature areas to Blood APIs and outstanding limits. The [Oracle project helper](docs/oracle.md#use-the-public-driver-in-a-generated-project) and [spatial consumer](docs/spatial-project.md) are optional.
+
 The [open list](compatibility/reports/combined-outstanding.csv) and
 [review of credited tests](compatibility/reports/repeated-bodies.csv)
 cover separate sets of methods. The [verification guide](docs/verification-scope.md)

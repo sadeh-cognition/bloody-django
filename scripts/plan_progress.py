@@ -106,3 +106,35 @@ def panel(totals):
     <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/application-surface.md">application limits</a>.</p>
     <table><thead><tr><th>Feature</th><th>Named / plan</th><th>Open</th><th>Reasons</th></tr></thead>
     <tbody>{"".join(rows)}</tbody></table></details>"""
+
+
+def summary(out, revision, named, remaining, repeated, blocked):
+    """Report the actual strict result, separately from any local build success."""
+    if len(remaining) + len(repeated) != blocked:
+        raise ValueError("Dashboard and strict review disagree")
+    counts = Counter(row["classification"] for row in read(out / "remaining-review.csv"))
+    if sum(counts.values()) != len(remaining) or counts.keys() - set(CLASSES):
+        raise ValueError("Unaccounted exception in the review")
+    groups = read(out / "plan-progress.csv")
+    lines = [
+        f"# Django review for {revision[:12]}", "",
+        f"**Strict method check {'failed' if blocked else 'passed'}.** "
+        f"{len(named):,} named adaptations out of {len(named) + len(remaining):,} definitions. "
+        f"{len(remaining):,} remain open. "
+        f"{len(repeated):,} named methods share test bodies and are flagged separately.", "",
+        "| Reason for leaving a definition open | Definitions |", "| --- | ---: |",
+    ]
+    for key in CLASSES:
+        lines.append(f"| {key.capitalize()} | {counts[key]:,} |")
+    lines.extend(["", "## Original 3,386 gaps", "",
+                  "| Feature | Named | Open |", "| --- | ---: | ---: |"])
+    for row in groups:
+        lines.append(f'| {row["order"]}. {row["feature"]} | {int(row["named"]):,} | {int(row["open"]):,} |')
+    lines.extend([
+        f'| Total | {sum(int(row["named"]) for row in groups):,} | {sum(int(row["open"]) for row in groups):,} |',
+        "", "## Production decision", "",
+        "This run grants no deployment approval. Review independent security findings, the selected runtime, "
+        "service objectives, target load and recovery results, monitoring and rollback with the operator.",
+        "", "See the searchable review and its method-level CSV files for exact sources.", "",
+    ])
+    (out / "summary.md").write_text("\n".join(lines), encoding="utf-8")
