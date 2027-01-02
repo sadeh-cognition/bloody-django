@@ -6,56 +6,44 @@ and verification outcomes. The audit lists describe different reviews.
 Use the [combined open list](../compatibility/reports/combined-outstanding.csv)
 for the number of unresolved methods across the whole project.
 
-The verified checkpoint has **15,873 named adaptations out of 16,802**.
-That includes 14,283 core, 852 PostgreSQL, 567 GIS, 88 GNU gettext,
-49 admin documentation and 34 SMTP methods. Of the 929 outstanding
-definitions, 396 passed in at least one original database run.
-For the remaining 533, the two inventories show 347 skipped on both,
-179 unobserved, four expected failures on both and three with a skip and an
-expected failure. These categories alone cannot determine applicability.
-The [supplemental Django replay](reference-replay.md) established passes for
-another 201 of those 347 skipped definitions. Across the original runs and
-the replay, **597 open methods passed in Django**. The other 332 still
-lack a passing reference run. The strict gate fails while any definition
-is unresolved.
+The verified checkpoint has **16,378 named adaptations out of 16,802**.
+That includes 14,671 core, 857 PostgreSQL, 567 GIS, 88 GNU gettext,
+49 admin documentation, 34 SMTP, seven command-line and 105 [optional extension](optional-ports.md) methods.
+**424 definitions remain open.** The strict gate fails while any definition is unresolved or a repeated body awaits review.
 
 | Review | Adapted | Open |
 | --- | ---: | ---: |
-| 1,929 original placeholders | 1,703 | 226 |
-| 1,843 repeated checks | 1,626 | 217 |
-| 176 literal-only checks | 168 | 8 |
-| 129 fixture checks | 125 | 4 |
-| 387 rechecked methods | 309 | 78 |
+| 1,929 original placeholders | 1,926 | 3 |
+| 1,843 repeated checks | 1,656 | 187 |
+| 176 literal-only checks | 176 | 0 |
+| 129 fixture checks | 129 | 0 |
+| 387 rechecked methods | 387 | 0 |
 
-The 533 distinct open audit findings already contribute to the combined
-list. A replacement means the framework has a named test and paired results.
+The 190 open audit findings already contribute to the combined list.
+A replacement means the framework has a named test and paired results.
 Review the source and linked Django assertions before inferring behavioral
 equivalence.
 
 ## Which cases have a reference result?
 
-The 929 open definitions consist of 907 pending markers and 22 partial
-adaptations. All 226 open original placeholders have a passing Django
-reference. The largest groups are `utils_tests` (56), `admin_views` (43),
-`auth_tests` (40), `test_runner` (18), `backends` (17) and `admin_scripts`
-(16). The other 36 span 16 areas. These cases need actual Blood behavior
-and assertions before they can be counted.
+The 424 open definitions consist of 411 pending markers and 13 partial adaptations.
+The three remaining original placeholders require [live tracing or caught assertion frames](python-boundaries.md).
+All three passed the original SQLite comparison. Of 235 open definitions skipped on both databases,
+the [supplemental replay](reference-replay.md) established passes for 88 browser tests and the validator table.
+The remaining 146 skipped definitions still lack a pass in those runs.
+
+The [discovery review](../compatibility/reports/discovery.csv) covers the other 186 definitions.
+It separates seven expected failures from 179 entries with no ordinary result.
+Of the latter, 30 are nested definitions, 31 belong to runner fixtures, 31 use a translation decorator,
+76 belong to GIS, ten are other class members and one is a module-level function.
+These categories describe the source. They do not determine applicability.
 
 | Open findings | Passed on an original database | Passed only in a supplemental run | No passing run | Total |
 | --- | ---: | ---: | ---: | ---: |
-| Original placeholders | 226 | 0 | 0 | 226 |
-| Repeated checks | 24 | 6 | 187 | 217 |
-| Literal-only checks | 8 | 0 | 0 | 8 |
-| Fixture checks | 4 | 0 | 0 | 4 |
-| Rechecked methods | 78 | 0 | 0 | 78 |
-| Outside these five reviews | 56 | 195 | 145 | 396 |
-| **Distinct open definitions** | **396** | **201** | **332** | **929** |
-
-Each open definition in these reviews occurs in only one of the five
-lists at this checkpoint. The 533 open audit findings happen to equal
-the number without a passing original database run. They are different
-sets. For example, 340 open findings passed in the original database
-runs and 145 cases outside the reviews have no passing result at all.
+| Original placeholders | 3 | 0 | 0 | 3 |
+| Repeated checks | 0 | 0 | 187 | 187 |
+| Outside these five reviews | 0 | 89 | 145 | 234 |
+| **Distinct open definitions** | **3** | **89** | **332** | **424** |
 
 For a breakdown by Django test area, run
 `python3 scripts/review_dashboard.py /tmp/briar-review` in a clean checkout
@@ -66,17 +54,16 @@ contains the remaining original findings, each with a link to the current
 Blood marker and Django test. A method appears once even when several
 reviews flagged it. In `area-summary.csv`, the columns `original`,
 `supplement` and `unconfirmed` partition the open list by Django results.
-The columns `core`, `postgres`, `gis`, `gettext`, `docutils` and `smtp` partition the named
-adaptations. Open audit findings include open placeholders. The
-`repeated_bodies` column counts credited methods under review.
+The columns from `core` through `annotations` partition named adaptations by implementation.
+Open audit findings include open placeholders. The `repeated_bodies` column counts credited methods under review.
 
 ## New coverage and withdrawn credit
 
 Compared with [e977d0a](https://github.com/sadeh-cognition/bloody-django/commit/e977d0a),
-2,557 of the 3,386 open methods acquired named adaptations. Another 100 lost
-credit after review, leaving 929 open. The largest groups of newly linked
-cases were GIS (567), admin views (287), authentication (203), admin
-commands (133) and utilities (118).
+2,962 of the original 3,386 open methods acquired named adaptations. Every method credited at that checkpoint
+has a named adaptation again after the intervening withdrawals and replacements.
+The largest groups of newly linked cases were GIS (567), admin views (335), authentication (264),
+utilities (174) and admin commands (149).
 
 The [third audit](../compatibility/audits/literals-3faacd3.csv)
 identified 176 methods using only constants, simple string and collection
@@ -87,8 +74,7 @@ a mail command.
 The [fourth audit](../compatibility/audits/fixtures-09cfa47.csv) records
 129 cases where a test assembled values and asserted properties of that
 same setup. Review of the broader search exempted genuine constructor,
-equality and GIS conversion cases. Four withdrawn entries still need tests
-of the underlying behavior. The [guard](../scripts/repeated_bodies.py)
+equality and GIS conversion cases. All four previously withdrawn entries now have paired tests. The [guard](../scripts/repeated_bodies.py)
 checks credited bodies for literal-only assertions and the recorded
 fixture patterns. It cannot determine whether a helper performs the
 required action. A test can call real code and still omit an important
@@ -96,8 +82,7 @@ assertion.
 
 The [fifth audit](../compatibility/audits/rechecks-ecff000.csv) follows
 387 methods including the previous 190 repeated bodies and a review of
-fixture and serializer checks. Of those 190, 24 lost credit and 166 now
-have a named adaptation. The guard checks for a return to a retired
+fixture and serializer checks. All 190 now have a named adaptation. The guard checks for a return to a retired
 assertion under the original label. Rewriting the code can change its
 digest without exercising the correct behavior. Compare these methods
 to the source when reviewing changes.
