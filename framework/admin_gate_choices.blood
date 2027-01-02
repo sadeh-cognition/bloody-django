@@ -1,0 +1,137 @@
+namespace briar
+
+// Adapted from django/contrib/admin/options.py and django/forms/models.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// An explicitly enabled FK or M2M selector in the generated editor.
+/// scope() is evaluated afresh at render and under the write lock, with
+/// the current user, related model, and Unix time. Scopes are restricted
+/// to the specified target. An optional proxy name limits the association
+/// to a registered representation of this table.
+pub struct AdminEditChoice {
+    pub name: str,
+    pub target: Model,
+    pub label: str,
+    pub many: Option<ManyToMany> = .None,
+    pub scope: Option<fn(User,Model,i64) -> QuerySet> = .None,
+    pub proxy: str = "",
+    pub required: bool = true,
+}
+
+pub fn AdminSite.edit_choice(mut site: AdminSite,model: Model,control: AdminEditChoice) fails { AdminError } {
+    let source = admin_lookup(site,model.table) ?? fail AdminError.NotRegistered(model.table.clone())
+    let target = admin_lookup(site,control.target.table) ?? fail AdminError.NotRegistered(control.target.table.clone())
+    let name = control.name.clone()
+    if source.model != model || target.model != control.target || control.target.field(control.label).is_none() ||
+        target.options.exclude.contains(control.label) || control.label == "password" || !admin_action_key(name) ||
+        name == "id" || name == "csrfmiddlewaretoken" || name.starts_with("_") ||
+        source.options.exclude.contains(name) || source.options.readonly_fields.contains(name) ||
+        source.options.raw_id_fields.contains(name) || source.options.autocomplete_fields.contains(name) ||
+        source.options.form_flags.contains(name) {
+        fail AdminError.Configuration("Invalid editor choice or target label.")
+    }
+    if !control.proxy.is_empty() {
+        let proxy = admin_route_entry(site,control.proxy) ?? fail AdminError.NotRegistered(control.proxy.clone())
+        if proxy.model != model || proxy.via_proxy.is_empty() { fail AdminError.Configuration("Unknown proxy.") }
+    }
+    if control.many is .Some(relation) {
+        if relation.owner != model || relation.target != control.target || model.field(name).is_some() ||
+            relation.link.fields.len() != 2 {
+            fail AdminError.Configuration("Expected a two-column association for this model.")
+        }
+    } else {
+        let field = model.field(name) ?? fail AdminError.Configuration("Unknown relation.")
+        if field.kind != .Foreign(control.target.table.clone()) || !admin_fields(source.options,model).contains(name) ||
+            (!control.required && !field.nullable) {
+            fail AdminError.Configuration("Expected an editable foreign key to the target.")
+        }
+    }
+    for previous in source.edit_choices {
+        if previous.name == name { fail AdminError.Configuration("Duplicate choice field.") }
+        if control.many is .Some(edge) && previous.many is .Some(existing) && edge.link.table == existing.link.table {
+            fail AdminError.Configuration("Duplicate intermediary.")
+        }
+    }
+    for i in 0..site.registrations.len() {
+        if site.registrations[i].model == model { site.registrations[i].edit_choices.push(control.clone()); return }
+    }
+    fail AdminError.NotRegistered(model.table.clone())
+}
+
+priv fn admin_choices_enabled(control: AdminEditChoice,entry: AdminRegistration) -> bool {
+    control.proxy.is_empty() || control.proxy == entry.via_proxy
+}
+
+priv fn admin_choice_options(site: AdminSite,mut db: bsqlite.Database,user: User,control: AdminEditChoice,now: i64)
+    -> Vec<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let target = admin_lookup(site,control.target.table) ?? fail bsqlite.Error.Usage
+    if target.model != control.target || target.options.exclude.contains(control.label) ||
+        !admin_allowed(mut db,user,target.model,.View)? { return [] }
+    let query = target.model.objects()
+    if control.scope is .Some(restrict) { query = restrict(user,target.model,now).clone() }
+    if query.model != control.target || query.skip_rows != 0 || query.max_rows.is_some() { fail bsqlite.Error.Usage }
+    if query.ordering.is_empty() { query.order_by("id",false) }
+    query.limit(1001)
+    let rows = query.values(mut db,["id",control.label.clone()])?
+    if rows.len() > 1000 { fail bsqlite.Error.ResourceLimit }
+    rows
+}
+
+priv fn admin_choice_controls(site: AdminSite,mut db: bsqlite.Database,user: User,entry: AdminRegistration,req: WebRequest,original: [str])
+    -> str needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let out = ""
+    if entry.edit_choices.is_empty() { return out }
+    let now = now_seconds()
+    for control in entry.edit_choices {
+        if !admin_choices_enabled(control,entry) { continue }
+        let name = control.name.clone()
+        let widget = Widget { kind: if control.many.is_some() { .SelectMultiple } else { .Select } }
+        if control.many.is_none() { widget.choices.push(WidgetChoice { value: "",label: "---------" }) }
+        for row in admin_choice_options(site,mut db,user,control,now)? {
+            widget.choices.push(WidgetChoice { value: row[0].clone(),label: row[1].clone() })
+        }
+        let ids: Vec<FormValue> = []
+        if req.method == .Post {
+            for id in req.post.getlist(name) { ids.push(.Text(id.clone())) }
+        } else if original.len > 0 {
+            if control.many is .Some(edge) {
+                for id in edge.ids(mut db,db_integer(original[0])?)? { ids.push(.Text("$id")) }
+            } else { ids.push(.Text(admin_value(entry.model,original,name))) }
+        }
+        let attrs: Vec<WidgetAttr> = [WidgetAttr { name: "id",value: "id_$name" },WidgetAttr { name: "required",flag: .Some(control.required) }]
+        out.push("<label for=\"id_$name\">${html_escape(name.replace("_"," "))}</label>")
+        out.push(widget.render(name,.Many(move ids),attrs))
+    }
+    out
+}
+
+/// Resolve every submitted ID against exactly the queryset that builds
+/// the menu. A failed membership check rolls back parent and through rows.
+priv fn admin_save_choices(site: AdminSite,mut db: bsqlite.Database,user: User,entry: AdminRegistration,owner: i64,post: QueryDict)
+    -> Vec<str> needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let changed: Vec<str> = []
+    let now = now_seconds()
+    for control in entry.edit_choices {
+        if !admin_choices_enabled(control,entry) { continue }
+        if !admin_allowed(mut db,user,control.target,.View)? { fail bsqlite.Error.Constraint }
+        let options = admin_choice_options(site,mut db,user,control,now)?
+        let selected = post.getlist(control.name)
+        if selected.len() > options.len()+1 || (control.many.is_none() && selected.len() != 1) {
+            fail bsqlite.Error.Constraint
+        }
+        let ids: Vec<i64> = []
+        for raw in selected {
+            if raw.is_empty() && control.many.is_none() && !control.required { continue }
+            let valid = for row in options { if row[0] == raw { break true } } else { false }
+            if !valid { fail bsqlite.Error.Constraint }
+            let key = db_integer(raw)?
+            if !ids.contains(key) { ids.push(key) }
+        }
+        if control.required && ids.is_empty() { fail bsqlite.Error.Constraint }
+        if control.many is .Some(edge) {
+            let update = edge.set(mut db,owner,ids)?
+            if update.added > 0 || update.removed > 0 { changed.push(control.name.clone()) }
+        }
+    }
+    changed
+}

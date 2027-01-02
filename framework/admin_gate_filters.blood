@@ -1,0 +1,138 @@
+namespace briar
+
+// Adapted from django/contrib/admin/{options,views/main}.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// A read-only admin list route with a closed set of traversable paths.
+/// The response exposes row IDs rather than serializing internal model fields.
+pub struct AdminRelationPage {
+    pub response: http.Response,
+    pub ids: Vec<i64> = [],
+    pub security: Vec<AdminSecurityEvent> = [],
+}
+
+priv fn admin_relation_bad_lookup(table: str,key: str) -> AdminRelationPage {
+    AdminRelationPage { response: http.Response.status(400),security: [AdminSecurityEvent {
+        logger: "django.security.DisallowedModelAdminLookup",level: "ERROR",model: table.clone(),field: key.clone()
+    }] }
+}
+
+priv fn admin_relation_local(entry: AdminRegistration,mut query: QuerySet,key: str,items: [str]) -> bool {
+    let path = key.split("__")
+    if path.is_empty() || path.len() > 2 || items.len != 1 || entry.options.exclude.contains(path[0]) || path[0] == "password" { return false }
+    let field = entry.model.field(path[0]) ?? return false
+    let lookup = path.get_cloned(1) ?? "exact"
+    let mode: Lookup = match lookup {
+        "exact" => .Eq, "gt" => .Gt, "gte" => .Gte, "lt" => .Lt, "lte" => .Lte,
+        "startswith" => .StartsWith, "contains" => .Contains, _ => return false,
+    }
+    if (mode == .StartsWith || mode == .Contains) && field.kind != .Text { return false }
+    query.filter(field.name,mode,items[0])
+    true
+}
+
+priv struct AdminLookupPath {
+    edges: Vec<AdminFilterEdge>,
+    field: str,
+    public_key: str,
+    internal_key: str,
+    null_key: str,
+    prefix: bool,
+}
+
+priv fn admin_relation_list(site: AdminSite,mut db: bsqlite.Database,actor: User,req: WebRequest,
+    entry: AdminRegistration,specs: [AdminRelationFilter]) -> AdminRelationPage
+    needs { std.sys.Fs } fails { bsqlite.Error,AdminFilterError } {
+    let query = entry.model.objects()
+    let paths: Vec<AdminLookupPath> = []
+    for filter in specs {
+        let edges = admin_filter_path(site,mut db,actor,entry.model,filter)?
+        let last = edges[edges.len()-1]
+        let target = admin_lookup(site,last.target.table) ?? fail bsqlite.Error.Usage
+        let textual = filter.kind == .AllValues
+        let column = if textual { filter.value_field.clone() } else { last.lookup.clone() }
+        let info = target.model.field(column) ?? fail bsqlite.Error.Usage
+        if column == "password" || target.options.exclude.contains(column) || !admin_action_key(column) {
+            fail bsqlite.Error.Usage
+        }
+        let base = filter.field.clone()
+        let internal = if textual { "${base}__$column" } else { "${base}__${column}__exact" }
+        let public_key = internal.clone()
+        if !textual && column == "id" && target.shared_key is .Some(shared) && !shared.input.is_empty() {
+            public_key = "${base}__${shared.input}__exact"
+        }
+        let null_key = if textual { "${internal}__isnull" } else { "${base}__isnull" }
+        paths.push(AdminLookupPath { edges: move edges,field: column,public_key,internal_key: internal,null_key,
+            prefix: textual && info.kind == .Text })
+    }
+    let pairs: Vec<(str,str)> = []
+    for (key,values) in req.query.lists() {
+        let alias = key.clone()
+        let permit = key == "q" || key == "o" || key == "p" || key == "page" || key == "all"
+        for path in paths {
+            if path.public_key == key { alias = path.internal_key.clone(); permit = true; break }
+            if path.null_key == key { permit = true; break }
+            if path.prefix && key == "${path.public_key}__startswith" && values.len() == 1 {
+                let predicate = Q.compare(path.field,.StartsWith,values[0])
+                query.subqueries.push(admin_relation_condition(entry.model,path.edges,predicate,false)?)
+                permit = true
+                break
+            }
+        }
+        if !permit && !admin_relation_local(entry,mut query,key,values) {
+            return admin_relation_bad_lookup(entry.model.table,key)
+        }
+        for item in values { pairs.push((alias.clone(),item.clone())) }
+    }
+    let params = QueryDict.from_pairs(pairs)
+    let list = site.filtered_change_list(mut db,actor,query,params,[],[],specs)? ?? fail AdminFilterError.PermissionDenied
+    let html = ""
+    if !list.filters.is_empty() {
+        html.push("<nav id=\"changelist-filter\" aria-labelledby=\"changelist-filter-header\"><h2 id=\"changelist-filter-header\">Filter</h2>")
+        for menu in list.filters {
+            html.push("<h3>${html_escape(menu.title)}</h3><ul>")
+            for choice in menu.choices {
+                let url = choice.query_string.clone()
+                for path in paths {
+                    if path.internal_key != path.public_key {
+                        url = url.replace("${path.internal_key}=","${path.public_key}=")
+                    }
+                }
+                html.push("<li><a href=\"${html_escape(url)}\">${html_escape(choice.display)}</a></li>")
+            }
+            html.push("</ul>")
+        }
+        html.push("</nav>")
+    }
+    let ids: Vec<i64> = []
+    let label = if entry.options.object_label.is_empty() { "__str__" } else { entry.options.object_label.clone() }
+    html.push("<ul id=\"result_list\">")
+    for row in list.result_list {
+        let pk = db_integer(row[0])?
+        ids.push(pk)
+        html.push("<li data-id=\"$pk\">${html_escape(admin_value(entry.model,row,label))}</li>")
+    }
+    html.push("</ul>")
+    let result = admin_page(req,entry.model.table,html)
+    AdminRelationPage { response: result.with_header("Cache-Control","private, no-store"),ids }
+}
+
+/// Mount on a model's changelist URL. The application supplies this model's
+/// filter definitions, never query-derived field names. Check security
+/// events on the returned page when recording disallowed lookups.
+pub fn AdminSite.relation_page(site: AdminSite,mut db: bsqlite.Database,req: WebRequest,model: Model,filters: [AdminRelationFilter] = [])
+    -> AdminRelationPage needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    if req.method != .Get { return AdminRelationPage { response: http.Response.status(405) } }
+    if req.match_info.name != "admin:view" || req.match_info.args.get("model") != .Some(model.table.clone()) {
+        return AdminRelationPage { response: http.Response.status(404) }
+    }
+    let actor = session_user(mut db,req.cookie("sessionid") ?? "")? ?? return AdminRelationPage { response: http.Response.status(403) }
+    let entry = admin_authorized_list(site,mut db,actor,model.objects())? ?? return AdminRelationPage { response: http.Response.status(403) }
+    if entry.options.object_label == "password" || entry.options.exclude.contains(entry.options.object_label) { fail bsqlite.Error.Usage }
+    admin_relation_list(site,mut db,actor,req,entry,filters) catch {
+        AdminFilterError.PermissionDenied => return AdminRelationPage { response: http.Response.status(403) },
+        AdminFilterError.ImproperlyConfigured(_) | AdminFilterError.NotImplemented(_) => fail bsqlite.Error.Usage,
+        AdminFilterError.IncorrectLookupParameters | bsqlite.Error.Mismatch => return AdminRelationPage { response: http.Response.status(400) },
+        other => fail other,
+    }
+}

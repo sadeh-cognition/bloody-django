@@ -1,0 +1,158 @@
+namespace briar
+
+// Adapted from django/contrib/admin/options.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// A dedicated proxy over non-staff accounts. Its permission identity is
+/// app_label + proxy class name, independent of the underlying auth_user.
+/// Install auth_models(), account_attribute_model(), admin_user_dates()
+/// and the admin log. Serve behind the application's CSRF origin middleware.
+/// The editor never returns credentials and cannot set roles or reset passwords.
+pub struct AdminUserProxy {
+    priv portal: AdminPortal,
+    priv proxy: AdminPortalModel,
+    priv minimum: u64,
+}
+
+pub fn AdminUserProxy.new(app_label: str,object_name: str,singular: str,minimum: u64 = 12,root: str = "/admin/")
+    -> AdminUserProxy fails { AdminError } {
+    let portal = AdminPortal.new(root)?
+    if !auth_valid_minimum(minimum) || singular.trim().is_empty() ||
+        (std.text.lower(app_label) == "auth" && std.text.lower(object_name) == "user") {
+        fail AdminError.Configuration("Use a distinct proxy identity and a valid password policy.")
+    }
+    let proxy = AdminPortalModel { model: user_model(),app_label: app_label.clone(),object_name: object_name.clone(),
+        singular: singular.clone(),options: ModelAdmin { list_display: ["username"],object_label: "username" } }
+    portal.register(proxy)?
+    AdminUserProxy { portal,proxy,minimum }
+}
+
+pub fn AdminUserProxy.url(site: AdminUserProxy) -> str { site.portal.model_url(site.proxy) }
+
+priv fn proxy_user_can(site: AdminUserProxy,actor: User,mut db: bsqlite.Database,action: str)
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let slug = std.text.lower(site.proxy.object_name)
+    actor.can(mut db,"${site.proxy.app_label}.${action}_$slug")?
+}
+
+priv fn proxy_user_dispatch(site: AdminUserProxy,req: WebRequest,route: AdminPortalRoute,mut db: bsqlite.Database)
+    -> http.Response needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error,AuthFormError } {
+    let actor = session_user(mut db,req.cookie("sessionid") ?? "")? ?? return http.Response.status(403)
+    if !actor.staff { return http.Response.status(403) }
+    let read = req.method == .Get
+    let edit = proxy_user_can(site,actor,mut db,"change")?
+    let can_list = edit || proxy_user_can(site,actor,mut db,"view")?
+    let adding = route.view == .Add
+    let deleting = route.view == .Delete
+    let listing = route.view == .List
+    let path = site.url()
+    let label = site.proxy.singular
+    if route.view == .Index && read {
+        let link = if can_list { "<a href=\"$path\">${html_escape(label)}</a>" } else { "" }
+        return admin_page(req,site.portal.index_title,link)
+    }
+    let allowed = match route.view {
+        .Change => edit || (read && can_list),
+        .List => read && can_list,
+        .Add => proxy_user_can(site,actor,mut db,"add")?,
+        .Delete => proxy_user_can(site,actor,mut db,"delete")?,
+        _ => false,
+    }
+    if !allowed { return http.Response.status(403) }
+    if listing {
+        let rows = db_rows(mut db,"SELECT id,username FROM auth_user WHERE is_staff=0 AND is_superuser=0 ORDER BY username LIMIT 100",[])?
+        let content = "<ul>"
+        for row in rows {
+            content.push("<li><a href=\"$path${row[0]}/change/\">${html_escape(row[1])}</a></li>")
+        }
+        let action = if edit { "change" } else { "view" }
+        return admin_page(req,"Select $label to $action","$content</ul>")
+    }
+    let id = 0i64
+    let name = ""
+    let first = ""
+    let date = ""
+    let time = ""
+    if !adding {
+        id = std.num.parse_i64(route.object_id) ?? return http.Response.status(404)
+        let rows = db_rows(mut db,"SELECT username FROM auth_user WHERE id=? AND is_staff=0 AND is_superuser=0",["$id"])?
+        if rows.len() != 1 { return http.Response.status(404) }
+        name = rows[0][0].clone()
+        let current = find_user(mut db,name)? ?? fail bsqlite.Error.Corrupt
+        first = account_attribute(mut db,current,"first_name")? ?? ""
+        let dates = db_rows(mut db,"SELECT date_joined FROM briar_admin_user_dates WHERE user_id=?",["$id"])?
+        if dates.len() == 1 && dates[0][0].len() == 19 {
+            let pair = dates[0][0].split(" ")
+            if pair.len() == 2 { date = pair[0].clone(); time = pair[1].clone() }
+        }
+    }
+    if read {
+        if !adding && !deleting && !edit {
+            let details = "<div class=\"readonly\">${html_escape(name)}</div><div class=\"readonly\">${html_escape(first)}</div>"
+            return admin_page(req,"View $label",details)
+        }
+        let form = "<form method=\"post\"><input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${html_escape(req.csrf_token)}\">"
+        if deleting {
+            form.push("<p>Delete ${html_escape(name)}?</p><button name=\"post\" value=\"yes\">Confirm</button></form>")
+            return admin_page(req,"Delete $label",form)
+        }
+        form.push("<input name=\"username\" value=\"${html_escape(name)}\" required>")
+        if adding { form.push("<input type=\"password\" name=\"password\" required>") }
+        form.push("<input name=\"first_name\" value=\"${html_escape(first)}\">")
+        form.push("<input name=\"date_joined_0\" value=\"${html_escape(date)}\" required>")
+        form.push("<input name=\"date_joined_1\" value=\"${html_escape(time)}\" required><button>Save</button></form>")
+        return admin_page(req,if adding { "Add $label" } else { "Change $label" },form)
+    }
+    if deleting {
+        if req.post.get("post") != .Some("yes") { return http.Response.status(400) }
+        let owned = auth_models()
+        owned.append_cloned([account_attribute_model(),admin_user_dates(),auth_user_profile_model(),
+            remote_profile_model(),recovery_model(),backend_session_model(),account_membership_model(),admin_log_model()])
+        let edges = deletion_edges(mut db)?
+        user_port_cascades(mut db,edges,owned,"auth_user","SELECT id FROM auth_user WHERE id=?",id,0)?
+        if user_model().delete(mut db,id)? != 1 { fail AuthFormError.Stale }
+    } else {
+        let target = normalize_nfkc((req.post.get("username") ?? "").trim())
+        let given = req.post.get("first_name") ?? ""
+        let password = req.post.get("password") ?? ""
+        let (_,joined) = user_port_dates(req.post) ?? return http.Response.status(400)
+        if joined.is_empty() || given.len() > 150 || target.len() > 150 || target.is_empty() || !valid_username(target) {
+            return http.Response.status(400)
+        }
+        if !db_rows(mut db,"SELECT 1 FROM auth_user WHERE username=? COLLATE NOCASE AND id<>?",[target.clone(),"$id"])?.is_empty() {
+            return http.Response.status(400)
+        }
+        if adding {
+            if password.len() < site.minimum { return http.Response.status(400) }
+            id = auth_create_with_minimum(mut db,target,password,.Member,site.minimum)?
+        } else {
+            // A supplied current password can be verified but is never assigned.
+            if !password.is_empty() && authenticate(mut db,name,password)?.is_none() { return http.Response.status(400) }
+            if target != name {
+                if user_model().update(mut db,id,[("username",target.clone())])? != 1 { fail AuthFormError.Stale }
+                let _ = revoke_sessions(mut db,id)?
+                recovery_account_event(mut db,id)?
+            }
+        }
+        name = target.clone()
+        account_attribute_save(mut db,"$id","first_name",given)?
+        let sql = "INSERT INTO briar_admin_user_dates(user_id,date_joined) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET date_joined=excluded.date_joined"
+        let _ = db_exec(mut db,sql,["$id",joined.clone()])?
+    }
+    let identity = user_model()
+    identity.table = "${site.proxy.app_label}_${std.text.lower(site.proxy.object_name)}"
+    let flag = if deleting { ADMIN_DELETION } else if adding { ADMIN_ADDITION } else { ADMIN_CHANGE }
+    let _ = admin_log_actions(mut db,db_integer(actor.id)?,identity,[(id,name.clone())],flag)?
+    redirect_to(if can_list { path } else { site.portal.root.clone() })
+}
+
+pub fn AdminUserProxy.view(site: AdminUserProxy,req: WebRequest,mut db: bsqlite.Database)
+    -> http.Response needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error,AuthFormError } {
+    let route = site.portal.resolve(req.path) ?? return http.Response.status(404)
+    if req.method == .Get { return proxy_user_dispatch(site,req,route,mut db)? }
+    if req.method != .Post { return http.Response.status(405) }
+    if !(csrf_verify(req.csrf_secret,req.post.get("csrfmiddlewaretoken") ?? "") ?? false) { return http.Response.status(403) }
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> http.Response {
+        proxy_user_dispatch(site,req,route,mut tx)?
+    })?
+}

@@ -1,0 +1,278 @@
+namespace briar
+
+// Adapted from django/contrib/admin/options.py and sites.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Hooks for one explicitly registered table on an AdminPortal. An access
+/// callback replaces the default permission check for this table, including
+/// superusers, but never the staff and active-user checks. A None key means
+/// a model-wide operation. Do not mount two handlers on the same route.
+pub struct AdminRecordView {
+    pub portal: AdminPortal,
+    pub model: Model,
+    pub access: Option<fn(User,AdminPermission,Option<i64>) -> bool> = .None,
+    pub notify: Option<fn(User,AdminPermission,Record) -> Option<EmailMessage>> = .None,
+    /// Optional per-form inputs without backing columns.
+    pub extras: Vec<FormField> = [],
+    /// Explicitly expose related object URLs to users authorized to
+    /// delete the entire graph, even if labels are redacted.
+    pub deletion_links: bool = false,
+}
+
+pub struct AdminRecordPage {
+    pub response: http.Response,
+    pub title: str = "",
+}
+
+priv fn gate_record_status(code: u16) -> AdminRecordPage {
+    AdminRecordPage { response: http.Response.status(code) }
+}
+
+priv fn gate_record_can(view: AdminRecordView,mut db: bsqlite.Database,who: User,op: AdminPermission,key: Option<i64>)
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if view.access is .Some(check) {
+        return check(who,op,key) || (op == .View && check(who,.Change,key))
+    }
+    admin_allowed(mut db,who,view.model,op)?
+}
+
+priv fn gate_record_page(view: AdminRecordView,req: WebRequest,title: str,body: str,error: bool = false,subtitle: str = "")
+    -> AdminRecordPage {
+    let full = if error { "Error: " } else { "" }
+    if !subtitle.is_empty() { full.push("$subtitle | ") }
+    full.push("$title | ${view.portal.site_title}")
+    let html = "<!doctype html><html><head><title>${html_escape(full)}</title></head><body>"
+    html.push("<h1>${html_escape(title)}</h1>$body</body></html>")
+    AdminRecordPage { response: add_csrf_cookie(page(200,move html),req.csrf_secret,req.secure),title: title.clone() }
+}
+
+priv fn gate_record_message(mut db: bsqlite.Database,session: str,model: Model,message: str = "")
+    -> str needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let raw = session_data(mut db,session)? ?? fail bsqlite.Error.Constraint
+    let data = std.json.decode<Map<str,std.json.Value>>(raw) ?? fail bsqlite.Error.Corrupt
+    let key = "_admin_saved_${model.table}"
+    let text = ""
+    if message.is_empty() {
+        let value = data.remove(key) ?? return ""
+        text = std.json.decode<str>(std.json.encode(value)) ?? fail bsqlite.Error.Corrupt
+    } else {
+        let value = std.json.decode<std.json.Value>(std.json.encode(message)) ?? fail bsqlite.Error.Corrupt
+        let _ = data.insert(key,move value)
+    }
+    if !set_session_data(mut db,session,std.json.encode(data))? { fail bsqlite.Error.Constraint }
+    text
+}
+
+priv fn gate_record_notify(view: AdminRecordView,mut pending: MailOutbox,user: User,action: AdminPermission,row: [str])
+    needs { std.sys.Clock,std.sys.Random } fails { EmailError } {
+    let build = view.notify ?? return
+    let message = build(user,action,portal_full_row(view.model,row)) ?? return
+    let _ = pending.send(message)?
+}
+
+priv fn gate_record_delete(view: AdminRecordView,mut db: bsqlite.Database,actor: User,req: WebRequest,entry: AdminPortalModel,
+    key: i64,mut pending: MailOutbox) -> AdminRecordPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random }
+    fails { bsqlite.Error,EmailError } {
+    if !gate_record_can(view,mut db,actor,.Delete,.Some(key))? { return gate_record_status(403) }
+    let row = view.model.get(mut db,key)? ?? return gate_record_status(404)
+    let review = AdminCascadeReview { portal: view.portal.clone() }
+    let tree = cascade_collect(review,mut db,actor,entry,key)?
+    // An override authorizes only this specific root. Never remove a
+    // dependent's requirement, including a same-table descendant.
+    if view.access.is_some() && tree.plan.items.len() == 1 && tree.plan.permissions_needed == [entry.model.table.clone()] {
+        tree.plan.permissions_needed = []
+    }
+    if !tree.plan.allowed() || tree.plan.items.is_empty() { return gate_record_status(403) }
+    let list = gate_record_can(view,mut db,actor,.View,.None)?
+    if req.method == .Get {
+        let html = "<h2>Summary</h2><ul>"
+        for (table,total) in tree.plan.summary {
+            let item = cascade_model(review,table) ?? fail bsqlite.Error.Usage
+            html.push("<li>${html_escape(modelset_title(item.plural))}: $total</li>")
+        }
+        html.push("</ul><h2>Objects</h2><ul>")
+        if view.deletion_links {
+            for item in mut tree.plan.items {
+                if item.url.is_some() { continue }
+                let config = cascade_model(review,item.table) ?? fail bsqlite.Error.Usage
+                item.url = .Some(listing_url(view.portal.model_url(config),"${item.key}","change"))
+            }
+        }
+        html.push(cascade_branch(tree,0))
+        let controls = "<input type=\"hidden\" name=\"_deletion_stamp\" value=\"${tree.plan.stamp}\"><input type=\"hidden\" name=\"post\" value=\"yes\">"
+        html.push("</ul>${post_form(req,controls,"Confirm deletion")}")
+        return gate_record_page(view,req,"Delete",html)
+    }
+    if req.post.getlist("post") != ["yes"] { return gate_record_status(400) }
+    if req.post.contains("_deletion_stamp") && req.post.getlist("_deletion_stamp") != [tree.plan.stamp.clone()] {
+        return gate_record_status(409)
+    }
+    if db_rows(mut db,"PRAGMA foreign_keys",[])? != [["1"]] || !tree.manual.is_empty() { fail bsqlite.Error.Usage }
+    let registration = admin_lookup(view.portal.site,view.model.table) ?? fail bsqlite.Error.Usage
+    registration.via_proxy = std.text.lower(entry.object_name)
+    gate_record_notify(view,mut pending,actor,.Delete,row)?
+    if admin_mutate(mut db,actor,registration,.Delete(key),[])? != key { fail bsqlite.Error.Constraint }
+    let url = if list { view.portal.model_url(entry) } else { view.portal.root.clone() }
+    AdminRecordPage { response: redirect_to(url) }
+}
+
+priv fn gate_record_controls(entry: AdminPortalModel,form: Form,original: [str],readonly: bool) -> str {
+    let html = ""
+    let i = 0u64
+    for (heading,names) in entry.options.get_fieldsets(entry.model) {
+        if !heading.is_empty() {
+            html.push("<h2 id=\"fieldset-0-$i-heading\" class=\"fieldset-heading\">${html_escape(heading)}</h2>")
+        }
+        for name in names {
+            for field in form.fields {
+                if field.name != name { continue }
+                if readonly {
+                    let value = admin_value(entry.model,original,name)
+                    html.push("<label>${html_escape(modelset_title(name))}:</label><div class=\"readonly\">${html_escape(value)}</div>")
+                    continue
+                }
+                let raw = if form.bound { form.raw.get(name) } else { field.initial.clone() }
+                let split = for (date,_) in entry.options.split_dates { if date == name { break true } } else { false }
+                if split {
+                    let parts = raw.split(" ")
+                    let day = html_escape(parts.get_cloned(0) ?? "")
+                    let clock = html_escape(parts.get_cloned(1) ?? "")
+                    html.push("<input name=\"${name}_0\" value=\"$day\"><input name=\"${name}_1\" value=\"$clock\">")
+                    html.push(html_escape(form.errors(name)))
+                } else { html.push(field.render(raw,form.errors(name))) }
+            }
+        }
+        i += 1
+    }
+    for field in form.fields {
+        if entry.model.field(field.name).is_some() { continue }
+        if readonly { html.push("<label>${html_escape(modelset_title(field.name))}:</label><div class=\"readonly\"></div>") }
+        else { html.push(field.render(form.raw.get(field.name),form.errors(field.name))) }
+    }
+    html
+}
+
+priv fn gate_record_dispatch(view: AdminRecordView,mut db: bsqlite.Database,req: WebRequest,mut pending: MailOutbox)
+    -> AdminRecordPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { bsqlite.Error,EmailError } {
+    let portal = view.portal
+    let route = portal.resolve(req.path) ?? return gate_record_status(404)
+    let entry = route.entry ?? return gate_record_status(404)
+    if entry.model != view.model { return gate_record_status(404) }
+    if entry.model.table == user_model().table || entry.model.table.starts_with("auth_") || entry.model.table.starts_with("web_") ||
+        !portal.site.check().is_empty() { fail bsqlite.Error.Usage }
+    if portal.guard(req,mut db)? is .Some(denied) { return AdminRecordPage { response: denied.clone() } }
+    let session = req.cookie("sessionid") ?? return gate_record_status(403)
+    let actor = session_user(mut db,session)? ?? return gate_record_status(403)
+    if !actor.staff || !actor.active { return gate_record_status(403) }
+    let url = portal.model_url(entry)
+    let list = gate_record_can(view,mut db,actor,.View,.None)?
+    let name = entry.singular.clone()
+    if route.view == .List {
+        if !list { return gate_record_status(403) }
+        if req.method != .Get { return gate_record_status(405) }
+        let action = if gate_record_can(view,mut db,actor,.Change,.None)? { "change" } else { "view" }
+        let query = entry.model.objects()
+        query.order_by("id",true)
+        query.limit(100)
+        let html = "<ul>"
+        let label = if entry.options.object_label.is_empty() { "__str__" } else { entry.options.object_label.clone() }
+        for row in query.all(mut db)? {
+            let key = db_integer(row[0])?
+            if !gate_record_can(view,mut db,actor,.View,.Some(key))? { continue }
+            html.push("<li><a href=\"$url$key/change/\">${html_escape(admin_value(entry.model,row,label))}</a></li>")
+        }
+        return gate_record_page(view,req,"Select $name to $action","$html</ul>")
+    }
+    if route.view == .Delete {
+        let key = db_integer(route.object_id) ?? return gate_record_status(404)
+        return gate_record_delete(view,mut db,actor,req,entry,key,mut pending)?
+    }
+    let adding = route.view == .Add
+    if !adding && route.view != .Change { return gate_record_status(404) }
+    let id: Option<i64> = .None
+    if !adding { id = .Some(db_integer(route.object_id) ?? return gate_record_status(404)) }
+    let action = if adding { AdminPermission.Add } else { AdminPermission.Change }
+    let editable = gate_record_can(view,mut db,actor,action,id)?
+    if !editable && (adding || req.method == .Post || !gate_record_can(view,mut db,actor,.View,id)?) {
+        return gate_record_status(403)
+    }
+    let original: Vec<str> = []
+    if id is .Some(key) { original = entry.model.get(mut db,key)? ?? return gate_record_status(404) }
+    let form = entry.options.form(entry.model)
+    for extra in view.extras {
+        if !admin_action_key(extra.name) || entry.model.field(extra.name).is_some() { fail bsqlite.Error.Usage }
+        form.add(extra.clone())
+    }
+    let registration = admin_lookup(portal.site,entry.model.table) ?? fail bsqlite.Error.Usage
+    registration.via_proxy = std.text.lower(entry.object_name)
+    if req.method == .Post {
+        bind_admin_fields(entry.options,mut form,req.post)
+        admin_edit_clean(registration,mut form)
+        if form.is_valid() {
+            let values: Vec<(str,str)> = []
+            for (field,value) in form.values() {
+                if entry.model.field(field).is_some() { values.push((field.clone(),value.clone())) }
+            }
+            let write = if adding { AdminWrite.Add } else { AdminWrite.Change(id ?? fail bsqlite.Error.Usage) }
+            let key = admin_mutate(mut db,actor,registration,write,values)?
+            let saved = entry.model.get(mut db,key)? ?? fail bsqlite.Error.Constraint
+            gate_record_notify(view,mut pending,actor,action,saved)?
+            let verb = if adding { "added" } else { "changed" }
+            let label = admin_history_label(registration,saved)
+            let message = "The $name “$label” was $verb successfully."
+            let _ = gate_record_message(mut db,session,entry.model,message)?
+            let location = if list { url.clone() } else { portal.root.clone() }
+            if req.post.contains("_continue") && gate_record_can(view,mut db,actor,.View,.Some(key))? {
+                location = "$url$key/change/"
+            }
+            return AdminRecordPage { response: redirect_to(location) }
+        }
+    } else if !adding {
+        let initial: Vec<(str,str)> = []
+        for field in entry.model.fields { initial.push((field.name.clone(),admin_value(entry.model,original,field.name))) }
+        form.initial(initial)
+    }
+    let html = ""
+    if list { html.push("&rsaquo; <a href=\"$url\">${html_escape(entry.plural)}</a>") }
+    let message = gate_record_message(mut db,session,entry.model)?
+    if !message.is_empty() { html.push("<ul><li class=\"success\">${html_escape(message)}</li></ul>") }
+    let errors = form.reported.len()
+    if errors > 0 {
+        html.push(if errors == 1 { "Please correct the error below." } else { "Please correct the errors below." })
+    }
+    let controls = gate_record_controls(entry,form,original,!editable)
+    if editable {
+        if list {
+            let op = if gate_record_can(view,mut db,actor,.Change,.None)? { "continue editing" } else { "view" }
+            controls.push("<input type=\"submit\" value=\"Save and $op\" name=\"_continue\">")
+        }
+        html.push(post_form(req,controls,"Save"))
+    } else {
+        html.push(controls)
+        let dest = if list { url.clone() } else { portal.root.clone() }
+        html.push("<a href=\"$dest\" class=\"closelink\">Close</a>")
+    }
+    let title = if adding { "Add $name" } else if editable { "Change $name" } else { "View $name" }
+    let subtitle = if errors > 0 && !adding { admin_history_label(registration,original) } else { "" }
+    gate_record_page(view,req,title,html,errors > 0,subtitle)
+}
+
+/// For ordinary, application-owned models without inline or custom raw-ID
+/// controls. The app supplies trusted metadata and the request CSRF gateway.
+/// Stage notification MIME alongside the write, publish only after commit.
+pub fn AdminRecordView.serve(view: AdminRecordView,req: WebRequest,mut db: bsqlite.Database,mut outbox: MailOutbox)
+    -> AdminRecordPage needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error,EmailError } {
+    if req.method != .Get && req.method != .Post { return gate_record_status(405) }
+    if req.method == .Post && !(csrf_verify(req.csrf_secret,req.post.get("csrfmiddlewaretoken") ?? "") ?? false) {
+        return gate_record_status(403)
+    }
+    if db.is_in_transaction() || !local_location(view.portal.root) || !view.portal.root.ends_with("/") { fail bsqlite.Error.Usage }
+    let capacity = if outbox.messages.len() < outbox.capacity { outbox.capacity-outbox.messages.len() } else { 0u64 }
+    let staged = MailOutbox { capacity }
+    let result = db_atomic(mut db,|mut tx: bsqlite.Database| -> AdminRecordPage {
+        gate_record_dispatch(view,mut tx,req,mut staged)?
+    }) catch { bsqlite.Error.Constraint => return gate_record_status(409),error => fail error }
+    outbox.messages.append_cloned(staged.messages)
+    result.response = result.response.with_header("Cache-Control","private, no-store")
+    result
+}

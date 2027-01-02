@@ -1,0 +1,198 @@
+namespace briar
+
+// Adapted from tests/admin_views/{tests,models,admin}.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn gate_no_test_cookie(mut db: bsqlite.Database,session: str) needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let value = session_data(mut db,session)? ?? fail bsqlite.Error.Usage
+    let current = Session.decode(value) ?? fail bsqlite.Error.Mismatch
+    assert !current.test_cookie_worked()
+}
+
+priv fn gate_article_form(title: str,content: str) -> str {
+    QueryDict.from_pairs([("title",title.clone()),("content",content.clone()),("date_0","2008-03-18"),
+        ("date_1","10:54:39"),("section","1")]).urlencode()
+}
+
+test "django admin_views.tests.AdminViewPermissionsTest.test_add_view" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let (view,_) = gate_news(mut db)?
+        let list = "/test_admin/admin/admin_views/article/"
+        let url = "${list}add/"
+        let data = gate_article_form("Døm ikke","<p>great article</p>")
+        let box = MailOutbox {}
+        let change = gate_login(mut db,"changeuser")?
+        gate_no_test_cookie(mut db,change)?
+        assert view.serve(admin_route_request(change,url),mut db,mut box)?.response.status == 403
+        assert view.serve(admin_route_request(change,url,.Post,data),mut db,mut box)?.response.status == 403
+        assert view.model.objects().count(mut db)? == 3
+        gate_logout(view.portal,mut db,change)?
+        let viewer = gate_login(mut db,"viewuser")?
+        assert view.serve(admin_route_request(viewer,url),mut db,mut box)?.response.status == 403
+        assert view.serve(admin_route_request(viewer,url,.Post,data),mut db,mut box)?.response.status == 403
+        assert view.model.objects().count(mut db)? == 3
+        let member = session_user(mut db,viewer)? ?? fail bsqlite.Error.Usage
+        let _ = grant_user(mut db,db_integer(member.id)?,"article.add")?
+        let form = view.serve(admin_route_request(viewer,url),mut db,mut box)?
+        assert form.response.status == 200 && form.title == "Add article"
+        let html = action_html(form.response)
+        assert html.contains("<title>Add article | Django site admin</title>")
+        assert html.contains("<input type=\"submit\" value=\"Save and view\" name=\"_continue\">")
+        for (index,title) in [(0u64,"Some fields"),(1u64,"Some other fields"),(2u64,"이름")] {
+            assert html.contains("<h2 id=\"fieldset-0-$index-heading\" class=\"fieldset-heading\">$title</h2>")
+        }
+        let created = view.serve(admin_route_request(viewer,url,.Post,data),mut db,mut box)?
+        assert created.response.status == 302 && view.model.objects().count(mut db)? == 4
+        let articles = view.model.objects()
+        articles.order_by("id",true)
+        let item = articles.first(mut db)? ?? fail bsqlite.Error.Usage
+        let path = "$list${item[0]}/change/"
+        let shown = view.serve(admin_route_request(viewer,path),mut db,mut box)?
+        assert shown.response.status == 200
+        assert action_html(shown.response).contains("<li class=\"success\">The article “Døm ikke” was added successfully.</li>")
+        assert view.model.delete(mut db,db_integer(item[0])?)? == 1
+        gate_logout(view.portal,mut db,viewer)?
+        let add = gate_login(mut db,"adduser")?
+        let crumb = "&rsaquo; <a href=\"$list\">Articles</a>"
+        let page = view.serve(admin_route_request(add,url),mut db,mut box)?
+        assert page.response.status == 200 && !action_html(page.response).contains(crumb)
+        let written = view.serve(admin_route_request(add,url,.Post,data),mut db,mut box)?
+        assert written.response.status == 302 && written.response.header("Location") == .Some(view.portal.root.clone())
+        assert view.portal.read(admin_route_request(add,view.portal.root),mut db)?.response.status == 200
+        assert view.model.objects().count(mut db)? == 4
+        assert box.messages.len() == 2 && box.messages[0].original.subject == "Greetings from a created object"
+        gate_logout(view.portal,mut db,add)?
+        let logs = admin_log_model().objects()
+        logs.order_by("id",true)
+        let latest = logs.first(mut db)? ?? fail bsqlite.Error.Usage
+        let log = admin_log_decode(latest)?
+        let added = articles.first(mut db)? ?? fail bsqlite.Error.Usage
+        let actor = find_user(mut db,"adduser")? ?? fail bsqlite.Error.Usage
+        assert log.user_id == db_integer(actor.id)? && log.content_type == "article"
+        assert log.object_id == added[0] && log.object_repr == "Døm ikke"
+        assert log.action_flag == ADMIN_ADDITION && log.get_change_message() == "Added."
+        let admin = gate_login(mut db,"super")?
+        let allowed = view.serve(admin_route_request(admin,url),mut db,mut box)?
+        assert allowed.response.status == 200 && action_html(allowed.response).contains(crumb)
+        let elevated = view.serve(admin_route_request(admin,url,.Post,data),mut db,mut box)?
+        assert elevated.response.status == 302 && elevated.response.header("Location") == .Some(list.clone())
+        assert view.serve(admin_route_request(admin,list),mut db,mut box)?.response.status == 200
+        assert view.model.objects().count(mut db)? == 5
+        gate_logout(view.portal,mut db,admin)?
+        let previous = gate_login(mut db,"joepublic")?
+        let switched = gate_login(mut db,"super",previous)?
+        assert session_user(mut db,previous)?.is_none()
+        gate_no_test_cookie(mut db,switched)?
+    }
+}
+
+priv fn gate_even_change(who: User,op: AdminPermission,key: Option<i64>) -> bool {
+    let id = key ?? return false
+    who.staff && ((op == .Change && id % 2 == 0) || (op == .View && id % 3 == 0))
+}
+
+priv fn gate_row_level(mut db: bsqlite.Database,portal: AdminPortal,mut box: MailOutbox)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AdminError,EmailError,AuthFormError,AuthViewError } {
+    let model = admin_person("rowlevelchangepermissionmodel")
+    model.create(mut db)?
+    for (id,name) in [("1","odd id"),("2","even id"),("3","odd id mult 3"),("6","even id mult 3")] {
+        let _ = db_exec(mut db,"INSERT INTO rowlevelchangepermissionmodel(id,name) VALUES(?,?)",[id.clone(),name.clone()])?
+    }
+    let site = portal.clone()
+    site.register(AdminPortalModel { model: model.clone(),app_label: "admin_views",object_name: "RowLevelChangePermissionModel",
+        options: ModelAdmin { object_label: "name" } })?
+    let view = AdminRecordView { portal: site,model: model.clone(),access: .Some(gate_even_change) }
+    let root = "/test_admin/admin/admin_views/rowlevelchangepermissionmodel/"
+    for name in ["super","viewuser","adduser","changeuser","deleteuser"] {
+        let actor = gate_login(mut db,name)?
+        for (id,read,write,value) in [(1i64,403u16,403u16,"odd id"),(2i64,200u16,302u16,"changed"),
+                (3i64,200u16,403u16,"odd id mult 3"),(6i64,200u16,302u16,"changed")] {
+            let path = "$root$id/change/"
+            assert view.serve(admin_route_request(actor,path),mut db,mut box)?.response.status == read
+            let result = view.serve(admin_route_request(actor,path,.Post,"name=changed"),mut db,mut box)?
+            assert result.response.status == write
+            let row = model.get(mut db,id)? ?? fail bsqlite.Error.Usage
+            assert row[1] == value
+            if write == 302 {
+                assert result.response.header("Location") == .Some(portal.root.clone())
+                assert portal.read(admin_route_request(actor,portal.root),mut db)?.response.status == 200
+            }
+        }
+        gate_logout(portal,mut db,actor)?
+    }
+    for name in ["joepublic","nostaff"] {
+        let actor = gate_login(mut db,name)?
+        for (id,value,attempt) in [(1i64,"odd id","changed"),(2i64,"changed","changed again")] {
+            let path = "$root$id/change/"
+            let data = QueryDict.from_pairs([("name",attempt.clone())]).urlencode()
+            for method in [http.Method.Get,http.Method.Post] {
+                let result = view.serve(admin_route_request(actor,path,method,data),mut db,mut box)?
+                assert result.response.status == 302
+                let location = result.response.header("Location") ?? fail bsqlite.Error.Usage
+                let pieces = location.split("?")
+                assert pieces[0] == "${portal.root}login/"
+                let login = portal.account(admin_route_request(actor,pieces[0],.Get,"",pieces[1]),mut db)?
+                assert login.response.status == 200 && action_html(login.response).contains("login-form")
+                let row = model.get(mut db,id)? ?? fail bsqlite.Error.Usage
+                assert row[1] == value
+            }
+        }
+        gate_logout(portal,mut db,actor)?
+    }
+}
+
+test "django admin_views.tests.AdminViewPermissionsTest.test_change_view" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let (view,_) = gate_news(mut db)?
+        let list = "/test_admin/admin/admin_views/article/"
+        let url = "${list}1/change/"
+        let data = gate_article_form("Ikke fordømt","<p>edited article</p>")
+        let box = MailOutbox {}
+        let add = gate_login(mut db,"adduser")?
+        assert view.serve(admin_route_request(add,list),mut db,mut box)?.response.status == 403
+        assert view.serve(admin_route_request(add,url),mut db,mut box)?.response.status == 403
+        assert view.serve(admin_route_request(add,url,.Post,data),mut db,mut box)?.response.status == 403
+        gate_logout(view.portal,mut db,add)?
+        let viewer = gate_login(mut db,"viewuser")?
+        let browse = view.serve(admin_route_request(viewer,list),mut db,mut box)?
+        assert browse.response.status == 200 && browse.title == "Select article to view"
+        assert action_html(browse.response).contains("<title>Select article to view | Django site admin</title>")
+        assert action_html(browse.response).contains("<h1>Select article to view</h1>")
+        let detail = view.serve(admin_route_request(viewer,url),mut db,mut box)?
+        let html = action_html(detail.response)
+        assert detail.response.status == 200 && detail.title == "View article"
+        assert html.contains("<title>View article | Django site admin</title>") && html.contains("<h1>View article</h1>")
+        assert html.contains("<label>Extra form field:</label>")
+        assert html.contains("<a href=\"/test_admin/admin/admin_views/article/\" class=\"closelink\">Close</a>")
+        assert view.serve(admin_route_request(viewer,url,.Post,data),mut db,mut box)?.response.status == 403
+        let untouched = view.model.get(mut db,1)? ?? fail bsqlite.Error.Usage
+        assert untouched[2] == "<p>Middle content</p>"
+        gate_logout(view.portal,mut db,viewer)?
+        let change = gate_login(mut db,"changeuser")?
+        let editable = view.serve(admin_route_request(change,list),mut db,mut box)?
+        assert editable.response.status == 200 && editable.title == "Select article to change"
+        assert action_html(editable.response).contains("<title>Select article to change | Django site admin</title>")
+        assert action_html(editable.response).contains("<h1>Select article to change</h1>")
+        let page = view.serve(admin_route_request(change,url),mut db,mut box)?
+        assert page.response.status == 200 && page.title == "Change article"
+        assert action_html(page.response).contains("<title>Change article | Django site admin</title>")
+        assert action_html(page.response).contains("<h1>Change article</h1>")
+        let result = view.serve(admin_route_request(change,url,.Post,data),mut db,mut box)?
+        assert result.response.status == 302 && result.response.header("Location") == .Some(list.clone())
+        assert view.serve(admin_route_request(change,list),mut db,mut box)?.response.status == 200
+        let saved = view.model.get(mut db,1)? ?? fail bsqlite.Error.Usage
+        assert saved[2] == "<p>edited article</p>"
+        let invalid = gate_article_form("","<p>edited article</p>")
+        let one = view.serve(admin_route_request(change,url,.Post,invalid),mut db,mut box)?
+        assert one.response.status == 200 && action_html(one.response).contains("Please correct the error below.")
+        let several = view.serve(admin_route_request(change,url,.Post,gate_article_form("","")),mut db,mut box)?
+        assert several.response.status == 200 && action_html(several.response).contains("Please correct the errors below.")
+        gate_logout(view.portal,mut db,change)?
+        gate_row_level(mut db,view.portal,mut box)?
+    }
+}

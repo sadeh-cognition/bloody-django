@@ -6,13 +6,15 @@ priv struct InlineRegistration {
     factory: ModelFormSetFactory,
     query: QuerySet,
     enabled: Option<fn(WebRequest,User,Option<Record>) -> bool> = .None,
+    change_if: Option<fn(WebRequest,User,Option<Record>) -> bool> = .None,
 }
 
 /// Editors are registered explicitly. A child field stays excluded if the
 /// child admin didn't allow it even when the inline requests all fields.
 pub fn AdminSite.add_inline(mut site: AdminSite, parent: Model, child: Model, options: InlineAdmin = InlineAdmin {},
     enabled: Option<fn(WebRequest,User,Option<Record>) -> bool> = .None,
-    relations: [(str,ModelChoiceField)] = [])
+    relations: [(str,ModelChoiceField)] = [],
+    change_if: Option<fn(WebRequest,User,Option<Record>) -> bool> = .None)
     fails { AdminCheck, AdminError } {
     let source = admin_lookup(site,parent.table) ?? fail AdminError.NotRegistered(parent.table.clone())
     let entry = admin_lookup(site,child.table) ?? fail AdminError.NotRegistered(child.table.clone())
@@ -65,10 +67,19 @@ pub fn AdminSite.add_inline(mut site: AdminSite, parent: Model, child: Model, op
     }
     let query = opts.get_queryset(child.objects()) ?? fail AdminError.Configuration("Invalid inline ordering.")
     if !query.ordering.contains(("id",true)) && !query.ordering.contains(("id",false)) { query.order_by("id",false) }
-    site.inlines.push(InlineRegistration { enabled,query: move query, parent: parent.table.clone(), child: child.table.clone(), factory: move factory })
+    site.inlines.push(InlineRegistration { enabled,change_if,query: move query, parent: parent.table.clone(), child: child.table.clone(), factory: move factory })
+}
+
+pub struct AdminInlineSummary {
+    pub prefix: str,
+    pub total: u64,
+    pub initial: u64,
 }
 
 priv struct InlineSections {
+    forbidden: bool = false,
+    formsets: Vec<AdminInlineSummary> = [],
+    calls: Vec<(str,Option<i64>)> = [],
     issues: Vec<AdminEditIssue> = [],
     history: Vec<str> = [],
     valid: bool = true,
@@ -183,6 +194,18 @@ priv fn admin_inline_sections(site: AdminSite, req: WebRequest, mut db: bsqlite.
     -> InlineSections needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if writing && (!db.is_in_transaction() || owner.is_none()) { fail bsqlite.Error.Usage }
     let output = InlineSections {}
+    let registration = admin_lookup(site,parent.table) ?? fail bsqlite.Error.Usage
+    let before: Option<Record> = .None
+    if !adding && previous.len == parent.fields.len() + 1 {
+        before = .Some(portal_full_row(parent,previous))
+    }
+    if registration.formsets_if is .Some(allow) {
+        if !adding && before.is_none() { fail bsqlite.Error.Usage }
+        if !allow(req,before) {
+            if writing { fail bsqlite.Error.Constraint }
+            return InlineSections { valid: false,forbidden: true }
+        }
+    }
     for group in site.inlines {
         if group.parent != parent.table { continue }
         let entry = admin_lookup(site,group.child) ?? fail bsqlite.Error.Usage
@@ -199,15 +222,19 @@ priv fn admin_inline_sections(site: AdminSite, req: WebRequest, mut db: bsqlite.
         // Decide from the pre-edit instance, never the just-saved values.
         // On writes this snapshot was reread under the parent's writer lock.
         if group.enabled is .Some(include) {
-            let before: Option<Record> = .None
-            if !adding {
-                if previous.len != parent.fields.len() + 1 { fail bsqlite.Error.Usage }
-                before = .Some(portal_full_row(parent,previous))
-            }
+            if !adding && before.is_none() { fail bsqlite.Error.Usage }
             if !include(req,actor,before) {
                 if posted { output.valid = false }
                 continue
             }
+        }
+        if group.change_if is .Some(allow) {
+            if !adding && before.is_none() { fail bsqlite.Error.Usage }
+            let granted = allow(req,actor,before)
+            let key: Option<i64> = .None
+            if before is .Some(row) { key = .Some(db_integer(row.get("id"))?) }
+            output.calls.push((prefix.clone(),key))
+            change = change && granted
         }
         let choices_allowed = for (_,choice) in factory.template.config.relations {
             let scope = choice.query ?? fail bsqlite.Error.Usage
@@ -239,13 +266,19 @@ priv fn admin_inline_sections(site: AdminSite, req: WebRequest, mut db: bsqlite.
         let stamp = admin_action_stamp(prefix,actor,child.table,snapshot)
         let stamp_key = "$prefix-SNAPSHOT"
         if req.method == .Post {
+            // Reconstruct read-only controls from current database values
+            // for redisplay even when another editor has inserted a row.
+            // A stale management count always rejects this submission.
+            let mismatch = fixed && formset_count(req.post.entries(),"$prefix-INITIAL_FORMS",true) != .Some(snapshot.len())
             let pairs = if fixed {
-                admin_fixed_rows(group,req.post,child,snapshot,add,remove) ?? []
+                let submitted = req.post.mutable_copy()
+                if mismatch { submitted.set("$prefix-INITIAL_FORMS","${snapshot.len()}") ?? fail bsqlite.Error.Usage }
+                admin_fixed_rows(group,submitted,child,snapshot,add,remove) ?? []
             } else { req.post.entries().to_vec() }
             let problems = admin_inline_dates(entry.options,prefix,factory.config.absolute_max,mut pairs)
             batch.bind(mut db,pairs) ?? fail bsqlite.Error.Constraint
             admin_inline_clean(site,parent,entry,req.post,mut batch,problems)?
-            if !adding && (req.post.getlist(stamp_key) != [stamp.clone()] || batch.initial_count() != snapshot.len()) {
+            if !adding && (mismatch || req.post.getlist(stamp_key) != [stamp.clone()] || batch.initial_count() != snapshot.len()) {
                 batch.errors.push("These records have changed. Reload this page and try again.")
             }
             if !add && batch.len() > snapshot.len() { batch.errors.push("Adding records is not permitted.") }
@@ -274,6 +307,7 @@ priv fn admin_inline_sections(site: AdminSite, req: WebRequest, mut db: bsqlite.
             if !output.valid { fail bsqlite.Error.Constraint }
             inline_admin_store(mut batch,mut db,entry,actor,add,change,remove,mut output.history)?
         } else {
+            output.formsets.push(AdminInlineSummary { prefix: prefix.clone(),total: batch.len(),initial: batch.initial_count() })
             let markup = if fixed {
                 let part = batch.management_form()
                 part.push(form_error_list(batch.errors,"nonform"))
