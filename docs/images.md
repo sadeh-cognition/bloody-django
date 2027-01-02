@@ -15,3 +15,11 @@ Stage `images/*.blood` with the production framework sources and existing packag
 ## Evidence
 
 Thirty-nine defining source methods include seven dimension tests replayed under each of five configurations. The supporting Django replay covers 67 concrete runtime methods, including inherited tests. Its environment uses Django 5.2.20, Pillow 13.0.0, Python 3.13.11, asgiref 3.14.0 and sqlparse 0.6.1. The native tests run the five configurations within each corresponding source label. Browser tests and the general validator data table are separate.
+
+## Stand-alone validation in the images overlay
+
+Use `validate_image_file_extension(file)` with a framework `ContentFile`. The operation reads the filename and leaves the stream position unchanged. It succeeds with unit or raises `ValidationError`. To specify the suffixes accepted by your own codecs, pass an `ImageExtensionRegistry { extensions: ["png", "jpg"] }` as the second argument. The default ordered list records the 70 extensions registered by Pillow 13.0.0 in the reference environment. This is a filename check. Continue to verify image bytes and enforce limits separately.
+
+`Validator.require(input)` adapts core validators to the same typed result. `ValidatorInput` accepts native IPv4/IPv6 values, text, a typed form value or a content file. `require_with_limit(input, callback)` evaluates the limit once per invocation. Errors carry the rendered English text and validation code. The adapter does not preserve translation catalogs or Python exception internals.
+
+The optional paired test executes all 512 rows of Django 5.2.20's validator corpus with no Pillow subtest skips. It verifies 243 successful calls and 269 expected errors, including the English text and code in each rejection. The time anchor is fixed for repeatability with the original relative dates preserved. The image extension rows use actual content files. A separate regression checks custom registries, order, case and stream position.
