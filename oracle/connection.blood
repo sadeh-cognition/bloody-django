@@ -1,0 +1,237 @@
+namespace briar
+
+// Oracle session setup follows Django 5.2.20 django/db/backends/oracle/base.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Credentials and SQL are UTF-8 bytes with explicit lengths. The client
+/// library consumes all input before returning, including bind parameters.
+pub extern service OracleApi {
+    priv fn open(operation: u32,pool: u64,user: [u8],password: [u8],dsn: [u8],
+        minimum: u32,maximum: u32,mut handle: u64,mut error: [u8]) -> i64 = "briar_ora_open"
+    priv fn dispose(handle: u64,pool: i32) = "briar_ora_dispose"
+    priv fn run(handle: u64,operation: u32,statement: [u8],args: [u8],
+        mut result: [u8],mut count: u64,mut error: [u8]) -> i64 = "briar_ora_run"
+    priv fn end(handle: u64,commit: i32,mut error: [u8]) -> i64 = "briar_ora_end"
+}
+
+@derive(std.Eq,std.Show)
+pub struct OracleError {
+    pub code: i64,
+    pub message: str,
+}
+
+pub linear struct OracleConnection { priv handle: u64 }
+pub linear struct OraclePool { priv handle: u64 }
+
+priv fn oracle_input_error(message: str) -> OracleError {
+    OracleError { code: -2,message: message.clone() }
+}
+
+priv fn oracle_diagnostic(code: i64,frame: [u8]) -> OracleError {
+    let n: u64 = 0
+    while n < frame.len && frame[n] != 0 { n += 1 }
+    let message = std.text.from_utf8_slice(frame[0..n]) ?? "Oracle returned a non-UTF-8 diagnostic."
+    OracleError { code,message }
+}
+
+priv fn oracle_open_handle(operation: u32,pool: u64,user: str,password: str,dsn: str,minimum: u32,maximum: u32)
+    -> u64 needs { OracleApi } fails { OracleError } {
+    if operation != 2 && (user.is_empty() || password.is_empty() || dsn.is_empty() ||
+        user.len() > 512 || password.len() > 1024 || dsn.len() > 4096 ||
+        user.contains("\0") || password.contains("\0") || dsn.contains("\0")) {
+        fail oracle_input_error("Invalid credentials or Oracle service name.")
+    }
+    let result: u64 = 0
+    let error = Vec.filled<u8>(4096,0)
+    let code = OracleApi.open(operation,pool,user,password,dsn,minimum,maximum,mut result,mut error.items.slice_mut(0,4096))
+    if code != 0 { fail oracle_diagnostic(code,error) }
+    result
+}
+
+pub fn OraclePool.open(user: str,password: str,dsn: str,minimum: u32 = 1,maximum: u32 = 4)
+    -> OraclePool needs { OracleApi } fails { OracleError } {
+    if maximum == 0 || maximum > 128 || minimum > maximum { fail oracle_input_error("Invalid pool size.") }
+    OraclePool { handle: oracle_open_handle(1,0,user,password,dsn,minimum,maximum)? }
+}
+
+pub fn OraclePool.close(move pool: OraclePool) needs { OracleApi } {
+    let OraclePool { handle } = move pool
+    OracleApi.dispose(handle,1)
+}
+
+pub fn OracleConnection.close(move db: OracleConnection) needs { OracleApi } {
+    let OracleConnection { handle } = move db
+    OracleApi.dispose(handle,0)
+}
+
+priv fn oracle_start(handle: u64,pooled: bool = false) -> OracleConnection needs { OracleApi } fails { OracleError } {
+    let db = OracleConnection { handle }
+    errdefer db.close()
+    if pooled { db.callproc("DBMS_SESSION.CLEAR_IDENTIFIER")? }
+    // Changing territory resets the temporal masks. Set it before both masks.
+    let _ = db.execute("ALTER SESSION SET NLS_TERRITORY = 'AMERICA'")?
+    let _ = db.execute("ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF' TIME_ZONE = 'UTC'")?
+    move db
+}
+
+pub fn OracleConnection.open(user: str,password: str,dsn: str)
+    -> OracleConnection needs { OracleApi } fails { OracleError } {
+    oracle_start(oracle_open_handle(0,0,user,password,dsn,0,0)?)?
+}
+
+pub fn OraclePool.acquire(pool: OraclePool) -> OracleConnection needs { OracleApi } fails { OracleError } {
+    oracle_start(oracle_open_handle(2,pool.handle,"","","",0,0)?,true)?
+}
+
+priv fn oracle_finish(db: OracleConnection,commit: i32) needs { OracleApi } fails { OracleError } {
+    let error = Vec.filled<u8>(4096,0)
+    let code = OracleApi.end(db.handle,commit,mut error.items.slice_mut(0,4096))
+    if code != 0 { fail oracle_diagnostic(code,error) }
+}
+
+pub fn OracleConnection.commit(db: OracleConnection) needs { OracleApi } fails { OracleError } {
+    oracle_finish(db,1)?
+}
+
+pub fn OracleConnection.rollback(db: OracleConnection) needs { OracleApi } fails { OracleError } {
+    oracle_finish(db,0)?
+}
+
+priv fn oracle_params(params: [Option<str>]) -> Vec<u8> fails { OracleError } {
+    if params.len > 128 { fail oracle_input_error("Too many bind parameters.") }
+    let buffer: Vec<u8> = []
+    for value in params {
+        if value is .Some(s) {
+            if s.len() > 32767 { fail oracle_input_error("Oracle bind exceeds 32767 bytes.") }
+            buffer.push_u64_le(s.len())
+            buffer.push_bytes(s)
+        } else { buffer.push_u64_le(std.u64.MAX) }
+    }
+    buffer
+}
+
+priv fn oracle_do(db: OracleConnection,mode: u32,statement: str,params: [Option<str>],mut reply: [u8])
+    -> u64 needs { OracleApi } fails { OracleError } {
+    if statement.is_empty() || statement.len() > 1048576 || statement.contains("\0") {
+        fail oracle_input_error("Invalid Oracle statement.")
+    }
+    let args = oracle_params(params)?
+    let error = Vec.filled<u8>(4096,0)
+    let count = 0u64
+    let code = OracleApi.run(db.handle,mode,statement,args,mut reply,mut count,mut error.items.slice_mut(0,4096))
+    if code != 0 { fail oracle_diagnostic(code,error) }
+    count
+}
+
+/// Execute DDL, DML or a PL/SQL block. Bind :1, :2, ... in order.
+pub fn OracleConnection.execute(db: OracleConnection,statement: str,params: [Option<str>] = [])
+    -> i64 needs { OracleApi } fails { OracleError } {
+    let empty: Vec<u8> = []
+    let n = oracle_do(db,0,statement,params,mut empty.items.slice_mut(0,0))?
+    if n > 0x7fffffffffffffffu64 { fail oracle_input_error("Affected row count overflow.") }
+    n.to_i64()
+}
+
+priv fn oracle_word(frame: [u8],mut at: u64) -> u64 fails { OracleError } {
+    if at > frame.len || frame.len-at < 8 { fail oracle_input_error("Short Oracle response.") }
+    let bits = 0u64
+    for i in 0..8 { bits = (bits << 8u64) | frame[at+7-i].to_u64() }
+    at += 8
+    bits
+}
+
+priv fn oracle_cell(frame: [u8],mut at: u64) -> Option<str> fails { OracleError } {
+    let length = oracle_word(frame,mut at)?
+    if length == std.u64.MAX { return .None }
+    if length > frame.len-at { fail oracle_input_error("Truncated Oracle value.") }
+    let start = at
+    at += length
+    .Some(std.text.from_utf8_slice(frame[start..at]) ?? fail oracle_input_error("Invalid Oracle text."))
+}
+
+/// Fetch a bounded set of scalar rows converted to UTF-8 text. NULL is None.
+pub fn OracleConnection.query(db: OracleConnection,statement: str,params: [Option<str>] = [])
+    -> Vec<Vec<Option<str>>> needs { OracleApi } fails { OracleError } {
+    let data = Vec.filled<u8>(4194304,0)
+    let n = oracle_do(db,1,statement,params,mut data.items.slice_mut(0,4194304))?
+    if n > data.len() { fail oracle_input_error("Oversized Oracle response.") }
+    let frame = data.view_of()[0..n]
+    let at = 0u64
+    let columns = oracle_word(frame,mut at)?
+    if columns == 0 || columns > 128 { fail oracle_input_error("Invalid Oracle column count.") }
+    let rows: Vec<Vec<Option<str>>> = []
+    while at < n {
+        let row: Vec<Option<str>> = []
+        for _ in 0..columns { row.push(oracle_cell(frame,mut at)?) }
+        rows.push(move row)
+    }
+    rows
+}
+
+/// Write a single trailing output bind, after any supplied positional inputs.
+pub fn OracleConnection.output_text(db: OracleConnection,statement: str,params: [Option<str>] = [])
+    -> Option<str> needs { OracleApi } fails { OracleError } {
+    let data = Vec.filled<u8>(32775,0)
+    let n = oracle_do(db,2,statement,params,mut data.items.slice_mut(0,32775))?
+    if n > data.len() { fail oracle_input_error("Oversized Oracle response.") }
+    let at = 0u64
+    let value = oracle_cell(data.view_of()[0..n],mut at)?
+    if at != n { fail oracle_input_error("Malformed Oracle output bind.") }
+    value
+}
+
+priv fn oracle_plain_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 || !std.text.is_ascii_alpha(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_' || c == '$' || c == '#') {
+            return false
+        }
+    }
+    true
+}
+
+/// For trusted procedure names. Data, including named input values, always
+/// uses positional binds in the generated anonymous PL/SQL block.
+pub fn OracleConnection.callproc(db: OracleConnection,procedure: str,
+    inputs: [Option<str>] = [],named: [(str,Option<str>)] = []) needs { OracleApi } fails { OracleError } {
+    let parts = procedure.split(".")
+    if parts.len() > 3 || procedure.is_empty() || procedure.ends_with(".") { fail oracle_input_error("Invalid procedure name.") }
+    for part in parts {
+        if !oracle_plain_name(part) { fail oracle_input_error("Invalid procedure name.") }
+    }
+    let params: Vec<Option<str>> = []
+    let slots: Vec<str> = []
+    for value in inputs {
+        params.push(value.clone())
+        slots.push(":${params.len()}")
+    }
+    for (name,value) in named {
+        if !oracle_plain_name(name) { fail oracle_input_error("Invalid parameter name.") }
+        params.push(value.clone())
+        slots.push("$name => :${params.len()}")
+    }
+    let args = std.text.join(slots,", ")
+    let _ = db.execute("BEGIN $procedure($args); END;",params)?
+}
+
+/// Single-row INSERT with a trailing RETURNING bind for a non-null key.
+pub fn OracleConnection.insert_key(db: OracleConnection,statement: str,params: [Option<str>] = [])
+    -> str needs { OracleApi } fails { OracleError } {
+    let result = db.output_text(statement,params)?
+    result ?? fail OracleError { code: -3,message: "The database did not return a new row id. Probably \"ORA-1403: no data found\" was raised internally but was hidden by the Oracle OCI library (see https://code.djangoproject.com/ticket/28859)." }
+}
+
+/// Trusted SQL*Plus inputs only. Never log the returned value or pass it
+/// as an argument to a subprocess. The OCI transport uses separate inputs.
+pub fn oracle_client_login(user: str,password: str,dsn: str) -> str fails { OracleError } {
+    if !oracle_plain_name(user) || password.contains("\"") || dsn.is_empty() {
+        fail oracle_input_error("Invalid SQL*Plus connection components.")
+    }
+    for value in [password.clone(),dsn.clone()] {
+        if value.contains("\n") || value.contains("\r") || value.contains("\0") {
+            fail oracle_input_error("Invalid SQL*Plus connection components.")
+        }
+    }
+    "$user/\"$password\"@$dsn"
+}

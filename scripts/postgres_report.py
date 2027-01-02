@@ -15,6 +15,7 @@ import memcached_ports
 import gdal39_ports
 import geomysql_ports
 import postgis_ports
+import oracle_ports
 import georuntime_ports
 import tracing_ports
 import winpaths_ports
@@ -36,7 +37,7 @@ SERVICES = {"changelist": changelist_ports, "mariadb": mariadb_ports, "redis": r
             "memcached": memcached_ports, "watchman": watchman_ports, "zoned": zoned_ports,
             "oldsqlite": oldsqlite_ports, "gdal39": gdal39_ports, "winpaths": winpaths_ports,
             "maria105": maria105_ports, "mysql80": mysql80_ports, "geomysql": geomysql_ports,
-            "tracing": tracing_ports, "georuntime": georuntime_ports, "postgis": postgis_ports}
+            "tracing": tracing_ports, "georuntime": georuntime_ports, "oracle": oracle_ports, "postgis": postgis_ports}
 TIMEZONE_CASES = {"timezones.tests.ForcedTimeZoneDatabaseTests.test_" + action + "_datetime"
                   for action in ("read", "write")}
 
@@ -67,6 +68,9 @@ def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=No
         raise ValueError("Unexpected spatial MySQL case")
     if not set(extensions.get("georuntime", {})) <= georuntime_ports.CASES:
         raise ValueError("Unexpected GIS runtime case")
+    oracle = set(oracle_ports.labels())
+    if not set(extensions.get("oracle", {})) <= oracle:
+        raise ValueError("Unexpected Oracle case")
     tracing = set(tracing_ports.CASES.values())
     if not set(extensions.get("tracing", {})) <= tracing:
         raise ValueError("Unexpected tracing case")
@@ -109,6 +113,11 @@ def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=No
                 if name not in extensions.get("georuntime", {}) or row["status"] != "unreviewed":
                     raise ValueError(f"Incorrect GIS runtime adapter: {name}")
                 expected = "unobserved"
+            if name in oracle:
+                if name not in extensions.get("oracle", {}) or row["status"] != "unreviewed":
+                    raise ValueError(f"Incorrect Oracle adapter: {name}")
+                if name.startswith("gis_tests."):
+                    expected = "unobserved"
             if name in tracing:
                 if name not in extensions.get("tracing", {}) or row["status"] != "unreviewed":
                     raise ValueError(f"Incorrect tracing adapter: {name}")

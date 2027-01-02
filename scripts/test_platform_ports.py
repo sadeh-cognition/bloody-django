@@ -60,6 +60,30 @@ class Services(unittest.TestCase):
         with self.assertRaises(ValueError):
             reports.combine(source + row, {}, extensions={"images": entry})
 
+    def test_oracle_has_distinct_driver_profiles(self):
+        suite = reports.oracle_ports
+        profiles = suite.profiles()
+        all_methods = sorted(name for methods in profiles.values() for name in methods)
+        self.assertEqual(all_methods, suite.labels())
+        self.assertEqual(len(profiles["legacy"]), 2)
+        self.assertEqual(len(profiles["spatial"]), 4)
+        self.assertEqual(len(profiles["ordinary"]), 38)
+        names = profiles["legacy"]
+        cases = [outcome(n) for n in names]
+        suite.validate_reference(cases, names)
+        for bad in (cases[:-1], cases + cases[:1], [outcome(names[0], "skipped"), cases[1]],
+                    [outcome(profiles["ordinary"][0]), cases[1]]):
+            with self.assertRaises(ValueError):
+                suite.validate_reference(bad, names)
+        header = "method,status,django_sqlite,django_postgres\n"
+        source = header + f"{names[0]},unreviewed,skipped,skipped\n"
+        entry = {names[0]: ("legacy_tests.blood", 1)}
+        self.assertEqual(reports.combine(source, {}, extensions={"oracle": entry})[0], header)
+        with self.assertRaises(ValueError):
+            reports.combine(source.replace("skipped", "passed"), {}, extensions={"oracle": entry})
+        with self.assertRaises(ValueError):
+            reports.combine(source, {}, extensions={"images": entry})
+
     def test_browser_scope(self):
         names = browser.names()
         rows = [dict(runtime_name=case, defining_method=name, python="passed")

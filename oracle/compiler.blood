@@ -1,0 +1,152 @@
+namespace briar
+
+/// Statements use positional :1, :2, ... binds for OracleConnection. The
+/// compiler supports only the closed expression set below. Identifiers are
+/// single Oracle names. Raw SQL is not accepted through a value parameter.
+pub struct OracleStatement {
+    pub sql: str,
+    pub params: Vec<Option<str>> = [],
+}
+
+pub enum OracleColumnValue { Column(str), Value(Option<str>) }
+
+pub enum OracleExpression {
+    Field(str), Upper(str), Sha224(str),
+    NullIf(OracleColumnValue,OracleColumnValue),
+    BitAnd(str,i64), BitXor(str,i64),
+}
+
+priv fn oracle_push_bind(mut args: Vec<Option<str>>, value: Option<str>) -> str {
+    args.push(value.clone())
+    ":${args.len()}"
+}
+
+priv fn oracle_operand(mut args: Vec<Option<str>>, operand: OracleColumnValue) -> str fails { OracleIssue } {
+    match operand {
+        .Column(name) => oracle_identifier(name)?,
+        .Value(value) => oracle_push_bind(mut args,value),
+    }
+}
+
+priv fn oracle_compile(mut args: Vec<Option<str>>, expr: OracleExpression) -> str fails { OracleIssue } {
+    match expr {
+        .Field(name) => oracle_identifier(name)?,
+        .Upper(name) => "UPPER(${oracle_identifier(name)?})",
+        .Sha224(_) => fail OracleIssue.Unsupported("SHA224 is not supported on Oracle."),
+        .BitXor(_,_) => fail OracleIssue.Unsupported("Bitwise XOR is not supported in Oracle."),
+        .BitAnd(name,mask) => {
+            let placeholder = oracle_push_bind(mut args,.Some("$mask"))
+            "BITAND(${oracle_identifier(name)?}, $placeholder)"
+        },
+        .NullIf(left,right) => {
+            if left is .Value(.None) {
+                fail OracleIssue.Invalid("Oracle does not allow Value(None) for expression1.")
+            }
+            let lhs = oracle_operand(mut args,left)?
+            let rhs = oracle_operand(mut args,right)?
+            "NULLIF($lhs, $rhs)"
+        },
+    }
+}
+
+pub struct OracleSelect {
+    pub table: str,
+    pub annotations: Vec<(str,OracleExpression)> = [],
+    pub equals: Vec<(str,Option<str>)> = [],
+    pub order_by: Vec<str> = [],
+    pub limit: Option<u64> = .None,
+    pub offset: u64 = 0,
+    pub for_update: bool = false,
+    pub explain: bool = false,
+}
+
+pub fn OracleSelect.statement(query: OracleSelect, atomic: bool = false) -> OracleStatement fails { OracleIssue } {
+    let table = oracle_identifier(query.table)?
+    let args: Vec<Option<str>> = []
+    let projections: Vec<str> = []
+    for (name,expr) in query.annotations {
+        let term = oracle_compile(mut args,expr)?
+        projections.push("$term AS ${oracle_identifier(name)?}")
+    }
+    if projections.is_empty() { projections.push("*") }
+    let sql = "SELECT ${std.text.join(projections,", ")} FROM $table"
+    let conditions: Vec<str> = []
+    for (field,value) in query.equals {
+        let column = oracle_identifier(field)?
+        if value.is_none() || value is .Some("") { conditions.push("$column IS NULL") }
+        else { conditions.push("$column = ${oracle_push_bind(mut args,value)}") }
+    }
+    if !conditions.is_empty() { sql.push(" WHERE ${std.text.join(conditions," AND ")}") }
+    if !query.order_by.is_empty() {
+        let ordering: Vec<str> = []
+        for field in query.order_by { ordering.push(oracle_identifier(field)?) }
+        sql.push(" ORDER BY ${std.text.join(ordering,", ")}")
+    }
+    if query.explain {
+        fail OracleIssue.Unsupported("This backend does not support explaining query execution.")
+    }
+    if query.for_update && !atomic {
+        fail OracleIssue.Programming("select_for_update cannot be used outside of a transaction.")
+    }
+    if query.for_update && (query.offset > 0 || query.limit.is_some()) {
+        fail OracleIssue.Unsupported("LIMIT/OFFSET is not supported with select_for_update on this database backend.")
+    }
+    if query.offset > 0 { sql.push(" OFFSET ${query.offset} ROWS") }
+    if query.limit is .Some(n) { sql.push(" FETCH FIRST $n ROWS ONLY") }
+    if query.for_update { sql.push(" FOR UPDATE") }
+    OracleStatement { sql: move sql,params: move args }
+}
+
+/// Explicitly applies the expression to all rows in the selected table.
+pub fn oracle_update_all(table: str, column: str, expr: OracleExpression) -> OracleStatement fails { OracleIssue } {
+    let args: Vec<Option<str>> = []
+    let term = oracle_compile(mut args,expr)?
+    let sql = "UPDATE ${oracle_identifier(table)?} SET ${oracle_identifier(column)?} = $term"
+    OracleStatement { sql: move sql,params: move args }
+}
+
+@derive(Copy)
+pub struct OracleInsertOptions {
+    pub ignore_conflicts: bool = false,
+    pub update_conflicts: bool = false,
+}
+
+/// One INSERT per batch. Caller controls the surrounding transaction.
+pub fn oracle_bulk_create(table: str, fields: [str], rows: [Vec<Option<str>>],
+    options: OracleInsertOptions = OracleInsertOptions {}) -> Vec<OracleStatement> fails { OracleIssue } {
+    if rows.is_empty() { return [] }
+    if options.ignore_conflicts && options.update_conflicts {
+        fail OracleIssue.Invalid("ignore_conflicts and update_conflicts are mutually exclusive.")
+    }
+    if options.ignore_conflicts {
+        fail OracleIssue.Unsupported("This database backend does not support ignoring conflicts.")
+    }
+    if options.update_conflicts {
+        fail OracleIssue.Unsupported("This database backend does not support updating conflicts.")
+    }
+    if fields.is_empty() || fields.len() > 128 { fail OracleIssue.Invalid("Expected 1 to 128 fields.") }
+    let names: Vec<str> = []
+    let shape: Vec<OracleBatchField> = []
+    for name in fields {
+        names.push(oracle_identifier(name)?)
+        shape.push(.Column(name.clone()))
+    }
+    let head = "INSERT INTO ${oracle_identifier(table)?} (${std.text.join(names,", ")}) "
+    let size = std.num.min<u64>(oracle_bulk_batch_size(shape,rows.len())?,128 / fields.len())
+    let batches: Vec<OracleStatement> = []
+    let i = 0u64
+    while i < rows.len() {
+        let args: Vec<Option<str>> = []
+        let selects: Vec<str> = []
+        while i < rows.len() && selects.len() < size {
+            if rows[i].len() != fields.len() { fail OracleIssue.Invalid("Unexpected number of values.") }
+            let parts: Vec<str> = []
+            for value in rows[i] { parts.push(oracle_push_bind(mut args,value)) }
+            selects.push("SELECT ${std.text.join(parts,", ")} FROM DUAL")
+            i += 1
+        }
+        let sql = "$head${std.text.join(selects," UNION ALL ")}"
+        batches.push(OracleStatement { sql: move sql,params: move args })
+    }
+    batches
+}

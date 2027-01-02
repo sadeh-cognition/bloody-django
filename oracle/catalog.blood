@@ -1,0 +1,145 @@
+namespace briar
+
+// Oracle backend catalog and DDL adapted from django/db/backends/oracle/
+// {introspection,operations}.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+@derive(std.Eq,std.Show)
+pub struct OracleSequence {
+    pub table: str,
+    pub column: str,
+    pub name: Option<str> = .None,
+}
+
+@derive(std.Eq,std.Show)
+pub struct OracleColumn {
+    pub name: str,
+    pub type_name: str,
+    pub nullable: bool,
+    pub identity: bool,
+    pub collation: Option<str>,
+}
+
+priv fn oracle_catalog_cell(row: [Option<str>], index: u64) -> str fails { OracleError } {
+    if index >= row.len { fail oracle_input_error("Incomplete Oracle catalog row.") }
+    row[index].clone() ?? fail oracle_input_error("Unexpected NULL in Oracle catalog.")
+}
+
+pub fn OracleConnection.get_sequences(db: OracleConnection,table: str,autofield: Option<str> = .None)
+    -> Vec<OracleSequence> needs { OracleApi } fails { OracleError } {
+    let source = "SELECT c.sequence_name, c.column_name FROM user_tab_identity_cols c JOIN user_constraints k ON k.table_name = c.table_name AND k.constraint_type = 'P' JOIN user_cons_columns a ON a.constraint_name = k.constraint_name AND a.table_name = k.table_name AND a.column_name = c.column_name WHERE c.table_name = UPPER(:1)"
+    let rows = db.query(source,[.Some(table.clone())])?
+    if rows.len() == 1 {
+        let name = std.text.lower(oracle_catalog_cell(rows[0],0)?)
+        let column = std.text.lower(oracle_catalog_cell(rows[0],1)?)
+        return [OracleSequence { table: std.text.lower(table),column,name: .Some(name) }]
+    }
+    if rows.len() > 1 { fail oracle_input_error("Expected at most one identity column.") }
+    if autofield is .Some(col) { return [OracleSequence { table: table.clone(),column: col.clone() }] }
+    []
+}
+
+/// Column metadata for an unqualified object visible to the active user.
+/// A column inherits its owner's collation when its own collation is absent.
+pub fn OracleConnection.get_table_description(db: OracleConnection,table: str)
+    -> Vec<OracleColumn> needs { OracleApi } fails { OracleError } {
+    let defs = "SELECT t.table_name AS owner_name,t.default_collation FROM user_tables t WHERE NOT EXISTS (SELECT 1 FROM user_mviews m WHERE m.mview_name = t.table_name) UNION ALL SELECT view_name,default_collation FROM user_views UNION ALL SELECT mview_name,default_collation FROM user_mviews"
+    let statement = "SELECT c.column_name,c.data_type,c.nullable,c.identity_column,CASE WHEN c.collation = d.default_collation THEN NULL ELSE c.collation END FROM user_tab_cols c LEFT JOIN ($defs) d ON c.table_name = d.owner_name WHERE c.table_name = UPPER(:1) AND c.hidden_column = 'NO' ORDER BY c.column_id"
+    let rows = db.query(statement,[.Some(table.clone())])?
+    let columns: Vec<OracleColumn> = []
+    for row in rows {
+        if row.len() != 5 { fail oracle_input_error("Invalid Oracle column shape.") }
+        columns.push(OracleColumn {
+            name: std.text.lower(oracle_catalog_cell(row,0)?),
+            type_name: oracle_catalog_cell(row,1)?,
+            nullable: row[2] == .Some("Y"), identity: row[3] == .Some("YES"),
+            collation: row[4].clone(),
+        })
+    }
+    columns
+}
+
+@derive(Copy)
+pub struct OracleFlushOptions {
+    pub reset_sequences: bool = false,
+    pub allow_cascade: bool = false,
+    pub major: u64 = 21,
+}
+
+priv fn oracle_contains(items: [str],name: str) -> bool {
+    for s in items { if s == name { return true } }
+    false
+}
+
+priv fn oracle_catalog_name(raw: str) -> str fails { OracleError } {
+    oracle_identifier(raw) ?? fail oracle_input_error("Invalid Oracle catalog identifier.")
+}
+
+/// Builds a script for administrative review, without truncating live tables.
+pub fn OracleSequence.reset_statement(sequence: OracleSequence,major: u64 = 21) -> str fails { OracleError } {
+    let table = oracle_catalog_name(sequence.table)?
+    let field = oracle_catalog_name(sequence.column)?
+    let object = table[1..table.len()-1].clone().replace("'","''")
+    let col = field[1..field.len()-1].clone().replace("'","''")
+    let generated = oracle_sequence_name(sequence.table) ?? fail oracle_input_error("Invalid sequence table.")
+    let fallback = generated.replace("'","''")
+    let suffix = if major >= 23 { "" } else { " FROM DUAL" }
+    let body = "DECLARE\n    table_value INTEGER;\n    seq_value INTEGER;\n    seq_name user_tab_identity_cols.sequence_name%TYPE;\nBEGIN\n"
+    body.push("    BEGIN\n        SELECT sequence_name INTO seq_name FROM user_tab_identity_cols WHERE table_name = '$object' AND column_name = '$col';\n")
+    body.push("    EXCEPTION WHEN NO_DATA_FOUND THEN seq_name := '$fallback';\n    END;\n")
+    body.push("    SELECT NVL(MAX($field), 0) INTO table_value FROM $table;\n")
+    body.push("    SELECT NVL(last_number - cache_size, 0) INTO seq_value FROM user_sequences WHERE sequence_name = seq_name;\n")
+    body.push("    WHILE table_value > seq_value LOOP\n        EXECUTE IMMEDIATE 'SELECT ' || DBMS_ASSERT.ENQUOTE_NAME(seq_name,FALSE) || '.nextval$suffix' INTO seq_value;\n")
+    body.push("    END LOOP;\nEND;\n/")
+    body
+}
+
+priv fn oracle_foreign_constraints(db: OracleConnection,table: str,recursive: bool)
+    -> Vec<Vec<Option<str>>> needs { OracleApi } fails { OracleError } {
+    if !recursive {
+        return db.query("SELECT table_name,constraint_name FROM user_constraints WHERE constraint_type = 'R' AND table_name = UPPER(:1) ORDER BY constraint_name",[.Some(table.clone())])?
+    }
+    let joins = "FROM user_tables t JOIN user_constraints k ON k.table_name = t.table_name AND k.constraint_type IN ('P','U') LEFT JOIN user_constraints r ON r.table_name = t.table_name AND r.constraint_type = 'R'"
+    let graph = "START WITH t.table_name = UPPER(:1) CONNECT BY NOCYCLE PRIOR k.constraint_name = r.r_constraint_name"
+    let sql = "SELECT t.table_name,r.constraint_name $joins $graph GROUP BY t.table_name,r.constraint_name HAVING t.table_name != UPPER(:2) ORDER BY MAX(level) DESC,t.table_name,r.constraint_name"
+    db.query(sql,[.Some(table.clone()),.Some(table.clone())])?
+}
+
+/// Supply ordered sequence metadata when the application has a model
+/// registry. With no explicit registry this discovers primary-key identities.
+pub fn OracleConnection.sql_flush(db: OracleConnection,tables: [str],opts: OracleFlushOptions = OracleFlushOptions {},
+    registered: [OracleSequence] = []) -> Vec<str> needs { OracleApi } fails { OracleError } {
+    let targets: Vec<str> = []
+    let disable: Vec<str> = []
+    let enable: Vec<str> = []
+    for table in tables {
+        let name = std.text.upper(table)
+        if !oracle_contains(targets,name) { targets.push(name.clone()) }
+        let rows = oracle_foreign_constraints(db,table,opts.allow_cascade)?
+        for row in rows {
+            let child = oracle_catalog_cell(row,0)?
+            let constraint = oracle_catalog_name(oracle_catalog_cell(row,1)?)?
+            if opts.allow_cascade && !oracle_contains(targets,child) { targets.push(child.clone()) }
+            let t = oracle_catalog_name(child)?
+            let stmt = "ALTER TABLE $t DISABLE CONSTRAINT $constraint KEEP INDEX;"
+            if !oracle_contains(disable,stmt) {
+                disable.push(move stmt)
+                enable.push("ALTER TABLE $t ENABLE CONSTRAINT $constraint;")
+            }
+        }
+    }
+    let output = move disable
+    for target in targets { output.push("TRUNCATE TABLE ${oracle_catalog_name(target)?};") }
+    for stmt in enable { output.push(stmt.clone()) }
+    if opts.reset_sequences {
+        if registered.is_empty() {
+            for target in targets {
+                for seq in db.get_sequences(target)? { output.push(seq.reset_statement(opts.major)?) }
+            }
+        } else {
+            for seq in registered {
+                if oracle_contains(targets,std.text.upper(seq.table)) { output.push(seq.reset_statement(opts.major)?) }
+            }
+        }
+    }
+    output
+}
