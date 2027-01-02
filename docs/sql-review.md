@@ -41,3 +41,22 @@ for independent fixture setup. A check that supplies the answer as a SELECT
 cannot demonstrate that the ORM can construct that query. Review the
 [separate depth screen](test-depth.md) and [release requirements](operations.md)
 alongside this evidence.
+
+## Framework replacements
+
+The first 21 replacements leave 796 direct SQL bodies. This count tracks
+changes in the screen. It does not award new pass credit. Combined and
+deployment reports for fbf0b09 are historical until rerun.
+
+[Join promotion](../framework/sql_joins_tests.blood) covers 11 disjunction,
+eight nullable relation and two projection cases. Each test constructs the
+Django condition in Blood. Assertions inspect generated joins, selected
+rows or both, according to the original. The natural-key fixtures deliberately
+separate unique values from primary keys. FilteredQuery.join_to() registers
+a query mapping, leaving enforcement of schema constraints to the caller.
+
+The 21 replacements and 59 existing filtered-relation tests passed on
+Linux SQLite in fresh native release and AddressSanitizer runs. In a separate
+private release build, replacing the call to fr_required(q) with an empty
+list made 15 of the 21 replacements fail assertions. The other six also
+check behavior where an outer join is correct.

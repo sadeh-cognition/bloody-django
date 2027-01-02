@@ -1,5 +1,7 @@
 # Django 5.2.20 verification checkpoint
 
+This checkpoint covers [fbf0b09](https://github.com/sadeh-cognition/bloody-django/tree/fbf0b09). The [ORM changes](sql-review.md) need fresh full-workspace and deployment evidence.
+
 **Keep this build in development.** The strict parity check fails.
 The local qualification target is Linux x86-64 with SQLite. External
 deployment approval is pending.

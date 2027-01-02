@@ -24,6 +24,8 @@ diagnostic do not imply automatic SQL joins.
 
 ## Screening report
 
+The [SQL review](sql-review.md) tracks which of the initial 817 SQL checks have moved to ORM APIs.
+
 Run `python3 scripts/audit_test_depth.py` from the checkout. The command
 checks for restoration of any of the 41 earlier bodies and reproduces
 the [review list](../compatibility/audits/test-depth-review.csv) from
@@ -32,7 +34,7 @@ passes and assigns no automatic failures.
 
 | Pattern | Cases | What to check |
 | --- | ---: | --- |
-| Direct SQL with basic helpers | 817 | Compare each query with the original operation. Where Django tests ORM compilation, call the public builder and verify its generated statements and returned data. Preserve cases where the original interface really is SQL. |
+| Direct SQL with basic helpers | 796 | Compare each query with the original operation. Where Django tests ORM compilation, call the public builder and verify its generated statements and returned data. Preserve cases where the original interface really is SQL. |
 | Operation writer only | 44 | Check deconstruction, serialized arguments and output imports against migrations, including round trips and error paths. |
 | Create-table SQL only | 42 | Determine whether the original asserts actual schema state. Run such migrations on a disposable database and inspect constraints and data. |
 | Literal success branch | 2 | Both branches are guarded. One requires OutputFieldIsNoneError. The other requires IntegrityError on the intermediate model. Each has an explicit failure branch. |

@@ -28,13 +28,75 @@ priv fn fr_schedule(q: FilteredQuery, requested: [u64]) -> Vec<u64> fails { Join
     order
 }
 
+// Evaluate the predicate with the given relation absent. Track both
+// possible results so that NOT (including nested NOT) can swap them.
+// Negation and XOR in fr_predicate explicitly coalesce SQL NULL to false.
+priv struct FrAbsent {
+    path: str,
+    local_key: str = "",
+    direct: bool = true,
+}
+
+priv fn FrAbsent.uses(step: FrAbsent, name: str) -> bool {
+    (step.direct && name == step.path) || name.starts_with("${step.path}__") ||
+        (!step.local_key.is_empty() && name == step.local_key)
+}
+
+priv fn fr_rejects_missing(condition: Q, absent: FrAbsent) -> bool {
+    let possible: Vec<(bool,bool)> = []
+    for token in condition.code {
+        match token {
+            .All => { possible.push((true,false)) }
+            .Compare(p) => {
+                if !absent.uses(p.column) { possible.push((true,true)) }
+                else if p.op == .IsNull && p.value == "1" { possible.push((true,false)) }
+                else { possible.push((false,true)) }
+            }
+            .CompareF(name,_,expr) => {
+                let missing = absent.uses(name)
+                for part in expr.code {
+                    if part is .Column(other) && absent.uses(other) { missing = true }
+                }
+                possible.push((!missing,true))
+            }
+            .OneOf(name,values) => { possible.push((!values.is_empty() && !absent.uses(name),true)) }
+            .Between(name,_,_) => { possible.push((!absent.uses(name),true)) }
+            .Negate => {
+                let (yes,no) = possible.pop() ?? return false
+                possible.push((no,yes))
+            }
+            .Join(op) => {
+                let (by,bn) = possible.pop() ?? return false
+                let (ay,an) = possible.pop() ?? return false
+                match op {
+                    .And => { possible.push((ay && by,an || bn)) }
+                    .Or => { possible.push((ay || by,an && bn)) }
+                    .Xor => { possible.push(((ay && bn) || (an && by),(ay && by) || (an && bn))) }
+                }
+            }
+        }
+    }
+    let (matches,_) = possible.pop() ?? return false
+    possible.is_empty() && !matches
+}
+
 priv fn fr_required(q: FilteredQuery) -> Vec<u64> {
     let required: Vec<u64> = []
-    for token in q.condition.code {
-        if token is .Negate || token is .Join(.Or) || token is .Join(.Xor) { return [] }
-        if token is .Compare(p) && p.op == .IsNull && p.value == "0" {
-            if fr_step(q,p.column) is .Some(i) { fr_require(mut required,i) }
+    if q.condition.is_empty() { return required }
+    for i in 0..q.steps.len() {
+        let step = q.steps[i]
+        let edge = q.catalog[step.edge]
+        let absent = FrAbsent { path: step.path.clone() }
+        // An unconstrained natural key can remain non-null even if its
+        // target is missing. Only infer existence from a declared FK.
+        if !step.named && edge.scope.is_empty() && edge.edge is .Forward(fk) {
+            if fr_target(q,step.edge).is_some() { absent.direct = false }
+            else {
+                absent.local_key = fk.clone()
+                if step.parent is .Some(j) { absent.local_key = "${q.steps[j].path}__$fk" }
+            }
         }
+        if fr_rejects_missing(q.condition,absent) { required.push(i) }
     }
     required
 }
@@ -62,8 +124,10 @@ priv fn fr_source(q: FilteredQuery, refs: [u64], mut args: Vec<bsqlite.OwnedVal>
         let on = match edge.edge {
             .Forward(key) => {
                 let fk = edge.owner.field(key) ?? fail bsqlite.Error.Usage
-                optional = optional || fk.nullable
-                "$parent.${db_name(key)?} = $alias.id"
+                let remote = fr_target(q,step.edge)
+                optional = optional || fk.nullable || remote.is_some()
+                let column = if remote is .Some(field) { db_name(field)? } else { "id" }
+                "$parent.${db_name(key)?} = $alias.$column"
             }
             .Reverse(key,_) => {
                 optional = true
