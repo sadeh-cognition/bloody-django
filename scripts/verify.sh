@@ -43,6 +43,7 @@ python3 scripts/test_runner_evidence.py
 python3 scripts/check_runner_evidence.py
 python3 scripts/test_depth_screen.py
 python3 scripts/audit_test_depth.py
+python3 scripts/check_sql_ports.py
 python3 scripts/test_unconditional.py
 python3 scripts/test_dispositions.py
 python3 scripts/check_dispositions.py

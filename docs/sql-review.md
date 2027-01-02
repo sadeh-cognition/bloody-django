@@ -44,7 +44,7 @@ alongside this evidence.
 
 ## Framework replacements
 
-The first 21 replacements leave 796 direct SQL bodies. This count tracks
+The [replacement ledger](../compatibility/audits/sql-replacements.csv) records the current Blood sources. The count tracks
 changes in the screen. It does not award new pass credit. Combined and
 deployment reports for fbf0b09 are historical until rerun.
 
@@ -60,3 +60,21 @@ Linux SQLite in fresh native release and AddressSanitizer runs. In a separate
 private release build, replacing the call to fr_required(q) with an empty
 list made 15 of the 21 replacements fail assertions. The other six also
 check behavior where an outer join is correct.
+
+[Selections and values](../framework/sql_values_tests.blood) replaces 14 more
+checks. Running these tests against the previous implementation reproduced
+three failures. Excluding a subquery lost a NULL in the outer table. Two
+empty slices still contacted SQLite. The zero-length tests now also run
+against an uncreated table, where executing a SELECT would fail. All 14
+and 66 existing query tests passed in fresh release and ASan runs.
+
+Run `python3 scripts/check_sql_ports.py` to reconcile the 817 originals
+with current sources. The script rejects altered sources outside the
+replacement suites, repeated bodies, missing assertions and changes to
+the baseline. It cannot determine semantic equivalence. After inspecting
+new ports, update both the depth screen and this ledger with `--write`.
+For a fresh Linux run of only the named replacements, specify a new
+directory with `--reports /tmp/briar-sql-runs`. This compiles the full
+library and the replacement suites, verifies each name, path and outcome,
+and saves separate release and ASan results. This focused run does not
+replace the full workspace checks.
