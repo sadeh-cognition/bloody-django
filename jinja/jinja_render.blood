@@ -1,0 +1,238 @@
+namespace briar
+
+pub struct JinjaOutputError {
+    pub name: str,
+    pub message: str,
+    pub line: u64,
+}
+
+/// Only explicitly bound methods can run. The default renderer denies
+/// external calls even when the template is not sandboxed.
+pub service JinjaActions {
+    fn invoke(name: str,kwargs: [(str,str)]) -> Result<HtmlValue,JinjaError>
+}
+
+pub layer JinjaReadOnly: JinjaActions {
+    fn invoke(_name: str,_kwargs: [(str,str)]) -> Result<HtmlValue,JinjaError> {
+        .Err(.Security("Template actions are disabled"))
+    }
+}
+
+priv fn jinja_escaped(value: str) -> str {
+    value.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&#34;").replace("'","&#39;")
+}
+
+priv fn jinja_string(value: str) -> Option<str> {
+    if value.len() < 2 { return .None }
+    let quote = value.byte(0)
+    if (quote != 34 && quote != 39) || value.byte(value.len()-1) != quote { return .None }
+    let body = value[1..value.len()-1]
+    if body.contains("\\") || body.contains(value[0..1]) { return .None }
+    .Some(body.clone())
+}
+
+priv fn jinja_arguments(raw: str) -> Vec<(str,str)> fails { JinjaError } {
+    let result: Vec<(str,str)> = []
+    if raw.trim().is_empty() { return result }
+    let seen: Vec<str> = []
+    for field in raw.split(",") {
+        let eq = field.find("=") ?? fail JinjaError.Invalid("Expected a named argument")
+        let name = field[0..eq].trim()
+        if !jinja_identifier(name) || seen.contains(name) { fail JinjaError.Invalid("Invalid argument name") }
+        let value = jinja_string(field[eq+1..field.len()].trim()) ?? fail JinjaError.Invalid("Expected a quoted argument")
+        seen.push(name.clone())
+        result.push((name.clone(),move value))
+    }
+    move result
+}
+
+priv fn jinja_resolve(ctx: JinjaContext,expression: str,sandbox: bool) -> JinjaValue
+    needs { JinjaActions } fails { JinjaError } {
+    let token = expression.trim()
+    if jinja_string(token) is .Some(literal) { return JinjaValue.string(literal) }
+    if token == "True" || token == "true" { return JinjaValue {text: "True",truth: .Some(true)} }
+    if token == "False" || token == "false" { return JinjaValue {text: "False",truth: .Some(false)} }
+    let open = token.find("(") ?? token.len()
+    let path = token[0..open].trim()
+    let parts = path.split(".")
+    for part in parts {
+        if !jinja_identifier(part) { fail JinjaError.Invalid("Unsupported expression") }
+        if part.starts_with("_") { fail JinjaError.Security("Private attribute access denied") }
+    }
+    let value = jinja_lookup(ctx,parts[0])
+    for i in 1..parts.len() {
+        let key = parts[i]
+        let next = for (name,item) in value.members {
+            if name == key { break item.clone() }
+            // Pre-bound, read-only zero argument methods on presentation values.
+            if i+1 == parts.len() && token.ends_with("()") && name == "$key()" {
+                return item.clone()
+            }
+        } else { JinjaValue {} }
+        value = move next
+    }
+    if open == token.len() { return move value }
+    if !token.ends_with(")") { fail JinjaError.Invalid("Unclosed call") }
+    let .Some(target) = value.callable else { fail JinjaError.Security("Unregistered template call") }
+    if target.unsafe_call || (sandbox && target.alters_data) { fail JinjaError.Security("Unsafe template call") }
+    let args = jinja_arguments(token[open+1..token.len()-1])?
+    let result = JinjaActions.invoke(target.action,args)?
+    JinjaValue.string(result.value(),result.safe)
+}
+
+priv fn jinja_expression(ctx: JinjaContext,expression: str,sandbox: bool) -> JinjaValue
+    needs { JinjaActions } fails { JinjaError } {
+    let parts = expression.split("|")
+    if parts.is_empty() || parts.len() > 32 { fail JinjaError.Invalid("Invalid filter chain") }
+    let value = jinja_resolve(ctx,parts[0],sandbox)?
+    for i in 1..parts.len() {
+        let filter = parts[i].trim()
+        if filter == "safe" { value.safe = true }
+        else if filter == "escape" || filter == "e" {
+            if !value.safe { value.text = jinja_escaped(value.text); value.safe = true }
+        } else if filter == "upper" { value.text = std.text.upper(value.text) }
+        else if filter == "lower" { value.text = std.text.lower(value.text) }
+        else if filter == "trim" { value.text = value.text.trim().clone() }
+        else { fail JinjaError.Invalid("Unsupported filter") }
+    }
+    move value
+}
+
+priv fn jinja_condition(ctx: JinjaContext,expression: str,sandbox: bool) -> bool
+    needs { JinjaActions } fails { JinjaError } {
+    for alternative in expression.split(" or ") {
+        let accepted = for clause in alternative.split(" and ") {
+            let item = clause.trim()
+            let negative = item.starts_with("not ")
+            let value = if negative { item[4..item.len()].trim() } else { item }
+            if jinja_expression(ctx,value,sandbox)?.truthy() == negative { break false }
+        } else { true }
+        if accepted { return true }
+    }
+    false
+}
+
+priv struct JinjaWriter {
+    pub buffer: str = "",
+    pub remaining: u64 = 100000,
+    pub includes: u64 = 0,
+}
+
+priv fn JinjaWriter.emit(mut writer: JinjaWriter,value: str) fails { JinjaError } {
+    if value.len() > 8388608-writer.buffer.len() { fail JinjaError.Limit }
+    writer.buffer.push(value)
+}
+
+priv fn jinja_each(mut ctx: JinjaContext,names: str,item: JinjaValue,index: u64,count: u64) fails { JinjaError } {
+    let keys = names.split(",")
+    if keys.len() != 1 && keys.len() != item.items.len() { fail JinjaError.Invalid("Mismatched tuple unpacking") }
+    for i in 0..keys.len() {
+        let name = keys[i].trim()
+        if !jinja_identifier(name) { fail JinjaError.Invalid("Invalid loop variable") }
+        if keys.len() == 1 { ctx.set(name,item) } else { ctx.set(name,item.items[i]) }
+    }
+    let info = JinjaValue {}
+    info.member("first",JinjaValue {truth: .Some(index == 0)})
+    info.member("last",JinjaValue {truth: .Some(index+1 == count)})
+    let pos = index+1
+    info.member("index",JinjaValue.string("$pos"))
+    info.member("index0",JinjaValue.string("$index"))
+    ctx.set("loop",info)
+}
+
+priv fn jinja_section(tpl: JinjaTemplate,mut ctx: JinjaContext,mut writer: JinjaWriter,
+    start: u64,end: u64,depth: u64) needs { std.sys.Fs,JinjaActions } fails { JinjaError } {
+    if depth > 64 { fail JinjaError.Limit }
+    let sandbox = tpl.engine.sandbox
+    let pos = start
+    while pos < end {
+        if writer.remaining == 0 { fail JinjaError.Limit }
+        writer.remaining -= 1
+        let step = tpl.code[pos]
+        pos += 1
+        match step.op {
+            .Literal => writer.emit(step.value)?,
+            .Print => {
+                let value = jinja_expression(ctx,step.value,sandbox)?
+                if value.safe || !tpl.engine.autoescape { writer.emit(value.text)? }
+                else { writer.emit(jinja_escaped(value.text))? }
+            },
+            .Set => {
+                let equal = step.value.find("=") ?? fail JinjaError.Invalid("Missing assignment")
+                let name = step.value[0..equal].trim()
+                if !jinja_identifier(name) { fail JinjaError.Invalid("Invalid assignment target") }
+                let value = jinja_expression(ctx,step.value[equal+1..step.value.len()],sandbox)?
+                ctx.set(name,value)
+            },
+            .Include => {
+                if writer.includes >= 64 { fail JinjaError.Limit }
+                writer.includes += 1
+                let name = jinja_expression(ctx,step.value,sandbox)?
+                let nested = tpl.engine.get_template(name.text)?
+                ctx.scopes.push(Map.new<str,JinjaValue>())
+                jinja_section(nested,mut ctx,mut writer,0,nested.code.len(),depth+1)?
+                let _ = ctx.scopes.pop() ?? fail JinjaError.Invalid("Missing template scope")
+            },
+            .If => {
+                if jinja_condition(ctx,step.value,sandbox)? {
+                    jinja_section(tpl,mut ctx,mut writer,pos,step.alternate ?? step.end,depth+1)?
+                } else if step.alternate is .Some(otherwise) {
+                    jinja_section(tpl,mut ctx,mut writer,otherwise+1,step.end,depth+1)?
+                }
+                pos = step.end+1
+            },
+            .For => {
+                let at = step.value.find(" in ") ?? fail JinjaError.Invalid("Missing iterable")
+                let names = step.value[0..at].trim()
+                let sequence = jinja_expression(ctx,step.value[at+4..step.value.len()],sandbox)?
+                if sequence.items.len() > 4096 { fail JinjaError.Limit }
+                for i in 0..sequence.items.len() {
+                    ctx.scopes.push(Map.new<str,JinjaValue>())
+                    jinja_each(mut ctx,names,sequence.items[i],i,sequence.items.len())?
+                    jinja_section(tpl,mut ctx,mut writer,pos,step.alternate ?? step.end,depth+1)?
+                    let _ = ctx.scopes.pop() ?? fail JinjaError.Invalid("Missing template scope")
+                }
+                if sequence.items.is_empty() && step.alternate is .Some(otherwise) {
+                    jinja_section(tpl,mut ctx,mut writer,otherwise+1,step.end,depth+1)?
+                }
+                pos = step.end+1
+            },
+            .Block => {
+                jinja_section(tpl,mut ctx,mut writer,pos,step.end,depth+1)?
+                pos = step.end+1
+            },
+            _ => fail JinjaError.Invalid("Unexpected closer"),
+        }
+    }
+}
+
+pub fn JinjaTemplate.render_with_actions(tpl: JinjaTemplate,context: JinjaContext = JinjaContext {},
+    request: Option<WebRequest> = .None,static_url: Option<str> = .None) -> str
+    needs { std.sys.Fs,JinjaActions } fails { JinjaError } {
+    let ctx = context.clone()
+    ctx.text("self","<TemplateReference>")
+    if request is .Some(req) {
+        let value = JinjaValue {}
+        value.member("path",JinjaValue.string(req.path))
+        ctx.set("request",value)
+        if tpl.engine.static_processor { ctx.text("STATIC_URL",static_url ?? tpl.engine.static_url.clone()) }
+    }
+    let result = JinjaWriter {}
+    jinja_section(tpl,mut ctx,mut result,0,tpl.code.len(),0)?
+    if tpl.engine.finish is .Some(transform) {
+        match transform(tpl.origin,result.buffer) {
+            .Ok(output) => return output.clone(),
+            .Err(error) => {
+                let source: Option<str> = if error.name == tpl.origin.name { .Some(tpl.source.clone()) } else { .None }
+                fail jinja_syntax(error.name,error.message,error.line,source)
+            }
+        }
+    }
+    result.buffer.clone()
+}
+
+pub fn JinjaTemplate.render(tpl: JinjaTemplate,context: JinjaContext = JinjaContext {},
+    request: Option<WebRequest> = .None,static_url: Option<str> = .None) -> str
+    needs { std.sys.Fs } fails { JinjaError } {
+    provide { JinjaReadOnly } { tpl.render_with_actions(context,request,static_url)? }
+}
