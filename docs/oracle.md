@@ -57,7 +57,7 @@ On this XE installation, changing the [spatial vector acceleration](https://docs
 
 Use `--profile free` with a different unused directory for the [Oracle Free 23.26.3 full image](https://hub.docker.com/r/gvenzl/oracle-free/tags). The [service profiles](../oracle/service.py) pin the Linux amd64 digests, PDB names and server versions. Free uses standard strings and the same OCI 21.3 runtime as XE. This diagnostic is separate from the 44-method suite.
 
-Read `union.json`, `reference.log`, `reference.json` and both native JSON verdicts. The observer distinguishes agreement on vertices from passing the pinned assertion. The probe runs both native modes after an assertion failure, exits unsuccessfully for any failed comparison and never changes the parity report. A server error before the assertion produces no completed comparison.
+Read `union.json`, `reference.log`, `reference.json` and both native JSON verdicts. The observer recomputes the distance of each ordered vertex from the expected point. It checks the diagnostic against the first failing assertion in the Blood source. The report lists agreement with Django's observed vertices and compliance with its asserted tolerance separately. This diagnostic gives zero inventory credit. The probe runs both native modes after an assertion failure, exits unsuccessfully for any failed comparison and never changes the parity report. A server error before the assertion produces no completed comparison.
 
 ## Use the public driver in a generated project
 

@@ -131,6 +131,29 @@ def change(work, replacements):
         path.write_text(text.replace(old, new), encoding="utf-8")
 
 
+HELPERS = dict(zip(PAIRS["languages"], ("django_quoted_noop", "check_django_render")))
+FUNCTION = re.compile(r'^priv fn (\w+)\(.*?^\}$', re.MULTILINE | re.DOTALL)
+
+
+def assertion_site(work, filename, method, needle):
+    """Bind the predicted assertion to one declaration in the prepared file."""
+    source = (work / filename).read_text(encoding="utf-8")
+    helper = HELPERS.get(method)
+    pattern, label = (FUNCTION, helper) if helper else (BLOCK, "django " + method)
+    blocks = [match for match in pattern.finditer(source) if match[1] == label]
+    if len(blocks) != 1:
+        raise ValueError(f"Missing or ambiguous declaration for {method}")
+    block, = blocks
+    lines = [i for i, line in enumerate(block[0].splitlines(), 1) if needle in line]
+    if len(lines) != 1:
+        raise ValueError(f"Missing or ambiguous assertion for {method}")
+    number = source.count("\n", 0, block.start()) + lines[0]
+    location = f"{filename}:{number}"
+    if helper:
+        return f"blood trap: assertion_failed in briar:briar.{helper} at {location}"
+    return f"blood failure: assert failed in briar:{PREFIX}{method} ({location})"
+
+
 def verify(work, report, suites, mode, failures, code):
     engine = "release" if mode == "release" else "native"
     expected = {
@@ -157,14 +180,9 @@ def verify(work, report, suites, mode, failures, code):
                 raise ValueError(f"Unexpected failure in {name}")
             continue
         detail = obs["detail"].partition("\n")[0]
-        site = re.search(r"(\w+\.blood):(\d+)\)?$", detail)
-        if (obs["stop"] != "Failed" or not site or site[1] != suites[method]
-                or not detail.startswith(("blood failure: assert failed in ", "blood trap: assertion_failed in "))):
-            raise ValueError(f"Expected an assertion failure in {name}, got {detail}")
-        lines = (work / site[1]).read_text(encoding="utf-8").splitlines()
-        line = int(site[2])
-        if not 1 <= line <= len(lines) or failures[method] not in lines[line - 1]:
-            raise ValueError(f"Unexpected assertion location for {name} at {site[0]}")
+        wanted = assertion_site(work, suites[method], method, failures[method])
+        if obs["stop"] != "Failed" or detail != wanted:
+            raise ValueError(f"Unexpected assertion for {name}. Expected {wanted}, got {detail}")
     if seen != suites.keys():
         raise ValueError(f"Missing executions {suites.keys() - seen}")
     return {"selected": len(seen), "passed": report["passed"], "assertions_failed": sorted(failures)}
