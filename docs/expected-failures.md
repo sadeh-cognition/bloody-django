@@ -6,9 +6,9 @@ The [Blood cases](../expected/diagnostic_tests.blood) use a separate temporary f
 
 | Upstream behavior | Native diagnostic and limits |
 | --- | --- |
-| The ItalianRestaurant query produces two joins when the test asks for one. | Create parent links that share a primary key. Compare generated SQL and projected values along the full chain and an explicitly selected shortcut. The test verifies a valid one-join plan for this schema. It does not implement automatic join elimination. |
+| The ItalianRestaurant query produces two joins when the test asks for one. | Create parent links that share a primary key. Declare both inheritance links with `DbRelation.parent_key`. The projection automatically drops the unused middle join. Projecting the intermediate ID restores the second join. See the [schema contract](parent-keys.md). |
 | Excluding a negated item condition returns orders 1 and 2. | Use the same three groups of item statuses. The ordinary relation filter returns both matching parents. Excluding parents with a nonmatching item returns only order 1. |
-| Excluding a list containing only NULL retains both the named and NULL rows. | Compare an empty list after NULL removal with an explicit nullable-list predicate. The latter maps NULL to IS NULL before negation. The conversion lives in the diagnostic helper. |
+| Excluding a list containing only NULL retains both the named and NULL rows. | Compare an empty list after NULL removal with an explicit nullable-list predicate. The latter maps NULL to IS NULL before negation. The [public Q.one_of_nullable predicate](parent-keys.md#nullable-membership) supplies the conversion. |
 | After a negative ten-second expiry, Django's signed-cookie session still contains `foo`. | Reopen a newly expired session. Check an existing valid signed cookie as a positive control, then expire it and verify its deletion response. |
 | A column in an array for an IN lookup raises TypeError during field preparation. | Build a typed array containing the real ID column, verify matching IDs 1 and 2, then compare with a literal-only control. |
 | A scalar subscript compared with an array raises SQLSTATE 42883. | Capture the actual server error for the scalar expression. Use the public [rectangle selector](postgres-arrays.md#choosing-expressions) to keep one row and compare equally ranked arrays. |
