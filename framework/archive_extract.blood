@@ -1,0 +1,170 @@
+namespace briar
+
+// Adapted from django/utils/archive.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq,std.Show)
+pub enum ExtractIssue { Invalid, Limit, Unrecognized, InvalidPath(str), Duplicate(str) }
+
+pub fn ExtractIssue.message(issue: ExtractIssue) -> str {
+    match issue {
+        .InvalidPath(path) => "Archive contains invalid path: '$path'",
+        .Duplicate(path) => "Archive contains conflicting entries for '$path'.",
+        .Invalid => "Invalid or unsupported archive contents.",
+        .Limit => "Archive exceeds its configured limits.",
+        .Unrecognized => "Path not a recognized archive format.",
+    }
+}
+
+/// Hard caps also apply when the application supplies its own limits.
+@derive(Copy)
+pub struct ExtractLimits {
+    pub max_input: u64 = 16777216,
+    pub max_expanded: u64 = 16777216,
+    pub max_members: u64 = 4096,
+}
+
+priv fn extract_validate_limits(limits: ExtractLimits) fails { ExtractIssue } {
+    if limits.max_input == 0 || limits.max_input > 67108864 ||
+        limits.max_expanded == 0 || limits.max_expanded > 67108864 ||
+        limits.max_members == 0 || limits.max_members > 4096 { fail ExtractIssue.Limit }
+}
+
+priv struct ExtractMember { name: str, directory: bool, mode: u32, data: Vec<u8> }
+pub struct ExtractPlan { priv members: Vec<ExtractMember> }
+
+pub fn ExtractPlan.names(plan: ExtractPlan) -> Vec<str> {
+    let names: Vec<str> = []
+    for item in plan.members { names.push(item.name.clone()) }
+    names
+}
+
+/// Look up exact validated member names without touching the filesystem.
+/// Directories and absent files return None, including for unsafe lookups.
+pub fn ExtractPlan.member(plan: ExtractPlan,name: str) -> Option<Vec<u8>> {
+    for entry in plan.members {
+        if entry.name == name && !entry.directory { return .Some(entry.data.clone()) }
+    }
+    .None
+}
+
+priv fn extract_make_name(raw: str,directory: bool) -> str fails { ExtractIssue } {
+    if raw.len() > 4096 { fail ExtractIssue.Limit }
+    if raw.is_empty() || raw.starts_with("/") || raw.contains("\\") || raw.contains("\0") {
+        fail ExtractIssue.InvalidPath(raw.clone())
+    }
+    if directory && raw.ends_with("/") { return raw[0..raw.len()-1].clone() }
+    raw.clone()
+}
+
+/// Only strip a common, valid directory. Check each resulting key and
+/// every file-as-prefix conflict before creating anything on disk.
+priv fn extract_plan(move members: Vec<ExtractMember>,strip: bool = true) -> ExtractPlan fails { ExtractIssue } {
+    if members.is_empty() { return ExtractPlan { members: [] } }
+    let first = members[0].name
+    let end = first.find("/") ?? first.len()
+    let prefix = first[0..end].clone()
+    let common = for item in members {
+        if item.name == prefix && item.directory { continue }
+        if !item.name.starts_with("$prefix/") { break false }
+    } else { true }
+    let shared = strip && common
+    if shared {
+        let component = storage_key(prefix,true,true) ?? fail ExtractIssue.InvalidPath(prefix.clone())
+        if component != prefix || component.is_empty() { fail ExtractIssue.InvalidPath(prefix.clone()) }
+    }
+    let paths: Set<str> = Set.new()
+    let files: Set<str> = Set.new()
+    let root = false
+    let out: Vec<ExtractMember> = []
+    for entry in members {
+        let name = entry.name
+        if shared && name == prefix && entry.directory {
+            if root { fail ExtractIssue.Duplicate(prefix.clone()) }
+            root = true
+            continue
+        }
+        let relative = if shared { name[prefix.len()+1..name.len()].clone() } else { name.clone() }
+        let key = storage_key(relative,entry.directory,true) ?? fail ExtractIssue.InvalidPath(relative.clone())
+        if key.is_empty() || key != relative { fail ExtractIssue.InvalidPath(relative.clone()) }
+        if paths.contains(key) { fail ExtractIssue.Duplicate(key.clone()) }
+        let _ = paths.insert(key.clone())
+        if !entry.directory { let _ = files.insert(key.clone()) }
+        out.push(ExtractMember { name: key,directory: entry.directory,mode: entry.mode,data: entry.data.clone() })
+    }
+    for item in out {
+        for i in 0..item.name.len() {
+            if item.name.byte(i) == '/' && files.contains(item.name[0..i].clone()) {
+                fail ExtractIssue.Duplicate(item.name[0..i].clone())
+            }
+        }
+    }
+    ExtractPlan { members: move out }
+}
+
+priv fn extract_tar(data: [u8],limits: ExtractLimits) -> ExtractPlan fails { ExtractIssue } {
+    if data.len > limits.max_expanded { fail ExtractIssue.Limit }
+    if data.len % 512 != 0 { fail ExtractIssue.Invalid }
+    let members: Vec<ExtractMember> = []
+    let pos = 0u64
+    while pos+1024 <= data.len {
+        let block = data[pos..pos+512]
+        if block[0] == 0 {
+            for b in data[pos..data.len] { if b != 0 { fail ExtractIssue.Invalid } }
+            return extract_plan(move members)?
+        }
+        if members.len() >= limits.max_members { fail ExtractIssue.Limit }
+        let checksum = 0u64
+        for i in 0..512 { checksum += if i >= 148 && i < 156 { 32 } else { block[i].to_u64() } }
+        let expected = project_tar_number(block[148..156]) ?? fail ExtractIssue.Invalid
+        let magic = project_tar_text(block[257..262]) ?? fail ExtractIssue.Invalid
+        if expected != checksum || magic != "ustar" || (block[262] != 0 && block[262] != 32) { fail ExtractIssue.Invalid }
+        let directory = block[156] == '5'
+        if !directory && block[156] != 0 && block[156] != '0' { fail ExtractIssue.Invalid }
+        // POSIX USTAR uses this region for a prefix. In old GNU headers
+        // it holds other metadata. Never interpret it as part of a path.
+        let prefix = if block[262] == 0 { project_tar_text(block[345..500]) ?? fail ExtractIssue.Invalid } else { "" }
+        let leaf = project_tar_text(block[0..100]) ?? fail ExtractIssue.Invalid
+        let raw = if prefix.is_empty() { leaf.clone() } else { "$prefix/$leaf" }
+        let name = extract_make_name(raw,directory)?
+        let mode = project_tar_number(block[100..108]) ?? fail ExtractIssue.Invalid
+        let size = project_tar_number(block[124..136]) ?? fail ExtractIssue.Invalid
+        pos += 512
+        if size > data.len-pos || (directory && size != 0) { fail ExtractIssue.Invalid }
+        members.push(ExtractMember { name,directory,mode: (mode & 511).to_u32(),data: data[pos..pos+size].to_vec() })
+        pos += ((size+511)/512)*512
+    }
+    fail ExtractIssue.Invalid
+}
+
+priv fn extract_codec(filename: str) -> CompressionKind fails { ExtractIssue } {
+    let lower = std.text.ascii_lower_str(filename)
+    if lower.ends_with(".zip") { return .Zip }
+    if lower.ends_with(".tar") { return .None }
+    for ext in [".tar.gz",".tgz",".taz"] { if lower.ends_with(ext) { return .Gzip } }
+    for ext in [".tar.bz2",".tbz2",".tbz",".tz2"] { if lower.ends_with(ext) { return .Bz2 } }
+    if lower.ends_with(".tar.xz") || lower.ends_with(".txz") { return .Xz }
+    if lower.ends_with(".tar.lzma") || lower.ends_with(".tlz") { return .Lzma }
+    fail ExtractIssue.Unrecognized
+}
+
+/// All compression and validation precedes publication. Standard gzip
+/// and ZIP decoders operate in memory. BZip2, XZ and legacy LZMA share
+/// the bounded, fixed-tool fixture decoder on Linux.
+pub fn ExtractPlan.read(filename: str,raw: [u8],limits: ExtractLimits = ExtractLimits {})
+    -> ExtractPlan needs { std.sys.Fs,std.sys.Env,std.sys.Process } fails { ExtractIssue } {
+    extract_validate_limits(limits)?
+    if raw.len > limits.max_input || filename.len() > 4096 { fail ExtractIssue.Limit }
+    let codec = extract_codec(filename)?
+    if codec == .Zip { return extract_zip(raw,limits,true)? }
+    if codec == .None { return extract_tar(raw,limits)? }
+    let data = if codec == .Gzip {
+        std.compress.gzip.decompress(raw,limits.max_expanded) ?? fail ExtractIssue.Invalid
+    } else {
+        fixture_transform(codec,raw,limits.max_expanded,false) catch {
+            FixtureError.Limit => fail ExtractIssue.Limit,
+            _ => fail ExtractIssue.Invalid,
+        }
+    }
+    extract_tar(data,limits)?
+}

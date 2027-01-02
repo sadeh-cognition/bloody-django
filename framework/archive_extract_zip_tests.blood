@@ -1,0 +1,178 @@
+namespace briar
+
+// Adapted from tests/utils_tests/test_archive.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+// A minimal test writer. Generate fresh absolute path names for each run,
+// including both local and central records and the CRC32 of the payload.
+priv fn extract_test_zip(entries: [(str,str)],method: u16 = 0,mode: u16 = 33188) -> Vec<u8> {
+    let output: Vec<u8> = []
+    let central: Vec<u8> = []
+    for (name,body) in entries {
+        let data = std.bytes.of_str(body)
+        let encoded = if method == 0 { data.clone() } else { std.compress.deflate.deflate(data) }
+        let offset = output.len().to_u32()
+        let shared: Vec<u8> = []
+        shared.push_u16_le(20)
+        shared.push_u16_le(0)
+        shared.push_u16_le(method)
+        shared.push_u32_le(0)
+        shared.push_u32_le(std.hash.crc32(data))
+        shared.push_u32_le(encoded.len().to_u32())
+        shared.push_u32_le(data.len().to_u32())
+        shared.push_u16_le(name.len().to_u16())
+        shared.push_u16_le(0)
+        output.push_u32_le(0x04034b50)
+        central.push_u32_le(0x02014b50)
+        central.push_u16_le(788)
+        for byte in shared { output.push(byte);central.push(byte) }
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(mode)
+        central.push_u32_le(offset)
+        for i in 0..name.len() { output.push(name.byte(i));central.push(name.byte(i)) }
+        for byte in encoded { output.push(byte) }
+    }
+    let start = output.len().to_u32()
+    for byte in central { output.push(byte) }
+    output.push_u32_le(0x06054b50)
+    output.push_u32_le(0)
+    output.push_u16_le(entries.len.to_u16())
+    output.push_u16_le(entries.len.to_u16())
+    output.push_u32_le(central.len().to_u32())
+    output.push_u32_le(start)
+    output.push_u16_le(0)
+    output
+}
+
+test "django utils_tests.test_archive.TestArchiveInvalid.test_extract_function_traversal_startswith" {
+    provide { std.sys.Host,std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("archive-prefix")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("members.zip")?
+        let base = tmp.join("target")?
+        std.sys.Fs.create_dir(base)?
+        let member = "${base}abc/evil.txt"
+        let bytes = extract_test_zip([(member.clone(),"evil\n"),("test.txt","data\n")])
+        std.sys.Fs.write(path,bytes)?
+        let message = ""
+        extract_archive(path,base) catch {
+            ExtractIssue.InvalidPath(name) => { message = ExtractIssue.InvalidPath(name.clone()).message() },
+            err => fail err,
+        }
+        assert message == "Archive contains invalid path: '$member'"
+        assert std.sys.Fs.list(base)?.is_empty()
+        assert storage_stat("${base}abc")?.is_none()
+    }
+}
+
+test "ZIP metadata lookup preserves prefixes while file extraction strips a common directory" {
+    provide { std.sys.Host,std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("archive-prefix")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("target")?
+        std.sys.Fs.create_dir(root)?
+        let bytes = extract_test_zip([("pkg/a.txt","one"),("pkg/b.txt","two"),("pkg/empty","")],8,36333)
+        let metadata = ExtractPlan.read_zip(bytes)?
+        assert metadata.names() == ["pkg/a.txt","pkg/b.txt","pkg/empty"]
+        assert metadata.member("pkg/a.txt") == .Some(std.bytes.of_str("one"))
+        assert metadata.member("pkg/empty") == .Some([])
+        assert metadata.member("a.txt").is_none()
+        let plan = ExtractPlan.read("files.zip",bytes)?
+        assert plan.names() == ["a.txt","b.txt","empty"]
+        plan.extract(root)?
+        assert std.sys.Fs.read_text("$root/a.txt")? == "one"
+        assert std.sys.Fs.read_text("$root/b.txt")? == "two"
+        assert (std.sys.Fs.lstat("$root/a.txt")?.mode & 4095) == 493
+    }
+}
+
+test "ZIP rejects conflicting paths, non-regular members and inconsistent local records" {
+    let duplicate = extract_test_zip([("safe/a","x"),("safe/a","y")])
+    assert (try ExtractPlan.read_zip(duplicate)) is .Err(.Duplicate("safe/a"))
+    let shadow = extract_test_zip([("x/child","x"),("x","file")])
+    assert (try ExtractPlan.read_zip(shadow)) is .Err(.Duplicate("x"))
+    let link = extract_test_zip([("link","relative")],0,41471)
+    assert (try ExtractPlan.read_zip(link)) is .Err(.Invalid)
+    let invalid = extract_test_zip([("a","b")])
+    invalid[30] = 'z'
+    assert (try ExtractPlan.read_zip(invalid)) is .Err(.Invalid)
+    invalid[30] = 'a'
+    invalid[31] = 'c'
+    assert (try ExtractPlan.read_zip(invalid)) is .Err(.Invalid)
+    for name in ["..","../x","a/../x","../root/child","x://host","./x","a\\\\b","/absolute"] {
+        let bad = extract_test_zip([(name.clone(),"bad")])
+        assert (try ExtractPlan.read_zip(bad)) is .Err(.InvalidPath(_))
+    }
+}
+
+test "archive limits apply to encoded bytes, member counts and aggregate expansion" {
+    provide { std.sys.Host } {
+        let bytes = extract_test_zip([("a","1234"),("b","5678")],8)
+        assert (try ExtractPlan.read_zip(bytes,ExtractLimits { max_input: bytes.len()-1 })) is .Err(.Limit)
+        assert (try ExtractPlan.read_zip(bytes,ExtractLimits { max_members: 1 })) is .Err(.Limit)
+        assert (try ExtractPlan.read_zip(bytes,ExtractLimits { max_expanded: 7 })) is .Err(.Limit)
+        assert ExtractPlan.read_zip(bytes,ExtractLimits { max_expanded: 8 })?.names() == ["a","b"]
+        assert (try ExtractPlan.read_zip(bytes,ExtractLimits { max_members: 4097 })) is .Err(.Limit)
+        let tar = extract_example("foobar.tar")?
+        assert (try ExtractPlan.read("big.tar",tar,ExtractLimits { max_expanded: 128 })) is .Err(.Limit)
+        assert (try ExtractPlan.read("big.tar",tar,ExtractLimits { max_members: 1 })) is .Err(.Limit)
+        let bad = tar.clone()
+        bad[0] = 'a'
+        assert (try ExtractPlan.read("bad.tar",bad)) is .Err(.Invalid)
+    }
+}
+
+test "archive preflight refuses an occupied leaf or a symlink parent before publishing earlier files" {
+    provide { std.sys.Host,std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("archive-collision")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("root")?
+        let other = tmp.join("unrelated")?
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.create_dir(other)?
+        std.sys.Fs.write("$root/existing",std.bytes.of_str("keep"))?
+        std.os.symlink(other,"$root/via")?
+        let occupied = ExtractPlan.read_zip(extract_test_zip([("first","a"),("existing","b")]))?
+        let refused = false
+        occupied.extract(root) catch {
+            FileError.FileExists => { refused = true },
+            err => fail err,
+        }
+        assert refused && std.sys.Fs.read_text("$root/existing")? == "keep"
+        assert storage_stat("$root/first")?.is_none()
+        let linked = ExtractPlan.read_zip(extract_test_zip([("first","a"),("via/outside","b")]))?
+        let traversal = false
+        linked.extract(root) catch {
+            FileError.Traversal(_) => { traversal = true },
+            err => fail err,
+        }
+        assert traversal && storage_stat("$other/outside")?.is_none()
+        assert storage_stat("$root/first")?.is_none()
+        let clean = ExtractPlan.read_zip(extract_test_zip([("dir/program","data")],0,33261))?
+        clean.extract(root,false)?
+        assert (std.sys.Fs.lstat("$root/dir/program")?.mode & 511) == 384
+        assert (std.sys.Fs.lstat("$root/dir")?.mode & 511) == 448
+    }
+}
+
+test "tar rejects links, devices and extension records even with valid header checksums" {
+    provide { std.sys.Host } {
+        let tar = extract_example("foobar.tar")?
+        let kinds: Vec<u8> = ['1','2','3','4','6','L','K','x','g']
+        for kind in kinds {
+            tar[156] = kind
+            for i in 148..156 { tar[i] = 32 }
+            let checksum: u64 = 0
+            for i in 0..512 { checksum += tar[i].to_u64() }
+            for i in 0..6 {
+                tar[153-i] = '0'+(checksum%8).to_u8()
+                checksum /= 8
+            }
+            tar[154] = 0
+            assert (try ExtractPlan.read("link.tar",tar)) is .Err(.Invalid)
+        }
+    }
+}

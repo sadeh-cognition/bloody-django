@@ -1,0 +1,145 @@
+namespace briar
+
+// Adapted from tests/files/tests.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+test "django files.tests.FileTests.test_file_mode" {
+    let file = UploadedFile.new("file","mode_test.txt","content")?
+    let attributes = file.attributes()
+    assert attributes.get_cloned("name") == .Some("mode_test.txt")
+    assert attributes.get_cloned("mode").is_none()
+    let reader = file.gzip_reader()?
+    assert reader.read(0)?.is_empty()
+    // Like GzipFile the constructor is lazy. Malformed gzip bytes are
+    // diagnosed on a read, not during default mode negotiation.
+    assert (try reader.read()) is .Err(.Encoding)
+    reader.close()
+}
+
+test "gzip uploads honor missing and explicit read modes and cap output" {
+    let compressed = std.compress.gzip.compress("1234567")
+    let file = UploadedFile.new("upload","body.gz",compressed)?
+    let reader = file.gzip_reader(7)?
+    assert reader.read(2)? == std.bytes.of_str("12")
+    assert reader.read()? == std.bytes.of_str("34567")
+    assert reader.read()?.is_empty()
+    reader.close()
+    assert (try reader.read()) is .Err(.Closed)
+    let too_small = file.gzip_reader(6)?
+    assert (try too_small.read()) is .Err(.Encoding)
+    let attributes = file.attributes()
+    let _ = attributes.insert("mode","wb")
+    let input = file.content()?
+    assert (try GzipFileReader.open(input,attributes)) is .Err(.ReadOnly)
+    let _ = attributes.insert("mode","rb")
+    let explicit = GzipFileReader.open(input,attributes)?
+    assert explicit.read()? == std.bytes.of_str("1234567")
+}
+
+test "django files.tests.FileMoveSafeTests.test_file_move_permissionerror" {
+    provide { std.sys.Host,std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("move-meta")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = FileStorage.new(tmp.join("files")?)?
+        let a = store.stage(ContentFile.new("source A")?)?.path()
+        let b = store.stage(ContentFile.new("target B")?)?.path()
+        let c = store.stage(ContentFile.new("source C")?)?.path()
+        let fd_a = a.lock_handle()?
+        defer std.sys.Fs.close_quiet(move fd_a)
+        let fd_b = b.lock_handle()?
+        defer std.sys.Fs.close_quiet(move fd_b)
+        let fd_c = c.lock_handle()?
+        defer std.sys.Fs.close_quiet(move fd_c)
+        std.os.fchmod(fd_a.borrow().raw_fd(),416)?
+        // Force the copy path, intercept only its metadata operations.
+        let stages: Vec<MoveMetadata> = []
+        let stat_error = try file_move_with_metadata(a,b,true,
+            |from: str,to: str| { try std.sys.Fs.rename("$from.missing",to) },
+            |phase: MoveMetadata,_src: StoredPath,_dest: StoredPath| -> Result<(),FileError> {
+                stages.push(phase)
+                .Err(.Io)
+            })
+        assert stat_error is .Err(.Storage(.Io))
+        assert stages == [.Stat] && a.exists()?
+        assert b.open()?.data == std.bytes.of_str("target B")
+        stages.clear()
+        let mode_error = try file_move_with_metadata(a,b,true,
+            |from: str,to: str| { try std.sys.Fs.rename("$from.missing",to) },
+            |phase: MoveMetadata,_src: StoredPath,_dest: StoredPath| -> Result<(),FileError> {
+                stages.push(phase)
+                if phase == .Stat { .Err(.PermissionDenied) } else { .Err(.Io) }
+            })
+        assert mode_error is .Err(.Storage(.Io))
+        assert stages == [.Stat,.Mode] && a.exists()?
+        assert b.open()?.data == std.bytes.of_str("target B")
+        stages.clear()
+        file_move_with_metadata(a,b,true,
+            |from: str,to: str| { try std.sys.Fs.rename("$from.missing",to) },
+            |phase: MoveMetadata,src: StoredPath,dest: StoredPath| -> Result<(),FileError> {
+                stages.push(phase)
+                if phase == .Stat { .Err(.PermissionDenied) } else { try copy_move_metadata(phase,src,dest) }
+            })?
+        assert stages == [.Stat,.Mode] && !a.exists()?
+        assert b.open()?.data == std.bytes.of_str("source A")
+        assert (std.sys.Fs.lstat(b.path()?)?.mode & 511) == 416
+        stages.clear()
+        file_move_with_metadata(c,b,true,
+            |from: str,to: str| { try std.sys.Fs.rename("$from.missing",to) },
+            |phase: MoveMetadata,_src: StoredPath,_dest: StoredPath| -> Result<(),FileError> {
+                stages.push(phase)
+                .Err(.PermissionDenied)
+            })?
+        assert stages == [.Stat,.Mode] && !c.exists()?
+        assert b.open()?.data == std.bytes.of_str("source C")
+        assert std.sys.Fs.list(tmp.join("files")?)?.len() == 1
+    }
+}
+
+test "POSIX move fallback transfers mtime and ordinary permission bits" {
+    provide { std.sys.Host,std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("move-meta")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = FileStorage.new(tmp.join("files")?)?
+        let source = store.stage(ContentFile.new("original")?)?.path()
+        let target = store.named("copied")?
+        let fd = source.lock_handle()?
+        defer std.sys.Fs.close_quiet(move fd)
+        let earlier = std.time.Timestamp { ns: 1600000000000000000 }
+        std.sys.Fs.set_times_fd(fd,.Omit,.At { value: earlier })?
+        std.os.fchmod(fd.borrow().raw_fd(),416)?
+        file_move_posix(source,target)?
+        let copied = std.sys.Fs.lstat(target.path()?)?
+        assert copied.modified.ns == earlier.ns
+        assert (copied.mode & 511) == 416
+        assert !source.exists()? && target.open()?.data == std.bytes.of_str("original")
+        file_move_posix(target,source,true)?
+        assert source.exists()? && !target.exists()?
+    }
+}
+
+test "no-overwrite metadata failure keeps the source and removes the exclusive copy" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("move-meta")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = FileStorage.new(tmp.join("files")?)?
+        let source = store.stage(ContentFile.new("original")?)?.path()
+        let target = store.named("copied")?
+        let moved = try file_move_with_metadata(source,target,false,
+            |from: str,to: str| { try std.sys.Fs.rename(from,to) },
+            |_phase: MoveMetadata,_src: StoredPath,_dest: StoredPath| -> Result<(),FileError> { .Err(.Io) })
+        assert moved is .Err(.Storage(.Io))
+        assert source.open()?.data == std.bytes.of_str("original")
+        assert !target.exists()?
+    }
+}
+
+test "portable file move fallback still accepts virtual storage" {
+    provide { std.sys.MemFs,std.sys.Random.Live } {
+        let store = FileStorage.new("/files")?
+        let source = store.stage(ContentFile.new("virtual")?)?.path()
+        let target = store.stage(ContentFile.new("old")?)?.path()
+        file_move_with(source,target,true,|from: str,to: str| { try std.sys.Fs.rename("$from.missing",to) })?
+        assert target.open()?.data == std.bytes.of_str("virtual")
+        assert !source.exists()?
+    }
+}

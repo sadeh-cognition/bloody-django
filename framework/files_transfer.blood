@@ -1,0 +1,100 @@
+namespace briar
+
+// Adapted from django/core/files/move.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(Copy,std.Eq)
+pub enum MoveMetadata { Stat, Mode }
+
+/// Permissions can be unavailable across filesystem boundaries. If copying
+/// attributes is denied, try just the mode, ignoring only another denial.
+/// A non-permission error prevents publishing the staged replacement.
+priv fn move_copy_metadata(source: StoredPath,target: StoredPath,
+    metadata: |MoveMetadata,StoredPath,StoredPath| -> Result<(),FileError> from { metadata },
+) fails { FileMoveError } {
+    let result = metadata(.Stat,source,target)
+    if result is .Ok(_) { return }
+    if result is .Err(err) && err != .PermissionDenied { fail FileMoveError.Storage(err.clone()) }
+    let retry = metadata(.Mode,source,target)
+    if retry is .Err(err) && err != .PermissionDenied { fail FileMoveError.Storage(err.clone()) }
+}
+
+/// Apply ordinary rwx bits to a newly created, singly linked regular file,
+/// excluding special bits and ownership. Only Stat also copies mtime.
+/// Both stores and parent directories must be application controlled.
+pub fn copy_move_metadata(phase: MoveMetadata,source: StoredPath,target: StoredPath)
+    needs { std.sys.Fs,std.os.Libc } fails { FileError } {
+    let input = source.lock_handle()?
+    defer std.sys.Fs.close_quiet(move input)
+    let output = target.lock_handle()?
+    defer std.sys.Fs.close_quiet(move output)
+    let attrs = std.sys.Fs.stat_fd(input) catch { e => fail file_io_error(e) }
+    if phase == .Stat {
+        std.sys.Fs.set_times_fd(output,.Omit,.At { value: attrs.modified }) catch { e => fail file_io_error(e) }
+    }
+    std.os.fchmod(output.borrow().raw_fd(),attrs.mode.to_u32() & 511) catch {
+        err => {
+            if err.name() == "EPERM" || err.name() == "EACCES" { fail FileError.PermissionDenied }
+            fail FileError.Io
+        },
+    }
+}
+
+/// Same rename and bounded-copy path as file_move_safe(), with a POSIX
+/// provider for metadata on fallback. No shell, chmod by path or umask changes.
+pub fn file_move_posix(source: StoredPath,target: StoredPath,allow_overwrite: bool = false)
+    needs { std.sys.Fs,std.sys.Random,std.os.Libc } fails { FileMoveError } {
+    file_move_with_metadata(source,target,allow_overwrite,
+        |from: str,to: str| { try std.sys.Fs.rename(from,to) },
+        |phase: MoveMetadata,src: StoredPath,dest: StoredPath| { try copy_move_metadata(phase,src,dest) })?
+}
+
+/// File-like metadata for an in-memory upload. An absent mode is genuinely
+/// absent, so a consumer can apply its read default without decoding a null.
+pub fn UploadedFile.attributes(file: UploadedFile) -> Map<str,str> {
+    let attrs: Map<str,str> = Map.new()
+    let _ = attrs.insert("name",file.name.clone())
+    let _ = attrs.insert("content_type",file.content_type.clone())
+    let _ = attrs.insert("size","${file.data.len()}")
+    attrs
+}
+
+/// Parsing is lazy, as for gzip.GzipFile(fileobj=...). Opening an input
+/// with no mode requires neither a valid header nor a readable first byte.
+pub struct GzipFileReader {
+    priv input: ContentFile,
+    priv limit: u64,
+    priv decoded: ContentFile,
+    priv loaded: bool = false,
+}
+
+pub fn GzipFileReader.open(file: ContentFile,attrs: Map<str,str>,limit: u64 = 8388608)
+    -> GzipFileReader fails { FileError } {
+    let mode = attrs.get_cloned("mode") ?? "rb"
+    if mode != "rb" && mode != "r" { fail FileError.ReadOnly }
+    if !file.readable() { fail FileError.Closed }
+    if limit == 0 || limit > 67108864 || file.size() > 67108864 { fail FileError.Limit }
+    GzipFileReader { input: file.clone(),limit,decoded: ContentFile.new([],.None,limit,true)? }
+}
+
+pub fn UploadedFile.gzip_reader(file: UploadedFile,limit: u64 = 8388608) -> GzipFileReader fails { FileError } {
+    GzipFileReader.open(file.content(67108864)?,file.attributes(),limit)?
+}
+
+pub fn GzipFileReader.read(mut reader: GzipFileReader,count: u64 = std.u64.MAX) -> Vec<u8> fails { FileError } {
+    if !reader.input.readable() { fail FileError.Closed }
+    if count == 0 { return [] }
+    if !reader.loaded {
+        let start = reader.input.tell()
+        let raw = reader.input.data
+        let data = std.compress.gzip.decompress(raw[start..raw.len()],reader.limit) ?? fail FileError.Encoding
+        reader.decoded = ContentFile.new(data,.None,reader.limit,true)?
+        reader.loaded = true
+    }
+    reader.decoded.read_bytes(count)?
+}
+
+pub fn GzipFileReader.close(mut reader: GzipFileReader) {
+    reader.input.close()
+    reader.decoded.close()
+}
