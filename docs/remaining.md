@@ -2,7 +2,11 @@
 
 The [ordered parity plan](parity-plan.md) maps the 3,386 original gaps to 12 feature areas. The [tracing](runtime-tracing.md), [GIS runtime](gis-runtime.md) and [Oracle](oracle.md) comparisons bring that cohort to 3,299 named adaptations and 87 open definitions. Production readiness has separate requirements.
 
-[Review every open definition](../compatibility/audits/remaining-review.csv). The table joins the pinned Django 5.2.20 source to the observed baseline results, the relevant condition or behavior, and any consuming test methods. [The combined report](../compatibility/reports/combined-outstanding.csv) also gives the current Blood marker. Run `python3 scripts/check_remaining.py` to verify the two lists agree and all named parents have verified core tests. A parent link grants no additional credit.
+[Review every open definition](../compatibility/audits/remaining-review.csv). The table joins the pinned Django 5.2.20 source to the observed baseline results, the relevant condition or behavior, and any consuming test methods. [The combined report](../compatibility/reports/combined-outstanding.csv) also gives the current Blood marker. Run `python3 scripts/check_remaining.py` to verify the two lists agree and named parents have verified core or GIS tests. A parent link grants no additional credit.
+
+The register distinguishes **consumed definitions**, **unconditional skips**, **expected failures** and **unresolved comparisons**. Each row gives the source, evidence, reason, reviewer status and conditions for rechecking it. Pending independent review indicates that no maintainer approval has been recorded. The strict gate still counts every row. The automatic review makes no exclusion or production decision.
+
+Use `python3 scripts/check_remaining.py --archive /path/to/django.tar.gz` for source verification. It requires the exact locked Django release. It compares declaration lines and decorators, checks that the unconditional overrides are empty, verifies the expected failures and traces the GIS decorator to five credited tests. For other consumed definitions it checks the listed parent results. A person still needs to confirm that the behavior of each helper is exercised by its declared consumers.
 
 | Open group | Definitions | Evidence and missing work |
 | --- | ---: | --- |

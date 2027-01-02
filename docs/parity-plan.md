@@ -82,7 +82,7 @@ For the inventory and source audit, run from a clean Git checkout under Linux or
 
 ~~~sh
 review=$(mktemp -d)
-python3 scripts/check_remaining.py
+python3 scripts/check_remaining.py --archive "$DJANGO_ARCHIVE"
 python3 scripts/review_discovery.py --archive "$DJANGO_ARCHIVE"
 python3 scripts/review_matches.py --archive "$DJANGO_ARCHIVE" --output "$review/pairs.csv"
 python3 scripts/review_dashboard.py "$review/dashboard"

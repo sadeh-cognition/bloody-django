@@ -33,6 +33,7 @@ python3 scripts/test_review_dashboard.py
 python3 scripts/test_replay_skips.py
 python3 scripts/test_review_matches.py
 python3 scripts/test_review_discovery.py
+python3 scripts/test_remaining.py
 python3 compatibility/port_status.py --check-index
 python3 scripts/outstanding.py
 cd "$ROOT/framework"
