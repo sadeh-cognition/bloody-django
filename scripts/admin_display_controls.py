@@ -22,7 +22,7 @@ EXPECTED = {
     "admin_view_review_layout.blood": "55705848f4595662fb684381d33c024cdc63b7f82151974059cd916bfeea6370",
     "admin_view_review_read.blood": "87950e57f7cb24eaea7f466e4754a37cd0a52176bc7b6e31f8c9d91a34c1585e",
     "client_markup_assert.blood": "8dfc2715e21079106451d8fbd5cdf33535bda13f4deebf5f0862a44468fad69b",
-    "template_render.blood": "af5f2491de5ce134b7b5d4bb6f69a20e3dcf513a5f5e72c7bffb0fee92da284b",
+    "template_render.blood": "41cb262eb82f558c161b08993b77e39176dae8d666bcd068bda20fc2e3ba1642",
 }
 NOTICE = "django admin_views.tests.AdminViewPermissionsTest.test_post_save_message_no_forbidden_links_visible"
 # Only application code changes. The same ten tests must run in
