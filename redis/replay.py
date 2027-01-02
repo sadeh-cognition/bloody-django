@@ -15,6 +15,25 @@ from contextlib import contextmanager, ExitStack
 from tempfile import TemporaryDirectory
 import os, socket, subprocess, time
 root = Path(__file__).parent.resolve()
+def wait_ready(process, path, label):
+    """The socket path can exist before listen(). Require a protocol reply."""
+    for _ in range(150):
+        if process.poll() is not None:
+            raise RuntimeError(f"{label} server failed")
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(2)
+            try:
+                client.connect(str(path))
+            except (FileNotFoundError, ConnectionRefusedError):
+                pass
+            else:
+                client.sendall(b"*1\r\n$4\r\nPING\r\n")
+                if client.recv(7, socket.MSG_WAITALL) == b"+PONG\r\n":
+                    return
+        time.sleep(.02)
+    raise RuntimeError(f"{label} Redis did not become ready")
+
+
 @contextmanager
 def servers(sysroot, logs):
     with TemporaryDirectory(prefix="briar.redis.", dir="/tmp") as name, ExitStack() as stack:
@@ -29,15 +48,7 @@ def servers(sysroot, logs):
                 env=dict(os.environ,LD_LIBRARY_PATH=str(sysroot/'usr/lib/x86_64-linux-gnu')),
                 stdin=subprocess.DEVNULL,stdout=stream,stderr=subprocess.STDOUT,cwd=tmp)
             stack.callback(stop, process)
-            for _ in range(150):
-                if process.poll() is not None: raise RuntimeError(f'{label} server failed')
-                if path.exists():
-                    with socket.socket(socket.AF_UNIX) as s:
-                        s.settimeout(2)
-                        s.connect(str(path));s.sendall(b'*1\r\n$4\r\nPING\r\n')
-                        if s.recv(7,socket.MSG_WAITALL)==b'+PONG\r\n':break
-                time.sleep(.02)
-            else:raise RuntimeError('Redis did not become ready')
+            wait_ready(process, path, label)
             env['BRIAR_REDIS_'+label]=str(path)
         yield tmp,env
 def stop(process):
