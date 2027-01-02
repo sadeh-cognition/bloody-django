@@ -1,4 +1,4 @@
-"""Start only disposable Oracle XE databases on loopback for the comparison suite."""
+"""Start only disposable Oracle databases on loopback for the comparison suite."""
 from contextlib import contextmanager
 import os
 import re
@@ -8,20 +8,25 @@ import time
 
 IMAGE = "gvenzl/oracle-xe@sha256:7d11bf91cc359b5daa83891f94ea44043787ab589085141cc886cf43274a75d1"
 
+FREE_IMAGE = "gvenzl/oracle-free@sha256:1ce180a64f48e4191393cc8b48a46bd2d78188f58a3eab40d81da879bfad9308"
+PROFILES = {"xe": (IMAGE, "XEPDB1", "21.3.0.0.0"),
+            "free": (FREE_IMAGE, "FREEPDB1", "23.26.3.0.0")}
+
 
 def docker(*args, env=None, data=None, timeout=60):
     return subprocess.check_output(["docker", *args], env=env, input=data, text=True,
                                    timeout=timeout).strip()
 
 
-def admin(container, sql):
+def admin(container, sql, *, profile="xe"):
+    _, database_name, _ = PROFILES[profile]
     commands = "whenever sqlerror exit failure rollback\nset heading off feedback off verify off echo off\n"
-    commands += "alter session set container=XEPDB1;\n" + sql + "\nexit\n"
+    commands += f"alter session set container={database_name};\n" + sql + "\nexit\n"
     return docker("exec", "-i", container, "sqlplus", "-s", "/", "as", "sysdba",
                   data=commands, timeout=90)
 
 
-def create_user(container, name):
+def create_user(container, name, *, profile="xe"):
     if not re.fullmatch("BRIAR[A-Z0-9]{1,14}", name):
         raise ValueError("Invalid fixture user")
     password = "B" + secrets.token_hex(14)
@@ -30,18 +35,19 @@ def create_user(container, name):
             TEMPORARY TABLESPACE TEMP QUOTA 384M ON USERS;
         GRANT CREATE SESSION, CREATE TABLE, CREATE VIEW, CREATE MATERIALIZED VIEW,
               CREATE PROCEDURE, CREATE TRIGGER, CREATE SEQUENCE, CREATE TYPE TO {name};
-    """)
+    """, profile=profile)
     return {"BRIAR_ORACLE_USER": name, "BRIAR_ORACLE_PASSWORD": password}
 
 
 @contextmanager
-def database():
-    if subprocess.run(["docker", "image", "inspect", IMAGE], stdout=subprocess.DEVNULL,
+def database(*, profile="xe"):
+    image, database_name, expected_version = PROFILES[profile]
+    if subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL,
                       stderr=subprocess.DEVNULL, timeout=30).returncode:
-        docker("pull", IMAGE, timeout=1800)
+        docker("pull", image, timeout=1800)
     container = docker("run", "--rm", "--detach", "--pull=never",
                        "--publish", "127.0.0.1::1521", "--env", "ORACLE_PASSWORD",
-                       "--shm-size=1g", IMAGE,
+                       "--shm-size=1g", image,
                        env={**os.environ, "ORACLE_PASSWORD": "A1" + secrets.token_hex(13)})
     try:
         for _ in range(150):
@@ -49,15 +55,15 @@ def database():
                 break
             time.sleep(2)
         else:
-            raise TimeoutError("Disposable Oracle XE startup timed out")
+            raise TimeoutError("Disposable Oracle startup timed out")
         address = docker("port", container, "1521/tcp")
         if not re.fullmatch(r"127\.0\.0\.1:\d+", address):
             raise RuntimeError("Unexpected Oracle listener")
         version = admin(container, "select version_full from product_component_version "
-                                   "where product like 'Oracle Database%';")
-        if not version.startswith("21."):
+                                   "where product like 'Oracle%Database%';", profile=profile)
+        if version != expected_version:
             raise RuntimeError(f"Unexpected Oracle version {version}")
-        yield container, address + "/XEPDB1", version
+        yield container, address + "/" + database_name, version
     finally:
         docker("rm", "-f", container, timeout=90)
 

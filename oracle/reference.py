@@ -1,4 +1,4 @@
-"""Run a selected group of unmodified Django tests in one disposable XE schema."""
+"""Run a selected group of unmodified Django tests in one disposable Oracle schema."""
 import csv
 from importlib.metadata import version
 import os
@@ -18,7 +18,10 @@ def run(root, labels):
         raise RuntimeError("The reference must use the pinned Django source")
     dsn = os.environ["BRIAR_ORACLE_DSN"]
     username = os.environ["BRIAR_ORACLE_USER"]
-    if not re.fullmatch(r"127\.0\.0\.1:\d+/XEPDB1", dsn) or not re.fullmatch("BRIARREF[A-Z0-9]+", username):
+    free = os.environ.get("BRIAR_ORACLE_PROFILE") == "free"
+    service = "FREEPDB1" if free else "XEPDB1"
+    expected_major = 23 if free else 21
+    if not re.fullmatch(rf"127\.0\.0\.1:\d+/{service}", dsn) or not re.fullmatch("BRIARREF[A-Z0-9]+", username):
         raise ValueError("Expected disposable local reference schema")
     spatial = labels[0].startswith("gis_tests.")
     if any(n.startswith("gis_tests.") != spatial for n in labels):
@@ -67,8 +70,8 @@ def run(root, labels):
             return Results
 
     try:
-        if connection.vendor != "oracle" or connection.get_database_version()[0] != 21:
-            raise RuntimeError("Expected Oracle 21")
+        if connection.vendor != "oracle" or connection.get_database_version()[0] != expected_major:
+            raise RuntimeError(f"Expected Oracle {expected_major}")
         print(f"Reference Django {django.get_version()} on Oracle {connection.get_database_version()} via {driver} {pinned}")
         failed = Runner(verbosity=1, interactive=False, parallel=1).run_tests(names)
         if failed or sorted(successes) != sorted(labels):

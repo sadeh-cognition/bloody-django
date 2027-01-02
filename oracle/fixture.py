@@ -12,7 +12,8 @@ def populate(source: Path, env: dict, *, check_roundtrip=False):
 
     dsn = env["BRIAR_ORACLE_DSN"]
     username = env["BRIAR_ORACLE_USER"]
-    if not re.fullmatch(r"127\.0\.0\.1:\d+/XEPDB1", dsn) or not re.fullmatch("BRIAR[A-Z0-9]+", username):
+    service = "FREEPDB1" if env.get("BRIAR_ORACLE_PROFILE") == "free" else "XEPDB1"
+    if not re.fullmatch(rf"127\.0\.0\.1:\d+/{service}", dsn) or not re.fullmatch("BRIAR[A-Z0-9]+", username):
         raise ValueError("Use the disposable local Oracle database")
     fixture = source / "tests/gis_tests/geoapp/fixtures/initial.json.gz"
     data = json.loads(gzip.decompress(fixture.read_bytes()))
