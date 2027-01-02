@@ -1,35 +1,67 @@
-# Optional interactive administration list
+# Interactive lists, navigation and browser forms
 
-Load `changelist.blood` and `changelist_assets.blood` alongside framework sources. They require the framework's existing HTTP transport, SQLite queries, admin registry, permission and session support. No browser process, browser packages, Python code, or separate server is needed to serve the application.
+The optional `changelist/` overlay adds client-side controls to the SQL-backed [admin result grid](admin-change-review.md). It also includes a model update page and a JavaScript translation catalog. Application handlers run in Blood. Chrome, Selenium and Python are test tools only.
 
-Configure model metadata at startup. Register the displayed fields with `AdminSite.register`. Set `list_display_links: .None` if the first column is editable. Enable bulk operations on the site to use the action toolbar. For example, after registering a model with `list_filter: ["published"]` and a boolean `published` field, use the following list.
+## Add the overlay
+
+Copy `changelist.blood`, `changelist_assets.blood` and `changelist_browser.blood` from `changelist/` alongside the framework’s production sources in the same `briar` package. Keep the existing manifest, lock file and native libraries. Exclude `*_tests.blood` and `selenium_driver.py` from the deployment. Keep the existing `Gateway` and its host, session and CSRF checks.
+
+### Register and serve an interactive list
+
+Configure `AdminSite.register` with the allowed display fields, search fields and filters. Set `list_display_links: .None` when the first column is editable. Enable site actions for the action toolbar. For example, if `article` has a Boolean `published` field registered in `list_filter`, the list can offer a status filter and a second action toolbar.
 
 ```blood
 let view = InteractiveList {
     model: article.clone(),
-    filters: [InteractiveFilter.boolean("published","Publication status")],
+    filters: [InteractiveFilter.boolean("published", "Publication status")],
     actions_on_bottom: true,
 }
 ```
 
-Serve `InteractiveList.script()` at `/static/admin/changelist.js` or set `script_url` to another local script mount. Route GET and POST to `view.serve(site,req,mut db)` behind the framework's `Gateway`. Keep the existing authentication portal for login and guard redirects. Use the same origin for forms and scripts. The script runs under `default-src 'self'`. Selection, shift ranges and pending-edit warnings are browser behavior. Server-side action and edit handlers recheck authority and persist changes using the framework admin transactions. Never derive filter declarations or `extra_columns` from URL parameters. Register only scoped display fields and related paths that may safely be rendered. Supply application change links in the normal admin namespace.
+Mount `InteractiveList.script()` at `/static/admin/changelist.js` or set `script_url` to another local route. Send GET and POST to `view.serve(site, req, mut db)`. Use the existing authentication portal for login and guard redirects. Register matching object change URLs in the normal admin namespace. The external script works with `default-src 'self'`.
 
-This is an optional presentation layer for the existing SQL-backed result grid. It supports text list edits, multiple sort keys including related paths, declarative choices over configured fields, sticky per-view filters in sessionStorage, page selection, and the core action picker. The action limit of 500 records, request limits, database support and model permissions of the underlying admin still apply. The warnings and controls currently use English strings. This overlay does not include full Django administrator styling or JavaScript internationalization.
+The grid supports text edits, sorting on several columns including related paths, declarative filters, shift selection, page selection, selection across pages and pending-edit warnings. Filter panels remember their state in session storage. The server checks authorization on each request. The core admin handles writes, including its 500-record action limit. Configure `filters` and `extra_columns` from trusted application metadata. `InteractiveList.serve` starts with the entire model queryset. For row-level access restrictions, use the lower-level result grid with an authorized queryset and a correspondingly scoped write handler.
 
-## Browser verification
+### Enable sidebar navigation
 
-Use a private working directory containing production framework `*.blood` files, the unmodified package manifest, lock, native directory and lint policy. Add `changelist/*.blood` and `changelist/selenium_driver.py` to its root. Set the following variables to absolute paths for an installed Selenium Python interpreter and compatible browser and driver.
+Serve `AdminPortal.sidebar_script()` at `/static/admin/js/nav_sidebar.js`. Use `portal.read_with_sidebar(req, mut db)` for the portal’s read routes. For another same-origin script location, pass a local `script_url`. The portal still controls permissions, sidebar visibility and registered models. The sidebar starts expanded. The toggle stores its setting in local storage. The filter uses session storage. Controls remain usable on the current page if browser storage is blocked. The controls use English labels and the overlay supplies no complete admin stylesheet.
+
+### Update an existing model instance
+
+Call `ModelForm.update_page(mut db, req, scope, id, options, template, success_url)` after checking the user’s edit rights. Supply the queryset the user may edit, a trusted form template and a local success path. Include `{% csrf_token %}` and `{{ form.as_p }}` inside a POST form. Declare `FormField { name: "content", kind: .Text, display: .Textarea, strip: false }` when leading and trailing whitespace matters. HTML forms submit textarea line breaks as CRLF. The browser test checks the initial control value and reads the saved value back from SQLite.
+
+### Serve JavaScript translations
+
+Configure `JavaScriptCatalog` with trusted package catalogs and the resolved request locale. Serve `view.browser_script(req)` from a same-origin GET route. It adds `interpolate`, `gettext_noop`, `get_format` and locale formats to the existing gettext runtime. Load the external script before code that uses it. Use DOM text nodes for untrusted strings. The catalog API does not automatically translate the list controls.
+
+## Verify the browser behavior
+
+The paired suite covers 18 Django 5.2.20 methods and three independent Blood regressions. Each native test starts a new loopback HTTP server and a disposable Chrome session. Blood owns the models, HTTP handlers, actions and assertions. The test-only Python driver issues a fixed set of browser commands and returns observations. It waits for the old document to be replaced after a submitted form before reporting its destination.
+
+| Django tests | Methods | Browser checks |
+| --- | ---: | --- |
+| `admin_changelist` | 10 | Selection, pending-edit prompts, filters, ordering and history |
+| `admin_views.test_nav_sidebar` | 4 | Opening, accessibility state, persistence and filtering |
+| `forms_tests` | 2 | Decimal input validity and a textarea POST round trip |
+| `view_tests.tests.test_i18n` | 2 | German contextual plurals, format types and two French catalogs |
+
+The independent checks exercise saving and auditing an edit, selecting a row beyond the first hundred and applying a numeric filter.
+
+Use a non-root Linux x86-64 environment with Chromium’s runtime libraries, a working browser sandbox, the project’s Blood toolchain and `uv`. From the repository root, run the paired verifier.
 
 ```sh
-export BRIAR_SELENIUM_PYTHON=/path/to/venv/bin/python
-export SE_BROWSER_PATH=/path/to/chrome-headless-shell
-export SE_CHROMEDRIVER=/path/to/chromedriver
-export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_COHORT=1
-blood check --frozen changelist*.blood
-blood test --frozen --engine native changelist*tests.blood
-blood lint --frozen changelist*.blood
+cd compatibility
+uv run --locked --with selenium==4.55.0 python changelist_ports.py --reports ../browser-results
 ```
 
-The reference replay used Django 5.2.20, Selenium 4.55.0, Chrome for Testing headless shell and ChromeDriver 153.0.8010.12. All fixture data is disposable. Each Blood test starts its own real server on a dynamic IPv4 loopback port and creates a test superuser and SQLite store. It drives a new headless browser through the login form and the CSRF middleware, then submits explicit actions and reads the actual browser state. The Python script runs only in the test package. It receives commands, captures observations through Selenium, and returns JSON. It has no application logic, expected values, test-specific branches, or arbitrary script evaluation. Blood compares the ordering against an independent `JoinedQuery.order_by(...).project(...)` on the same database. Extra checks cover save confirmation and audit entries, the 101st result in the bulk confirmation, and actual numeric filtering.
+The verifier downloads and checks the locked Django source archive and the matching Chrome for Testing headless shell and ChromeDriver 153.0.8010.12. It runs the original methods, stages a private package with framework production files, checks and lints the package, and runs its native tests in release and ASan modes. It writes the browser evidence to the requested directory and refreshes the compatibility report. For a cached run supply `--archive django.tar.gz --zip-dir cft`. The ZIP directory must contain `chrome-headless-shell-linux64.zip` and `chromedriver-linux64.zip`. Cached files undergo the same size and SHA-256 checks.
 
-These tests and implementation adapt Django's `tests/admin_changelist` and `django/contrib/admin`. Copyright Django Software Foundation and contributors. See `compatibility/LICENSE.Django`.
+To check the embedded resources independently, run this optional standard-library command from the repository root.
+
+```sh
+python3 scripts/check_browser_fixtures.py
+```
+
+Pass `--archive django.tar.gz` to work offline. The script checks the archive against `compatibility/uv.lock` and compares the bytes and declared digests of four compiled translation catalogs and three HTML templates. It reads tar members without extracting the archive or running Django.
+
+The implementation and tests adapt Django’s `django/contrib/admin`, `django/views`, `tests/admin_changelist`, `tests/admin_views`, `tests/forms_tests` and `tests/view_tests`. Copyright Django Software Foundation and contributors. See [Django’s license](../compatibility/LICENSE.Django).

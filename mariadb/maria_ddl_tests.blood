@@ -1,0 +1,126 @@
+namespace briar
+
+// Django 5.2.20 tests/indexes/tests.py and tests/schema/tests.py.
+// See compatibility/LICENSE.Django. The caller owns isolated databases.
+test "mariadb indexes.tests.PartialIndexConditionIgnoredTests.test_condition_ignored" {
+    provide { std.sys.Host,MariaProvider } {
+        let c = maria_fixture()?
+        let model = Model { table: "article",fields: [Field { name: "published",kind: .Boolean }] }
+        let editor = MariaSchema { model }
+        let index = MariaIndex { name: "test_condition_ignored",column: "published",condition: .Some(("published",true)) }
+        let sql = editor.index(index)? ?? fail MariaError.Invalid
+        assert !sql.contains("WHERE `published`")
+        assert editor.statements.len() == 1
+        let actual = c.batch(["CREATE TEMPORARY TABLE article(published BOOLEAN)",sql,
+            "SHOW INDEX FROM article WHERE Key_name='test_condition_ignored'"])?
+        assert actual[2].data.len() == 1
+        assert actual[2].value(0,4)? == "published"
+    }
+}
+
+test "mariadb indexes.tests.SchemaIndexesMySQLTests.test_no_index_for_foreignkey" {
+    provide { std.sys.Host,MariaProvider } {
+        let c = maria_fixture()?
+        let db = maria_extra_schema(c)?
+        defer maria_extra_close(c,db)
+        let article = Model { table: "article",fields: [] }
+        let translation = Model { table: "indexes_articletranslation",fields: [
+            Field { name: "article_id",kind: .Foreign("article") },
+            Field { name: "article_no_constraint_id",kind: .Foreign("article") },
+        ] }
+        let results = db.batch([
+            "CREATE TABLE article(id BIGINT PRIMARY KEY) ENGINE=InnoDB",
+            "CREATE TABLE indexes_articletranslation(id BIGINT PRIMARY KEY,article_id BIGINT,article_no_constraint_id BIGINT,FOREIGN KEY(article_id) REFERENCES article(id)) ENGINE=InnoDB",
+            "SELECT ENGINE FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='indexes_articletranslation'",
+        ])?
+        assert results[2].value()? == "InnoDB"
+        let editor = MariaSchema { model: translation }
+        let sql = editor.foreign_indexes(["article_no_constraint_id"])?
+        assert sql.len() == 1
+        assert sql[0] == "CREATE INDEX `indexes_articletranslation_article_no_constraint_id_d6c0806b` ON `indexes_articletranslation` (`article_no_constraint_id`)"
+        editor.add_foreign("new_foreign_key_id",article)?
+        assert editor.deferred.is_empty()
+        let _ = db.batch(sql)?
+        let _ = db.batch(editor.statements)?
+        let indexes = db.batch(["SHOW INDEX FROM indexes_articletranslation",
+            "SHOW INDEX FROM indexes_articletranslation WHERE Column_name='new_foreign_key_id'"])?
+        assert indexes[0].data.len() == 4
+        assert indexes[1].data.len() == 1
+    }
+}
+
+priv fn maria_author_schema() -> MariaSchema {
+    MariaSchema { model: Model { table: "author",fields: [Field { name: "name",kind: .Text }] } }
+}
+
+test "mariadb schema.tests.SchemaTests.test_add_binaryfield_mediumblob" {
+    provide { std.sys.Host,MariaProvider } {
+        let c = maria_fixture()?
+        let db = maria_extra_schema(c)?
+        defer maria_extra_close(c,db)
+        let _ = db.batch(["CREATE TABLE author(id SERIAL,name TEXT)","INSERT INTO author(name) VALUES('Anna')"])?
+        let editor = maria_author_schema()
+        editor.add_medium_blob("bits",std.bytes.of_str("123"))?
+        let _ = db.batch(editor.statements)?
+        let result = db.batch([
+            "SELECT DATA_TYPE,COLUMN_DEFAULT FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='author' AND COLUMN_NAME='bits'",
+            "SELECT HEX(bits) FROM author",
+        ])?
+        assert result[0].value()? == "mediumblob"
+        assert maria_column_class(result[0].value()?)? == "TextField"
+        assert result[0].data[0][1].is_none()
+        assert result[1].value()? == "313233"
+    }
+}
+
+priv fn maria_unsupported_expression(index: MariaIndex) needs { std.sys.Env,MariaProvider,std.sys.Random } fails { MariaError } {
+    let c = maria_fixture()?
+    let db = maria_extra_schema(c)?
+    defer maria_extra_close(c,db)
+    let _ = db.batch(["CREATE TABLE author(id SERIAL,name VARCHAR(50))"])?
+    let editor = maria_author_schema()
+    assert editor.index(index)?.is_none()
+    assert editor.index(index,true)?.is_none()
+    assert editor.statements.is_empty() && editor.deferred.is_empty()
+    let control = index.clone()
+    control.expression = false
+    assert editor.index(control)?.is_some()
+    assert editor.index(control,true)?.is_some()
+    let _ = db.batch(editor.statements)?
+}
+
+test "mariadb schema.tests.SchemaTests.test_func_index_unsupported" {
+    provide { std.sys.Host,MariaProvider } {
+        maria_unsupported_expression(MariaIndex { name: "random_idx",column: "name",expression: true })?
+    }
+}
+
+test "mariadb schema.tests.SchemaTests.test_func_unique_constraint_unsupported" {
+    provide { std.sys.Host,MariaProvider } {
+        maria_unsupported_expression(MariaIndex { name: "func_name_uq",column: "name",expression: true,unique: true })?
+    }
+}
+
+test "mariadb schema.tests.SchemaTests.test_unsupported_transactional_ddl_disallowed" {
+    let editor = maria_author_schema()
+    editor.atomic = true
+    let result = try editor.execute("CREATE TABLE foo ()")
+    assert result is .Err(err) && err == .TransactionDDL && err.message() == "Executing DDL statements while in a transaction on databases that can't perform a rollback is prohibited."
+    assert editor.statements.is_empty()
+}
+
+test "InnoDB row locks run inside the same transaction as the update" {
+    provide { std.sys.Host,MariaProvider } {
+        let c = maria_fixture()?
+        let db = maria_extra_schema(c)?
+        defer maria_extra_close(c,db)
+        let _ = db.batch(["CREATE TABLE person(id BIGINT PRIMARY KEY,name TEXT) ENGINE=InnoDB","INSERT INTO person VALUES(1,'Ada')"])?
+        let model = Model { table: "person",fields: [Field { name: "name",kind: .Text }] }
+        let query = MariaSelect { model,fields: [.Field("name")],predicate: .Some(.Equals("id","1")) }
+        let result = query.lock(db,false,[],["SELECT @@in_transaction","UPDATE person SET name='Anne' WHERE id=1"])?
+        assert result[1].value()? == "Ada" && result[2].value()? == "1"
+        assert result[3].changed == 1
+        let saved = db.batch([query.sql()?])?
+        assert saved[0].value()? == "Anne"
+    }
+}
