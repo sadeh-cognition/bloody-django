@@ -1,0 +1,58 @@
+namespace briar
+
+/// Delete a parent across one nullable InnoDB FK with immediate RESTRICT
+/// checks. Both tables must have a signed integer id primary key. This
+/// deliberately bounded collector requires MariaDB 10.5+ for JSON_ARRAYAGG.
+/// It does not walk a recursive graph or implement database-side cascades.
+pub struct MariaNullableCascade {
+    pub parent: Model,
+    pub child: Model,
+    pub column: str,
+    pub sender: str,
+}
+
+pub struct MariaDeletion {
+    pub transaction: MariaAtomicResult,
+    pub notices: Vec<SignalReply> = [],
+}
+
+/// Without listeners direct child deletion is safe. With listeners the
+/// collector locks and remembers the related rows on the same connection,
+/// nulls the immediate FK, deletes by captured ids, then removes the parent.
+/// A capacity overflow leaves the FK intact and causes the parent deletion
+/// to fail atomically. Notify only after commit using actual RETURNING ids.
+pub fn MariaNullableCascade.delete<S: std.Storable>(relation: MariaNullableCascade, conn: MariaConnection,
+        id: i64, post_delete: Signal<i64,S>, mut state: S)
+        -> MariaDeletion needs { MariaProvider } fails { MariaError } {
+    let field = relation.child.field(relation.column) ?? fail MariaError.Invalid
+    if !field.nullable || field.kind != .Foreign(relation.parent.table.clone()) ||
+        relation.parent.table == relation.child.table || relation.sender.is_empty() { fail MariaError.Invalid }
+    let child = maria_name(relation.child.table)?
+    let parent = maria_name(relation.parent.table)?
+    let column = maria_name(relation.column)?
+    let atomic = MariaAtomicBlock {}
+    let notify = post_delete.has_listeners(.Some(relation.sender.clone()))
+    if notify {
+        // JSON contains only distinct integer primary keys. Bound count
+        // and encoded size below group_concat_max_len to prevent truncation.
+        let select = "SELECT @briar_targets := JSON_ARRAYAGG(CAST(id AS CHAR)) FROM $child WHERE $column = $id"
+        select.push(" HAVING COUNT(*) <= 4096 AND COUNT(*) * 24 + 2 <= @@SESSION.group_concat_max_len FOR UPDATE")
+        atomic.add(select)
+        atomic.add("UPDATE $child SET $column = NULL WHERE $column = $id AND JSON_CONTAINS(@briar_targets, JSON_QUOTE(CAST(id AS CHAR)))")
+        atomic.add("DELETE FROM $child WHERE $column IS NULL AND JSON_CONTAINS(@briar_targets, JSON_QUOTE(CAST(id AS CHAR))) RETURNING id")
+    } else {
+        atomic.add("DELETE FROM $child WHERE $column = $id")
+    }
+    atomic.add("DELETE FROM $parent WHERE id = $id")
+    let transaction = atomic.execute(conn)?
+    let messages: Vec<SignalReply> = []
+    if notify {
+        let deleted = transaction.operations[2]
+        for i in 0..deleted.data.len() {
+            let item = std.num.parse_i64(deleted.value(i)?) ?? fail MariaError.NonText
+            let replies = post_delete.send_robust(relation.sender,item,mut state)
+            for reply in replies { messages.push(reply.clone()) }
+        }
+    }
+    MariaDeletion { transaction: move transaction, notices: move messages }
+}

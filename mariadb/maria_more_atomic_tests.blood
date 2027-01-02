@@ -1,0 +1,53 @@
+namespace briar
+
+// From Django 5.2.20 tests/transactions/tests.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+// Both batches own a named lock until that socket closes. Wait at a bounded
+// rendezvous after taking each row lock, before the competing updates.
+priv fn maria_wait_for_peer(mut block: MariaAtomicBlock, mine: str, peer: str) fails { MariaError } {
+    let own = maria_text(mine)?
+    let other = maria_text(peer)?
+    block.add("SELECT GET_LOCK($own,1)")
+    let wait = "BEGIN NOT ATOMIC DECLARE n INT DEFAULT 0; "
+    wait.push("WHILE IS_USED_LOCK($other) IS NULL AND n < 400 DO DO SLEEP(0.01); SET n = n + 1; END WHILE; ")
+    wait.push("IF n = 400 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Peer not ready'; END IF; END")
+    block.add(wait)
+}
+
+test "mariadb transactions.tests.AtomicMySQLTests.test_implicit_savepoint_rollback" {
+    provide { std.sys.Host, MariaProvider, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let c = maria_fixture()?
+        let db = maria_extra_schema(c)?
+        defer maria_extra_close(c,db)
+        let _ = db.batch([
+            "CREATE TABLE transactions_reporter (id INTEGER NOT NULL AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB",
+            "INSERT INTO transactions_reporter (id) VALUES (1),(2)",
+        ])?
+        let tag = db.database.clone()
+        let worker = MariaAtomicBlock {}
+        worker.add("SELECT id FROM transactions_reporter WHERE id=1 FOR UPDATE")
+        maria_wait_for_peer(mut worker,"$tag-worker","$tag-main")?
+        worker.add("UPDATE transactions_reporter SET id=2 WHERE id<>1")
+        let main = MariaAtomicBlock {}
+        main.enter()
+        main.add("SELECT id FROM transactions_reporter WHERE id=2 FOR UPDATE")
+        maria_wait_for_peer(mut main,"$tag-main","$tag-worker")?
+        main.add("DO SLEEP(1)")
+        main.add("UPDATE transactions_reporter SET id=1 WHERE id<>2")
+        main.leave()?
+        let pair = scope {
+            let job = fork { try worker.execute(db) }
+            let own = try main.execute(db)
+            let other = job.join_ok()
+            (move own, move other)
+        }
+        let .Err(error) = pair.0 else { fail MariaError.Invalid }
+        assert error == .Server(1213) && error.operational_message().contains("Deadlock found")
+        let .Ok(completed) = pair.1 else { fail MariaError.Invalid }
+        assert completed.operations[0].value()? == "1"
+        assert completed.operations[3].changed == 1
+        let rows = db.batch(["SELECT id FROM transactions_reporter ORDER BY id"])?
+        assert rows[0].data == [[.Some("1")],[.Some("2")]]
+    }
+}
