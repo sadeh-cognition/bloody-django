@@ -1,0 +1,109 @@
+namespace briar
+
+// Adapted from tests/decorators/tests.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn fully_decorated(_req: WebRequest,_user: User,_arg: HtmlValue) -> Result<ViewOutput,ResponseError> {
+    let response = HttpResponse.new("<html><body>dummy</body></html>") catch { error => return .Err(error) }
+    .Ok(.Response(move response))
+}
+
+priv fn composed_etag(_req: WebRequest) -> Option<str> { .None }
+priv fn composed_modified(_req: WebRequest) -> Option<FormMoment> { .None }
+priv fn composed_pass(_user: User) -> bool { true }
+
+test "django decorators.tests.DecoratorsTest.test_attributes" {
+    provide { std.sys.Host,PasswordEngine } {
+        let source = ViewProgram.new("fully_decorated","Expected __doc__",fully_decorated)
+        source.attributes.insert("anything",.Text("Expected __dict__"))
+        let view = source.compose([
+            .Http(.RequireMethods([.Get])),.Http(ViewDecorator.require_get()),
+            .Http(ViewDecorator.require_post()),.Http(ViewDecorator.require_safe()),
+            .Http(.Condition(ViewCondition {etag: .Some(composed_etag),last_modified: .Some(composed_modified)})),
+            .Http(.VaryOnHeaders(["Accept-language"])),.Http(.VaryOnCookie),
+            .Http(ViewDecorator.cache_page(60*15)),.Http(.CacheControl([("private","")])),.Http(.NeverCache),
+            .Access(AccessPolicy.decorator(.Test(composed_pass))),.Access(AccessPolicy.decorator(.Login)),
+            .Access(AccessPolicy.decorator(.Permission("change_world"))),
+            .Access(staff_member_required("/admin/login/")),
+            .KeepLazyResponse,.KeepLazyText,.Lazy,.MarkSafe,
+        ])?
+        assert view.name == "fully_decorated"
+        assert view.docstring == "Expected __doc__"
+        assert view.attributes.get("anything")? == .Text("Expected __dict__")
+        let runtime = ViewRuntime {}
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let req = RequestFactory.new().get("/")?.web
+        let rejected = view.dispatch(mut db,req,anonymous_user(),mut runtime)?
+        assert rejected.response.status == 405 && !rejected.invoked
+        let denied: Option<ViewInvocation> = try view.prepare(req,anonymous_user())
+        assert denied.is_none()
+        let bare = source.prepare(req,anonymous_user())?
+        assert bare.response()?.text()? == "<html><body>dummy</body></html>"
+    }
+}
+
+priv fn composed_identity(_req: WebRequest,_user: User,value: HtmlValue) -> Result<ViewOutput,ResponseError> {
+    .Ok(.Text(value.clone()))
+}
+
+priv fn composed_text(text: str) -> str { "<i>$text</i>" }
+
+test "Functional view wrappers defer lazy arguments, distinguish text safety and guard the renderer" {
+    provide { std.sys.Host,PasswordEngine } {
+        let view = ViewProgram.new("identity","Returns its argument",composed_identity)
+        let runtime = ViewRuntime {}
+        let req = RequestFactory.new().get("/")?.web
+        let user = anonymous_user()
+        let plain = HtmlValue {text: "hello"}
+        let lazy = HtmlValue {text: "hello",resolve: .Some(composed_text)}
+        let kept = view.wrap(.KeepLazyText)?
+        assert !kept.prepare(req,user,plain)?.is_lazy()
+        let deferred = kept.prepare(req,user,lazy)?
+        assert deferred.is_lazy() && deferred.response()?.text()? == "&lt;i&gt;hello&lt;/i&gt;"
+        let safe = kept.wrap(.MarkSafe)?
+        assert safe.prepare(req,user,lazy)?.response()?.text()? == "<i>hello</i>"
+        assert view.wrap(.Lazy)?.prepare(req,user,plain)?.is_lazy()
+        let response = ViewProgram.new("example","",fully_decorated).wrap(.KeepLazyResponse)?
+        assert response.prepare(req,user,lazy)?.is_lazy() && !response.prepare(req,user,plain)?.is_lazy()
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let protected = safe.compose([.Http(.VaryOnCookie),.Access(AccessPolicy.decorator(.Login))])?
+        let denied = protected.dispatch(mut db,req,user,mut runtime,lazy)?
+        assert denied.response.status == 302 && !denied.invoked
+        let principal = backend_principal(mut db,"joe","safe-local-password")?
+        let ok = protected.dispatch(mut db,req,principal,mut runtime,lazy)?
+        assert ok.invoked && ok.response.status == 200
+        assert ok.response.header("Vary") == .Some("Cookie")
+    }
+}
+
+test "Composed permission and staff wrappers recheck grants even with an outer page cache" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = backend_db()?
+        defer bsqlite.Database.close(move db)
+        let principal = backend_principal(mut db,"staff")?
+        let id = std.num.parse_i64(principal.id) ?? fail bsqlite.Error.Corrupt
+        let request = RequestFactory.new().get("/private/")?.web
+        let runtime = ViewRuntime {}
+        let view = ViewProgram.new("protected","",fully_decorated).compose([
+            .Http(ViewDecorator.cache_page(900)),.Http(.VaryOnHeaders(["Accept-Language"])),
+            .Access(AccessPolicy.decorator(.Test(composed_pass))),.Access(AccessPolicy.decorator(.Login)),
+            .Access(AccessPolicy.decorator(.Permission("auth_tests.change_world"))),
+            .Access(staff_member_required("/admin/login/")),.KeepLazyResponse,.KeepLazyText,.Lazy,.MarkSafe,
+        ])?
+        let missing = view.dispatch(mut db,request,principal,mut runtime)?
+        assert !missing.invoked && missing.response.status == 302
+        assert grant_user(mut db,id,"auth_tests.change_world")?
+        let denied = view.dispatch(mut db,request,principal,mut runtime)?
+        assert denied.response.status == 302 && !denied.invoked
+        assert db_exec(mut db,"UPDATE auth_user SET is_staff=1 WHERE id=?",[principal.id.clone()])? == 1
+        let allowed = view.dispatch(mut db,request,principal,mut runtime)?
+        assert allowed.invoked && allowed.response.status == 200
+        assert std.text.from_utf8_lossy(allowed.response.body.as_bytes()) == "<html><body>dummy</body></html>"
+        assert allowed.response.header("Vary") == .Some("Accept-Language")
+        assert db_exec(mut db,"UPDATE auth_user SET is_staff=0 WHERE id=?",[principal.id.clone()])? == 1
+        let revoked = view.dispatch(mut db,request,principal,mut runtime)?
+        assert revoked.response.status == 302 && !revoked.invoked && !revoked.cache_hit
+    }
+}

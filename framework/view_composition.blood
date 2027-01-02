@@ -1,0 +1,139 @@
+namespace briar
+
+/// A typed view callable. Wrapping makes a fresh callable with a copy of the
+/// supplied function metadata, preserving the original's attribute map.
+pub enum ViewOutput { Response(HttpResponse), Text(HtmlValue) }
+
+pub enum ViewLayer {
+    Http(ViewDecorator),
+    Access(AccessPolicy),
+    Lazy,
+    KeepLazyText,
+    KeepLazyResponse,
+    MarkSafe,
+}
+
+pub struct ViewProgram {
+    pub name: str,
+    pub docstring: str = "",
+    pub attributes: Map<str,DataValue> = Map.new(),
+    priv handler: fn(WebRequest,User,HtmlValue) -> Result<ViewOutput,ResponseError>,
+    priv chain: DecoratorChain = DecoratorChain {},
+    priv guards: Vec<AccessPolicy> = [],
+    priv lazy: bool = false,
+    priv keep_text: bool = false,
+    priv keep_response: bool = false,
+    priv trusted: bool = false,
+}
+
+pub fn ViewProgram.new(name: str,docstring: str,handler: fn(WebRequest,User,HtmlValue) -> Result<ViewOutput,ResponseError>) -> ViewProgram {
+    ViewProgram {name: name.clone(),docstring: docstring.clone(),handler}
+}
+
+/// Place HTTP decorators outside access policies and output modifiers
+/// inside them. Reject interleaving instead of silently reordering calls.
+pub fn ViewProgram.wrap(view: ViewProgram,layer: ViewLayer) -> ViewProgram fails { AccessError } {
+    let output = view.clone()
+    if layer is .Http(decorator) {
+        output.chain = view.chain.wrap([decorator.clone()])
+        return move output
+    }
+    if !view.chain.entries.is_empty() { fail AccessError.InvalidConfiguration }
+    if layer is .Access(policy) {
+        output.guards.push(policy.clone())
+        return move output
+    }
+    if !view.guards.is_empty() { fail AccessError.InvalidConfiguration }
+    match layer {
+        .Lazy => output.lazy = true,
+        .KeepLazyText => output.keep_text = true,
+        .KeepLazyResponse => output.keep_response = true,
+        .MarkSafe => output.trusted = true,
+        _ => fail AccessError.InvalidConfiguration,
+    }
+    move output
+}
+
+pub fn ViewProgram.compose(view: ViewProgram,outermost_first: [ViewLayer]) -> ViewProgram fails { AccessError } {
+    let current = view.clone()
+    for i in 0..outermost_first.len {
+        let next = current.wrap(outermost_first[outermost_first.len-1-i])?
+        current = move next
+    }
+    move current
+}
+
+pub struct ViewInvocation {
+    priv handler: fn(WebRequest,User,HtmlValue) -> Result<ViewOutput,ResponseError>,
+    priv request: WebRequest,
+    priv user: User,
+    priv argument: HtmlValue,
+    priv trusted: bool,
+    priv eager: Option<ViewOutput> = .None,
+}
+
+pub fn ViewInvocation.is_lazy(call: ViewInvocation) -> bool { call.eager.is_none() }
+
+/// Deferred invocations are evaluated on every access. Text stays escaped
+/// unless the view explicitly marks its output safe. An HttpResponse
+/// already controls its content type, status, headers and body.
+pub fn ViewInvocation.render(call: ViewInvocation) -> ViewOutput fails { ResponseError } {
+    if call.eager is .Some(value) { return value.clone() }
+    let invoke = call.handler
+    let value = invoke(call.request,call.user,call.argument.materialize())?
+    if call.trusted && value is .Text(text) { return .Text(mark_safe(text)) }
+    value.clone()
+}
+
+priv fn view_prepare(view: ViewProgram,req: WebRequest,user: User,argument: HtmlValue)
+    -> ViewInvocation fails { ResponseError } {
+    let call = ViewInvocation {handler: view.handler,request: req.clone(),user: user.clone(),
+        argument: argument.clone(),trusted: view.trusted}
+    let deferred = view.lazy || ((view.keep_text || view.keep_response) && argument.resolve.is_some())
+    if !deferred {
+        let value = call.render()?
+        call.eager = .Some(move value)
+    }
+    move call
+}
+
+/// Only a bare output view may be deferred outside the dispatch boundary.
+/// An application cannot obtain the renderer behind a guard this way.
+pub fn ViewProgram.prepare(view: ViewProgram,req: WebRequest,user: User,argument: HtmlValue = HtmlValue {text: ""})
+    -> ViewInvocation fails { ResponseError,AccessError } {
+    if !view.guards.is_empty() || !view.chain.entries.is_empty() { fail AccessError.InvalidConfiguration }
+    view_prepare(view,req,user,argument)?
+}
+
+pub fn ViewInvocation.response(call: ViewInvocation) -> HttpResponse fails { ResponseError } {
+    match call.render()? {
+        .Text(text) => HttpResponse.new(text.html())?,
+        .Response(response) => response.clone(),
+    }
+}
+
+/// Pass a principal from the trusted authentication backend. AccessPolicy
+/// reloads it before granting access. Never share protected responses via
+/// the page cache, including on an authenticated cache hit.
+pub fn ViewProgram.dispatch(view: ViewProgram,mut db: bsqlite.Database,req: WebRequest,principal: User,
+    mut runtime: ViewRuntime,argument: HtmlValue = HtmlValue {text: ""}) -> ViewResult
+    needs { std.sys.Random,std.sys.Clock,std.sys.Fs,PasswordEngine } fails { AccessError,ResponseError,bsqlite.Error } {
+    let chain = if view.guards.is_empty() { view.chain.clone() } else { view.chain.wrap([.NeverCache]) }
+    let call = chain.begin(req,mut runtime)
+    if !call.needs_view() { return call.finish(mut runtime) }
+    let user = principal.clone()
+    let count = view.guards.len()
+    while count > 0 {
+        count -= 1
+        match view.guards[count].authorize(mut db,call.request,user)? {
+            .Granted(current) => user = current.clone(),
+            .Redirect(response) => {
+                let rejected = call.finish(mut runtime,.Some(response.clone()))
+                rejected.invoked = false
+                return move rejected
+            }
+        }
+    }
+    let response = view_prepare(view,call.request,user,argument)?.response()?
+    call.finish(mut runtime,.Some(response.to_http()))
+}
