@@ -11,8 +11,8 @@ The [Blood cases](../expected/diagnostic_tests.blood) use a separate temporary f
 | Excluding a list containing only NULL retains both the named and NULL rows. | Compare an empty list after NULL removal with an explicit nullable-list predicate. The latter maps NULL to IS NULL before negation. The conversion lives in the diagnostic helper. |
 | After a negative ten-second expiry, Django's signed-cookie session still contains `foo`. | Reopen a newly expired session. Check an existing valid signed cookie as a positive control, then expire it and verify its deletion response. |
 | A column in an array for an IN lookup raises TypeError during field preparation. | Build a typed array containing the real ID column, verify matching IDs 1 and 2, then compare with a literal-only control. |
-| A scalar subscript compared with an array raises SQLSTATE 42883. | Capture the actual server error for the scalar expression. Use a one-row slice of the matrix and compare equally ranked arrays. |
-| A slice applied after a scalar subscript raises SQLSTATE 42804. | Capture the actual server error, then bind both slice dimensions in one PostgreSQL expression and verify the selected rows. This checks an explicit expression, without adding a general nested-slice parser. |
+| A scalar subscript compared with an array raises SQLSTATE 42883. | Capture the actual server error for the scalar expression. Use the public [rectangle selector](postgres-arrays.md#choosing-expressions) to keep one row and compare equally ranked arrays. |
+| A slice applied after a scalar subscript raises SQLSTATE 42804. | Capture the actual server error, then bind both slice dimensions with the typed rectangle selector and verify the selected rows. This checks an explicit expression, without adding a general nested-slice parser. |
 
 ## Reproduce
 
