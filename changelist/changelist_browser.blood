@@ -1,0 +1,142 @@
+namespace briar
+
+// Adapted from django/views/templates/i18n_catalog.js,
+// django/contrib/admin/static/admin/js/nav_sidebar.js, and Django form views.
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// Add Django's formatting and interpolation helpers to the native gettext
+/// runtime. Use trusted catalog packages and the resolved request locale.
+pub fn JavaScriptCatalog.browser_script(view: JavaScriptCatalog,req: WebRequest)
+    -> http.Response fails { ResponseError,TemplateError,CatalogError } {
+    let source = view.get(req)?.text()?
+    let language = if req.language.is_empty() { view.source.default_language.clone() } else { req.language.clone() }
+    let definitions = browser_formats(language)
+    let keys = definitions.keys()
+    keys.sort()
+    let entries: Vec<(str,JsonDatum)> = []
+    for key in keys {
+        let value = definitions.get_cloned(key) ?? fail CatalogError.InvalidFormat
+        entries.push((key.clone(),catalog_json_format(value)?))
+    }
+    let data = DjangoJSONEncoder {}.encode(.Object(move entries))?
+    let formats = data.replace("<","\\u003c").replace(">","\\u003e").replace("&","\\u0026")
+    source.push("globalThis.django.formats = $formats;\n")
+    source.push(r#"
+((scope, django) => {
+    django.interpolate = function (format, values, named) {
+        if (named) return format.replace(/%\((\w+)\)s/g, (_, key) => String(values[key]));
+        return format.replace(/%s/g, () => String(values.shift()));
+    };
+    django.gettext_noop = message => message;
+    django.get_format = function (key) {
+        return Object.prototype.hasOwnProperty.call(django.formats, key) ? django.formats[key] : key;
+    };
+    for (const key of ['get_format', 'interpolate', 'gettext_noop']) scope[key] = django[key];
+    django.jsi18n_initialized = true;
+})(globalThis, globalThis.django);
+"#)
+    http.Response.text(200,move source).with_content_type("text/javascript; charset=utf-8")
+        .with_header("Cache-Control","private, no-store").with_header("Vary","Accept-Language, Cookie")
+}
+
+/// Bind an existing row in a view-authorized queryset using ModelForm.
+/// Check the redirect before any write. Values pass through the browser's
+/// normal textarea and URL-encoded POST handling without newline rewriting.
+pub fn ModelForm.update_page(mut db: bsqlite.Database,req: WebRequest,scope: QuerySet,id: i64,
+    options: ModelFormOptions,template: str,success_url: str)
+    -> http.Response needs { std.sys.Fs } fails { bsqlite.Error,ModelFormError,TemplateError } {
+    if req.method != .Get && req.method != .Post { return http.Response.wrong_method("GET, POST") }
+    if !local_location(success_url) { return http.Response.status(400) }
+    let form = ModelForm.edit(mut db,scope,id,options) catch {
+        bsqlite.Error.NotFound => return http.Response.status(404),
+        other => fail other,
+    }
+    if req.method == .Post {
+        form.bind(mut db,req.post.entries())?
+        if form.is_valid() {
+            let _ = form.save(mut db)?
+            return redirect_to(success_url)
+        }
+    }
+    let ctx = Context.new()
+    ctx.set("csrf_token",req.csrf_token)
+    ctx.set_safe("form.as_p",form.render(.Paragraph))
+    ctx.set_safe("form",form.render())
+    let html = Templates.new().render_source(template,ctx)?
+    add_csrf_cookie(page(200,move html),req.csrf_secret,req.secure)
+}
+
+/// Serve this script from the site's own registered static URL. Adds controls
+/// only inside the staff-only navigation rendered by AdminPortal.read.
+pub fn AdminPortal.sidebar_script() -> http.Response {
+    http.Response.ok(r#"
+(() => {
+    'use strict';
+    const panel = document.getElementById('nav-sidebar');
+    const main = document.getElementById('main');
+    if (!panel || !main || document.getElementById('toggle-nav-sidebar')) return;
+    const visibility = 'django.admin.navSidebarIsOpen';
+    const term = 'django.admin.navSidebarFilterValue';
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.id = 'toggle-nav-sidebar';
+    toggle.setAttribute('aria-controls', panel.id);
+    toggle.setAttribute('aria-label', 'Toggle navigation');
+    toggle.textContent = '☰';
+    panel.before(toggle);
+    function show(value) {
+        main.classList.toggle('shifted', value);
+        panel.hidden = !value;
+        panel.setAttribute('aria-expanded', String(value));
+        toggle.setAttribute('aria-expanded', String(value));
+    }
+    let initial = true;
+    try { initial = localStorage.getItem(visibility) !== 'false'; } catch {}
+    show(initial);
+    toggle.addEventListener('click', () => {
+        show(panel.hidden);
+        try { localStorage.setItem(visibility, String(!panel.hidden)); } catch {}
+    });
+    const search = document.createElement('input');
+    search.type = 'search';
+    search.id = 'nav-filter';
+    search.setAttribute('aria-label', 'Filter navigation items');
+    panel.prepend(search);
+    function filter() {
+        const query = search.value.toLowerCase();
+        let hits = 0;
+        for (const item of panel.querySelectorAll('th[scope=row] a')) {
+            const hit = item.textContent.toLowerCase().includes(query);
+            item.closest('tr').hidden = !hit;
+            if (hit) hits++;
+        }
+        search.classList.toggle('no-results', !!query && hits === 0);
+        try { sessionStorage.setItem(term, query); } catch {}
+    }
+    search.addEventListener('input', filter);
+    search.addEventListener('change', filter);
+    search.addEventListener('keyup', event => {
+        if (event.key === 'Escape') { search.value = ''; filter(); }
+    });
+    try { search.value = sessionStorage.getItem(term) || ''; } catch {}
+    if (search.value) filter();
+})();
+"#).with_content_type("text/javascript; charset=utf-8").with_header("X-Content-Type-Options","nosniff")
+}
+
+/// Add an external, CSP-compatible script to the portal's own HTML layout.
+/// The portal owns view permissions, app discovery and navigation links.
+pub fn AdminPortal.read_with_sidebar(portal: AdminPortal,req: WebRequest,mut db: bsqlite.Database,
+    script_url: str = "/static/admin/js/nav_sidebar.js") -> http.Response
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    if !local_location(script_url) { return http.Response.status(400) }
+    let result = portal.read(req,mut db)?
+    let response = move result.response
+    if !portal.enable_nav_sidebar || response.status != 200 || req.method != .Get { return move response }
+    let page_text = std.text.from_utf8_lossy(response.body.as_bytes())
+    if !page_text.contains("<nav class=\"sticky\" id=\"nav-sidebar\"") { return move response }
+    let end = "<script src=\"${html_escape(script_url)}\" defer></script></head>"
+    response.body = .Text(page_text.replace("</head>",end))
+    move response
+}

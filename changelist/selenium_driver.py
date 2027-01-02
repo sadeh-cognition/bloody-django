@@ -14,12 +14,13 @@ from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
-from selenium.webdriver.support.ui import Select
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import Select, WebDriverWait
 
 
 def execute(driver, origin, commands):
     observations = []
-    for operation, *args in commands:
+    for index, (operation, *args) in enumerate(commands):
         if operation == "get":
             path, = args
             if (not path.startswith("/") or path.startswith("//") or "\\" in path
@@ -32,6 +33,16 @@ def execute(driver, origin, commands):
             continue
         if operation == "back":
             driver.back()
+            continue
+        if operation in ("local-value", "session-value", "clear-local"):
+            key, = args
+            if operation == "clear-local":
+                driver.execute_script("localStorage.removeItem(arguments[0])", key)
+            else:
+                script = ("return localStorage.getItem(arguments[0])" if operation == "local-value"
+                          else "return sessionStorage.getItem(arguments[0])")
+                value = driver.execute_script(script, key)
+                observations.append([value if value is not None else "<missing>"])
             continue
         if operation in ("dismiss", "accept"):
             alert = driver.switch_to.alert
@@ -53,7 +64,14 @@ def execute(driver, origin, commands):
         if not nodes:
             raise LookupError(f"Missing element for {operation}: {css}")
         if operation == "click":
+            # Django's admin_login() waits for the old document to be
+            # replaced before reading the destination. Chrome may finish a
+            # click before the response to a form POST has been committed.
+            wait_for_post = (commands[index + 1:index + 2] == [["path"]]
+                             and nodes[0].get_property("type") == "submit")
             nodes[0].click()
+            if wait_for_post:
+                WebDriverWait(driver, 12, poll_frequency=0.05).until(EC.staleness_of(nodes[0]))
         elif operation == "shift":
             ActionChains(driver).key_down(Keys.SHIFT).click(nodes[0]).key_up(Keys.SHIFT).perform()
         elif operation == "type":
@@ -61,6 +79,11 @@ def execute(driver, origin, commands):
             nodes[0].send_keys(params[0])
         elif operation == "select":
             Select(nodes[0]).select_by_value(params[0])
+        elif operation == "valid":
+            observations.append([str(driver.execute_script(
+                "return arguments[0].checkValidity()", node)).lower() for node in nodes])
+        elif operation == "tag":
+            observations.append([node.tag_name for node in nodes])
         elif operation == "text":
             observations.append([node.text for node in nodes])
         elif operation == "displayed":

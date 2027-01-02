@@ -28,6 +28,16 @@ ROOT = Path(__file__).resolve().parents[1]
 COMPAT = ROOT / "compatibility"
 BASELINE = COMPAT / "audits" / "selenium-42e6c3b.csv"
 SCOPE = "admin_changelist.tests.SeleniumTests."
+EXTRA_METHODS = frozenset({
+    "admin_views.test_nav_sidebar.SeleniumTests.test_sidebar_can_be_closed",
+    "admin_views.test_nav_sidebar.SeleniumTests.test_sidebar_filter_persists",
+    "admin_views.test_nav_sidebar.SeleniumTests.test_sidebar_starts_open",
+    "admin_views.test_nav_sidebar.SeleniumTests.test_sidebar_state_persists",
+    "forms_tests.field_tests.test_floatfield.FloatFieldHTMLTest.test_float_field_rendering_passes_client_side_validation",
+    "forms_tests.tests.test_widgets.LiveWidgetTests.test_textarea_trailing_newlines",
+    "view_tests.tests.test_i18n.I18nSeleniumTests.test_javascript_gettext",
+    "view_tests.tests.test_i18n.I18nSeleniumTests.test_multiple_catalogs",
+})
 SELENIUM = "4.55.0"
 BROWSER = "153.0.8010.12"
 BASE = f"https://storage.googleapis.com/chrome-for-testing-public/{BROWSER}/linux64/"
@@ -101,9 +111,13 @@ def environment(work, zip_dir=None):
     return env
 
 
+def in_scope(label):
+    return label.startswith(SCOPE) or label in EXTRA_METHODS
+
+
 def names():
     with BASELINE.open(encoding="utf-8", newline="") as stream:
-        rows = [r for r in csv.DictReader(stream) if r["defining_method"].startswith(SCOPE)]
+        rows = [r for r in csv.DictReader(stream) if in_scope(r["defining_method"])]
     labels = sorted({row["defining_method"] for row in rows})
     confirm(labels, rows, [])
     return labels
@@ -112,7 +126,9 @@ def names():
 def confirm(labels, results, reasons):
     expected = [(name, name, "passed") for name in sorted(labels)]
     observed = sorted((r["runtime_name"], r["defining_method"], r["python"]) for r in results)
-    if len(set(labels)) != 10 or len(labels) != 10 or observed != expected or reasons:
+    if (len(set(labels)) != 10 + len(EXTRA_METHODS) or len(labels) != len(set(labels))
+            or not EXTRA_METHODS.issubset(labels) or not all(map(in_scope, labels))
+            or observed != expected or reasons):
         raise ValueError(f"Missing, duplicate, skipped or unexpected changelist cases: {observed!r}")
 
 
