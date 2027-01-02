@@ -1,0 +1,99 @@
+namespace briar
+
+// Adapted from django/db/models/sql/compiler.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// An insert/update record containing bound values and SQL expressions.
+/// A fresh record has no old column values. After insertion the same object
+/// can use column references to perform server-side updates.
+pub struct ExpressionRecord {
+    priv model: Model,
+    priv label: str,
+    priv fields: Vec<(str,DbExpr)> = [],
+    priv key: Option<i64> = .None,
+}
+
+pub fn Model.expression_record(model: Model,label: str,fields: [(str,DbExpr)] = [])
+    -> ExpressionRecord fails { bsqlite.Error } {
+    let _ = model.create_sql()?
+    let result = ExpressionRecord { model: model.clone(),label: label.clone() }
+    for (name,value) in fields { result.set(name,value)? }
+    result
+}
+
+pub fn ExpressionRecord.set(mut row: ExpressionRecord,name: str,value: DbExpr) fails { bsqlite.Error } {
+    if name == "id" || row.model.field(name).is_none() { fail bsqlite.Error.Usage }
+    for i in 0..row.fields.len() {
+        if row.fields[i].0 == name { row.fields[i] = (name.clone(),value.clone()); return }
+    }
+    row.fields.push((name.clone(),value.clone()))
+}
+
+priv fn insert_expression_description(record: ExpressionRecord,expr: DbExpr) -> str fails { bsqlite.Error } {
+    let terms: Vec<str> = []
+    for step in expr.steps {
+        match step {
+            .Column(name) => terms.push("Col(${record.model.table}, ${record.label}.$name)"),
+            .Value(v) => {
+                let text = match v {
+                    .Int(n) => "$n",.Real(n) => "$n",.Null => "None",
+                    .Text(bytes) => quoted_mapping_text(std.text.from_utf8_lossy(bytes)),
+                    .Blob(_) => "<binary>",
+                }
+                terms.push("Value($text)")
+            },
+            .Apply(function,arity) => {
+                if terms.len() < arity { fail bsqlite.Error.Usage }
+                let parts: Vec<str> = []
+                let start = terms.len()-arity
+                for i in start..terms.len() { parts.push(terms[i].clone()) }
+                for _ in 0..arity { let _ = terms.pop() ?? fail bsqlite.Error.Usage }
+                let op = match function {
+                    .Add => " + ",.Subtract => " - ",.Multiply => " * ",.Divide => " / ",_ => "",
+                }
+                if op.is_empty() {
+                    let symbol = db_function_symbol(function) ?? "Expression"
+                    let kind = std.text.upper(symbol[0..1])
+                    let rest = std.text.lower(symbol[1..symbol.len()])
+                    let inputs = std.text.join(parts,", ")
+                    terms.push("$kind$rest($inputs)")
+                } else { terms.push(std.text.join(parts,op)) }
+            },
+        }
+    }
+    if terms.len() != 1 { fail bsqlite.Error.Usage }
+    terms[0].clone()
+}
+
+pub fn ExpressionRecord.save(mut record: ExpressionRecord,mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error,DbFunctionError,OrmValidationError } {
+    if record.key is .Some(pk) {
+        let q = record.model.objects()
+        q.filter("id",.Eq,"$pk")
+        if q.functions().update(mut db,record.fields)? != 1 { fail bsqlite.Error.NotFound }
+        return pk
+    }
+    let columns: Vec<str> = []
+    let slots: Vec<str> = []
+    let args: Vec<bsqlite.OwnedVal> = []
+    for (field,expression) in record.fields {
+        let compiled = db_function_compile(record.model,expression,mut args)?
+        for step in expression.steps {
+            if step is .Column(_) {
+                let repr = insert_expression_description(record,expression)?
+                fail OrmValidationError.ValueError("Failed to insert expression \"$repr\" on ${record.label}.$field. F() expressions can only be used to update, not to insert.")
+            }
+        }
+        columns.push(db_name(field)?)
+        slots.push(compiled.sql.clone())
+    }
+    let table = db_name(record.model.table)?
+    let names = std.text.join(columns,", ")
+    let values = std.text.join(slots,", ")
+    let sql = if names.is_empty() { "INSERT INTO $table DEFAULT VALUES" }
+        else { "INSERT INTO $table ($names) VALUES ($values)" }
+    let _ = db.exec_params(sql,args)?
+    let key = db.last_insert_rowid()
+    record.key = .Some(key)
+    key
+}

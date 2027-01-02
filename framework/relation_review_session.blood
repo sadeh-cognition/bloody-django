@@ -1,0 +1,287 @@
+namespace briar
+
+/// Identity of one loaded object within one request. Independently fetched
+/// instances with identical primary keys still have distinct references.
+@derive(Copy, std.Eq)
+pub struct RelationRef { priv session: u64, priv position: u64 }
+
+@derive(std.Eq)
+pub struct ParentKey {
+    priv child: Model,
+    priv parent: Model,
+    priv name: str,
+    priv field: str,
+    priv target: str,
+    priv unique: bool,
+}
+
+/// An ordinary FK or a natural key targeting a unique column. For a natural
+/// key, install a matching REFERENCES clause on the underlying SQLite table.
+pub fn Model.parent_key(child: Model, name: str, field: str, parent: Model, target: str = "id") -> ParentKey
+    fails { bsqlite.Error } {
+    prefetch_name(name)?
+    if child.field(name).is_some() && name != field { fail bsqlite.Error.Usage }
+    let source = child.field(field) ?? fail bsqlite.Error.Usage
+    if target == "id" {
+        let _ = prefetch_fk(child,field,parent)?
+    } else {
+        let _ = child.create_sql()?
+        let _ = parent.create_sql()?
+        let dest = parent.field(target) ?? fail bsqlite.Error.Usage
+        if !dest.unique || dest.kind != source.kind { fail bsqlite.Error.Mismatch }
+    }
+    ParentKey { child: child.clone(),parent: parent.clone(),name: name.clone(),
+        field: field.clone(),target: target.clone(),unique: source.unique }
+}
+
+priv struct RelationLink { child: RelationRef, key: ParentKey, parent: RelationRef }
+
+priv struct ReverseLink { parent: RelationRef, key: ParentKey, child: Option<RelationRef> }
+
+/// A short-lived object graph. Use one session per connection and drop the
+/// graph after rollback or any external update that invalidates snapshots.
+pub struct RelationSession {
+    priv identity: u64,
+    priv rows: Vec<DbInstance> = [],
+    priv links: Vec<RelationLink> = [],
+    priv reverse_cache: Vec<ReverseLink> = [],
+    priv statements: u64 = 0,
+}
+
+pub fn RelationSession.open() -> RelationSession needs { std.sys.Random } fails { InstanceError } {
+    let bytes = std.sys.Random.bytes(8) ?? fail InstanceError.Invalid("Cannot initialize session.")
+    let id: u64 = 0
+    for byte in bytes { id = id * 256 + byte.to_u64() }
+    RelationSession { identity: id }
+}
+
+pub fn RelationSession.queries(session: RelationSession) -> u64 { session.statements }
+
+priv fn relation_validate(session: RelationSession, item: RelationRef) fails { InstanceError } {
+    if item.session != session.identity || item.position >= session.rows.len() {
+        fail InstanceError.Invalid("Invalid object reference for this session.")
+    }
+}
+
+pub fn RelationSession.record(session: RelationSession, item: RelationRef) -> DbInstance fails { InstanceError } {
+    relation_validate(session,item)?
+    session.rows[item.position].clone()
+}
+
+priv fn relation_check(session: RelationSession, item: RelationRef, model: Model) fails { InstanceError } {
+    relation_validate(session,item)?
+    if session.rows[item.position].state.scope.model != model {
+        fail InstanceError.Invalid("Object reference belongs to a different model.")
+    }
+}
+
+priv fn relation_track(mut session: RelationSession, row: DbInstance) -> RelationRef {
+    let item = RelationRef { session: session.identity,position: session.rows.len() }
+    session.rows.push(row.clone())
+    item
+}
+
+pub fn RelationSession.make(mut session: RelationSession, model: Model, values: [(str,str)] = [],
+    nulls: [str] = []) -> RelationRef fails { InstanceError,bsqlite.Error } {
+    relation_track(mut session,model.instance(values,[],nulls)?)
+}
+
+priv fn reverse_remember(mut session: RelationSession, owner: RelationRef, key: ParentKey, child: Option<RelationRef>) {
+    if !key.unique { return }
+    for i in 0..session.reverse_cache.len() {
+        if session.reverse_cache[i].parent == owner && session.reverse_cache[i].key == key {
+            session.reverse_cache[i].child = child
+            return
+        }
+    }
+    session.reverse_cache.push(ReverseLink { parent: owner,key: key.clone(),child })
+}
+
+priv fn relation_remember(mut session: RelationSession, child: RelationRef, key: ParentKey, parent: RelationRef) {
+    for index in 0..session.links.len() {
+        if session.links[index].child == child && session.links[index].key == key {
+            let previous = session.links[index].parent
+            if previous != parent && key.unique {
+                for j in 0..session.reverse_cache.len() {
+                    let entry = session.reverse_cache[j]
+                    if entry.parent == previous && entry.key == key && entry.child == .Some(child) {
+                        session.reverse_cache[j].child = .None
+                    }
+                }
+            }
+            session.links[index].parent = parent
+            reverse_remember(mut session,parent,key,.Some(child))
+            return
+        }
+    }
+    session.links.push(RelationLink { child,key: key.clone(),parent })
+    reverse_remember(mut session,parent,key,.Some(child))
+}
+
+pub fn RelationSession.set_parent(mut session: RelationSession, child: RelationRef, key: ParentKey,
+    parent: RelationRef) fails { InstanceError,bsqlite.Error } {
+    relation_check(session,child,key.child)?
+    relation_check(session,parent,key.parent)?
+    if session.rows[parent.position].persisted() {
+        let value = instance_cell(session.rows[parent.position].state,key.target)? ?? fail InstanceError.Missing(key.target.clone())
+        session.rows[child.position].assign(key.field,value)?
+    } else {
+        session.rows[child.position].set_null(key.field)?
+    }
+    relation_remember(mut session,child,key,parent)
+}
+
+pub fn RelationSession.set_reverse(mut session: RelationSession, parent: RelationRef, key: ParentKey,
+    child: RelationRef) fails { InstanceError,bsqlite.Error } {
+    if !key.unique { fail InstanceError.Invalid("Cannot assign a collection to a single object.") }
+    session.set_parent(child,key,parent)?
+}
+
+pub fn RelationSession.save(mut session: RelationSession, mut db: bsqlite.Database, item: RelationRef)
+    needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,OrmValidationError } {
+    let row = session.record(item)?
+    for link in session.links {
+        if link.child != item { continue }
+        let parent = session.rows[link.parent.position]
+        if !parent.persisted() { validate_unsaved_related_save(link.key.name)? }
+        let value = instance_cell(parent.state,link.key.target)? ?? fail InstanceError.Missing(link.key.target.clone())
+        row.assign(link.key.field,value)?
+    }
+    let before = row.queries()
+    row.save(mut db)?
+    session.statements += row.queries() - before
+    session.rows[item.position] = move row
+}
+
+/// Invalid references and failed INSERTs never publish a reverse association.
+pub fn RelationSession.create_child(mut session: RelationSession, mut db: bsqlite.Database, parent: RelationRef,
+    key: ParentKey, values: [(str,str)] = []) -> RelationRef
+    needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,OrmValidationError } {
+    relation_check(session,parent,key.parent)?
+    let owner = session.rows[parent.position]
+    if !owner.persisted() { validate_unsaved_related_save(key.name)? }
+    let value = instance_cell(owner.state,key.target)? ?? fail InstanceError.Missing(key.target.clone())
+    let row = key.child.instance(values)?
+    row.assign(key.field,value)?
+    row.save(mut db)?
+    session.statements += row.queries()
+    let child = relation_track(mut session,row)
+    relation_remember(mut session,child,key,parent)
+    child
+}
+
+/// A reverse-manager queryset keeps the *actual* parents it was built from.
+/// OR composition can admit rows belonging to just one side. Attach an
+/// instance to a result only when its referenced column really matches.
+pub struct KnownQuery {
+    priv model: Model,
+    priv condition: Q,
+    priv parents: Vec<(ParentKey,RelationRef)> = [],
+}
+
+pub fn RelationSession.children(session: RelationSession, parent: RelationRef, key: ParentKey)
+    -> KnownQuery fails { bsqlite.Error,InstanceError } {
+    relation_check(session,parent,key.parent)?
+    let owner = session.rows[parent.position]
+    if !owner.persisted() { fail InstanceError.NotFound }
+    let value = instance_cell(owner.state,key.target)? ?? fail InstanceError.NotFound
+    KnownQuery { model: key.child.clone(),condition: Q.compare(key.field,.Eq,value),parents: [(key.clone(),parent)] }
+}
+
+pub fn KnownQuery.combine(left: KnownQuery, join: Connector, right: KnownQuery) -> KnownQuery fails { InstanceError } {
+    if left.model != right.model { fail InstanceError.Invalid("Cannot combine queries on two different base models.") }
+    let combined = left.clone()
+    combined.condition.extend(join,right.condition)
+    for (key,owner) in right.parents { combined.parents.push((key.clone(),owner)) }
+    combined
+}
+
+pub fn KnownQuery.filter(query: KnownQuery, condition: Q) -> KnownQuery {
+    let output = query.clone()
+    output.condition.extend(.And,condition)
+    output
+}
+
+pub fn KnownQuery.get(query: KnownQuery, mut db: bsqlite.Database, mut session: RelationSession, first: bool = false)
+    -> RelationRef needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,DbFunctionError } {
+    for (key,owner) in query.parents { relation_check(session,owner,key.parent)? }
+    let plan = query.model.objects().load_plan()?.filter(query.condition)
+    session.statements += 1
+    let row = if first { plan.first(mut db)? ?? fail InstanceError.NotFound } else { plan.get(mut db)? }
+    let child = relation_track(mut session,row)
+    for (key,parent) in query.parents {
+        let target = instance_cell(session.rows[parent.position].state,key.target)?
+        if target.is_some() && target == instance_cell(row.state,key.field)? {
+            relation_remember(mut session,child,key,parent)
+        }
+    }
+    child
+}
+
+/// Get a parent, optionally fetching its one-to-one child in the same SQL.
+pub fn RelationSession.get_parent(mut session: RelationSession, mut db: bsqlite.Database, key: ParentKey,
+    pk: i64, select_related: str = "") -> RelationRef needs { std.sys.Fs }
+    fails { bsqlite.Error,InstanceError,DbFunctionError } {
+    let links: Vec<DbRelation> = []
+    if !select_related.is_empty() {
+        if key.target != "id" || !key.unique { fail InstanceError.Invalid("A unique primary-key relation is required.") }
+        links.push(DbRelation.reverse(key.parent,select_related,key.child,key.field)?)
+    }
+    let plan = key.parent.objects().load_plan(links)?
+    if !select_related.is_empty() { plan = plan.select_related([select_related.clone()])? }
+    session.statements += 1
+    let owner = plan.by_pk(mut db,pk)?
+    let parent = relation_track(mut session,owner)
+    for (_,state) in owner.related_rows {
+        if state is .Some(entry) {
+            let child = relation_track(mut session,DbInstance { state: entry.clone() })
+            relation_remember(mut session,child,key,parent)
+        } else {
+            reverse_remember(mut session,parent,key,.None)
+        }
+    }
+    parent
+}
+
+pub fn RelationSession.reverse_one(mut session: RelationSession, mut db: bsqlite.Database, parent: RelationRef,
+    key: ParentKey) -> RelationRef needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,DbFunctionError } {
+    if !key.unique { fail InstanceError.Invalid("Expected a one-to-one relation.") }
+    relation_check(session,parent,key.parent)?
+    for link in session.reverse_cache {
+        if link.key == key && link.parent == parent { return link.child ?? fail InstanceError.NotFound }
+    }
+    let related = session.children(parent,key)?
+    related.get(mut db,mut session) catch {
+        InstanceError.Missing(_) => {
+            reverse_remember(mut session,parent,key,.None)
+            fail InstanceError.NotFound
+        },
+        err => fail err,
+    }
+}
+
+pub fn RelationSession.parent(mut session: RelationSession, mut db: bsqlite.Database, child: RelationRef,
+    key: ParentKey) -> RelationRef needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,DbFunctionError } {
+    relation_check(session,child,key.child)?
+    for link in session.links {
+        if link.key == key && link.child == child { return link.parent }
+    }
+    let id = instance_cell(session.rows[child.position].state,key.field)? ?? fail InstanceError.Missing(key.name.clone())
+    let plan = key.parent.objects().load_plan()?.filter(Q.compare(key.target,.Eq,id))
+    session.statements += 1
+    let parent = relation_track(mut session,plan.get(mut db)?)
+    relation_remember(mut session,child,key,parent)
+    parent
+}
+
+/// The typed equivalent of attribute probing. Connection, configuration
+/// and other database failures must not be interpreted as attribute absence.
+pub fn RelationSession.has_parent(mut session: RelationSession, mut db: bsqlite.Database, child: RelationRef,
+    key: ParentKey) -> bool needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,DbFunctionError } {
+    let _ = session.parent(mut db,child,key) catch {
+        InstanceError.Missing(_) => return false,
+        InstanceError.NotFound => return false,
+        err => fail err,
+    }
+    true
+}

@@ -1,0 +1,197 @@
+namespace briar
+
+/// Compatibility warnings are collected per caller. Blood has no Python
+/// stack inspection. Supply the call site's file path at the application
+/// boundary and keep this sink across helper calls and async operations.
+pub struct OrmWarnings {
+    pub source: str,
+    pub emitted: Vec<OverrideWarning> = [],
+}
+
+priv fn orm_deprecation(mut sink: OrmWarnings, message: str) {
+    sink.emitted.push(OverrideWarning { category: "RemovedInDjango60Warning",
+        filename: sink.source.clone(),message: message.clone() })
+}
+
+/// Compatibility for the older single-queryset API. The actual work goes
+/// through the same relation, scope and model checks as the plural API.
+pub fn DbRelation.get_prefetch_queryset(edge: DbRelation, mut sink: OrmWarnings, instances: QuerySet,
+    queryset: Option<QuerySet> = .None) -> PrefetchQuery fails { OrmValidationError } {
+    orm_deprecation(mut sink,"get_prefetch_queryset() is deprecated. Use get_prefetch_querysets() instead.")
+    let target = queryset.clone() ?? edge.target.objects()
+    edge.get_prefetch_querysets(instances,[target])?
+}
+
+/// Descriptor hooks for applications supporting both versions of the API.
+/// A singular hook is only called when the plural hook is absent.
+pub struct PrefetchDescriptor {
+    pub edge: DbRelation,
+    pub modern: Option<fn(DbRelation,QuerySet,Vec<QuerySet>) -> Result<PrefetchQuery,OrmValidationError>> = .None,
+    pub legacy: Option<fn(DbRelation,QuerySet,Option<QuerySet>) -> Result<PrefetchQuery,OrmValidationError>> = .None,
+}
+
+pub fn PrefetchDescriptor.prefetch_one_level(descriptor: PrefetchDescriptor, mut db: bsqlite.Database,
+    rows: [FetchedRow], lookup: Prefetch) -> (Vec<FetchedRow>,Vec<Prefetch>)
+    needs { std.sys.Fs } fails { bsqlite.Error,PrefetchError,OrmValidationError } {
+    let edge = descriptor.edge
+    if lookup.path != edge.name { fail PrefetchError.Invalid("The lookup must name the supplied descriptor.") }
+    let base = edge.owner.objects()
+    let custom: Vec<QuerySet> = []
+    let resolved = if descriptor.modern is .Some(many) {
+        if lookup.queryset is .Some(query) { custom.push(query.clone()) }
+        many(edge,base,custom)
+    } else if descriptor.legacy is .Some(one) {
+        one(edge,base,lookup.queryset)
+    } else { fail PrefetchError.Invalid("Missing prefetch descriptor hook.") }
+    let plan = match resolved { .Ok(value) => value.clone(),.Err(error) => fail error.clone() }
+    if plan.base.model != edge.owner || plan.lookups.is_empty() || plan.lookups[0].path != edge.name {
+        fail PrefetchError.Invalid("A descriptor must return the requested relation.")
+    }
+    let target = plan.lookups[0].clone()
+    target.to_attr = lookup.to_attr.clone()
+    let prefix = "${edge.name}__"
+    let additional: Vec<Prefetch> = []
+    for i in 1..plan.lookups.len() {
+        let child = plan.lookups[i].clone()
+        if !child.path.starts_with(prefix) { fail PrefetchError.Invalid("Additional lookups must descend from the requested relation.") }
+        child.path = child.path[prefix.len()..child.path.len()].clone()
+        additional.push(move child)
+    }
+    let result = prefetch_related_objects(mut db,edge.owner,rows,[edge.clone()],[target])?
+    (result.levels[0].targets.clone(),additional)
+}
+
+priv fn prefetch_same_keys(a: DbRelation, b: DbRelation) -> bool {
+    if a.target != b.target || a.scope != b.scope { return false }
+    match a.edge {
+        .Forward(fk) => b.edge is .Forward(key) && fk == key,
+        .Reverse(fk,unique) => b.edge is .Reverse(key,one) && fk == key && unique == one,
+        .Through(link) => b.edge is .Through(other) && link.link == other.link &&
+            link.local == other.local && link.remote == other.remote,
+    }
+}
+
+priv fn manager_destination(spec: Prefetch) -> str {
+    if spec.to_attr.is_empty() { return spec.path.clone() }
+    let parts = spec.path.split("__")
+    if parts.is_empty() { return spec.to_attr.clone() }
+    parts[parts.len() - 1] = spec.to_attr.clone()
+    std.text.join(parts,"__")
+}
+
+/// Apply a model's default manager once per relation path. All child
+/// lookups are planned together before fetching any rows. Explicitly
+/// supplied querysets win over manager defaults. Reject unbounded cycles.
+pub fn PrefetchQuery.with_default_managers(plan: PrefetchQuery, defaults: [PrefetchQuery])
+    -> PrefetchQuery fails { PrefetchError } {
+    let output = plan.clone()
+    let done: Vec<str> = []
+    for manager in defaults {
+        if done.contains(manager.base.model.table) { fail PrefetchError.Invalid("Duplicate default manager.") }
+        if !manager.joined.is_empty() { fail PrefetchError.Invalid("A prefetch manager cannot supply joined fields.") }
+        done.push(manager.base.model.table.clone())
+        for edge in manager.relations {
+            if prefetch_lookup(output,edge.owner,edge.name)? is .Some(existing) {
+                if !prefetch_same_keys(edge,existing) {
+                    fail PrefetchError.Invalid("Conflicting default manager relation '${edge.owner.table}.${edge.name}'.")
+                }
+            } else { output.relations.push(edge.clone()) }
+        }
+    }
+    done = []
+    loop {
+        let steps = prefetch_plan(output)?
+        let missing: Option<u64> = .None
+        for i in 0..steps.len() {
+            if !done.contains(steps[i].path) { missing = .Some(i); break }
+        }
+        let .Some(index) = missing else { break }
+        let step = steps[index]
+        done.push(step.path.clone())
+        if step.joined { continue }
+        let explicit = false
+        for lookup in output.lookups {
+            if manager_destination(lookup) == step.path && lookup.queryset.is_some() { explicit = true }
+        }
+        if explicit { continue }
+        for manager in defaults {
+            if manager.base.model != step.relation.target { continue }
+            if step.path.split("__").len() > 32 || output.lookups.len() > 512 {
+                fail PrefetchError.Invalid("Cyclic or excessive manager prefetch graph.")
+            }
+            // Insert this custom query ahead of any path which would
+            // implicitly register the same step using an unrestricted base.
+            let lookups: Vec<Prefetch> = []
+            let inserted = false
+            for lookup in output.lookups {
+                let destination = manager_destination(lookup)
+                if !inserted && destination == step.path {
+                    lookups.push(Prefetch.using(lookup.path,manager.base,lookup.to_attr))
+                    inserted = true
+                    continue
+                }
+                if !inserted && destination.starts_with("${step.path}__") {
+                    lookups.push(Prefetch.using(step.path,manager.base))
+                    inserted = true
+                }
+                lookups.push(lookup.clone())
+            }
+            if !inserted { fail PrefetchError.Invalid("Unsupported default manager alias.") }
+            for child in manager.lookups {
+                let expanded = child.clone()
+                expanded.path = "${step.path}__${child.path}"
+                lookups.push(move expanded)
+            }
+            output.lookups = move lookups
+        }
+    }
+    output
+}
+
+pub struct RelatedInstances {
+    pub owner: RelationRef,
+    pub children: Vec<RelationRef>,
+}
+
+pub fn RelationSession.parent_cached(session: RelationSession, child: RelationRef, key: ParentKey)
+    -> bool fails { InstanceError } {
+    relation_check(session,child,key.child)?
+    for link in session.links {
+        if link.key == key && link.child == child { return true }
+    }
+    false
+}
+
+/// Retrieve a parent, its reverse FK objects and an optional nested
+/// projection back to that parent. Explicit nested projections take
+/// precedence over automatic parent cache population.
+pub fn InstancePlan.first_with_children(owners: InstancePlan, mut db: bsqlite.Database,
+    mut session: RelationSession, key: ParentKey, children: InstancePlan,
+    back: Option<InstancePlan> = .None) -> Option<RelatedInstances>
+    needs { std.sys.Fs } fails { bsqlite.Error,InstanceError,DbFunctionError } {
+    if owners.base.model != key.parent || children.base.model != key.child || key.target != "id" {
+        fail InstanceError.Invalid("The projected relation requires matching models and a primary-key target.")
+    }
+    if back is .Some(nested) && nested.base.model != key.parent {
+        fail InstanceError.Invalid("The nested projection must refer to the parent.")
+    }
+    session.statements += 1
+    let .Some(obj) = owners.first(mut db)? else { return .None }
+    let pk = obj.pk() ?? fail InstanceError.NotFound
+    let owner = relation_track(mut session,obj)
+    session.statements += 1
+    let records = children.filter(Q.compare(key.field,.Eq,"$pk")).all(mut db)?
+    let selected = owner
+    if !records.is_empty() && back is .Some(nested) {
+        session.statements += 1
+        let projected = nested.by_pk(mut db,pk)?
+        selected = relation_track(mut session,projected)
+    }
+    let members: Vec<RelationRef> = []
+    for child in records {
+        let item = relation_track(mut session,child)
+        members.push(item)
+        relation_remember(mut session,item,key,selected)
+    }
+    .Some(RelatedInstances { owner,children: members })
+}
