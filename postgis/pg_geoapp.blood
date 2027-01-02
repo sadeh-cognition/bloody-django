@@ -1,0 +1,186 @@
+namespace briar
+
+/// A PostgreSQL relation with numeric id, name and a spatial column. Both
+/// qualification components are validated separately. Geometry values are
+/// passed as EWKT parameters and never interpolated into the SQL template.
+pub struct PgGeoLayer {
+    pub table: str,
+    pub column: str,
+    pub schema: str = "",
+}
+
+@derive(Copy)
+pub enum PgGeoRelation { Left,Right,StrictlyAbove,StrictlyBelow }
+
+@derive(Copy)
+pub enum PgGeoEmptyKind { Point,LineString,LinearRing,Polygon,MultiPoint,MultiLineString,MultiPolygon,GeometryCollection }
+
+@derive(std.Eq)
+pub struct PgGeoShape {
+    pub ewkt: str,
+    pub srid: i64,
+    pub dimensions: i64,
+    pub empty: bool,
+}
+
+priv fn pg_geoapp_quote(name: str) -> str fails { sql.Error } {
+    if name.is_empty() || name.len() > 63 { fail sql.Error.Usage }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '_' && !std.text.is_ascii_alnum(c) { fail sql.Error.Usage }
+    }
+    "\"$name\""
+}
+
+priv fn pg_geoapp_read(statement: str,items: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    let .Rows {rows} = sql.Db.run(.Auto,.Query,statement,items,0)? else { fail sql.Error.Internal }
+    rows
+}
+
+/// Accept Django's convention for quoted schema-qualified db_table names.
+pub fn PgGeoLayer.from_db_table(name: str,field: str) -> PgGeoLayer fails { sql.Error } {
+    let parts = name.split("\".\"")
+    if parts.is_empty() || parts.len() > 2 { fail sql.Error.Usage }
+    let table = parts[parts.len()-1].clone()
+    let schema = if parts.len() == 2 { parts[0].clone() } else { "" }
+    if parts.len() == 2 { let _ = pg_geoapp_quote(schema)? }
+    let _ = pg_geoapp_quote(table)?
+    let _ = pg_geoapp_quote(field)?
+    PgGeoLayer { table,column:field.clone(),schema }
+}
+
+priv fn PgGeoLayer.target(layer: PgGeoLayer) -> str fails { sql.Error } {
+    let table = pg_geoapp_quote(layer.table)?
+    if layer.schema.is_empty() { return table }
+    "${pg_geoapp_quote(layer.schema)?}.$table"
+}
+
+/// PostgreSQL GiST index. Use Django's ordinary eight-character identifier
+/// digest on the unqualified table name and field, including for multi-schema
+/// applications. No extension or global search_path mutation is necessary.
+pub fn PgGeoLayer.index_sql(layer: PgGeoLayer) -> str needs { sql.Db } fails { sql.Error } {
+    let table = layer.target()?
+    let field = pg_geoapp_quote(layer.column)?
+    let result = pg_geoapp_read("SELECT left(md5(?::text),8)",[.Text("${layer.table}${layer.column}")])?
+    let .Text(digest) = result.items[0].vals[0] else { fail sql.Error.Decode }
+    let suffix = "${digest}_id"
+    let name = "${layer.table}_${layer.column}_$suffix"
+    if name.len() > 63 {
+        let a = if layer.table.len() < 25 { layer.table.len() } else { 25u64 }
+        let b = if layer.column.len() < 25 { layer.column.len() } else { 25u64 }
+        name = "${layer.table[0..a]}_${layer.column[0..b]}_$suffix"
+        if name.starts_with("_") || std.text.is_ascii_digit(name.byte(0)) {
+            name = "D${name[0..name.len()-1]}"
+        }
+    }
+    "CREATE INDEX ${pg_geoapp_quote(name)?} ON $table USING GIST ($field)"
+}
+
+pub fn PgGeoLayer.add(layer: PgGeoLayer,id: i64,name: str,ewkt: str) needs { sql.Db } fails { sql.Error } {
+    let table = layer.target()?
+    let field = pg_geoapp_quote(layer.column)?
+    if ewkt.is_empty() || ewkt.len() > 1048576 || ewkt.contains("\x00") || name.contains("\x00") {
+        fail sql.Error.Usage
+    }
+    let n = sql.exec("INSERT INTO $table (id,name,$field) VALUES (?,?,ST_GeomFromEWKT(?::text))",
+        [.Int(id),.Text(name.clone()),.Text(ewkt.clone())])?
+    if n != 1 { fail sql.Error.Internal }
+}
+
+pub fn PgGeoLayer.get(layer: PgGeoLayer,name: str) -> PgGeoShape needs { sql.Db } fails { sql.Error } {
+    let table = layer.target()?
+    let field = pg_geoapp_quote(layer.column)?
+    let rows = pg_geoapp_read("SELECT ST_AsEWKT($field),ST_SRID($field),ST_NDims($field),ST_IsEmpty($field) FROM $table WHERE name=? LIMIT 2",[.Text(name.clone())])?
+    if rows.items.len() != 1 { fail sql.Error.Usage }
+    let values = rows.items[0].vals
+    let .Text(ewkt) = values[0] else { fail sql.Error.Decode }
+    let .Int(srid) = values[1] else { fail sql.Error.Decode }
+    let .Int(dimensions) = values[2] else { fail sql.Error.Decode }
+    let .Bool(empty) = values[3] else { fail sql.Error.Decode }
+    PgGeoShape { ewkt:ewkt.clone(),srid,dimensions,empty }
+}
+
+/// A linear ring is represented as a line string in both WKB and PostGIS.
+pub fn PgGeoEmptyKind.ewkt(kind: PgGeoEmptyKind,srid: i64,dimensions: i64 = 2) -> str fails { sql.Error } {
+    if srid <= 0 || srid > 998999 { fail sql.Error.Usage }
+    let type_name = match kind {
+        .Point => "POINT",.LineString | .LinearRing => "LINESTRING",.Polygon => "POLYGON",
+        .MultiPoint => "MULTIPOINT",.MultiLineString => "MULTILINESTRING",
+        .MultiPolygon => "MULTIPOLYGON",.GeometryCollection => "GEOMETRYCOLLECTION",
+    }
+    let axis = match dimensions { 2 => "",3 => " Z",_ => fail sql.Error.Usage }
+    "SRID=$srid;$type_name$axis EMPTY"
+}
+
+priv fn pg_geoapp_names(rows: sql.Rows) -> Vec<str> fails { sql.Error } {
+    let names: Vec<str> = []
+    for row in rows.items {
+        let .Text(name) = row.vals[0] else { fail sql.Error.Decode }
+        names.push(name.clone())
+    }
+    names
+}
+
+pub fn PgGeoLayer.relative_names(layer: PgGeoLayer,relation: PgGeoRelation,ewkt: str)
+    -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let op = match relation {
+        .Left => "<<",.Right => ">>",.StrictlyBelow => "<<|",.StrictlyAbove => "|>>",
+    }
+    let table = layer.target()?
+    let field = pg_geoapp_quote(layer.column)?
+    let rows = pg_geoapp_read("SELECT name FROM $table WHERE $field $op ST_GeomFromEWKT(?::text) ORDER BY name",
+        [.Text(ewkt.clone())])?
+    pg_geoapp_names(rows)?
+}
+
+/// Query using either the boolean annotation or the direct field lookup.
+pub fn PgGeoLayer.empty_ids(layer: PgGeoLayer,annotation: bool = false)
+    -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let table = layer.target()?
+    let field = pg_geoapp_quote(layer.column)?
+    let statement = if annotation {
+        "SELECT id FROM (SELECT id,ST_IsEmpty($field) AS isempty FROM $table) AS annotated WHERE isempty ORDER BY id"
+    } else {
+        "SELECT id FROM $table WHERE ST_IsEmpty($field) ORDER BY id"
+    }
+    let rows = pg_geoapp_read(statement,[])?
+    let keys: Vec<i64> = []
+    for row in rows.items {
+        let .Int(n) = row.vals[0] else { fail sql.Error.Decode }
+        keys.push(n)
+    }
+    keys
+}
+
+pub fn PgGeoLayer.ordered_distances(layer: PgGeoLayer,ewkt: str) -> Vec<f64> needs { sql.Db } fails { sql.Error } {
+    let table = layer.target()?
+    let field = pg_geoapp_quote(layer.column)?
+    let rows = pg_geoapp_read("SELECT $field <-> ST_GeomFromEWKT(?::text) AS distance FROM $table ORDER BY distance,id",
+        [.Text(ewkt.clone())])?
+    let distances: Vec<f64> = []
+    for row in rows.items {
+        let .Real(n) = row.vals[0] else { fail sql.Error.Decode }
+        distances.push(n)
+    }
+    distances
+}
+
+pub fn PgGeoLayer.memory_size(layer: PgGeoLayer,name: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let table = layer.target()?
+    let field = pg_geoapp_quote(layer.column)?
+    let rows = pg_geoapp_read("SELECT ST_MemSize($field) FROM $table WHERE name=? LIMIT 2",[.Text(name.clone())])?
+    if rows.items.len() != 1 { fail sql.Error.Usage }
+    let .Int(n) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+    n
+}
+
+/// Geographic area in square kilometres, using the ellipsoid associated
+/// with the supplied EWKT SRID. Apply the value expression to the first row.
+pub fn PgGeoLayer.first_geography_area_km2(layer: PgGeoLayer,ewkt: str)
+    -> f64 needs { sql.Db } fails { sql.Error } {
+    let table = layer.target()?
+    let rows = pg_geoapp_read("SELECT ST_Area(ST_GeogFromText(?::text)) FROM $table ORDER BY id LIMIT 1",[.Text(ewkt.clone())])?
+    if rows.items.is_empty() { fail sql.Error.Usage }
+    let .Real(n) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+    n / 1000000.0
+}

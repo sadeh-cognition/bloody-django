@@ -1,0 +1,320 @@
+namespace briar
+
+// Spatial operations and band selection follow Django's PostGIS backend.
+// SQL identifiers and operators are closed over the declared model and
+// this registry. Values (including WKB, WKT and distances) are parameters.
+@derive(Copy,std.Eq)
+pub enum PgRasterSupport { Pair, Mixed, Polygon }
+
+pub struct PgRasterOperator {
+    pub name: str,
+    pub token: str,
+    pub support: PgRasterSupport,
+    pub distance: bool,
+    pub bbox: bool,
+}
+
+pub fn pg_raster_operators() -> Vec<PgRasterOperator> {
+    let names: Vec<(str,str,PgRasterSupport)> = [
+        ("bbcontains","~",.Mixed),("bboverlaps","&&",.Mixed),("contained","@",.Mixed),
+        ("overlaps_left","&<",.Pair),("overlaps_right","&>",.Pair),
+        ("overlaps_below","&<|",.Polygon),("overlaps_above","|&>",.Polygon),
+        ("left","<<",.Polygon),("right",">>",.Polygon),("strictly_below","<<|",.Polygon),
+        ("strictly_above","|>>",.Polygon),("same_as","~=",.Pair),("exact","~=",.Pair),
+        ("contains","ST_Contains",.Pair),("contains_properly","ST_ContainsProperly",.Pair),
+        ("coveredby","ST_CoveredBy",.Pair),("covers","ST_Covers",.Pair),
+        ("crosses","ST_Crosses",.Polygon),("disjoint","ST_Disjoint",.Pair),
+        ("equals","ST_Equals",.Polygon),("intersects","ST_Intersects",.Pair),
+        ("overlaps","ST_Overlaps",.Pair),("relate","ST_Relate",.Polygon),
+        ("touches","ST_Touches",.Pair),("within","ST_Within",.Pair),
+        ("dwithin","ST_DWithin",.Pair),("distance_gt",">",.Polygon),
+        ("distance_gte",">=",.Polygon),("distance_lt","<",.Polygon),("distance_lte","<=",.Polygon),
+        ("isvalid","ST_IsValid",.Polygon),
+    ]
+    let out: Vec<PgRasterOperator> = []
+    for (name,token,support) in names {
+        let distance = name == "dwithin" || name.starts_with("distance_")
+        out.push(PgRasterOperator { name: name.clone(),token: token.clone(),support,distance,
+            bbox: !distance && !token.starts_with("ST_") })
+    }
+    out
+}
+
+pub enum PgRasterValue {
+    Image(PgRaster), Wkt(str,u64), Transformed(str,u64,u64), Field(str), Bool(bool),
+}
+
+@derive(std.Eq)
+pub enum PgRasterParameter { Int(i64), Text(str), Number(f64), Kilometres(f64), Spheroid }
+
+/// The transform hook is applied before the SQL compiler's independent
+/// integer check, including for aliases submitted by application extensions.
+pub struct PgRasterTransform {
+    pub alias: str,
+    pub column: str,
+    pub band: PgRasterParameter,
+    pub operation: str,
+    pub process: fn(PgRasterParameter,PgRasterParameter) -> (PgRasterParameter,PgRasterParameter),
+}
+
+pub struct PgRasterOptions {
+    pub max_geom_collections: u64 = 198,
+    pub transform: Option<PgRasterTransform> = .None,
+}
+
+pub struct PgRasterQuery {
+    priv table: PgRasterTable,
+    priv column: str,
+    priv related: bool,
+    priv op: PgRasterOperator,
+    priv input: PgRasterValue,
+    priv left: Option<PgRasterParameter>,
+    priv right: Option<PgRasterParameter>,
+    priv extra: Vec<PgRasterParameter>,
+    priv spheroid: bool,
+}
+
+priv fn pg_raster_wkt(text: str,limit: u64) fails { PgRasterIssue } {
+    if text.len() > 262144 || text.contains("\0") { fail PgRasterIssue.Limit }
+    let raw = std.text.ascii_upper_str(text)
+    if raw.split("GEOMETRYCOLLECTION").len()-1 > limit {
+        fail PgRasterIssue.ValueError("WKT contains too many possible GeometryCollections.")
+    }
+    // Reject malformed point literals before contacting the backend. All
+    // other WKT goes through PostGIS's parser as a bound value.
+    let normalized = raw.trim()
+    if normalized.starts_with("POINT") && normalized != "POINT EMPTY" {
+        let error = PgRasterIssue.ValueError("Couldn't create spatial object from lookup value '$text'.")
+        let part = normalized[5..normalized.len()].trim()
+        if !part.starts_with("(") || !part.ends_with(")") { fail error }
+        let inner = part[1..part.len()-1].clone()
+        let coords = inner.split(" ")
+        let dimensions = 0u64
+        for coordinate in coords {
+            if coordinate.is_empty() { continue }
+            let n = std.num.parse_f64(coordinate) ?? fail error.clone()
+            if !n.is_finite() { fail error.clone() }
+            dimensions += 1
+        }
+        if dimensions < 2 || dimensions > 4 { fail error }
+    }
+}
+
+pub fn PgRasterTable.filter(table: PgRasterTable,key: str,operand: PgRasterValue,
+    params: [PgRasterParameter] = [],options: PgRasterOptions = PgRasterOptions {})
+    -> PgRasterQuery fails { PgRasterIssue } {
+    let parts = key.split("__")
+    let related = parts[0] == "rastermodel"
+    let offset = if related { 1u64 } else { 0u64 }
+    if parts.len() <= offset || parts.len() > offset+3 { fail PgRasterIssue.Invalid }
+    let column = parts[offset].clone()
+    let lookup = if parts.len() == offset+1 { "exact" } else { parts[parts.len()-1].clone() }
+    let found: Option<PgRasterOperator> = .None
+    for op in pg_raster_operators() { if op.name == lookup { found = .Some(op.clone()) } }
+    let op = found ?? fail PgRasterIssue.Invalid
+    match operand {
+        .Wkt(text,_) | .Transformed(text,_,_) => pg_raster_wkt(text,options.max_geom_collections)?,
+        _ => {}
+    }
+    let left: Option<PgRasterParameter> = .None
+    let right: Option<PgRasterParameter> = .None
+    if parts.len() == offset+3 {
+        let index = std.num.parse_i64(parts[offset+1]) ?? fail PgRasterIssue.Invalid
+        if index < 0 || index > 65534 { fail PgRasterIssue.Invalid }
+        left = .Some(.Int(index+1))
+    }
+    let extra = params.to_vec()
+    let spheroid = op.distance && !extra.is_empty() && extra[extra.len()-1] == .Spheroid
+    if spheroid { let _ = extra.pop() ?? fail PgRasterIssue.Invalid }
+    let required = if op.distance || lookup == "relate" { 1u64 } else { 0u64 }
+    if extra.len() > required+1 { fail PgRasterIssue.ValueError("Tuple too long for lookup $lookup.") }
+    if extra.len() < required { fail PgRasterIssue.Invalid }
+    if extra.len() > required {
+        right = .Some(extra[0].clone())
+        extra = extra.view_of()[1..extra.len()].to_vec()
+        if left.is_none() { left = .Some(.Int(1)) }
+    } else if left.is_some() && required == 0 {
+        right = .Some(.Int(1))
+    } else {
+        // Distance and relate tuples containing just their required value
+        // leave band processing unset. Django compiles the LHS transform
+        // to the bare field, selecting the unbanded PostGIS overload.
+        left = .None
+    }
+    let input = operand.clone()
+    if options.transform is .Some(transform) && column == transform.alias {
+        if lookup != transform.operation { fail PgRasterIssue.Invalid }
+        let rhs = right ?? fail PgRasterIssue.Invalid
+        let bands = (transform.process)(transform.band,rhs)
+        left = .Some(bands.0.clone())
+        right = .Some(bands.1.clone())
+        column = transform.column.clone()
+        if operand is .Field(alias) && alias == transform.alias { input = .Field(column.clone()) }
+    }
+    if column != table.geometry && table.field(column).is_none() { fail PgRasterIssue.Invalid }
+    PgRasterQuery { table: table.clone(),column: move column,related,op: move op,input: move input,
+        left: move left,right: move right,extra: move extra,spheroid }
+}
+
+priv fn pg_raster_index(index: Option<PgRasterParameter>,bbox: bool) -> str fails { PgRasterIssue } {
+    let .Some(value) = index else { return "" }
+    let .Int(n) = value else {
+        let kind = match value {
+            .Text(_) | .Spheroid => "str",
+            .Kilometres(_) => "Distance",
+            _ => "float",
+        }
+        fail PgRasterIssue.TypeError("Band index must be an integer, but got '$kind'.")
+    }
+    if bbox {
+        fail PgRasterIssue.ValueError("Band indices are not allowed for this operator, it works on bbox only.")
+    }
+    if n < 0 || n > 65535 { fail PgRasterIssue.Invalid }
+    ", $n"
+}
+
+priv fn pg_raster_geometry(wkt: str,source: u64,target: u64,mut params: Vec<sql.Val>) -> str fails { PgRasterIssue } {
+    if source == 0 || target == 0 || source > 998999 || target > 998999 { fail PgRasterIssue.Invalid }
+    params.push(sql.text(wkt))
+    let point = "ST_GeomFromText(?::text,$source)"
+    if source == target { point } else { "ST_Transform($point,$target)" }
+}
+
+priv fn pg_raster_target(query: PgRasterQuery,srid: u64,mut params: Vec<sql.Val>) -> (str,bool)
+    fails { PgRasterIssue } {
+    match query.input {
+        .Image(r) => {
+            params.push(sql.text(std.enc.hex_str(r.to_wkb()?)))
+            if r.srid == srid { ("?::text::raster",true) }
+            else { ("ST_Transform(?::text::raster,$srid)",true) }
+        }
+        .Wkt(text,source) => (pg_raster_geometry(text,source,srid,mut params)?,false),
+        .Transformed(text,source,target) => {
+            let item = pg_raster_geometry(text,source,target,mut params)?
+            if target == srid { (item,false) } else { ("ST_Transform($item,$srid)",false) }
+        }
+        .Field(name) => {
+            let col = pg_raster_id(name) ?? fail PgRasterIssue.Invalid
+            let raster = query.table.field(name).is_some()
+            if !raster && name != query.table.geometry { fail PgRasterIssue.Invalid }
+            ("r.$col",raster)
+        }
+        .Bool(_) => fail PgRasterIssue.Invalid,
+    }
+}
+
+priv fn pg_raster_measure(value: PgRasterParameter,srid: u64) -> f64 fails { PgRasterIssue } {
+    let n = match value {
+        .Number(x) => x,
+        .Int(x) => x.to_f64(),
+        .Kilometres(x) => {
+            if srid != 3086 { fail PgRasterIssue.Invalid }
+            x*1000.0
+        }
+        _ => fail PgRasterIssue.Invalid,
+    }
+    if !n.is_finite() || n < 0.0 { fail PgRasterIssue.Invalid }
+    n
+}
+
+priv fn pg_raster_predicate(q: PgRasterQuery, mut params: Vec<sql.Val>) -> str fails { PgRasterIssue } {
+    let quoted = pg_raster_id(q.column) ?? fail PgRasterIssue.Invalid
+    let layer = q.table.field(q.column)
+    let raster = layer.is_some()
+    let srid = if layer is .Some(field) { field.srid } else { q.table.geometry_srid }
+    let lhs = "r.$quoted"
+    let token = q.op.token
+    if q.op.name == "isvalid" {
+        if raster {
+            fail PgRasterIssue.TypeError("IsValid function requires a GeometryField in position 1, got RasterField.")
+        }
+        let .Bool(value) = q.input else { fail PgRasterIssue.Invalid }
+        return if value { "ST_IsValid($lhs)" } else { "NOT ST_IsValid($lhs)" }
+    }
+    if raster { lhs.push(pg_raster_index(q.left,q.op.bbox)?) }
+    let (rhs,other) = pg_raster_target(q,srid,mut params)?
+    if other { rhs.push(pg_raster_index(q.right,q.op.bbox)?) }
+    if q.op.support == .Polygon || q.spheroid || (q.op.support == .Pair && raster != other) {
+        if raster { lhs = "ST_Polygon($lhs)" }
+        if other { rhs = "ST_Polygon($rhs)" }
+    }
+    if q.op.bbox { return "$lhs $token $rhs" }
+    if q.op.name == "relate" {
+        let .Text(pattern) = q.extra[0] else { fail PgRasterIssue.Invalid }
+        if pattern.len() != 9 { fail PgRasterIssue.Invalid }
+        for i in 0..9 {
+            let b = pattern.byte(i)
+            if b != '*' && b != 'T' && b != 'F' && !(b >= '0' && b <= '2') { fail PgRasterIssue.Invalid }
+        }
+        params.push(sql.text(pattern))
+        return "$token($lhs, $rhs, ?::text)"
+    }
+    if !q.op.distance { return "$token($lhs, $rhs)" }
+    params.push(.Real(pg_raster_measure(q.extra[0],srid)?))
+    if q.op.name == "dwithin" { return "$token($lhs, $rhs, ?::float8)" }
+    let function = if srid != 4326 { "ST_Distance" }
+        else if q.spheroid { "ST_DistanceSpheroid" }
+        else { "ST_DistanceSphere" }
+    "$function($lhs, $rhs) $token ?::float8"
+}
+
+pub struct PgRasterResult {
+    pub count: i64,
+    pub statement: str,
+}
+
+pub fn PgRasterQuery.evaluate(query: PgRasterQuery,other: Option<PgRasterQuery> = .None,exists: bool = false)
+    -> PgRasterResult needs { sql.Db } fails { PgRasterIssue } {
+    let name = pg_raster_id(query.table.name) ?? fail PgRasterIssue.Invalid
+    let source = "$name AS r"
+    if query.related {
+        let linked = pg_raster_id(query.table.related) ?? fail PgRasterIssue.Invalid
+        source = "$linked AS rel INNER JOIN $name AS r ON rel.rastermodel_id = r.id"
+    }
+    let args: Vec<sql.Val> = []
+    let predicate = pg_raster_predicate(query,mut args)?
+    if other is .Some(q) {
+        if q.table.name != query.table.name || q.related != query.related { fail PgRasterIssue.Invalid }
+        let term = pg_raster_predicate(q,mut args)?
+        predicate = "($predicate) AND ($term)"
+    }
+    let statement = if exists { "SELECT EXISTS(SELECT 1 FROM $source WHERE $predicate)::integer" }
+        else { "SELECT COUNT(*) FROM $source WHERE $predicate" }
+    let count = pg_raster_single(.Query,statement,args) ?? fail PgRasterIssue.Database
+    PgRasterResult { count,statement: move statement }
+}
+
+pub fn PgRasterQuery.count(query: PgRasterQuery) -> i64 needs { sql.Db } fails { PgRasterIssue } {
+    query.evaluate()?.count
+}
+
+pub struct PgRasterDistance {
+    priv table: PgRasterTable,
+    priv column: str,
+    priv argument: PgRasterValue,
+}
+
+pub fn PgRasterTable.annotate_distance(table: PgRasterTable,column: str,arg: PgRasterValue)
+    -> PgRasterDistance fails { PgRasterIssue } {
+    if arg is .Image(_) || arg is .Bool(_) {
+        fail PgRasterIssue.TypeError("Distance function requires a geometric argument in position 2.")
+    }
+    PgRasterDistance { table: table.clone(),column: column.clone(),argument: arg.clone() }
+}
+
+pub fn PgRasterDistance.count(expr: PgRasterDistance) -> i64 needs { sql.Db } fails { PgRasterIssue } {
+    if expr.table.field(expr.column).is_some() {
+        fail PgRasterIssue.TypeError("Distance function requires a GeometryField in position 1, got RasterField.")
+    }
+    let q = expr.table.filter("${expr.column}__distance_gte",expr.argument,[.Int(0)])?
+    let table = pg_raster_id(expr.table.name) ?? fail PgRasterIssue.Invalid
+    let field = pg_raster_id(expr.column) ?? fail PgRasterIssue.Invalid
+    let args: Vec<sql.Val> = []
+    let (rhs,raster) = pg_raster_target(q,expr.table.geometry_srid,mut args)?
+    if raster {
+        fail PgRasterIssue.TypeError("Distance function requires a GeometryField in position 2, got RasterField.")
+    }
+    let distance = if expr.table.geometry_srid == 4326 { "ST_DistanceSphere" } else { "ST_Distance" }
+    let statement = "SELECT COUNT(*) FROM (SELECT $distance(r.$field, $rhs) AS distance FROM $table AS r) AS annotated"
+    pg_raster_single(.Query,statement,args) ?? fail PgRasterIssue.Database
+}

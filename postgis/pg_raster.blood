@@ -1,0 +1,183 @@
+namespace briar
+
+// Inline PostGIS raster WKB v0. Only single precision pixels (GDAL's
+// default GDT_Float32) are accepted. Never follow out-of-database bands.
+@derive(std.Eq,std.Show)
+pub enum PgRasterIssue { Invalid, Limit, Database, ValueError(str), TypeError(str), GDALException(str) }
+
+pub struct PgRasterBand {
+    pub data: Vec<f64>,
+    pub nodata_value: Option<f64> = .None,
+    pub all_nodata: bool = false,
+}
+
+pub struct PgRaster {
+    pub srid: u64,
+    pub width: u64,
+    pub height: u64,
+    pub origin: (f64,f64),
+    pub scale: (f64,f64),
+    pub skew: (f64,f64),
+    pub bands: Vec<PgRasterBand>,
+}
+
+pub fn PgRaster.geotransform(r: PgRaster) -> Vec<f64> {
+    [r.origin.0,r.scale.0,r.skew.0,r.origin.1,r.skew.1,r.scale.1]
+}
+
+priv fn pg_raster_extent(width: u64, height: u64, count: u64) fails { PgRasterIssue } {
+    if width == 0 || height == 0 || count == 0 { fail PgRasterIssue.Invalid }
+    if width > 4096 || height > 4096 || count > 32 || width*height*count > 1048576 {
+        fail PgRasterIssue.Limit
+    }
+}
+
+priv fn pg_raster_float(x: f64) -> u32 fails { PgRasterIssue } {
+    if !x.is_finite() || x < -3.40282346e38 || x > 3.40282346e38 { fail PgRasterIssue.Invalid }
+    x.to_f32().to_bits()
+}
+
+pub fn PgRaster.to_wkb(r: PgRaster) -> Vec<u8> fails { PgRasterIssue } {
+    pg_raster_extent(r.width,r.height,r.bands.len())?
+    if r.srid == 0 || r.srid > 998999 || r.scale.0*r.scale.1 == r.skew.0*r.skew.1 { fail PgRasterIssue.Invalid }
+    let bytes: Vec<u8> = [1,0,0]
+    bytes.push_u16_le(r.bands.len().to_u16())
+    for n in [r.scale.0,r.scale.1,r.origin.0,r.origin.1,r.skew.0,r.skew.1] {
+        if !n.is_finite() { fail PgRasterIssue.Invalid }
+        bytes.push_u64_le(n.to_bits())
+    }
+    bytes.push_u32_le(r.srid.to_u32())
+    bytes.push_u16_le(r.width.to_u16())
+    bytes.push_u16_le(r.height.to_u16())
+    for band in r.bands {
+        if band.data.len() != r.width*r.height { fail PgRasterIssue.Invalid }
+        let flags = 10u8
+        if band.nodata_value.is_some() { flags = flags | 64u8 }
+        if band.all_nodata {
+            if band.nodata_value.is_none() { fail PgRasterIssue.Invalid }
+            flags = flags | 32u8
+        }
+        let missing = pg_raster_float(band.nodata_value ?? 0.0)?
+        bytes.push(flags)
+        bytes.push_u32_le(missing)
+        for pixel in band.data {
+            let bits = pg_raster_float(pixel)?
+            if band.all_nodata && bits != missing { fail PgRasterIssue.Invalid }
+            bytes.push_u32_le(bits)
+        }
+    }
+    bytes
+}
+
+priv fn pg_raster_bits(data: [u8], mut at: u64, width: u64) -> u64 fails { PgRasterIssue } {
+    if at+width > data.len { fail PgRasterIssue.Invalid }
+    let word = 0u64
+    for i in 0..width {
+        let index = if data[0] == 1 { at+width-i-1 } else { at+i }
+        word = (word << 8u64) | data[index].to_u64()
+    }
+    at += width
+    word
+}
+
+priv fn pg_raster_sample(data: [u8], mut at: u64) -> f64 fails { PgRasterIssue } {
+    let n = std.f32.from_bits(pg_raster_bits(data,mut at,4)?.to_u32()).to_f64()
+    if !n.is_finite() { fail PgRasterIssue.Invalid }
+    n
+}
+
+pub fn PgRaster.from_wkb(data: [u8]) -> PgRaster fails { PgRasterIssue } {
+    if data.len < 61 || data[0] > 1 { fail PgRasterIssue.Invalid }
+    let at = 1u64
+    if pg_raster_bits(data,mut at,2)? != 0 { fail PgRasterIssue.Invalid }
+    let count = pg_raster_bits(data,mut at,2)?
+    let meta: Vec<f64> = []
+    for _i in 0..6 {
+        let n = std.f64.from_bits(pg_raster_bits(data,mut at,8)?)
+        if !n.is_finite() { fail PgRasterIssue.Invalid }
+        meta.push(n)
+    }
+    let srid = pg_raster_bits(data,mut at,4)?
+    let width = pg_raster_bits(data,mut at,2)?
+    let height = pg_raster_bits(data,mut at,2)?
+    pg_raster_extent(width,height,count)?
+    if srid == 0 || srid > 998999 || data.len != 61+count*(5+4*width*height) { fail PgRasterIssue.Invalid }
+    let bands: Vec<PgRasterBand> = []
+    for _i in 0..count {
+        let flags = pg_raster_bits(data,mut at,1)?
+        if (flags & 159u64) != 10 { fail PgRasterIssue.Invalid }
+        let missing = pg_raster_sample(data,mut at)?
+        let band = PgRasterBand { data: [], all_nodata: (flags & 32u64) != 0 }
+        if (flags & 64u64) != 0 { band.nodata_value = .Some(missing) }
+        for _pixel in 0..width*height { band.data.push(pg_raster_sample(data,mut at)?) }
+        bands.push(move band)
+    }
+    PgRaster { srid,width,height,scale: (meta[0],meta[1]),origin: (meta[2],meta[3]),skew: (meta[4],meta[5]),bands: move bands }
+}
+
+/// Write one scanline, repeated over the full height, as with GDAL's
+/// nearest-neighbour expansion of a (width, 1) input buffer.
+pub fn PgRaster.fill_row(mut r: PgRaster, band: u64, row: [f64]) fails { PgRasterIssue } {
+    pg_raster_extent(r.width,r.height,r.bands.len())?
+    if band >= r.bands.len() || row.len != r.width { fail PgRasterIssue.Invalid }
+    let pixels: Vec<f64> = []
+    for _i in 0..r.height { for v in row { pixels.push(v) } }
+    r.bands[band].data = move pixels
+    r.bands[band].all_nodata = false
+}
+
+priv fn pg_raster_int(data: std.json.Value,key: str) -> u64 fails { PgRasterIssue } {
+    let value = data.get(key) ?? fail PgRasterIssue.Invalid
+    let n = value.as_i64() ?? fail PgRasterIssue.Invalid
+    if n < 0 { fail PgRasterIssue.Invalid }
+    n.to_u64()
+}
+
+priv fn pg_raster_number(value: std.json.Value) -> f64 fails { PgRasterIssue } {
+    if value.as_i64() is .Some(n) { return n.to_f64() }
+    value.as_f64() ?? fail PgRasterIssue.Invalid
+}
+
+priv fn pg_raster_pair(data: std.json.Value,key: str) -> (f64,f64) fails { PgRasterIssue } {
+    let values = data.get(key) ?? fail PgRasterIssue.Invalid
+    let items = std.json.decode<Vec<std.json.Value>>(std.json.encode(values)) ?? fail PgRasterIssue.Invalid
+    if items.len() != 2 { fail PgRasterIssue.Invalid }
+    (pg_raster_number(items[0])?,pg_raster_number(items[1])?)
+}
+
+pub fn PgRaster.from_json(input: str) -> PgRaster fails { PgRasterIssue } {
+    if input.len() > 4194304 { fail PgRasterIssue.Limit }
+    let data = std.json.decode<std.json.Value>(input) ?? fail PgRasterIssue.Invalid
+    let driver: Option<std.json.Value> = try data.get("driver")
+    if driver is .Some(name) {
+        let kind = name.as_str() ?? fail PgRasterIssue.Invalid
+        if kind != "MEM" {
+            fail PgRasterIssue.GDALException("Only in-memory (MEM) data definitions can be assigned to RasterField (got: '$kind'). Wrap the definition in GDALRaster() to use another driver.")
+        }
+    }
+    let datatype: Option<std.json.Value> = try data.get("datatype")
+    if datatype.is_some() && pg_raster_int(data,"datatype")? != 6 { fail PgRasterIssue.Invalid }
+    let srid = pg_raster_int(data,"srid")?
+    let width = pg_raster_int(data,"width")?
+    let height = pg_raster_int(data,"height")?
+    let count = pg_raster_int(data,"nr_of_bands")?
+    pg_raster_extent(width,height,count)?
+    let origin = pg_raster_pair(data,"origin")?
+    let scale = pg_raster_pair(data,"scale")?
+    let skew = pg_raster_pair(data,"skew")?
+    let contents = data.get("bands") ?? fail PgRasterIssue.Invalid
+    let values = std.json.decode<Vec<std.json.Value>>(std.json.encode(contents)) ?? fail PgRasterIssue.Invalid
+    if values.len() != count { fail PgRasterIssue.Invalid }
+    let bands: Vec<PgRasterBand> = []
+    for raw in values {
+        let cells = raw.get("data") ?? fail PgRasterIssue.Invalid
+        let items = std.json.decode<Vec<std.json.Value>>(std.json.encode(cells)) ?? fail PgRasterIssue.Invalid
+        if items.len() != width*height { fail PgRasterIssue.Invalid }
+        let band = PgRasterBand { data: [] }
+        for pixel in items { band.data.push(pg_raster_number(pixel)?) }
+        let nodata: Option<std.json.Value> = try raw.get("nodata_value")
+        if nodata is .Some(missing) { band.nodata_value = .Some(pg_raster_number(missing)?) }
+        bands.push(move band)
+    }
+    PgRaster { srid,width,height,origin,scale,skew,bands: move bands }
+}

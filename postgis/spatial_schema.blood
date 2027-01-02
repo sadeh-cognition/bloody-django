@@ -1,0 +1,132 @@
+namespace briar
+
+/// Spatial column migrations for trusted schemas with PostGIS installed.
+/// Run in sql.tx(). A separate schema and table name avoid search-path fallback.
+@derive(Copy, std.Eq)
+pub enum PgSpatialColumnKind { Point, MultiPolygon, Raster }
+
+pub struct PgSpatialColumn {
+    pub name: str,
+    pub kind: PgSpatialColumnKind,
+    pub srid: i64 = 4326,
+    pub dimensions: i64 = 2,
+    pub indexed: bool = true,
+    pub nullable: bool = false,
+    pub blank: bool = false,
+}
+
+pub struct PgSpatialTable {
+    pub schema: str,
+    pub table: str,
+}
+
+priv fn pg_ddl_identifier(value: str) -> str fails { sql.Error } {
+    if value.is_empty() || value.len() > 63 { fail sql.Error.Usage }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !(std.text.is_ascii_alpha(c) || c == '_' || (i != 0 && std.text.is_ascii_digit(c))) {
+            fail sql.Error.Usage
+        }
+    }
+    "\"${value}\""
+}
+
+priv fn pg_ddl_column_type(field: PgSpatialColumn) -> str fails { sql.Error } {
+    if field.srid < 1 || field.srid > 998999 || (field.dimensions != 2 && field.dimensions != 3) {
+        fail sql.Error.Usage
+    }
+    if field.kind == .Raster {
+        if field.dimensions != 2 { fail sql.Error.Usage }
+        return "raster"
+    }
+    let base = if field.kind == .Point { "Point" } else { "MultiPolygon" }
+    let extra = if field.dimensions == 3 { "Z" } else { "" }
+    "geometry(${base}${extra},${field.srid})"
+}
+
+priv fn pg_ddl_scalar(statement: str, args: [sql.Val] = []) -> str needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto,.Query,statement,args,0)? else { fail sql.Error.Internal }
+    if rows.items.len() != 1 || rows.items[0].vals.len() != 1 { fail sql.Error.Decode }
+    let .Text(value) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+    value.clone()
+}
+
+priv fn PgSpatialTable.target(t: PgSpatialTable) -> str fails { sql.Error } {
+    let schema = pg_ddl_identifier(t.schema)?
+    let name = pg_ddl_identifier(t.table)?
+    "$schema.$name"
+}
+
+// Match Django's short index names using PostgreSQL's built-in digest.
+// Reject longer names rather than implicitly truncating and risking collisions.
+pub fn PgSpatialTable.spatial_index_name(t: PgSpatialTable, field: PgSpatialColumn) -> str
+    needs { sql.Db } fails { sql.Error } {
+    let _ = t.target()?
+    let _ = pg_ddl_identifier(field.name)?
+    let hash = pg_ddl_scalar("SELECT left(md5(?::text || ?::text),8)",[sql.text(t.table),sql.text(field.name)])?
+    let name = "${t.table}_${field.name}_${hash}_id"
+    if name.len() > 63 { fail sql.Error.Usage }
+    name
+}
+
+priv fn PgSpatialTable.create_index(t: PgSpatialTable, field: PgSpatialColumn) needs { sql.Db } fails { sql.Error } {
+    let index = pg_ddl_identifier(t.spatial_index_name(field)?)?
+    let target = t.target()?
+    let column = pg_ddl_identifier(field.name)?
+    let expression = if field.kind == .Raster { "ST_ConvexHull($column)" }
+        else if field.dimensions == 3 { "$column gist_geometry_ops_nd" }
+        else { column.clone() }
+    let _ = sql.exec("CREATE INDEX $index ON $target USING gist ($expression)",[])?
+}
+
+pub fn PgSpatialTable.add_spatial(t: PgSpatialTable, field: PgSpatialColumn) needs { sql.Db } fails { sql.Error } {
+    let target = t.target()?
+    let column = pg_ddl_identifier(field.name)?
+    let kind = pg_ddl_column_type(field)?
+    let constraint = if field.nullable { "" } else { " NOT NULL" }
+    if field.indexed { let _ = t.spatial_index_name(field)? }
+    let _ = sql.exec("ALTER TABLE $target ADD COLUMN $column $kind$constraint",[])?
+    if field.indexed { t.create_index(field)? }
+}
+
+pub fn PgSpatialTable.drop_spatial(t: PgSpatialTable, name: str) needs { sql.Db } fails { sql.Error } {
+    let target = t.target()?
+    let column = pg_ddl_identifier(name)?
+    let _ = sql.exec("ALTER TABLE $target DROP COLUMN $column",[])?
+}
+
+// Apply only same-kind alterations. The caller supplies the previous migration state.
+pub fn PgSpatialTable.alter_spatial(t: PgSpatialTable, before: PgSpatialColumn, after: PgSpatialColumn)
+    needs { sql.Db } fails { sql.Error } {
+    let target = t.target()?
+    let column = pg_ddl_identifier(before.name)?
+    let _ = pg_ddl_column_type(before)?
+    let kind = pg_ddl_column_type(after)?
+    if before.name != after.name || before.kind != after.kind { fail sql.Error.Usage }
+    let project = before.srid != after.srid
+    let resize = before.dimensions != after.dimensions
+    if before.kind == .Raster && (project || resize) { fail sql.Error.Usage }
+    if before.indexed && (!after.indexed || resize) {
+        let schema = pg_ddl_identifier(t.schema)?
+        let index = pg_ddl_identifier(t.spatial_index_name(before)?)?
+        // Verify ownership before removing an index named by the migration.
+        let found = pg_ddl_scalar("SELECT count(*)::text FROM pg_index WHERE indrelid=?::regclass AND indexrelid=?::regclass",
+            [sql.text(target),sql.text("$schema.$index")])?
+        if found != "1" { fail sql.Error.Usage }
+        let _ = sql.exec("DROP INDEX $schema.$index",[])?
+    }
+    if project || resize {
+        let value = column.clone()
+        if project { value = "ST_Transform($value,${after.srid})" }
+        if resize {
+            if after.dimensions == 3 { value = "ST_Force3DZ($value)" }
+            else { value = "ST_Force2D($value)" }
+        }
+        let _ = sql.exec("ALTER TABLE $target ALTER COLUMN $column TYPE $kind USING $value",[])?
+    }
+    if before.nullable != after.nullable {
+        let change = if after.nullable { "DROP" } else { "SET" }
+        let _ = sql.exec("ALTER TABLE $target ALTER COLUMN $column $change NOT NULL",[])?
+    }
+    if after.indexed && (!before.indexed || resize) { t.create_index(after)? }
+}

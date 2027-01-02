@@ -1,0 +1,148 @@
+namespace briar
+
+pub struct PgRasterField {
+    pub name: str,
+    pub verbose_name: str,
+    pub srid: u64,
+    pub nullable: bool = true,
+    pub editable: bool = false,
+    pub spatial_index: bool = false,
+}
+
+pub fn PgRasterField.new(verbose_name: str,name: str,srid: u64 = 4326) -> PgRasterField {
+    PgRasterField { name: name.clone(),verbose_name: verbose_name.clone(),srid }
+}
+
+pub struct PgRasterTable {
+    pub name: str,
+    pub layers: Vec<PgRasterField>,
+    pub geometry: str,
+    pub geometry_srid: u64 = 4326,
+    pub related: str,
+}
+
+pub fn PgRasterTable.field(table: PgRasterTable,name: str) -> Option<PgRasterField> {
+    for layer in table.layers { if layer.name == name { return .Some(layer.clone()) } }
+    .None
+}
+
+priv fn pg_raster_id(name: str) -> str fails { sql.Error } {
+    if name.is_empty() || name.len() > 63 { fail sql.Error.Usage }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '_' && !std.text.is_ascii_alnum(c) { fail sql.Error.Usage }
+    }
+    "\"$name\""
+}
+
+priv fn pg_raster_read(mode: sql.BatchKind,statement: str,params: [sql.Val] = []) -> sql.Rows
+    needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto,mode,statement,params,0)? else { fail sql.Error.Internal }
+    rows
+}
+
+priv fn pg_raster_single(mode: sql.BatchKind,statement: str,params: [sql.Val] = []) -> i64
+    needs { sql.Db } fails { sql.Error } {
+    let rows = pg_raster_read(mode,statement,params)?
+    if rows.items.len() != 1 { fail sql.Error.Decode }
+    let .Int(n) = rows.items[0].vals[0] else { fail sql.Error.Decode }
+    n
+}
+
+pub fn PgRasterTable.create_temp(table: PgRasterTable) needs { sql.Db } fails { sql.Error } {
+    let name = pg_raster_id(table.name)?
+    let point = pg_raster_id(table.geometry)?
+    let related = pg_raster_id(table.related)?
+    if table.geometry_srid == 0 || table.geometry_srid > 998999 { fail sql.Error.Usage }
+    let fields: Vec<str> = ["id bigserial PRIMARY KEY", "$point geometry(Point,${table.geometry_srid})"]
+    for layer in table.layers {
+        let col = pg_raster_id(layer.name)?
+        if layer.srid == 0 || layer.srid > 998999 { fail sql.Error.Usage }
+        let optional = if layer.nullable { "" } else { " NOT NULL" }
+        fields.push("$col raster$optional CHECK (ST_SRID($col) = ${layer.srid})")
+    }
+    let parts = std.text.join(fields,", ")
+    let _ = sql.exec("CREATE TEMP TABLE $name ($parts) ON COMMIT DROP",[])?
+    let _ = sql.exec("CREATE TEMP TABLE $related (id bigserial PRIMARY KEY, rastermodel_id bigint NOT NULL REFERENCES $name(id) ON DELETE CASCADE) ON COMMIT DROP",[])?
+    for layer in table.layers {
+        if layer.spatial_index {
+            let col = pg_raster_id(layer.name)?
+            let _ = sql.exec("CREATE INDEX ON $name USING gist (ST_ConvexHull($col))",[])?
+        }
+    }
+}
+
+priv fn pg_raster_sql(image: PgRaster, target: u64, mut args: Vec<sql.Val>) -> str fails { sql.Error } {
+    let bytes = image.to_wkb() ?? fail sql.Error.Usage
+    args.push(.Bytes(move bytes))
+    if image.srid == target { "ST_RastFromWKB(?::bytea)" }
+    else { "ST_Transform(ST_RastFromWKB(?::bytea),$target)" }
+}
+
+pub fn PgRasterTable.insert(table: PgRasterTable, layers: [(str,Option<PgRaster>)], point: Option<str> = .None)
+    -> i64 needs { sql.Db } fails { sql.Error } {
+    let name = pg_raster_id(table.name)?
+    let args: Vec<sql.Val> = []
+    let fields: Vec<str> = []
+    let terms: Vec<str> = []
+    for (col,image) in layers {
+        let layer = table.field(col) ?? fail sql.Error.Usage
+        fields.push(pg_raster_id(layer.name)?)
+        if image is .Some(r) { terms.push(pg_raster_sql(r,layer.srid,mut args)?) }
+        else { terms.push("NULL") }
+    }
+    if point is .Some(wkt) {
+        fields.push(pg_raster_id(table.geometry)?)
+        terms.push("ST_GeomFromText(?::text,${table.geometry_srid})")
+        args.push(.Text(wkt.clone()))
+    }
+    if terms.is_empty() { fail sql.Error.Usage }
+    let columns = std.text.join(fields,", ")
+    let values = std.text.join(terms,", ")
+    pg_raster_single(.Returning,"INSERT INTO $name ($columns) VALUES ($values) RETURNING id",args)?
+}
+
+pub fn PgRasterTable.link(table: PgRasterTable,id: i64) needs { sql.Db } fails { sql.Error } {
+    let name = pg_raster_id(table.related)?
+    let _ = sql.exec("INSERT INTO $name (rastermodel_id) VALUES (?)",[.Int(id)])?
+}
+
+pub fn PgRasterTable.set_band_is_nodata(table: PgRasterTable,id: i64,field: str,band: u64 = 0)
+    needs { sql.Db } fails { sql.Error } {
+    if table.field(field).is_none() || band >= 32 { fail sql.Error.Usage }
+    let name = pg_raster_id(table.name)?
+    let column = pg_raster_id(field)?
+    let count = sql.exec("UPDATE $name SET $column = ST_SetBandIsNoData($column,${band+1}) WHERE id = ?",[.Int(id)])?
+    if count != 1 { fail sql.Error.NotFound }
+}
+
+pub fn PgRasterTable.images(table: PgRasterTable,field: str,id: Option<i64> = .None)
+    -> Vec<Option<PgRaster>> needs { sql.Db } fails { sql.Error } {
+    if table.field(field).is_none() { fail sql.Error.Usage }
+    let name = pg_raster_id(table.name)?
+    let column = pg_raster_id(field)?
+    let statement = "SELECT ST_AsBinary($column) FROM $name"
+    let args: Vec<sql.Val> = []
+    if id is .Some(key) {
+        statement.push(" WHERE id = ?")
+        args.push(.Int(key))
+    }
+    statement.push(" ORDER BY id")
+    let rows = pg_raster_read(.Query,statement,args)?
+    let images: Vec<Option<PgRaster>> = []
+    for row in rows.items {
+        match row.vals[0] {
+            .Null => images.push(.None),
+            .Bytes(bytes) => images.push(.Some(PgRaster.from_wkb(bytes) ?? fail sql.Error.Decode)),
+            _ => fail sql.Error.Decode,
+        }
+    }
+    images
+}
+
+pub fn PgRasterTable.refresh(table: PgRasterTable,id: i64,field: str)
+    -> Option<PgRaster> needs { sql.Db } fails { sql.Error } {
+    let loaded = table.images(field,.Some(id))?
+    if loaded.len() != 1 { fail sql.Error.NotFound }
+    loaded[0].clone()
+}

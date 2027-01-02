@@ -1,0 +1,183 @@
+namespace briar
+
+/// SQL expressions for named spatial fields. A projected field uses its CRS's
+/// linear units. GRS80/WGS84 geodetic geometry and geography use metres.
+@derive(Copy,std.Eq)
+pub enum PgGeo3Space { Projected, Grs80, Wgs84, Geography }
+
+pub struct PgGeo3Field {
+    pub table: str,
+    pub column: str,
+    pub space: PgGeo3Space,
+    pub dimensions: u64 = 2,
+}
+
+@derive(Copy)
+pub enum PgGeo3Annotation {
+    Kml(i64),
+    GeoJson(i64),
+    Length,
+    Perimeter,
+    Scale(f64,f64,f64),
+    Translate(f64,f64,f64),
+}
+
+pub enum PgGeo3Filter {
+    All,
+    Empty,
+    Contains(str,str),
+    In(str,Vec<str>),
+}
+
+@derive(Copy)
+pub enum PgGeo3Lookup {
+    Exact,
+    Within,
+    Contained,
+    DistanceLte(f64),
+    DWithin(f64),
+}
+
+pub struct PgGeo3Statement {
+    priv text: str,
+    priv params: Vec<sql.Val>,
+}
+
+pub fn PgGeo3Statement.sql_text(statement: PgGeo3Statement) -> str {
+    statement.text.clone()
+}
+
+pub fn PgGeo3Statement.read(statement: PgGeo3Statement) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto,.Query,statement.text,statement.params,0)? else { fail sql.Error.Internal }
+    rows
+}
+
+priv fn pg_geo3_quote(name: str) -> str fails { sql.Error } {
+    if name.is_empty() || name.len() > 63 { fail sql.Error.Usage }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '_' && !std.text.is_ascii_alnum(c) { fail sql.Error.Usage }
+    }
+    "\"$name\""
+}
+
+priv fn pg_geo3_field_names(field: PgGeo3Field) -> (str,str) fails { sql.Error } {
+    if field.dimensions != 2 && field.dimensions != 3 { fail sql.Error.Usage }
+    let table = pg_geo3_quote(field.table)?
+    let name = pg_geo3_quote(field.column)?
+    (table.clone(), "$table.$name")
+}
+
+priv fn pg_geo3_filter(filter: PgGeo3Filter, mut args: Vec<sql.Val>) -> str fails { sql.Error } {
+    match filter {
+        .All => "TRUE",
+        .Empty => "FALSE",
+        .Contains(name, term) => {
+            let column = pg_geo3_quote(name)?
+            args.push(sql.text(term))
+            "POSITION(CAST(? AS text) IN $column) > 0"
+        },
+        .In(name, terms) => {
+            if terms.is_empty() { return "FALSE" }
+            if terms.len() > 1024 { fail sql.Error.Usage }
+            let column = pg_geo3_quote(name)?
+            let slots: Vec<str> = []
+            for term in terms {
+                args.push(sql.text(term))
+                slots.push("?")
+            }
+            let params = std.text.join(slots,", ")
+            "$column IN ($params)"
+        },
+    }
+}
+
+priv fn PgGeo3Field.measure(field: PgGeo3Field, column: str, perimeter: bool) -> str fails { sql.Error } {
+    match field.space {
+        .Projected => {
+            if perimeter {
+                if field.dimensions == 3 { "ST_3DPerimeter($column)" } else { "ST_Perimeter($column)" }
+            } else {
+                if field.dimensions == 3 { "ST_3DLength($column)" } else { "ST_Length($column)" }
+            }
+        },
+        .Geography => if perimeter { "ST_Perimeter($column)" } else { "ST_Length($column,true)" },
+        .Grs80 | .Wgs84 => {
+            if perimeter { fail sql.Error.Usage }
+            let spheroid = if field.space == .Grs80 { "SPHEROID[\"GRS 1980\",6378137,298.257222101]" }
+                else { "SPHEROID[\"WGS 84\",6378137,298.257223563]" }
+            "ST_LengthSpheroid($column, '$spheroid')"
+        },
+    }
+}
+
+/// Return the label followed by the annotation. Scale and translate operate
+/// on points and expose EWKT and Z, preserving the SRID in the first result.
+pub fn PgGeo3Field.annotate(field: PgGeo3Field, op: PgGeo3Annotation,
+    filter: PgGeo3Filter = .All, label: str = "name") -> PgGeo3Statement fails { sql.Error } {
+    let (table, raw) = pg_geo3_field_names(field)?
+    let key = pg_geo3_quote(label)?
+    let column = if field.space == .Geography { "$raw::geometry" } else { raw.clone() }
+    let args: Vec<sql.Val> = []
+    let value = match op {
+        .Kml(precision) | .GeoJson(precision) => {
+            if precision < 0 || precision > 15 { fail sql.Error.Usage }
+            let fn_name = if op is .Kml(_) { "ST_AsKML" } else { "ST_AsGeoJSON" }
+            args.push(.Int(precision))
+            "$fn_name($column,CAST(? AS integer))"
+        },
+        .Length => field.measure(raw,false)?,
+        .Perimeter => field.measure(raw,true)?,
+        .Scale(x,y,z) | .Translate(x,y,z) => {
+            let fn_name = if op is .Scale(_,_,_) { "ST_Scale" } else { "ST_Translate" }
+            args.push(.Real(x))
+            args.push(.Real(y))
+            let params = "CAST(? AS float8), CAST(? AS float8)"
+            if z != 0.0 {
+                args.push(.Real(z))
+                params.push(", CAST(? AS float8)")
+            }
+            "$fn_name($column,$params)"
+        },
+    }
+    let predicate = pg_geo3_filter(filter,mut args)?
+    let text = if op is .Scale(_,_,_) || op is .Translate(_,_,_) {
+        "SELECT label, ST_AsEWKT(g), ST_Z(g) FROM (SELECT $key AS label, $value AS g FROM $table WHERE $predicate) AS result ORDER BY label"
+    } else { "SELECT $key, $value FROM $table WHERE $predicate ORDER BY $key" }
+    PgGeo3Statement { text, params: move args }
+}
+
+/// Compute a filtered extent in the coordinate system of the source field.
+/// Return no box for an empty selection, otherwise the minima then maxima.
+pub fn PgGeo3Field.extent(field: PgGeo3Field, dimensions: u64, filter: PgGeo3Filter = .All)
+    -> Option<Vec<f64>> needs { sql.Db } fails { sql.Error } {
+    if dimensions < 2 || dimensions > field.dimensions { fail sql.Error.Usage }
+    let (table, raw) = pg_geo3_field_names(field)?
+    let column = if field.space == .Geography { "$raw::geometry" } else { raw.clone() }
+    let args: Vec<sql.Val> = []
+    let predicate = pg_geo3_filter(filter,mut args)?
+    let aggregate = if dimensions == 3 { "ST_3DExtent" } else { "ST_Extent" }
+    let bounds = if dimensions == 3 { "ST_XMin(b),ST_YMin(b),ST_ZMin(b),ST_XMax(b),ST_YMax(b),ST_ZMax(b)" }
+        else { "ST_XMin(b),ST_YMin(b),ST_XMax(b),ST_YMax(b)" }
+    let query = PgGeo3Statement {
+        text: "SELECT $bounds FROM (SELECT $aggregate($column) FILTER (WHERE $predicate) AS b FROM $table) AS extent",
+        params: move args,
+    }
+    let rows = query.read()?
+    if rows.len() != 1 || rows.items[0].vals.len() != dimensions*2 { fail sql.Error.Decode }
+    if rows.items[0].vals[0].is_null() { return .None }
+    let values: Vec<f64> = []
+    for value in rows.items[0].vals { values.push(value.as_f64() ?? fail sql.Error.Decode) }
+    .Some(move values)
+}
+
+/// Decompose the aggregate into EWKT components without dropping Z or SRID.
+/// Each row also reports the spatial dimension of the result.
+pub fn PgGeo3Field.union_members(field: PgGeo3Field) -> PgGeo3Statement fails { sql.Error } {
+    let (table, raw) = pg_geo3_field_names(field)?
+    let column = if field.space == .Geography { "$raw::geometry" } else { raw.clone() }
+    PgGeo3Statement {
+        text: "SELECT ST_AsEWKT(member.geom), ST_NDims(g) FROM (SELECT ST_Union($column) AS g FROM $table) AS u CROSS JOIN LATERAL ST_Dump(g) AS member",
+        params: [],
+    }
+}
