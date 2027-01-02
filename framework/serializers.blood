@@ -12,6 +12,7 @@ pub enum FixtureValue {
 }
 
 /// Join table columns are provided by the application, never by fixture data.
+@derive(std.Eq)
 pub struct FixtureJoin {
     pub table: str,
     pub source: str,
@@ -20,12 +21,15 @@ pub struct FixtureJoin {
     pub implicit: bool = true,
 }
 
-pub enum FixtureKind { Integer, Text, Boolean, Float, Decimal, Binary, Foreign(str), Many(FixtureJoin) }
+@derive(std.Eq)
+pub enum FixtureKind { Integer, Text, Boolean, Float, Decimal, Binary, Date, Time, DateTime, Uuid, Foreign(str), Many(FixtureJoin) }
 
 pub struct FixtureField {
     pub name: str,
     pub column: str = "",
     pub kind: FixtureKind = .Text,
+    /// Optional unique field on the target model instead of its primary key.
+    pub to_field: str = "",
 }
 
 pub fn FixtureField.storage(field: FixtureField) -> str {
@@ -36,7 +40,9 @@ pub struct FixtureModel {
     pub label: str,
     pub table: str,
     pub primary: str = "id",
+    /// Legacy text_pk remains an alias for primary_kind: .Text.
     pub text_pk: bool = false,
+    pub primary_kind: FixtureKind = .Integer,
     pub fields: Vec<FixtureField> = [],
     pub natural_key: Vec<str> = [],
     pub expand_foreign_keys: bool = false,
@@ -116,6 +122,15 @@ priv fn fixture_identifier(name: str) fails { FixtureError } {
 }
 
 pub fn FixtureCodec.new(models: [FixtureModel]) -> FixtureCodec fails { FixtureError } {
+    let normalized = models.to_vec()
+    for i in 0..normalized.len() {
+        let kind = normalized[i].primary_kind.clone()
+        if normalized[i].text_pk && kind is .Integer { normalized[i].primary_kind = .Text }
+        else if kind is .Text { normalized[i].text_pk = true }
+        else if normalized[i].text_pk || kind is .Many(_) || kind is .Foreign(_) || kind is .Binary {
+            fail FixtureError.Schema("Invalid primary key type.")
+        }
+    }
     let labels: Vec<str> = []
     for model in models {
         let parts = model.label.split(".")
@@ -129,6 +144,10 @@ pub fn FixtureCodec.new(models: [FixtureModel]) -> FixtureCodec fails { FixtureE
         let names: Vec<str> = []
         for field in model.fields {
             fixture_identifier(field.name)?
+            if !field.to_field.is_empty() {
+                if !(field.kind is .Foreign(_)) { fail FixtureError.Schema("Only foreign keys accept to_field.") }
+                fixture_identifier(field.to_field)?
+            }
             if names.contains(field.name) { fail FixtureError.Schema("Duplicate fixture field.") }
             names.push(field.name.clone())
             if field.kind is .Many(join) {
@@ -148,7 +167,13 @@ pub fn FixtureCodec.new(models: [FixtureModel]) -> FixtureCodec fails { FixtureE
             if field.kind is .Many(_) { fail FixtureError.Schema("Collection cannot be a natural key.") }
         }
     }
-    FixtureCodec { models: models.to_vec() }
+    let codec = FixtureCodec { models: move normalized }
+    for model in codec.models {
+        for field in model.fields {
+            if !field.to_field.is_empty() { let _ = fixture_storage_kind(codec,field)? }
+        }
+    }
+    move codec
 }
 
 pub fn FixtureCodec.model(codec: FixtureCodec, label: str) -> FixtureModel fails { FixtureError } {
@@ -161,18 +186,46 @@ priv fn fixture_related(codec: FixtureCodec, reference: str) -> FixtureModel fai
     fail FixtureError.UnknownModel(reference.clone())
 }
 
+priv fn fixture_target(model: FixtureModel,key: str) -> FixtureField fails { FixtureError } {
+    if key.is_empty() { return FixtureField { name: model.primary.clone(),kind: model.primary_kind.clone() } }
+    let field = model.field(key) ?? fail FixtureError.Schema("Unknown foreign target field.")
+    if field.kind is .Many(_) || field.kind is .Foreign(_) || field.kind is .Binary {
+        fail FixtureError.Schema("Foreign keys require a scalar target.")
+    }
+    move field
+}
+
+priv fn fixture_storage_kind(codec: FixtureCodec,field: FixtureField) -> FixtureKind fails { FixtureError } {
+    let .Foreign(target) = field.kind else { return field.kind.clone() }
+    fixture_target(fixture_related(codec,target)?,field.to_field)?.kind.clone()
+}
+
+priv fn fixture_valid_scalar(kind: FixtureKind,value: FixtureValue) -> bool {
+    match kind {
+        .Integer => value is .Integer(_), .Boolean => value is .Boolean(_),
+        .Decimal => value is .Decimal(_), .Float => value is .Float(n) && n.is_finite(),
+        .Text => value is .Text(_), .Binary => value is .Binary(_),
+        .Time => value is .Text(t) && (parse_time(t) ?? .None).is_some(),
+        .Date => value is .Text(t) && (parse_date(t) ?? .None).is_some(),
+        .DateTime => value is .Text(t) && (parse_datetime(t) ?? .None).is_some(),
+        .Uuid => {
+            let .Text(t) = value else { return false }
+            let _ = std.Uuid.parse(t) ?? return false
+            true
+        },
+        _ => false,
+    }
+}
+
 priv fn fixture_location(row: FixtureRecord) -> str { "(${row.model}:pk=${fixture_literal(row.pk)})" }
 
 priv fn fixture_bad(row: FixtureRecord, value: str) -> FixtureError {
     .Invalid("${fixture_location(row)} field_value was '$value'")
 }
 
-priv fn fixture_check_record(model: FixtureModel, row: FixtureRecord) fails { FixtureError } {
-    match row.pk {
-        .Null => {},
-        .Integer(_) => if model.text_pk { fail FixtureError.Invalid(fixture_location(row)) },
-        .Text(_) => if !model.text_pk { fail FixtureError.Invalid(fixture_location(row)) },
-        _ => fail FixtureError.Invalid(fixture_location(row)),
+priv fn fixture_check_record(codec: FixtureCodec,model: FixtureModel, row: FixtureRecord) fails { FixtureError } {
+    if !(row.pk is .Null) && !fixture_valid_scalar(model.primary_kind,row.pk) {
+        fail FixtureError.Invalid(fixture_location(row))
     }
     let names: Vec<str> = []
     for (name,value) in row.fields {
@@ -180,11 +233,9 @@ priv fn fixture_check_record(model: FixtureModel, row: FixtureRecord) fails { Fi
         if names.contains(name) { fail FixtureError.Invalid("Duplicate fixture field '$name'.") }
         names.push(name.clone())
         let valid = match field.kind {
-            .Decimal => value is .Decimal(_), .Integer => value is .Integer(_), .Boolean => value is .Boolean(_),
-            .Text => value is .Text(_), .Binary => value is .Binary(_),
-            .Float => value is .Float(n) && n.is_finite(),
-            .Foreign(_) => value is .Integer(_) || value is .Text(_) || value is .Natural(_),
-            .Many(_) => value is .Ids(_) || value is .NaturalIds(_),
+            .Foreign(_) => value is .Natural(_) || value is .Null || fixture_valid_scalar(fixture_storage_kind(codec,field)?,value),
+            .Many(join) => join.implicit && (value is .Ids(_) || value is .NaturalIds(_)),
+            _ => fixture_valid_scalar(field.kind,value),
         }
         if value is .Null && !(field.kind is .Many(_)) { continue }
         if !valid { fail fixture_bad(row,fixture_literal(value)) }

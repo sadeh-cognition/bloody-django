@@ -1,0 +1,141 @@
+namespace briar
+
+// Adapted from tests/serializers/test_data.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+// Raw SQL fixture setup and assertions deliberately do not call the codec's
+// conversion, SQL write or link helpers. A text "0", integer zero, empty
+// string, null and a zero-length blob must remain distinguishable.
+priv fn matrix_sql(value: FixtureValue) -> bsqlite.OwnedVal fails { FixtureError } {
+    match value {
+        .Null => .Null,
+        .Integer(n) => .Int(n),
+        .Text(s) => .Text(std.bytes.of_str(s)),
+        .Boolean(v) => .Int(if v { 1 } else { 0 }),
+        .Decimal(d) => .Text(std.bytes.of_str(d.text())),
+        .Float(n) => .Real(n),
+        .Binary(b) => .Blob(b.clone()),
+        _ => fail FixtureError.Invalid("Expected a single test value."),
+    }
+}
+
+priv fn matrix_insert(mut db: bsqlite.Database,item: MatrixInput)
+    needs { std.sys.Fs } fails { bsqlite.Error,FixtureError } {
+    let table = item.table.clone()
+    let id = item.fixture
+    let sql = "INSERT INTO $table VALUES"
+    match item.data {
+        .Scalar(value) => { assert db.exec_params("$sql(?,?)",[.Int(id),matrix_sql(value)?])? == 1 },
+        .Foreign(value) => { assert db.exec_params("$sql(?,?)",[.Int(id),matrix_sql(value)?])? == 1 },
+        .Primary(value) => { assert db.exec_params("$sql(?)",[matrix_sql(value)?])? == 1 },
+        .OneToOne(pk) => { assert db.exec_params("$sql(?)",[.Int(pk)])? == 1 },
+        .Through => { assert db.exec_params("$sql(?)",[.Int(id)])? == 1 },
+        .Generic(parts) => {
+            assert db.exec_params("$sql(?,?)",[.Int(id),.Text(std.bytes.of_str(parts[0]))])? == 1
+            for i in 1..parts.len() {
+                let tag = "INSERT INTO tag(data,content_type_id,object_id) SELECT ?,id,? FROM contenttype WHERE app_label='serializers' AND model=?"
+                assert db.exec_params(tag,[.Text(std.bytes.of_str(parts[i])),.Int(id),.Text(std.bytes.of_str(table))])? == 1
+            }
+        },
+        .Many(targets) => {
+            assert db.exec_params("$sql(?)",[.Int(id)])? == 1
+            for target in targets {
+                assert db.exec_params("INSERT INTO ${table}_data VALUES(?,?)",[.Int(id),.Int(target)])? == 1
+            }
+        },
+        .Intermediate(left,right,extra) => {
+            if extra is .Some(text) {
+                assert db.exec_params("$sql(?,?,?,?)",[.Int(id),.Int(left),.Int(right),.Text(std.bytes.of_str(text))])? == 1
+            } else {
+                assert db.exec_params("INSERT INTO $table(id,left_id,right_id) VALUES(?,?,?)",[.Int(id),.Int(left),.Int(right)])? == 1
+            }
+        },
+        .Inherited(parent,child) => {
+            if table == "inheritabstractmodel" {
+                assert db.exec_params("$sql(?,?,?)",[.Int(id),.Int(parent),.Int(child)])? == 1
+            } else {
+                assert db.exec_params("INSERT INTO basemodel VALUES(?,?)",[.Int(id),.Int(parent)])? == 1
+                assert db.exec_params("$sql(?,?)",[.Int(id),.Int(child)])? == 1
+            }
+        },
+    }
+}
+
+priv fn matrix_cells(mut db: bsqlite.Database,sql: str,pk: bsqlite.OwnedVal) -> Vec<bsqlite.OwnedVal>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let result = db.query_params(sql,[pk.clone()])?
+    assert result.rows.len() == 1
+    result.rows[0].vals.clone()
+}
+
+priv fn matrix_compare(mut db: bsqlite.Database,item: MatrixInput)
+    needs { std.sys.Fs } fails { bsqlite.Error,FixtureError } {
+    let table = item.table.clone()
+    let id = item.fixture
+    match item.data {
+        .Scalar(value) => {
+            let actual = matrix_cells(mut db,"SELECT data FROM $table WHERE id=?",.Int(id))?
+            assert db_literal_equal(actual[0],matrix_sql(value)?)
+        },
+        .Foreign(value) => {
+            let actual = matrix_cells(mut db,"SELECT data_id FROM $table WHERE id=?",.Int(id))?
+            assert db_literal_equal(actual[0],matrix_sql(value)?)
+        },
+        .Primary(value) => {
+            let actual = matrix_cells(mut db,"SELECT data FROM $table WHERE data=?",matrix_sql(value)?)?
+            assert db_literal_equal(actual[0],matrix_sql(value)?)
+        },
+        .OneToOne(pk) => {
+            let actual = matrix_cells(mut db,"SELECT data_id FROM $table WHERE data_id=?",.Int(pk))?
+            assert actual[0] is .Int(key) && key == pk
+        },
+        .Through => {
+            let actual = matrix_cells(mut db,"SELECT id FROM $table WHERE id=?",.Int(id))?
+            assert actual[0] is .Int(key) && key == id
+        },
+        .Generic(parts) => {
+            let actual = matrix_cells(mut db,"SELECT data FROM $table WHERE id=?",.Int(id))?
+            assert actual[0] is .Text(title) && title == std.bytes.of_str(parts[0])
+            let tags = db.query_params("SELECT t.data FROM tag t JOIN contenttype c ON c.id=t.content_type_id WHERE c.app_label='serializers' AND c.model=? AND t.object_id=? ORDER BY t.id",[.Text(std.bytes.of_str(table)),.Int(id)])?
+            assert tags.rows.len() == parts.len()-1
+            for i in 1..parts.len() { assert tags.rows[i-1].vals[0] is .Text(t) && t == std.bytes.of_str(parts[i]) }
+        },
+        .Many(expected) => {
+            let _ = matrix_cells(mut db,"SELECT id FROM $table WHERE id=?",.Int(id))?
+            let target = if table == "m2mselfdata" { table.clone() } else { "anchor" }
+            let links = db.query_params("SELECT t.id FROM ${table}_data l JOIN $target t ON l.target_id=t.id WHERE l.source_id=? ORDER BY t.id",[.Int(id)])?
+            assert links.rows.len() == expected.len()
+            for i in 0..expected.len() { assert links.rows[i].vals[0] is .Int(key) && key == expected[i] }
+        },
+        .Intermediate(left,right,extra) => {
+            let row = matrix_cells(mut db,"SELECT left_id,right_id,extra FROM $table WHERE id=?",.Int(id))?
+            assert row[0] is .Int(l) && l == left
+            assert row[1] is .Int(r) && r == right
+            let expected = extra.clone() ?? "doesn't matter"
+            assert row[2] is .Text(detail) && detail == std.bytes.of_str(expected)
+        },
+        .Inherited(parent,child) => {
+            let link = if table == "inheritbasemodel" { "basemodel_ptr_id" } else { "parent_id" }
+            let sql = if table == "inheritabstractmodel" {
+                "SELECT parent_data,child_data FROM $table WHERE id=?"
+            } else {
+                "SELECT b.parent_data,c.child_data FROM $table c JOIN basemodel b ON b.id=c.$link WHERE b.id=?"
+            }
+            let row = matrix_cells(mut db,sql,.Int(id))?
+            assert row[0] is .Int(p) && p == parent
+            assert row[1] is .Int(c) && c == child
+        },
+    }
+}
+
+priv fn matrix_counts(mut db: bsqlite.Database,models: [FixtureModel]) -> Vec<i64>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let counts: Vec<i64> = []
+    for model in models {
+        let table = model.table.clone()
+        let result = db.query_params("SELECT count(*) FROM $table",[])?
+        let .Int(n) = result.rows[0].vals[0] else { fail bsqlite.Error.Io }
+        counts.push(n)
+    }
+    move counts
+}

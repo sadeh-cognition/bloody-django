@@ -35,7 +35,7 @@ priv fn fixture_value(cell: bsqlite.OwnedVal, kind: FixtureKind) -> FixtureValue
 }
 
 priv fn fixture_natural_lookup(codec: FixtureCodec, mut db: bsqlite.Database, target: str,
-    row: FixtureRecord, parts_in: Vec<str>) -> FixtureValue needs { std.sys.Fs } fails { FixtureError, bsqlite.Error } {
+    row: FixtureRecord, parts_in: Vec<str>,to_field: str = "") -> FixtureValue needs { std.sys.Fs } fails { FixtureError, bsqlite.Error } {
     let model = fixture_related(codec,target)?
     let key = fixture_collapse_key(codec,mut db,model,row,parts_in)?
     let error = fixture_bad(row,fixture_literal(.Natural(key.clone())))
@@ -47,24 +47,29 @@ priv fn fixture_natural_lookup(codec: FixtureCodec, mut db: bsqlite.Database, ta
         parts.push("$column = ?")
     }
     let table = db_name(model.table)?
-    let pk = db_name(model.primary)?
+    let selected = fixture_target(model,to_field)?
+    let pk = db_name(selected.storage())?
     let condition = std.text.join(parts," AND ")
-    let rows = db_rows(mut db,"SELECT $pk FROM $table WHERE $condition LIMIT 2",key)?
-    if rows.len() != 1 { fail error.clone() }
-    if model.text_pk { return .Text(rows[0][0].clone()) }
-    .Integer(std.num.parse_i64(rows[0][0]) ?? fail error.clone())
+    let params: Vec<bsqlite.OwnedVal> = []
+    for part in key { params.push(.Text(std.bytes.of_str(part))) }
+    let data = db.query_params("SELECT $pk FROM $table WHERE $condition LIMIT 2",params)?
+    if data.rows.len() != 1 { fail error.clone() }
+    fixture_value(data.rows[0].vals[0],selected.kind)?
 }
 
 pub fn FixtureCodec.resolve(codec: FixtureCodec, mut db: bsqlite.Database, row: FixtureRecord)
     -> FixtureRecord needs { std.sys.Fs } fails { FixtureError, bsqlite.Error } {
     let model = codec.model(row.model)?
-    fixture_check_record(model,row)?
+    fixture_check_record(codec,model,row)?
     let result = FixtureRecord { model: row.model.clone(), pk: row.pk.clone() }
     for (name,value) in row.fields {
         let field = model.field(name) ?? fail FixtureError.Schema("Unknown field.")
         let resolved = value.clone()
         if field.kind is .Foreign(target) && value is .Natural(parts) {
-            resolved = fixture_natural_lookup(codec,mut db,target,row,parts)?
+            resolved = fixture_natural_lookup(codec,mut db,target,row,parts,field.to_field)?
+        }
+        if value is .Natural(_) && !fixture_valid_scalar(fixture_storage_kind(codec,field)?,resolved) {
+            fail fixture_bad(row,fixture_literal(resolved))
         }
         if field.kind is .Many(join) && value is .NaturalIds(keys) {
             let ids: Vec<i64> = []
@@ -103,20 +108,26 @@ priv fn fixture_read_rows(codec: FixtureCodec, mut db: bsqlite.Database, model: 
     let pk = db_name(model.primary)?
     let columns: Vec<str> = [pk.clone()]
     let fields = fixture_columns(model)
-    for field in fields { columns.push(db_name(field.storage())?) }
+    let kinds: Vec<FixtureKind> = []
+    for field in fields {
+        columns.push(db_name(field.storage())?)
+        kinds.push(fixture_storage_kind(codec,field)?)
+    }
     let names = std.text.join(columns,", ")
     let limit = std.num.min<u64>(codec.max_objects,10000000)+1
     let data = db.query_params("SELECT $names FROM $table ORDER BY $pk LIMIT $limit",[])?
     if data.rows.len() >= limit { fail FixtureError.Limit }
     let out: Vec<FixtureRecord> = []
     for entry in data.rows {
-        let row = FixtureRecord { model: model.label.clone(), pk: fixture_value(entry.vals[0],.Integer)? }
+        let row = FixtureRecord { model: model.label.clone(), pk: fixture_value(entry.vals[0],model.primary_kind)? }
         for i in 0..fields.len() {
-            let value = fixture_value(entry.vals[i+1],fields[i].kind)?
+            let value = fixture_value(entry.vals[i+1],kinds[i])?
             row.fields.push((fields[i].name.clone(),move value))
         }
         for field in model.fields {
             let .Many(join) = field.kind else { continue }
+            // Explicit through models are serialized as independent records.
+            if !join.implicit { continue }
             let junction = db_name(join.table)?
             let source = db_name(join.source)?
             let target = db_name(join.target)?
@@ -129,7 +140,7 @@ priv fn fixture_read_rows(codec: FixtureCodec, mut db: bsqlite.Database, model: 
             }
             row.fields.push((field.name.clone(),.Ids(move ids)))
         }
-        fixture_check_record(model,row)?
+        fixture_check_record(codec,model,row)?
         out.push(move row)
     }
     out
@@ -141,6 +152,7 @@ priv fn fixture_write(mut db: bsqlite.Database, model: FixtureModel, mut row: Fi
     let pk = db_name(model.primary)?
     let generated = row.pk is .Null
     if generated && model.text_pk { fail FixtureError.Invalid("A text primary key is required.") }
+    if generated && !(model.primary_kind is .Integer) { fail FixtureError.Invalid("A primary key is required.") }
     let existing = false
     if !generated && !force_insert {
         let matches = db.query_params("SELECT 1 FROM $table WHERE $pk=? LIMIT 2",[fixture_bound(row.pk)?])?
@@ -195,6 +207,7 @@ priv fn fixture_write_links(mut db: bsqlite.Database, model: FixtureModel, row: 
     needs { std.sys.Fs } fails { FixtureError, bsqlite.Error } {
     for field in model.fields {
         let .Many(join) = field.kind else { continue }
+        if !join.implicit { continue }
         let .Some(.Ids(ids)) = row.get(field.name) else { continue }
         let table = db_name(join.table)?
         let source = db_name(join.source)?
@@ -227,7 +240,7 @@ pub fn FixtureCodec.save(codec: FixtureCodec, mut db: bsqlite.Database, records:
     let explicit: Set<str> = Set.new()
     for row in records {
         let model = codec.model(row.model)?
-        fixture_check_record(model,row)?
+        fixture_check_record(codec,model,row)?
         if row.pk is .Integer(id) {
             let _ = explicit.insert("${std.text.ascii_lower_str(model.table)}.$id")
         }
