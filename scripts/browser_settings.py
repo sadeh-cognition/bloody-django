@@ -18,7 +18,8 @@ class NavigationElement(WebElement):
         driver = self.parent
         observes_post = driver.execute_script("""
             const el = arguments[0], form = el.form;
-            if (el.tagName !== 'INPUT' || el.type !== 'submit' || !form ||
+            // Popup responses close their own window. The caller waits for closure.
+            if (window.opener || el.tagName !== 'INPUT' || el.type !== 'submit' || !form ||
                 form.method !== 'post' || (form.target && form.target !== '_self') ||
                 el.hasAttribute('formtarget')) return false;
             const key = Symbol.for('django.replay.submit');

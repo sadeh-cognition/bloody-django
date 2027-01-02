@@ -4,7 +4,10 @@ Run with Python 3.12. Supply --archive django.tar.gz to work entirely offline.
 This reads individual tar members without extracting the archive or executing Django.
 """
 import argparse
+import ast
 import base64
+import gettext
+import json
 import hashlib
 from pathlib import Path
 import re
@@ -59,6 +62,41 @@ def embedded(text):
     return data
 
 
+def calendar_fixtures(source, prefix, temporary):
+    """Rebuild the calendar's input months and expected titles from the locked catalogs."""
+    settings = source.extractfile(prefix + "django/conf/global_settings.py")
+    tree = ast.parse(settings.read())
+    assignment, = (node.value for node in tree.body if isinstance(node, ast.Assign)
+                   and any(isinstance(t, ast.Name) and t.id == "LANGUAGES" for t in node.targets))
+    languages = [ast.literal_eval(pair.elts[0]) for pair in assignment.elts]
+    path = prefix + "django/contrib/admin/locale/"
+    for member in source.getmembers():
+        if not member.name.startswith(path):
+            continue
+        name = member.name[len(path):]
+        if not re.fullmatch(r"[a-zA-Z0-9_]+/LC_MESSAGES/djangojs\.mo", name):
+            continue
+        if not member.isfile() or member.size > 2**20:
+            raise ValueError(f"Unexpected calendar catalog {name}")
+        target = temporary / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(source.extractfile(member).read())
+    rows = []
+    months = "January February March April May June July August September October November December".split()
+    for language in languages:
+        try:
+            catalog = gettext.translation("djangojs", temporary, [language])
+        except FileNotFoundError:
+            continue
+        title = catalog._catalog.get("May", "May").upper() + " 1984"
+        rows.append([language, title, *(catalog.gettext(month) for month in months)])
+    widget = SOURCE.with_name("changelist_widgets_tests.blood").read_text(encoding="utf-8")
+    values, = re.findall(r'priv fn widget_months\(\)[^\n]+\n.*?r#"(.*?)"#', widget)
+    if len(rows) != 85 or json.loads(values) != rows:
+        raise ValueError(f"Calendar months or captions differ from Django ({len(rows)} catalogs)")
+    print(f"Verified all 12 month names and May 1984 captions for {len(rows)} calendar locales.")
+
+
 def verify(archive, temporary):
     lock = tomllib.loads((replay.COMPAT / "uv.lock").read_text(encoding="utf-8"))
     django, = (package for package in lock["package"] if package["name"] == "django")
@@ -72,6 +110,7 @@ def verify(archive, temporary):
     with archive.open("rb") as stream:
         replay._verify(stream, spec["size"], spec["hash"].removeprefix("sha256:"))
         with tarfile.open(fileobj=stream, mode="r:gz") as source:
+            calendar_fixtures(source, f'django-{django["version"]}/', temporary)
             for name, value in data.items():
                 member = source.getmember(f'django-{django["version"]}/{name}')
                 if not member.isfile() or member.size != len(value):

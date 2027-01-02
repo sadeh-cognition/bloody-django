@@ -15,8 +15,13 @@ def outcome(name, status="passed"):
 class Services(unittest.TestCase):
     def test_browser_scope(self):
         names = browser.names()
-        rows = [outcome(n) for n in names]
+        rows = [dict(runtime_name=case, defining_method=name, python="passed")
+                for case, name in browser.cases(names)]
         browser.confirm(names, rows, [])
+        self.assertEqual(len(names), 88)
+        self.assertEqual(len(rows), 89)
+        with self.assertRaises(ValueError):
+            browser.confirm(names, [outcome(n) for n in names], [])
         for bad in (rows[:-1], [*rows, rows[0]], [*rows[:-1], outcome(names[-1], "skipped")],
                     [*rows[:-1], outcome("unexpected")]):
             with self.assertRaises(ValueError):

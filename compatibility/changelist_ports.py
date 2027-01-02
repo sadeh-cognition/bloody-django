@@ -1,5 +1,6 @@
 """Pair Django's original changelist browser tests with native Blood cases."""
 import argparse
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,15 +10,25 @@ import platform_ports as platform
 import changelist_replay as browser
 
 
+def widget_inputs():
+    root = platform.ROOT / "images"
+    return [root / path for path in ("images_forms.blood", "images_parser.blood",
+                                     "fixtures/files/test.png", "fixtures/files/brokenimg.png")]
+
+
 def plan():
     allowed = set(browser.names())
     entries, summary = platform.identify("changelist", allowed, [
-        Path(__file__).resolve(), Path(browser.__file__).resolve(), browser.BASELINE,
+        Path(__file__).resolve(), Path(browser.__file__).resolve(), browser.BASELINE, *widget_inputs(),
         platform.ROOT / "changelist/selenium_driver.py", platform.ROOT / "scripts/browser_settings.py",
     ])
     if set(entries) != allowed:
         raise ValueError("Changelist browser coverage differs from Selenium replay")
-    summary.update(submit_wait="same-tab POST document replacement", selenium=browser.SELENIUM, browser=browser.BROWSER, python_passed=len(entries))
+    summary.update(submit_wait="same-tab POST document replacement", selenium=browser.SELENIUM,
+                   browser=browser.BROWSER, python_passed=len(browser.cases(entries)),
+                   tzdata="2026.6", pillow="13.0.0",
+                   upload_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                                  for p in widget_inputs() if p.suffix == ".png"})
     return entries, summary
 
 
@@ -34,6 +45,17 @@ def run(archive, zip_dir, work, reports):
     reports.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(reference / "results.csv", reports / "django.csv")
     native = platform.prepare("changelist", work)
+    # Use assets only from the same verified sdist as the paired Django run.
+    source, = reference.glob("django-*/django/contrib/admin/static/admin")
+    shutil.copytree(source, native / "admin-static")
+    for path in widget_inputs():
+        target = native / path.relative_to(platform.ROOT / "images")
+        target.parent.mkdir(exist_ok=True, parents=True)
+        if path.suffix == ".png":
+            original = source.parents[4] / "tests/files" / path.name
+            if original.read_bytes() != path.read_bytes():
+                raise ValueError(f"{path.name} differs from Django's original fixture")
+        shutil.copyfile(path, target)
     platform.check(native, env)
     for mode in platform.ports.PRIMARY:
         with (reports / (mode + ".json")).open("wb") as stream:

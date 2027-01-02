@@ -1,0 +1,315 @@
+namespace briar
+
+// Adapted from tests/admin_views/{tests,models,admin}.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+// The pinned suite runs with screenshot capture disabled.
+
+priv fn view_parent(base: str) -> PopupEntity {
+    PopupEntity { table: "parentwithuuidpk",field: "title",title: "parent with UUID",uuid: true,root: "${base}parentwithuuidpk/" }
+}
+
+priv fn view_pages(req: WebRequest,mut db: bsqlite.Database) -> http.Response
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    let path = req.path
+    let site = if path.starts_with("/admin7/") { "/admin7/" } else if path.starts_with("/admin2/") { "/admin2/" } else { "/admin/" }
+    let portal = AdminPortal.new(site) ?? return http.Response.status(500)
+    if path == "${site}login/" {
+        let auth = portal.account(req,mut db) ?? return http.Response.status(500)
+        return auth.response.clone()
+    }
+    if portal.guard(req,mut db)? is .Some(response) { return response.clone() }
+    let user = session_user(mut db,req.cookie("sessionid") ?? "")? ?? return http.Response.status(403)
+    if !user.superuser || !admin_widget_csrf(req) { return http.Response.status(403) }
+    if path == site { return page(200,"Administration") }
+    let base = "${site}admin_views/"
+    if path.starts_with("${base}mainprepopulated/") { return view_edit_entry(req,mut db)? }
+    let parent = view_parent(base)
+    let section = PopupEntity { table: "section",title: "section",field: "name",root: "${base}section/" }
+    let country = PopupEntity { table: "country",title: "country",field: "name",root: "${base}country/",max_length: 80,
+        choice: "continent",options: ["North America","South America","Europe","Asia","Oceania","Antarctica"] }
+    let box = PopupEntity { table: "box",title: "box",field: "title",root: "${base}box/",parent: "next_box" }
+    for entity in [parent.clone(),section.clone(),country.clone(),box.clone()] {
+        if path.starts_with(entity.root) { return entity.respond(req,mut db)? }
+    }
+    if path == "${base}pizza/add/" { return admin_widget_page(req,admin_filter_select("toppings","Toppings",[],true)) }
+    if path == "${base}question/add/" { return admin_widget_page(req,admin_filter_select("related_questions","Related questions",[])) }
+    if path == "${site}auth/user/2/change/" {
+        let items: Vec<(str,str)> = []
+        for perm in db_rows(mut db,"SELECT id,name FROM briar_permission ORDER BY codename",[])? {
+            items.push((perm[0].clone(),perm[1].clone()))
+        }
+        return admin_widget_page(req,admin_filter_select("user_permissions","User permissions",items))
+    }
+    if path == "${base}article/" {
+        let entry = db_rows(mut db,"SELECT section FROM article",[])?[0][0].clone()
+        let widget = section.widget(mut db,PopupField { name: "form-0-section",value: entry,autocomplete: true,nullable: true })?
+        return admin_widget_page(req,"<button type=\"button\" id=\"toggle-nav-sidebar\">Toggle</button><nav id=\"nav-sidebar\">Articles</nav>$widget")
+    }
+    if path == "${base}traveler/add/" {
+        if req.method == .Post {
+            let favorite = req.post.get("favorite_country_to_vacation") ?? ""
+            if db_rows(mut db,"SELECT id FROM country WHERE id=? AND continent='Asia'",[favorite.clone()])?.len() != 1 {
+                return http.Response.status(400)
+            }
+            let _ = db_exec(mut db,"INSERT INTO traveler VALUES (?,?,?)",[req.post.get("born_country") ?? "",
+                req.post.get("living_country") ?? "",favorite.clone()])?
+            return redirect_to(site)
+        }
+        let html = country.widget(mut db,PopupField { name: "born_country" })?
+        html.push(country.widget(mut db,PopupField { name: "living_country",autocomplete: true })?)
+        html.push(country.widget(mut db,PopupField { name: "favorite_country_to_vacation",limit: .Some("Asia") })?)
+        return admin_widget_page(req,"$html<input name=\"_save\" type=\"submit\" value=\"Save\">")
+    }
+    if path.starts_with("${base}relatedwithuuidpkmodel/") {
+        let add = path.ends_with("/add/")
+        let raw = path == "${base}relatedwithuuidpkmodel/"
+        let id = if add { "" } else { db_rows(mut db,"SELECT parent FROM related WHERE id=1",[])?[0][0].clone() }
+        return admin_widget_page(req,parent.widget(mut db,PopupField { name: if raw { "form-0-parent" } else { "parent" },value: id,raw })?)
+    }
+    return http.Response.status(404)
+}
+
+priv layer ViewLive(move file: str): Site needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } {
+    fn patterns() -> Vec<Route> { [route("views","/<path:remaining>",[.Get,.Post])] }
+    fn respond(req: WebRequest) -> http.Response {
+        if req.path.starts_with("/static/admin/") { return admin_widget_asset(req.path) }
+        let db = open_database(file) ?? return http.Response.status(500)
+        defer bsqlite.Database.close(move db)
+        view_pages(req,mut db) ?? http.Response.status(500)
+    }
+}
+
+priv struct PopupVisitResult {
+    main: Vec<Vec<str>>,children: Vec<Vec<str>>,
+    observations: Vec<Vec<str>>,parents: Vec<Vec<str>>,prior: str,other: str,boxes: Vec<Vec<str>>,travel: Vec<Vec<str>>,
+    permission_ids: Vec<str>,sections: Vec<Vec<str>>,
+}
+
+priv fn view_run(url: str,steps: [Vec<str>]) -> PopupVisitResult
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Net,
+            std.sys.Poll,PasswordEngine,std.tasks.Tasks }
+    fails { std.sys.IoError,bsqlite.Error,UserManagerError,std.json.Bad,AuthCatalogError } {
+    let dir = std.r#test.TempDir.with_prefix("admin-views")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let filename = dir.join("browser.db")?
+    let db = open_database(filename)?
+    defer bsqlite.Database.close(move db)
+    let models = auth_models()
+    models.push(auth_user_profile_model())
+    models.append_cloned(auth_catalog_models())
+    db_migrate(mut db,[Migration { version: 1,models: models.clone() }],1)?
+    let manager = UserManager { minimum_password_bytes: 6,rules: [] }
+    let _ = manager.create_superuser(mut db,"super",.Some("super@example.com"),.Some("secret"))?
+    let _ = db.exec("CREATE TABLE parentwithuuidpk(id TEXT PRIMARY KEY NOT NULL,title TEXT NOT NULL);
+        CREATE TABLE related(id INTEGER PRIMARY KEY,parent TEXT REFERENCES parentwithuuidpk(id) ON DELETE SET NULL);
+        CREATE TABLE box(id INTEGER PRIMARY KEY,title TEXT NOT NULL,next_box INTEGER REFERENCES box(id) ON DELETE SET NULL);
+        CREATE TABLE section(id INTEGER PRIMARY KEY,name TEXT NOT NULL);
+        CREATE TABLE article(id INTEGER PRIMARY KEY,title TEXT,content TEXT,date TEXT,section INTEGER REFERENCES section(id));
+        CREATE TABLE country(id INTEGER PRIMARY KEY,name TEXT,continent TEXT);
+        CREATE TABLE traveler(born INTEGER REFERENCES country(id),living INTEGER REFERENCES country(id),favorite INTEGER REFERENCES country(id));
+        CREATE TABLE mainprepopulated(id INTEGER PRIMARY KEY,name TEXT,pubdate TEXT,status TEXT,slug1 TEXT,slug2 TEXT,slug3 TEXT);
+        CREATE TABLE relatedprepopulated(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES mainprepopulated(id),name TEXT,pubdate TEXT,status TEXT,slug1 TEXT,slug2 TEXT);
+        CREATE TABLE prepopulatedpost(id INTEGER PRIMARY KEY,title TEXT,published INTEGER,slug TEXT);
+        INSERT INTO prepopulatedpost VALUES (1,'A Long Title',1,'a-long-title');")?
+    let site = if url.starts_with("/admin7/") { "/admin7/" } else { "/admin/" }
+    let actions: Vec<Vec<str>> = [["get",site.clone()],["type","[name=username]","super"],["type","[name=password]","secret"],
+        ["click","[type=submit]"],["path"],["get",url.clone()]]
+    if url.ends_with("/mainprepopulated/1/change/") {
+        let _ = db.exec("INSERT INTO mainprepopulated VALUES (1,' this is the mAin nÀMë','2012-02-18','option two','','','')")?
+    }
+    let prior = inline_uuid4() ?? fail bsqlite.Error.Io
+    let other = inline_uuid4() ?? fail bsqlite.Error.Io
+    if url.contains("relatedwithuuid") && !url.ends_with("/add/") {
+        let _ = db_exec(mut db,"INSERT INTO parentwithuuidpk VALUES (?,'test')",[prior.clone()])?
+        let _ = db_exec(mut db,"INSERT INTO related VALUES (1,?)",[prior.clone()])?
+        if url.starts_with("/admin2/") { let _ = db_exec(mut db,"INSERT INTO parentwithuuidpk VALUES (?,'test2')",[other.clone()])? }
+    }
+    if url.ends_with("/article/") {
+        let _ = db.exec("INSERT INTO section VALUES (1,'Test section');
+            INSERT INTO article VALUES (1,'foo','<p>Middle content</p>','2008-03-18 11:54:58',1)")?
+    }
+    let ids: Vec<str> = []
+    if url.contains("auth/user/") {
+        let _ = manager.create_user(mut db,"new",.None,.Some("newuser"))?
+        let catalog = PermissionCatalog.new([CatalogModel { app_label: "auth",name: "Permission" }])?
+        let _ = catalog.create_permissions(mut db)?
+        for perm in catalog.all(mut db)? { ids.push("${perm.id}") }
+        assert ids.len() == 4
+        actions.push(["count","#id_user_permissions_from option:checked"])
+        for id in ids { actions.push(["view_control","#id_user_permissions_from option[value='$id']"]) }
+        actions.push(["click","#id_user_permissions_input"])
+        actions.push(["attr","#id_user_permissions_from option:checked","value"])
+        actions.push(["click","#id_user_permissions_add"])
+        actions.push(["count","#id_user_permissions_to option:checked"])
+        for id in [ids[0].clone(),ids[3].clone()] { actions.push(["view_control","#id_user_permissions_to option[value='$id']"]) }
+        actions.push(["click","#id_user_permissions_selected_input"])
+        actions.push(["attr","#id_user_permissions_to option:checked","value"])
+    }
+    for step in steps {
+        let words: Vec<str> = []
+        for word in step { words.push(word.replace("@other",other)) }
+        actions.push(move words)
+    }
+    provide { ViewLive(filename.clone()) } {
+        let observed = cl_live(actions)?
+        assert observed[0] == [site.clone()]
+        let _ = observed.remove(0) ?? []
+        PopupVisitResult { observations: move observed,
+            main: db_rows(mut db,"SELECT name,pubdate,status,slug1,slug2,slug3 FROM mainprepopulated",[])?,
+            children: db_rows(mut db,"SELECT name,pubdate,status,slug1,slug2 FROM relatedprepopulated ORDER BY id",[])?,
+            parents: db_rows(mut db,"SELECT id,title FROM parentwithuuidpk",[])?,
+            prior: prior.clone(),other: other.clone(),permission_ids: ids.clone(),sections: db_rows(mut db,"SELECT name FROM section ORDER BY id",[])?,
+            boxes: db_rows(mut db,"SELECT id,title,coalesce(next_box,'') FROM box ORDER BY id",[])?,
+            travel: db_rows(mut db,"SELECT a.name,b.name,c.name FROM traveler t JOIN country a ON t.born=a.id JOIN country b ON t.living=b.id JOIN country c ON t.favorite=c.id",[])? }
+    }
+}
+
+test "changelist admin_views.tests.SeleniumTests.test_inline_uuid_pk_add_with_popup" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let result = view_run("/admin/admin_views/relatedwithuuidpkmodel/add/",[
+            ["view_open","#add_id_parent"],["type","#id_title","test"],["click","[value=Save]"],["view_return","1"],
+            ["text","#id_parent option:checked"],["attr","#id_parent option:checked","value"]])?
+        assert result.parents.len() == 1 && result.parents[0][0].len() == 36 && result.parents[0][1] == "test"
+        assert result.observations == [[result.parents[0][0].clone()],[result.parents[0][0].clone()]]
+    }
+}
+
+test "changelist admin_views.tests.SeleniumTests.test_inline_uuid_pk_edit_with_popup" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let result = view_run("/admin/admin_views/relatedwithuuidpkmodel/1/change/",[
+            ["view_open","#change_id_parent"],["click","[value=Save]"],["view_return","1"],
+            ["text","#id_parent option:checked"],["attr","#id_parent option:checked","value"]])?
+        assert result.observations == [[result.prior.clone()],[result.prior.clone()]]
+        assert result.parents == [[result.prior.clone(),"test"]]
+    }
+}
+
+test "changelist admin_views.tests.SeleniumTests.test_inline_uuid_pk_delete_with_popup" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let result = view_run("/admin/admin_views/relatedwithuuidpkmodel/1/change/",[
+            ["view_open","#delete_id_parent"],["click","input[value='Yes, I’m sure']"],["view_return","1"],
+            ["text","#id_parent option:checked"],["attr","#id_parent option:checked","value"]])?
+        assert result.observations == [["---------"],[""]]
+        assert result.parents.is_empty()
+    }
+}
+
+test "changelist admin_views.tests.SeleniumTests.test_inline_with_popup_cancel_delete" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let result = view_run("/admin/admin_views/relatedwithuuidpkmodel/1/change/",[
+            ["view_open","#delete_id_parent"],["text","a.cancel-link"],["click","a.cancel-link"],["view_return","1"],["view_windows","1"]])?
+        assert result.observations == [["No, take me back"],["1"]]
+        assert result.parents == [[result.prior.clone(),"test"]]
+    }
+}
+
+test "changelist admin_views.tests.SeleniumTests.test_list_editable_raw_id_fields" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let result = view_run("/admin2/admin_views/relatedwithuuidpkmodel/",[
+            ["attr","#id_form-0-parent","value"],["view_open","#lookup_id_form-0-parent"],
+            ["text","a[data-popup-opener='@other']"],["click","a[data-popup-opener='@other']"],["view_return","1"],
+            ["attr","#id_form-0-parent","value"]])?
+        assert result.observations == [[result.prior.clone()],[result.other.clone()],[result.other.clone()]]
+    }
+}
+
+test "changelist admin_views.tests.SeleniumTests.test_list_editable_popups" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let result = view_run("/admin/admin_views/article/",[
+            ["view_open","#change_id_form-0-section"],["text","#content h1"],["type","#id_name","<i>edited section</i>"],
+            ["click","[value=Save]"],["view_return","1"],["click","#toggle-nav-sidebar"],
+            ["prop","#id_form-0-section option:checked","text"],["text",".select2-selection__rendered"],
+            ["view_open","#add_id_form-0-section"],["text","#content h1"],["type","#id_name","new section"],
+            ["click","[value=Save]"],["view_return","1"],["prop","#id_form-0-section option:checked","text"],["text",".select2-selection__rendered"]])?
+        assert result.observations == [["Change section"],["<i>edited section</i>"],["×\n<i>edited section</i>"],
+            ["Add section"],["new section"],["×\nnew section"]]
+        assert result.sections == [["<i>edited section</i>"],["new section"]]
+    }
+}
+
+test "changelist admin_views.tests.SeleniumTests.test_related_popup_index" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let result = view_run("/admin/admin_views/box/add/",[
+            ["view_open","#add_id_next_box"],["type","#id_title","test"],
+            ["view_open","#add_id_next_box"],["type","#id_title","test2"],
+            ["view_open","#add_id_next_box"],["type","#id_title","test3"],
+            ["click","input[value=Save]"],["view_return","3"],["attr","#id_next_box option:checked","value"],
+            ["click","input[value=Save]"],["view_return","2"],["attr","#id_next_box option:checked","value"],
+            ["click","input[value=Save]"],["view_return","1"],["attr","#id_next_box option:checked","value"]])?
+        assert result.boxes.len() == 3
+        assert result.boxes[0][1] == "test3" && result.boxes[1][1] == "test2" && result.boxes[2][1] == "test"
+        assert result.boxes[1][2] == result.boxes[0][0] && result.boxes[2][2] == result.boxes[1][0]
+        for i in 0..3 { assert result.observations[i][0] == result.boxes[i][0] }
+    }
+}
+
+test "changelist admin_views.tests.SeleniumTests.test_related_popup_incorrect_close" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let result = view_run("/admin/admin_views/box/add/",[
+            ["view_open","#add_id_next_box"],["type","#id_title","test"],
+            ["view_open","#add_id_next_box"],["type","#id_title","test2"],
+            ["view_open","#add_id_next_box"],["view_windows","4"],["view_window","2"],
+            ["click","input[value=Save]"],["view_windows","2"],["view_window","1"],
+            ["click","input[value=Save]"],["view_return","1"],["view_windows","1"]])?
+        assert result.observations == [["4"],["2"],["1"]]
+        assert result.boxes.len() == 2 && result.boxes[1][2] == result.boxes[0][0]
+    }
+}
+
+priv fn view_heights(results: Vec<Vec<str>>) fails { bsqlite.Error } {
+    let a = std.num.parse_u64(results[0][0]) ?? fail bsqlite.Error.Corrupt
+    let b = std.num.parse_u64(results[1][0]) ?? fail bsqlite.Error.Corrupt
+    let c = std.num.parse_u64(results[2][0]) ?? fail bsqlite.Error.Corrupt
+    let d = std.num.parse_u64(results[3][0]) ?? fail bsqlite.Error.Corrupt
+    assert a > 0 && b > 0 && c > 0 && d > 0 && a + b == c + d
+}
+
+test "changelist admin_views.tests.SeleniumTests.test_selectbox_height_collapsible_fieldset" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let result = view_run("/admin7/admin_views/pizza/add/",[
+            ["click","summary"],["prop","#id_toppings_filter","offsetHeight"],["prop","#id_toppings_from","offsetHeight"],
+            ["prop","#id_toppings_filter_selected","offsetHeight"],["prop","#id_toppings_to","offsetHeight"]])?
+        view_heights(result.observations)?
+    }
+}
+
+test "changelist admin_views.tests.SeleniumTests.test_selectbox_height_not_collapsible_fieldset" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let result = view_run("/admin7/admin_views/question/add/",[
+            ["prop","#id_related_questions_filter","offsetHeight"],["prop","#id_related_questions_from","offsetHeight"],
+            ["prop","#id_related_questions_filter_selected","offsetHeight"],["prop","#id_related_questions_to","offsetHeight"]])?
+        view_heights(result.observations)?
+    }
+}
+
+test "changelist admin_views.tests.SeleniumTests.test_selectbox_selected_rows" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let result = view_run("/admin/auth/user/2/change/",[])?
+        let ids = result.permission_ids
+        assert result.observations[0] == ["0"] && result.observations[1] == ids
+        assert result.observations[2] == ["0"] && result.observations[3] == [ids[0].clone(),ids[3].clone()]
+    }
+}
+
+test "changelist admin_views.tests.SeleniumTests.test_updating_related_objects_updates_fk_selects_except_autocompletes" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let result = view_run("/admin/admin_views/traveler/add/",[
+            ["view_open","#add_id_born_country"],["type","#id_name","Argentina"],["view_choose","#id_continent","South America"],
+            ["click","[type=submit]"],["view_return","1"],["prop","#id_born_country","innerHTML"],["prop","#id_living_country","innerText"],
+            ["prop","#select2-id_living_country-container","innerText"],["prop","#id_favorite_country_to_vacation","innerHTML"],
+            ["view_open","#add_id_living_country"],["type","#id_name","Spain"],["view_choose","#id_continent","Europe"],
+            ["click","[type=submit]"],["view_return","1"],["prop","#id_born_country","innerHTML"],["prop","#id_living_country option","innerText"],
+            ["prop","#select2-id_living_country-container","innerText"],["prop","#id_favorite_country_to_vacation","innerHTML"],
+            ["view_choose","#id_living_country","Spain"],["view_open","#change_id_living_country"],["type","#id_name","Italy"],
+            ["click","[type=submit]"],["view_return","1"],["prop","#id_born_country","innerHTML"],["prop","#id_living_country option","innerText"],
+            ["prop","#select2-id_living_country-container","innerText"],["prop","#id_favorite_country_to_vacation","innerHTML"],
+            ["view_open","#add_id_favorite_country_to_vacation"],["type","#id_name","Qatar"],["view_choose","#id_continent","Asia"],
+            ["click","[type=submit]"],["view_return","1"],["click","[name=_save]"],["path"]])?
+        let empty = "<option value=\"\" selected=\"\">---------</option>"
+        let first = "$empty<option value=\"1\" selected=\"\">Argentina</option>"
+        assert result.observations == [[first.clone()],[""],[""],[empty.clone()],
+            ["$first<option value=\"2\">Spain</option>"],["Spain"],["Spain"],[empty.clone()],
+            ["$first<option value=\"2\">Italy</option>"],["Italy"],["Italy"],[empty.clone()],["/admin/"]]
+        assert result.travel == [["Argentina","Italy","Qatar"]]
+    }
+}

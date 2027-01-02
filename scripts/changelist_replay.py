@@ -1,7 +1,7 @@
 """Replay the Selenium changelist baseline with pinned Linux x64 browser archives.
 
 Run from compatibility/ with
-  uv run --locked --with selenium==4.55.0 python ../scripts/changelist_replay.py
+  uv run --locked --with selenium==4.55.0 --with Pillow==13.0.0 --with tzdata==2026.6 python ../scripts/changelist_replay.py
 The testing environment is confined to a temporary directory. The caller
 can also use environment() for the corresponding native browser suite.
 """
@@ -29,6 +29,57 @@ COMPAT = ROOT / "compatibility"
 BASELINE = COMPAT / "audits" / "selenium-42e6c3b.csv"
 SCOPE = "admin_changelist.tests.SeleniumTests."
 EXTRA_METHODS = frozenset({
+    "admin_inlines.tests.SeleniumTests.test_add_inline_link_absent_for_view_only_parent_model",
+    "admin_inlines.tests.SeleniumTests.test_add_inlines",
+    "admin_inlines.tests.SeleniumTests.test_add_stackeds",
+    "admin_inlines.tests.SeleniumTests.test_added_stacked_inline_with_collapsed_fields",
+    "admin_inlines.tests.SeleniumTests.test_collapsed_inlines",
+    "admin_inlines.tests.SeleniumTests.test_delete_inlines",
+    "admin_inlines.tests.SeleniumTests.test_delete_invalid_stacked_inlines",
+    "admin_inlines.tests.SeleniumTests.test_delete_invalid_tabular_inlines",
+    "admin_inlines.tests.SeleniumTests.test_delete_stackeds",
+    "admin_inlines.tests.SeleniumTests.test_inline_formset_error",
+    "admin_inlines.tests.SeleniumTests.test_inline_formset_error_input_border",
+    "admin_inlines.tests.SeleniumTests.test_inlines_verbose_name",
+    "admin_inlines.tests.SeleniumTests.test_tabular_inline_delete_layout",
+    "admin_inlines.tests.SeleniumTests.test_tabular_inline_layout",
+    "admin_inlines.tests.SeleniumTests.test_tabular_inline_with_filter_horizontal",
+    "admin_views.test_autocomplete_view.SeleniumTests.test_inline_add_another_widgets",
+    "admin_views.test_autocomplete_view.SeleniumTests.test_select",
+    "admin_views.test_autocomplete_view.SeleniumTests.test_select_multiple",
+    "admin_views.test_related_object_lookups.SeleniumTests.test_related_object_add_js_actions",
+    "admin_views.test_related_object_lookups.SeleniumTests.test_related_object_update_with_camel_casing",
+    "admin_views.tests.SeleniumTests.test_inline_uuid_pk_add_with_popup",
+    "admin_views.tests.SeleniumTests.test_inline_uuid_pk_delete_with_popup",
+    "admin_views.tests.SeleniumTests.test_inline_uuid_pk_edit_with_popup",
+    "admin_views.tests.SeleniumTests.test_inline_with_popup_cancel_delete",
+    "admin_views.tests.SeleniumTests.test_list_editable_popups",
+    "admin_views.tests.SeleniumTests.test_list_editable_raw_id_fields",
+    "admin_views.tests.SeleniumTests.test_populate_existing_object",
+    "admin_views.tests.SeleniumTests.test_prepopulated_fields",
+    "admin_views.tests.SeleniumTests.test_related_popup_incorrect_close",
+    "admin_views.tests.SeleniumTests.test_related_popup_index",
+    "admin_views.tests.SeleniumTests.test_selectbox_height_collapsible_fieldset",
+    "admin_views.tests.SeleniumTests.test_selectbox_height_not_collapsible_fieldset",
+    "admin_views.tests.SeleniumTests.test_selectbox_selected_rows",
+    "admin_views.tests.SeleniumTests.test_updating_related_objects_updates_fk_selects_except_autocompletes",
+    "admin_widgets.tests.AdminRawIdWidgetSeleniumTests.test_ForeignKey",
+    "admin_widgets.tests.AdminRawIdWidgetSeleniumTests.test_many_to_many",
+    "admin_widgets.tests.DateTimePickerSeleniumTests.test_calendar_no_selected_class",
+    "admin_widgets.tests.DateTimePickerSeleniumTests.test_calendar_nonday_class",
+    "admin_widgets.tests.DateTimePickerSeleniumTests.test_calendar_selected_class",
+    "admin_widgets.tests.DateTimePickerSeleniumTests.test_calendar_show_date_from_input",
+    "admin_widgets.tests.DateTimePickerSeleniumTests.test_show_hide_date_time_picker_widgets",
+    "admin_widgets.tests.DateTimePickerShortcutsSeleniumTests.test_date_time_picker_shortcuts",
+    "admin_widgets.tests.HorizontalVerticalFilterSeleniumTests.test_back_button_bug",
+    "admin_widgets.tests.HorizontalVerticalFilterSeleniumTests.test_basic",
+    "admin_widgets.tests.HorizontalVerticalFilterSeleniumTests.test_filter",
+    "admin_widgets.tests.HorizontalVerticalFilterSeleniumTests.test_form_submission_via_enter_key_with_filter_horizontal",
+    "admin_widgets.tests.HorizontalVerticalFilterSeleniumTests.test_refresh_page",
+    "admin_widgets.tests.ImageFieldWidgetsSeleniumTests.test_clearablefileinput_widget",
+    "admin_widgets.tests.ImageFieldWidgetsSeleniumTests.test_clearablefileinput_widget_invalid_file",
+    "admin_widgets.tests.ImageFieldWidgetsSeleniumTests.test_clearablefileinput_widget_preserve_clear_checkbox",
+    "admin_widgets.tests.RelatedFieldWidgetSeleniumTests.test_ForeignKey_using_to_field",
     "admin_views.test_history_view.SeleniumTests.test_pagination",
     "admin_views.test_password_form.SeleniumAuthTests.test_add_new_user",
     "admin_views.test_password_form.SeleniumAuthTests.test_change_password_for_existing_user",
@@ -92,6 +143,10 @@ def environment(work, zip_dir=None):
     """Provide an isolated Chrome for Testing installation and native test environment."""
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError("The pinned browser target requires Linux x86_64")
+    if version("tzdata") != "2026.6":
+        raise ValueError("The live timezone controls require tzdata 2026.6")
+    if version("Pillow") != "13.0.0":
+        raise ValueError("The live image controls require Pillow 13.0.0")
     if version("selenium") != SELENIUM:
         raise ValueError(f"Use selenium=={SELENIUM}")
     work = Path(work).resolve()
@@ -142,8 +197,16 @@ def names():
     return labels
 
 
+def cases(labels):
+    entries = [(name, name) for name in labels]
+    base = "admin_widgets.tests.DateTimePickerShortcutsSeleniumTests.test_date_time_picker_shortcuts"
+    if base in labels:
+        entries.append((base.replace("PickerShortcuts", "PickerAltTimezone"), base))
+    return sorted(entries)
+
+
 def confirm(labels, results, reasons):
-    expected = [(name, name, "passed") for name in sorted(labels)]
+    expected = [(case, name, "passed") for case, name in cases(labels)]
     observed = sorted((r["runtime_name"], r["defining_method"], r["python"]) for r in results)
     if (len(set(labels)) != 10 + len(EXTRA_METHODS) or len(labels) != len(set(labels))
             or not EXTRA_METHODS.issubset(labels) or not all(map(in_scope, labels))
@@ -153,6 +216,8 @@ def confirm(labels, results, reasons):
 
 def run(archive, work, labels, env):
     """Verify the sdist and replay original Django cases. Return results and skip reasons."""
+    import tzdata
+
     if sorted(labels) != names():
         raise ValueError("Changelist method labels differ from the audited Selenium baseline")
     lock = tomllib.loads((COMPAT / "uv.lock").read_text(encoding="utf-8"))
@@ -180,6 +245,10 @@ def run(archive, work, labels, env):
     tmp.mkdir()
     child = {
         **env,
+        # Django changes TZ while running the shortcut tests. glibc's
+        # tzset() and Python's ZoneInfo must resolve the same legacy aliases.
+        "TZDIR": str(Path(tzdata.__file__).parent / "zoneinfo"),
+        "TZ": "America/Chicago",
         "BRIAR_RUNTIME_CSV": str(data),
         "BRIAR_REASONS": str(details),
         "PYTHONPATH": os.pathsep.join(map(str, (ROOT / "scripts", COMPAT, root))),
@@ -189,9 +258,9 @@ def run(archive, work, labels, env):
         "XDG_CONFIG_HOME": str(home / "config"),
         "XDG_DATA_HOME": str(home / "data"),
     }
-    subprocess.run([sys.executable, "-B", "tests/runtests.py", "--parallel", "1",
-                    "--settings", "browser_settings", "--selenium=chrome", "--headless", *sorted(labels)],
-                   cwd=root, env=child, check=True, timeout=360)
+    subprocess.run([sys.executable, "-B", "runtests.py", "--parallel", "1",
+                    "--settings", "browser_settings", "--selenium=chrome", "--headless", *(case for case, _ in cases(labels))],
+                   cwd=root / "tests", env=child, check=True, timeout=720)
     with data.open(encoding="utf-8", newline="") as stream:
         results = list(csv.DictReader(stream))
     reasons = json.loads(details.read_bytes())

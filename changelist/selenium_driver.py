@@ -18,9 +18,35 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
 
+def navigate(driver, action):
+    """Wait for a replacement document without probing an obsolete DOM node."""
+    driver.execute_script("document[Symbol.for('briar.test.navigation')] = true")
+    action()
+    WebDriverWait(driver, 12, poll_frequency=0.05).until(
+        lambda d: d.execute_script("""
+            return !document[Symbol.for('briar.test.navigation')] &&
+                document.readyState === 'complete';
+        """)
+    )
+
+
 def execute(driver, origin, commands):
     observations = []
+    view_handles = [driver.current_window_handle]
     for index, (operation, *args) in enumerate(commands):
+        if operation == "widget_zone":
+            zone, = args
+            driver.execute_cdp_cmd("Emulation.setTimezoneOverride", {"timezoneId": zone})
+            continue
+        if operation == "widget_now":
+            observations.append([str(driver.execute_script("return Math.floor(Date.now()/1000)"))])
+            continue
+        if operation in ("widget_popup", "widget_main"):
+            size = 2 if operation == "widget_popup" else 1
+            WebDriverWait(driver, 10, poll_frequency=.05).until(EC.number_of_windows_to_be(size))
+            driver.switch_to.window(driver.window_handles[size - 1])
+            WebDriverWait(driver, 10, poll_frequency=.05).until(lambda w: w.current_url.startswith(origin + "/"))
+            continue
         if operation == "get":
             path, = args
             if (not path.startswith("/") or path.startswith("//") or "\\" in path
@@ -66,26 +92,110 @@ def execute(driver, origin, commands):
                 raise ValueError("Browser left test origin")
             observations.append([driver.current_url[len(origin):]])
             continue
+        if operation in ("view_windows", "view_return", "view_window"):
+            count = int(args[0])
+            if operation == "view_window":
+                driver.switch_to.window(view_handles[count])
+            else:
+                WebDriverWait(driver, 10, poll_frequency=0.05).until(EC.number_of_windows_to_be(count))
+                view_handles = [h for h in view_handles if h in driver.window_handles]
+                if operation == "view_windows":
+                    observations.append([str(len(driver.window_handles))])
+                else:
+                    driver.switch_to.window(view_handles[count - 1])
+            continue
+        if operation == "relation_close":
+            if len(driver.window_handles) != 2 or driver.current_window_handle != view_handles[-1]:
+                raise ValueError("Expected a second tab")
+            driver.close()
+            view_handles.pop()
+            driver.switch_to.window(view_handles[0])
+            continue
+        if operation in ("inline_link", "inline_link_count"):
+            label, = args
+            links = driver.find_elements(By.LINK_TEXT, label)
+            if operation == "inline_link":
+                links[0].click()
+            else:
+                observations.append([str(len(links))])
+            continue
         css, *params = args
+        if operation == "relation_idle":
+            # Wait for the browser to finish updating the current result set.
+            WebDriverWait(driver, 10, poll_frequency=0.025).until(
+                lambda d: d.find_elements(By.CSS_SELECTOR, css)
+                and not d.find_elements(By.CSS_SELECTOR, params[0]))
+            continue
         if operation == "wait-visible":
             node = WebDriverWait(driver, 12, poll_frequency=0.05).until(
                 EC.visibility_of_element_located((By.CSS_SELECTOR, css)))
             observations.append([node.text])
             continue
+        # Wait on the target of an interaction. Read-only counts and
+        # attribute assertions still observe the current DOM immediately.
+        if operation in ("view_append", "click", "type", "select", "view_open"):
+            WebDriverWait(driver, 10, poll_frequency=0.05).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, css)))
         nodes = driver.find_elements(By.CSS_SELECTOR, css)
+        if operation == "widget_values":
+            observations.append([node.get_attribute("value") for node in nodes])
+            continue
         if operation == "count":
             observations.append([str(len(nodes))])
             continue
         if not nodes:
             raise LookupError(f"Missing element for {operation}: {css}")
-        if operation == "focus":
+        if operation == "inline_scroll":
+            driver.execute_script("window.scrollTo(0, arguments[0])", nodes[0].location["y"])
+        elif operation == "inline_border":
+            observations.append([
+                nodes[0].value_of_css_property(f"border-{side}-{attribute}")
+                for attribute in ("width", "style", "color")
+                for side in ("bottom", "left", "right", "top")
+            ])
+        elif operation == "widget_click_all":
+            for node in nodes:
+                node.click()
+        elif operation == "widget_click_text":
+            next(n for n in nodes if n.text == params[0]).click()
+        elif operation == "widget_send":
+            keys = {"escape": Keys.ESCAPE, "backspace": Keys.BACK_SPACE, "enter": Keys.ENTER}
+            nodes[0].send_keys(*(keys.get(k, k) for k in params))
+        elif operation == "widget_clear":
+            nodes[0].clear()
+        elif operation == "widget_upload":
+            name, = params
+            if name not in ("test.png", "brokenimg.png"):
+                raise ValueError("Expected local image fixture")
+            nodes[0].send_keys(str(Path.cwd() / "fixtures" / "files" / name))
+        elif operation == "view_open":
+            old = set(driver.window_handles)
+            nodes[0].click()
+            def opened(d):
+                new = set(d.window_handles) - old
+                return next(iter(new)) if len(new) == 1 else False
+            wait = WebDriverWait(driver, 10, poll_frequency=0.05)
+            popup = wait.until(opened)
+            driver.switch_to.window(popup)
+            wait.until(lambda d: d.current_url.startswith(origin + "/")
+                       and d.execute_script("return document.readyState") == "complete")
+            view_handles.append(popup)
+        elif operation == "relation_down":
+            for _ in range(int(params[0])):
+                nodes[0].send_keys(Keys.ARROW_DOWN)
+        elif operation == "view_control":
+            ActionChains(driver).key_down(Keys.CONTROL).click(nodes[0]).key_up(Keys.CONTROL).perform()
+        elif operation == "view_append":
+            nodes[0].send_keys(params[0])
+        elif operation == "view_choose":
+            Select(nodes[0]).select_by_visible_text(params[0])
+        elif operation == "focus":
             observations.append([str(driver.switch_to.active_element == node).lower() for node in nodes])
         elif operation == "keys-to":
             keys = {"tab": Keys.TAB, "return": Keys.RETURN}
             nodes[0].send_keys(*(keys[key] for key in params))
         elif operation == "enter-page":
-            nodes[0].send_keys(Keys.RETURN)
-            WebDriverWait(driver, 12, poll_frequency=0.05).until(EC.staleness_of(nodes[0]))
+            navigate(driver, lambda: nodes[0].send_keys(Keys.RETURN))
         elif operation == "font":
             observations.append([node.value_of_css_property("font-family") for node in nodes])
         elif operation == "parent-width":
@@ -99,9 +209,10 @@ def execute(driver, origin, commands):
             # click before the response to a form POST has been committed.
             wait_for_post = (commands[index + 1:index + 2] == [["path"]]
                              and nodes[0].get_property("type") == "submit")
-            nodes[0].click()
             if wait_for_post:
-                WebDriverWait(driver, 12, poll_frequency=0.05).until(EC.staleness_of(nodes[0]))
+                navigate(driver, nodes[0].click)
+            else:
+                nodes[0].click()
         elif operation == "shift":
             ActionChains(driver).key_down(Keys.SHIFT).click(nodes[0]).key_up(Keys.SHIFT).perform()
         elif operation == "type":

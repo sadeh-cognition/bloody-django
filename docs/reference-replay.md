@@ -31,8 +31,7 @@ The [GNU gettext](gettext.md), [admin documentation](admin-docs.md),
 88, 49, 34 and 7 of those 372 definitions with executable Blood tests.
 The [optional extensions](optional-ports.md) pair another 106 definitions
 covering image fields, Jinja templates, YAML fixtures, typed arrays, deferred
-annotations, documentation indexes and password encodings. The [browser suite](changelist.md) pairs 37 more, leaving
-51 browser definitions from that replay open.
+annotations, documentation indexes and password encodings. The [browser suite](changelist.md) now pairs all 88 browser definitions, including both time zone variants. That accounts for all 372 definitions that passed those supplemental runs.
 
 Separate local services confirmed another 56 of the originally skipped
 methods on [MariaDB](mariadb.md), eight on [Redis](../redis/README.md),

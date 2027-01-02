@@ -20,7 +20,7 @@ These commands run in the same directory on Ubuntu 24.04 x86-64. The [browser su
 
 ~~~sh
 python3 ../scripts/check_browser_fixtures.py
-uv run --locked --with selenium==4.55.0 python -B changelist_ports.py
+uv run --locked --with selenium==4.55.0 --with Pillow==13.0.0 --with tzdata==2026.6 python -B changelist_ports.py
 uv run --locked python -B mariadb_ports.py
 python3 -B watchman_ports.py
 uv run --locked python -B zoned_ports.py

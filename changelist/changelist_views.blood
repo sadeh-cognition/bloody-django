@@ -1,0 +1,269 @@
+namespace briar
+
+// Adapted from django/contrib/admin/{options,widgets}.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Mount at /static/admin/. Only the pinned JavaScript and widget CSS are
+/// served. Project paths, databases and all other assets remain inaccessible.
+pub fn admin_widget_asset(path: str) -> http.Response needs { std.sys.Fs } {
+    if path == "/static/admin/js/widget-init.js" { return admin_widget_init() }
+    let file = path.strip_prefix("/static/admin/") ?? return http.Response.status(404)
+    let allowed: Vec<str> = ["js/vendor/jquery/jquery.min.js","js/jquery.init.js","js/core.js","js/cancel.js",
+        "js/SelectBox.js","js/SelectFilter2.js","js/admin/RelatedObjectLookups.js","js/popup_response.js",
+        "js/vendor/select2/select2.full.min.js","js/autocomplete.js","js/prepopulate.js","js/urlify.js",
+        "js/vendor/xregexp/xregexp.min.js","css/base.css","css/forms.css","css/widgets.css",
+        "css/vendor/select2/select2.css","css/autocomplete.css"]
+    if !allowed.contains(file) { return http.Response.status(404) }
+    let body = std.sys.Fs.read_text("admin-static/$file") ?? return http.Response.status(404)
+    let kind = if file.ends_with(".css") { "text/css" } else { "text/javascript" }
+    http.Response.ok(move body).with_content_type("$kind; charset=utf-8").with_header("X-Content-Type-Options","nosniff")
+}
+
+priv fn admin_widget_init() -> http.Response {
+    http.Response.ok(r#"
+'use strict';
+window.gettext = text => text;
+window.ngettext = (one, many, n) => n === 1 ? one : many;
+window.interpolate = (text, args, named) => named
+    ? text.replace(/%\(([^)]+)\)s/g, (_, key) => String(args[key]))
+    : text.replace(/%s/g, () => String(args.shift()));
+document.addEventListener('DOMContentLoaded', () => {
+    const $ = django.jQuery;
+    function populate(scope) {
+        for (const field of scope.querySelectorAll('input[data-sources]')) {
+            $(field).prepopulate(field.dataset.sources.split(' '), field.maxLength, field.dataset.unicode === 'true');
+        }
+    }
+    populate(document);
+    for (const button of document.querySelectorAll('button[data-add-inline]')) {
+        button.onclick = () => {
+            const prefix = button.dataset.addInline;
+            const total = document.getElementById('id_' + prefix + '-TOTAL_FORMS');
+            if (+total.value >= 32) return;
+            const row = document.getElementById(prefix + '-empty').content.firstElementChild.cloneNode(true);
+            for (const field of row.querySelectorAll('[name]')) {
+                for (const prop of ['id', 'name', 'data-sources']) {
+                    if (field.hasAttribute(prop)) field.setAttribute(prop, field.getAttribute(prop).replaceAll('__prefix__',total.value));
+                }
+            }
+            document.getElementById(prefix + '-entries').append(row);
+            total.value = String(Number(total.value) + 1);
+            populate(row);
+            row.dispatchEvent(new CustomEvent('formset:added',{bubbles:true,detail:{formsetName:prefix}}));
+        };
+    }
+    const toggle = document.getElementById('toggle-nav-sidebar');
+    if (toggle) toggle.onclick = () => {
+        const nav = document.getElementById('nav-sidebar');
+        nav.hidden = !nav.hidden;
+    };
+});
+"#).with_content_type("text/javascript; charset=utf-8")
+}
+
+pub fn admin_widget_page(req: WebRequest,content: str) -> http.Response {
+    let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Administration</title>"
+    for file in ["base","forms","widgets","vendor/select2/select2","autocomplete"] {
+        html.push("<link rel=\"stylesheet\" href=\"/static/admin/css/$file.css\">")
+    }
+    for file in ["vendor/jquery/jquery.min","vendor/select2/select2.full.min","jquery.init","core","widget-init",
+        "autocomplete","admin/RelatedObjectLookups","cancel","vendor/xregexp/xregexp.min","urlify","prepopulate","SelectBox","SelectFilter2"] {
+        if (file == "SelectBox" || file == "SelectFilter2") && !content.contains("class=\"selectfilter\"") { continue }
+        html.push("<script src=\"/static/admin/js/$file.js\"></script>")
+    }
+    html.push("</head><body><main id=\"content\"><form method=\"post\"><input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${html_escape(req.csrf_token)}\">")
+    if req.query.get("_popup") == .Some("1") { html.push("<input type=\"hidden\" name=\"_popup\" value=\"1\">") }
+    html.push("$content</form></main></body></html>")
+    add_csrf_cookie(page(200,move html),req.csrf_secret,req.secure)
+        .with_header("Content-Security-Policy","default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
+        .with_header("Cache-Control","private, no-store")
+}
+
+pub fn admin_filter_select(name: str,title: str,items: [(str,str)],collapsed: bool = false) -> str {
+    let label = html_escape(title)
+    let key = html_escape(name)
+    let html = "<div class=\"form-row\"><select multiple class=\"selectfilter\" data-field-name=\"$label\" name=\"$key\" id=\"id_$key\">"
+    for (value,text) in items { html.push("<option value=\"${html_escape(value)}\">${html_escape(text)}</option>") }
+    html.push("</select></div>")
+    if collapsed { "<details><summary>$label</summary>$html</details>" } else { html }
+}
+
+pub struct PopupEntity {
+    pub table: str,
+    pub title: str,
+    pub root: str,
+    pub field: str,
+    pub max_length: u64 = 100,
+    pub uuid: bool = false,
+    pub parent: str = "",
+    pub choice: str = "",
+    pub options: Vec<str> = [],
+}
+
+pub struct PopupField {
+    pub name: str,
+    pub value: str = "",
+    pub autocomplete: bool = false,
+    pub nullable: bool = false,
+    pub raw: bool = false,
+    pub limit: Option<str> = .None,
+}
+
+priv fn popup_rows(entity: PopupEntity,mut db: bsqlite.Database) -> Vec<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db_name(entity.table)?
+    let name = db_name(entity.field)?
+    let extra = if !entity.choice.is_empty() { db_name(entity.choice)? }
+        else if !entity.parent.is_empty() { db_name(entity.parent)? } else { "''" }
+    db_rows(mut db,"SELECT id,$name,coalesce($extra,'') FROM $table ORDER BY id LIMIT 2001",[])?
+}
+
+pub fn PopupEntity.widget(entity: PopupEntity,mut db: bsqlite.Database,field: PopupField)
+    -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = html_escape(field.name)
+    let value = html_escape(field.value)
+    let path = html_escape(entity.root)
+    if field.raw {
+        return "<input id=\"id_$key\" name=\"$key\" value=\"$value\"><a class=\"related-lookup\" id=\"lookup_id_$key\" href=\"$path\">Lookup</a>"
+    }
+    let context = if field.autocomplete || field.limit.is_some() { "" } else { " data-context=\"available-source\"" }
+    let extra = if field.autocomplete {
+        let clear = if field.nullable { "true" } else { "false" }
+        " class=\"admin-autocomplete\" data-allow-clear=\"$clear\" data-placeholder=\"\" data-ajax--url=\"$path?autocomplete=1\""
+    } else { "" }
+    let html = "<div class=\"related-widget-wrapper\" data-model-ref=\"${html_escape(entity.table)}\"><select id=\"id_$key\" name=\"$key\"$context$extra>"
+    if !field.autocomplete || field.nullable {
+        let selected = if value.is_empty() { " selected" } else { "" }
+        html.push("<option value=\"\"$selected>---------</option>")
+    }
+    for entry in popup_rows(entity,mut db)? {
+        if field.autocomplete && entry[0] != field.value { continue }
+        if field.limit is .Some(filter) && entry[2] != filter { continue }
+        let selected = if entry[0] == field.value { " selected" } else { "" }
+        let label = if entity.uuid { entry[0].clone() } else { entry[1].clone() }
+        html.push("<option value=\"${html_escape(entry[0])}\"$selected>${html_escape(label)}</option>")
+    }
+    html.push("</select><a data-popup=\"yes\" class=\"related-widget-wrapper-link add-related\" id=\"add_id_$key\" href=\"${path}add/?_popup=1\">Add</a>")
+    for action in ["change","delete"] {
+        html.push("<a data-popup=\"yes\" class=\"related-widget-wrapper-link $action-related\" id=\"${action}_id_$key\" data-href-template=\"${path}__fk__/$action/?_popup=1\">$action</a>")
+    }
+    "$html</div>"
+}
+
+@derive(std.Json)
+priv struct PopupResult { action: str,value: str,obj: str,new_value: str }
+
+priv fn popup_complete(action: str,key: str,label: str) -> http.Response {
+    let data = std.json.encode(PopupResult { action: action.clone(),value: key.clone(),obj: label.clone(),new_value: key.clone() })
+    let attr = html_escape(data)
+    page(200,"<!doctype html><title>Saved</title><script id=\"django-admin-popup-response-constants\" data-popup-response=\"$attr\" src=\"/static/admin/js/popup_response.js\"></script>")
+        .with_header("Cache-Control","private, no-store").with_header("Content-Security-Policy","default-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+}
+
+pub fn admin_widget_csrf(req: WebRequest) -> bool needs { PasswordEngine } {
+    req.method == .Get || (req.method == .Post && req.post.getlist("csrfmiddlewaretoken").len() == 1 &&
+        (csrf_verify(req.csrf_secret,req.post.get("csrfmiddlewaretoken") ?? "") ?? false))
+}
+
+/// Call only after site and model authorization. An explicit attribute
+/// allow-list and parameterized DML constrain the writable fields.
+pub fn PopupEntity.respond(entity: PopupEntity,req: WebRequest,mut db: bsqlite.Database)
+    -> http.Response needs { std.sys.Fs,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    if !admin_widget_csrf(req) { return http.Response.status(403) }
+    let suffix = req.path.strip_prefix(entity.root) ?? return http.Response.status(404)
+    let rows = popup_rows(entity,mut db)?
+    if rows.len() > 2000 { return http.Response.status(413) }
+    if suffix.is_empty() && req.method == .Get {
+        let html = ""
+        let results: Vec<PopupChoice> = []
+        let term = std.text.lower(req.query.get("term") ?? "")
+        for row in rows {
+            let text = if entity.uuid { row[0].clone() } else { row[1].clone() }
+            let key = html_escape(row[0])
+            html.push("<p><a data-popup-opener=\"$key\" href=\"#\">${html_escape(text)}</a></p>")
+            if std.text.lower(text).contains(term) { results.push(PopupChoice { id: row[0].clone(),text: text.clone() }) }
+        }
+        if req.query.get("autocomplete") == .Some("1") {
+            return http.Response.ok(std.json.encode(PopupChoices { results })).with_content_type("application/json")
+        }
+        return admin_widget_page(req,html)
+    }
+    let pieces = suffix.split("/")
+    let add = suffix == "add/"
+    let key = ""
+    let action = "add"
+    let value = ""
+    let other = ""
+    if !add {
+        if pieces.len() != 3 || !pieces[2].is_empty() || (pieces[1] != "change" && pieces[1] != "delete") { return http.Response.status(404) }
+        key = pieces[0].clone()
+        action = pieces[1].clone()
+        let hit = for row in rows {
+            if row[0] == key { value = row[1].clone(); other = row[2].clone(); break true }
+        } else { false }
+        if !hit { return http.Response.status(404) }
+    }
+    let field = db_name(entity.field)?
+    let table = db_name(entity.table)?
+    if req.method == .Get {
+        let heading = if add { "Add" } else if action == "delete" { "Delete" } else { "Change" }
+        let html = "<h1>$heading ${html_escape(entity.title)}</h1>"
+        if action == "delete" {
+            return admin_widget_page(req,"$html<input type=\"submit\" value=\"Yes, I’m sure\"><a class=\"cancel-link\" href=\"#\">No, take me back</a>")
+        }
+        let name = html_escape(entity.field)
+        html.push("<input required name=\"$name\" id=\"id_$name\" maxlength=\"${entity.max_length}\" value=\"${html_escape(value)}\">")
+        if !entity.parent.is_empty() { html.push(entity.widget(mut db,PopupField { name: entity.parent.clone(),value: other.clone() })?) }
+        if !entity.choice.is_empty() {
+            let choice = html_escape(entity.choice)
+            html.push("<select required id=\"id_$choice\" name=\"$choice\"><option value=\"\">---------</option>")
+            for option in entity.options {
+                let text = html_escape(option)
+                let selected = if option == other { " selected" } else { "" }
+                html.push("<option value=\"$text\"$selected>$text</option>")
+            }
+            html.push("</select>")
+        }
+        return admin_widget_page(req,"$html<input type=\"submit\" name=\"_save\" value=\"Save\">")
+    }
+    if action == "delete" {
+        if db_exec(mut db,"DELETE FROM $table WHERE id=?",[key.clone()])? != 1 { return http.Response.status(404) }
+        return popup_complete(action,key,"")
+    }
+    value = req.post.get(entity.field) ?? ""
+    if value.trim().is_empty() || value.contains("\0") || std.text.char_count(value) > entity.max_length { return http.Response.status(400) }
+    let fields = field.clone()
+    let args = "?"
+    let changes = "$field=?"
+    let params: Vec<str> = [value.clone()]
+    if !entity.choice.is_empty() || !entity.parent.is_empty() {
+        let extra = if entity.choice.is_empty() { entity.parent.clone() } else { entity.choice.clone() }
+        let column = db_name(extra)?
+        let submitted = req.post.get(extra) ?? ""
+        if !entity.choice.is_empty() && !entity.options.contains(submitted) { return http.Response.status(400) }
+        if !entity.parent.is_empty() && !submitted.is_empty() && !rows.any(|r: Vec<str>| r[0] == submitted) { return http.Response.status(400) }
+        fields.push(",$column")
+        args.push(",nullif(?,'')")
+        changes.push(",$column=nullif(?,'')")
+        params.push(submitted.clone())
+    }
+    if add {
+        if entity.uuid {
+            key = inline_uuid4() ?? fail bsqlite.Error.Io
+            fields.push(",id")
+            args.push(",?")
+            params.push(key.clone())
+        }
+        let _ = db_exec(mut db,"INSERT INTO $table ($fields) VALUES ($args)",params)?
+        if !entity.uuid { key = "${db.last_insert_rowid()}" }
+    } else {
+        params.push(key.clone())
+        if db_exec(mut db,"UPDATE $table SET $changes WHERE id=?",params)? != 1 { return http.Response.status(404) }
+    }
+    if entity.uuid { value = key.clone() }
+    popup_complete(action,key,value)
+}
+
+@derive(std.Json)
+priv struct PopupChoice { id: str,text: str }
+@derive(std.Json)
+priv struct PopupChoices { results: Vec<PopupChoice> }
