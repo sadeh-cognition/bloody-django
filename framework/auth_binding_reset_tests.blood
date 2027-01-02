@@ -1,0 +1,101 @@
+namespace briar
+
+// Adapted from tests/auth_tests/test_views.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn uuid_test_manager() -> UuidAccountManager {
+    UuidAccountManager { policy: AuthFormOptions { rules: [],minimum_password_bytes: 3 } }
+}
+
+priv fn uuid_reset_start(mut db: bsqlite.Database,options: PasswordResetViews,tokens: PasswordResetTokens) -> (User,str)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider }
+    fails { bsqlite.Error,UserManagerError,RecoveryError,EmailError,SigningError,AuthFormError,BackendError,ResetViewError } {
+    install_uuid_users(mut db)?
+    install_uuid_profiles(mut db)?
+    let email = "staffmember@example.com"
+    let user = uuid_test_manager().create_user(mut db,"foo",email,"foo")?
+    let request = reset_view_request("/password_reset/",[("email",email.clone())])
+    let unseen = options.dispatch(request,mut db,tokens)?
+    assert unseen.response.status == 302 && unseen.messages.is_empty()
+    set_verified_uuid_email(mut db,user.id,email)?
+    let response = options.dispatch(request,mut db,tokens)?
+    assert response.response.status == 302 && response.messages.len() == 1
+    let body = response.messages[0].body.clone()
+    assert body.starts_with("https://example.com/reset/")
+    let link = body["https://example.com".len()..body.len()].clone()
+    let parts = link.trim_matches("/").split("/")
+    assert parts.len() == 3 && parts[0] == "reset"
+    assert parts[1] == urlsafe_base64_encode(std.bytes.of_str(user.id))
+    assert uuid_recovery_key(parts[1]) == .Some(user.id.clone())
+    (move user,move link)
+}
+
+test "django auth_tests.test_views.UUIDUserPasswordResetTest.test_confirm_invalid_uuid" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = identity_test_db()?
+        defer bsqlite.Database.close(move db)
+        let options = PasswordResetViews { accounts: .UuidAccounts,mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let (_,path) = uuid_reset_start(mut db,options,tokens)?
+        let parts = path.trim_matches("/").split("/")
+        let invalid = urlsafe_base64_encode(b"INVALID_UUID")
+        let response = options.dispatch(reset_view_request("/${parts[0]}/$invalid/${parts[2]}/"),mut db,tokens)?
+        assert response.response.status == 200 && reset_view_text(response).contains("The password reset link was invalid")
+        assert !response.validlink && response.response.header("Set-Cookie").is_none()
+        let opened = options.dispatch(reset_view_request(path),mut db,tokens)?
+        assert opened.response.status == 302
+    }
+}
+
+test "UUID reset rechecks the verified address and consumes its proof on success" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = identity_test_db()?
+        defer bsqlite.Database.close(move db)
+        let options = PasswordResetViews { accounts: .UuidAccounts,mail: recovery_test_mail() }
+        let tokens = recovery_test_keys()?
+        let (user,link) = uuid_reset_start(mut db,options,tokens)?
+        let opened = options.dispatch(reset_view_request(link),mut db,tokens)?
+        let key = reset_view_cookie(opened.response,"briar_recovery")
+        let path = opened.response.header("Location") ?? fail bsqlite.Error.NotFound
+        let browser = ResetBrowser { link: link.clone(),path: path.clone(),cookie: "briar_recovery=$key",key: key.clone() }
+        assert !key.is_empty() && path.ends_with("/set-password/")
+        let get = options.dispatch(reset_view_request(path,[],browser.cookie),mut db,tokens)?
+        assert get.validlink && reset_view_text(get).contains("Please enter your new password")
+        let mismatch = options.dispatch(reset_view_post(browser,"notmatching"),mut db,tokens)?
+        assert mismatch.validlink && mismatch.response.status == 200
+        let set = options.dispatch(reset_view_post(browser),mut db,tokens)?
+        assert set.response.status == 302 && set.response.header("Location") == .Some("/reset/done/")
+        let backend = identity_test_backend(.UuidAccounts)?
+        assert backend.authenticate(mut db,"foo","foo")?.is_none()
+        assert backend.authenticate(mut db,"foo","anewpassword")?.is_some()
+        let replay = options.dispatch(reset_view_request(link),mut db,tokens)?
+        assert replay.response.status == 200 && reset_view_text(replay).contains("The password reset link was invalid")
+        let request = reset_view_request("/password_reset/",[("email","staffmember@example.com")])
+        let requested = options.dispatch(request,mut db,tokens)?
+        let next = requested.messages[0].body.clone()
+        set_verified_uuid_email(mut db,user.id,"staffmember@example.com")?
+        let stale = options.dispatch(reset_view_request(next["https://example.com".len()..next.len()].clone()),mut db,tokens)?
+        assert stale.response.status == 200 && reset_view_text(stale).contains("The password reset link was invalid")
+    }
+}
+
+test "templated UUID reset preserves the encoded ID and shows the verified login hint" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = identity_test_db()?
+        defer bsqlite.Database.close(move db)
+        let pages = account_test_pages()
+        pages.reset.accounts = .UuidAccounts
+        let logger = Logger {}
+        let tokens = recovery_test_keys()?
+        let (_,link) = uuid_reset_start(mut db,pages.reset,tokens)?
+        let opened = pages.dispatch(account_request(link,.Get),mut db,tokens,mut logger)?
+        let key = reset_view_cookie(opened.response,"briar_recovery")
+        let path = opened.response.header("Location") ?? fail bsqlite.Error.NotFound
+        let req = account_request(path,.Get,"briar_recovery=$key")
+        let message = pages.dispatch(req,mut db,tokens,mut logger)?
+        assert message.validlink && reset_view_text(message).contains("autocomplete=\"username\" value=\"foo\"")
+        pages.username_hint = .VerifiedEmail
+        let mail = pages.dispatch(req,mut db,tokens,mut logger)?
+        assert mail.validlink && reset_view_text(mail).contains("autocomplete=\"username\" value=\"staffmember@example.com\"")
+    }
+}

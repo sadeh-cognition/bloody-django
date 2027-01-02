@@ -1,0 +1,92 @@
+namespace briar
+
+// Adapted from tests/auth_tests/models/uuid_pk.py and django/contrib/auth
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// Optional profile store for install_uuid_users(). An unverified address
+/// is never used for mail delivery, even when it matches the request.
+pub fn install_uuid_profiles(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE auth_uuid_profile (user_id TEXT PRIMARY KEY NOT NULL REFERENCES auth_uuid_user(id) ON DELETE CASCADE,email TEXT NOT NULL,verified_email TEXT,revision TEXT NOT NULL)")?
+    let _ = db.exec("CREATE INDEX auth_uuid_recipient ON auth_uuid_profile(verified_email COLLATE NOCASE)")?
+}
+
+pub struct UuidAccountManager { pub policy: AuthFormOptions = AuthFormOptions {} }
+
+/// Trusted operator provisioning only. Role and policy are application
+/// configuration. No role setting is taken from a request.
+pub fn UuidAccountManager.create_user(manager: UuidAccountManager,mut db: bsqlite.Database,name: str,
+    email: str,password: str,role: UserRole = .Member) -> User
+    needs { std.sys.Fs,std.sys.Random,PasswordEngine } fails { bsqlite.Error,UserManagerError } {
+    if db.is_in_transaction() { fail UserManagerError.NestedTransaction }
+    if !valid_username(name) || name.trim().is_empty() || name.len() > 150 { fail UserManagerError.Invalid("Invalid username.") }
+    if !provision_email(email) { fail UserManagerError.Invalid("Invalid email address.") }
+    if !auth_valid_minimum(manager.policy.minimum_password_bytes) || password.len() < manager.policy.minimum_password_bytes ||
+        password.len() > 4096 || password.trim().is_empty() { fail UserManagerError.Invalid("Invalid password length.") }
+    let profile: Vec<(str,str)> = [("username",name.clone()),("email",email.clone())]
+    let issues = validate_password(password,manager.policy.rules,profile)
+    if !issues.is_empty() { fail UserManagerError.Invalid("Password does not meet the configured requirements.") }
+    let user = db_atomic(mut db,|mut tx: bsqlite.Database| -> User {
+        let user = create_uuid_user(mut tx,name,password,manager.policy.minimum_password_bytes)?
+        user.staff = role != .Member
+        user.superuser = role == .Superuser
+        let staff = if user.staff { "1" } else { "0" }
+        let admin = if user.superuser { "1" } else { "0" }
+        let revision = random_token() ?? fail bsqlite.Error.Io
+        if db_exec(mut tx,"UPDATE auth_uuid_user SET is_staff=?,is_superuser=? WHERE id=?",
+                [staff,admin,user.id.clone()])? != 1 { fail bsqlite.Error.Corrupt }
+        let _ = db_exec(mut tx,"INSERT INTO auth_uuid_profile(user_id,email,revision) VALUES(?,?,?)",
+            [user.id.clone(),normalize_email(email),move revision])?
+        user
+    })?
+    let hooks = Record.new()
+    password_changed(password,manager.policy.rules,profile,mut hooks)
+    move user
+}
+
+/// Enroll an independently verified address only if it is still the
+/// current contact. Re-enrollment revokes all previously issued links.
+pub fn set_verified_uuid_email(mut db: bsqlite.Database,id: str,email: str)
+    needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,RecoveryError } {
+    if email.is_empty() || !provision_email(email) { fail RecoveryError.InvalidEmail }
+    let address = normalize_email(email)
+    let revision = random_token() ?? fail bsqlite.Error.Io
+    if db_exec(mut db,"UPDATE auth_uuid_profile SET verified_email=?,revision=? WHERE user_id=? AND email=?",
+        [address.clone(),move revision,id.clone(),address.clone()])? != 1 { fail RecoveryError.InvalidEmail }
+}
+
+priv fn uuid_password_bind(mut form: AuthForm,data: QueryDict,stored: str)
+    fails { AuthFormError } {
+    if form.mode != .SetPassword && form.mode != .AdminPassword { fail AuthFormError.Invalid }
+    if !auth_valid_minimum(form.options.minimum_password_bytes) || form.ready { fail AuthFormError.Invalid }
+    let (a,b) = auth_password_keys(form.mode)
+    if data.getlist(a).len() > 1 || data.getlist(b).len() > 1 || data.contains("usable_password") {
+        fail AuthFormError.Invalid
+    }
+    form.fields.bind(data.items())
+    for (name,check) in form.options.field_checks {
+        if form.fields.data.fields.lookup(name) is .Some(value) && check(value) is .Some(issue) {
+            form.fields.add_error(name,issue.clone(),"invalid")
+        }
+    }
+    form.prior_hash = stored.clone()
+    auth_requested_password(mut form)
+    form.ready = true
+}
+
+// Called only after checking administrator authority or a fresh recovery
+// proof under the same writer transaction. The old credential is also a CAS.
+priv fn uuid_password_store(form: AuthForm,mut db: bsqlite.Database,candidate: str)
+    -> User needs { std.sys.Fs,std.sys.Random,PasswordEngine } fails { bsqlite.Error,AuthFormError } {
+    if !db.is_in_transaction() || !form.is_valid() || form.disable || !form.changed { fail AuthFormError.Invalid }
+    let target = form.target ?? fail AuthFormError.Stale
+    let (field,_) = auth_password_keys(form.mode)
+    if form.cleaned(field) != candidate || candidate.is_empty() { fail AuthFormError.Invalid }
+    let encoded = hash_password(candidate) ?? fail bsqlite.Error.Io
+    let changed = db_exec(mut db,"UPDATE auth_uuid_user SET password=? WHERE id=? AND username=? AND password=? AND is_active=1",
+        [move encoded,target.id.clone(),target.username.clone(),form.prior_hash.clone()])?
+    if changed != 1 { fail AuthFormError.Stale }
+    let revision = random_token() ?? fail bsqlite.Error.Io
+    let _ = db_exec(mut db,"UPDATE auth_uuid_profile SET revision=? WHERE user_id=?",[move revision,target.id.clone()])?
+    target.clone()
+}

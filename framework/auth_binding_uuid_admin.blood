@@ -1,0 +1,124 @@
+namespace briar
+
+// Adapted from django/contrib/auth/admin.py and tests/auth_tests/urls_custom_user_admin.py
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// Signed UUID account sessions only. The caller must route through Gateway
+/// for host checks, request limits and CSRF validation. audit_actor maps the
+/// authenticated UUID principal to an existing integer audit identity.
+pub struct UuidUserAdmin {
+    pub backend: SessionIdentityBackend,
+    pub audit_actor: fn(User) -> Option<i64>,
+    pub policy: AuthFormOptions = AuthFormOptions {},
+    pub namespace_name: str = "custom_user_admin",
+    pub prefix: str = "/admin/",
+}
+
+pub fn UuidUserAdmin.routes(site: UuidUserAdmin) -> Vec<Route> {
+    let children = [
+        route("auth_tests_uuiduser_change","/auth_tests/uuiduser/<uuid:id>/change/",[.Get]),
+        route("auth_user_password_change","/auth_tests/uuiduser/<uuid:id>/password/",[.Get,.Post]) ]
+    let paths: Vec<Route> = []
+    include(mut paths,site.prefix,children,site.namespace_name)
+    paths
+}
+
+priv fn uuid_site_url(site: UuidUserAdmin,name: str,id: str) -> str fails { AuthFormError } {
+    let url = reverse(site.routes(),"${site.namespace_name}:$name",[("id",id.clone())]) ?? fail AuthFormError.Invalid
+    if !local_location(url) { fail AuthFormError.Invalid }
+    url
+}
+
+priv fn uuid_user_audit(site: UuidUserAdmin,mut db: bsqlite.Database,actor: User,target: User)
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,AuthFormError } {
+    let mapper = site.audit_actor
+    let id = mapper(actor) ?? fail AuthFormError.NotAuthorized
+    if id <= 0 || user_model().get(mut db,id)?.is_none() { fail AuthFormError.NotAuthorized }
+    let entries: Vec<AdminLogEntry> = [AdminLogEntry { action_time: now_seconds(),user_id: id,
+        content_type: "auth_uuid_user",object_id: target.id.clone(),object_repr: admin_log_truncate(target.username),
+        action_flag: ADMIN_CHANGE,change_message: "Changed password." }]
+    let queries: Vec<str> = []
+    admin_log_insert(mut db,mut entries,mut queries)?
+}
+
+priv fn uuid_admin_authorize(site: UuidUserAdmin,mut db: bsqlite.Database,mut session: Session)
+    -> Option<User> needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider }
+    fails { bsqlite.Error } {
+    if !(site.backend.table is .UuidAccounts) || !(site.backend.policy is .ActiveOnly) { return .None }
+    let actor = site.backend.get_user(mut db,mut session)? ?? return .None
+    if !actor.active || !actor.staff || !actor.superuser { return .None }
+    .Some(move actor)
+}
+
+priv fn uuid_admin_change(site: UuidUserAdmin,mut db: bsqlite.Database,actor: User,form: AuthForm,
+    redirect: str,session: Session) -> http.Response
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider }
+    fails { bsqlite.Error,AuthFormError } {
+    if db.is_in_transaction() { fail AuthFormError.NestedTransaction }
+    let candidate = form.cleaned("password1")
+    let result = db_atomic(mut db,|mut tx: bsqlite.Database| -> http.Response {
+        let live = Session.open(mut tx,session.key(),SessionOptions { secure: true })?
+        let current = uuid_admin_authorize(site,mut tx,mut live)? ?? fail AuthFormError.NotAuthorized
+        if current.id != actor.id { fail AuthFormError.NotAuthorized }
+        let target = uuid_password_store(form,mut tx,candidate)?
+        uuid_user_audit(site,mut tx,current,target)?
+        // Changing one's own password invalidates the signed credential
+        // binding. Keep this browser logged in under a fresh session key.
+        if current.id == target.id {
+            // Preserve this session's unrelated data. We have already
+            // authenticated the old binding under this same write lock.
+            let previous = live.pop("_auth_user_id") ?? fail AuthFormError.Stale
+            if previous != .Text(current.id.clone()) { fail AuthFormError.Stale }
+            let _ = live.pop("_auth_user_hash") ?? fail AuthFormError.Stale
+            site.backend.bind_trusted(mut tx,mut live,target)?
+        }
+        live.finish(mut tx,redirect_to(redirect))?
+    })?
+    let hooks = Record.new()
+    password_changed(candidate,form.options.rules,auth_profile(form),mut hooks)
+    move result
+}
+
+/// Account detail and password-change endpoints for the UUID identity
+/// backend. No raw credentials are displayed or written to the audit log.
+pub fn UuidUserAdmin.dispatch(site: UuidUserAdmin,req: WebRequest,mut db: bsqlite.Database) -> http.Response
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider }
+    fails { bsqlite.Error,AuthFormError } {
+    if !req.secure { return http.Response.status(400) }
+    let match_info = resolve(site.routes(),req.path) ?? return http.Response.status(404)
+    if !match_info.methods.contains(req.method) { return http.Response.status(405) }
+    let session = Session.from_request(req,mut db)?
+    let actor = uuid_admin_authorize(site,mut db,mut session)? ?? return http.Response.status(403)
+    let id = match_info.args.get("id") ?? return http.Response.status(404)
+    let row = identity_record(site.backend,mut db,id,true)? ?? return http.Response.status(404)
+    let target = user_from_row(row)
+    if !target.active { return http.Response.status(404) }
+    let name = html_escape(target.username)
+    if match_info.name == "${site.namespace_name}:auth_tests_uuiduser_change" {
+        let link = html_escape(uuid_site_url(site,"auth_user_password_change",id)?)
+        let content = "<h1>$name</h1><a class=\"button\" href=\"$link\">Reset password</a>"
+        return session.finish(mut db,account_admin_html(content).response.clone())?
+    }
+    let profile = uuid_site_url(site,"auth_tests_uuiduser_change",id)?
+    let form = auth_form_build(.AdminPassword,site.policy.clone(),.Some(target.clone()),.Some(actor.clone()),false)
+    if req.method == .Post {
+        uuid_password_bind(mut form,req.post,row[2]) catch {
+            AuthFormError.Invalid => return http.Response.status(400),
+            e => fail e,
+        }
+        if form.is_valid() {
+            return uuid_admin_change(site,mut db,actor,form,profile,session) catch {
+                AuthFormError.NotAuthorized => http.Response.status(403),
+                AuthFormError.Stale => http.Response.status(409),
+                e => fail e,
+            }
+        }
+    }
+    let csrf = html_escape(req.csrf_token)
+    let html = "<a href=\"${html_escape(profile)}\">$name</a><form method=\"post\" id=\"uuiduser_form\">"
+    html.push("<input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"$csrf\">")
+    html.push(form.render())
+    html.push("<button>Change password</button></form>")
+    session.finish(mut db,account_admin_html(html).response.clone())?
+}

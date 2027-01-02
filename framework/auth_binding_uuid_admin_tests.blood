@@ -1,0 +1,96 @@
+namespace briar
+
+// Adapted from tests/auth_tests/test_views.py and urls_custom_user_admin.py
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+priv fn custom_user_audit_actor(_actor: User) -> Option<i64> { .Some(1) }
+priv fn missing_user_audit_actor(_actor: User) -> Option<i64> { .None }
+
+priv fn custom_uuid_admin_fixture(mut db: bsqlite.Database) -> (User,UuidUserAdmin,Session)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine,SignatureProvider }
+    fails { bsqlite.Error,SigningError,UserManagerError } {
+    install_uuid_users(mut db)?
+    install_uuid_profiles(mut db)?
+    install_admin_log(mut db)?
+    // Keep FK checks enabled. Provision a real integer audit identity
+    // for the original CustomUserAdmin.log_change() mapping to ID 1.
+    let id = user_model().insert(mut db,[("username","audit"),("password","!"),("is_active","0")])?
+    assert id == 1
+    let manager = uuid_test_manager()
+    let user = manager.create_user(mut db,"uuid","foo@bar.com","test",.Superuser)?
+    let site = UuidUserAdmin { backend: identity_test_backend(.UuidAccounts)?,audit_actor: custom_user_audit_actor,
+        policy: AuthFormOptions { rules: [],minimum_password_bytes: 8 } }
+    let browser = Session.new(SessionOptions { secure: true })
+    assert site.backend.login(mut db,mut browser,"uuid","test")?
+    assert site.backend.get_user(mut db,mut browser)?.is_some()
+    (move user,move site,move browser)
+}
+
+test "django auth_tests.test_views.UUIDUserTests.test_admin_password_change" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = identity_test_db()?
+        defer bsqlite.Database.close(move db)
+        let (user,site,session) = custom_uuid_admin_fixture(mut db)?
+        let key = session.key() ?? fail bsqlite.Error.Usage
+        session.set("locale",.Text("es"))
+        session.save(mut db)?
+        let sibling = Session.new()
+        assert site.backend.login(mut db,mut sibling,"uuid","test")?
+        let browser = RequestFactory.new()
+        browser.secure = true
+        browser.load_cookies("briar_session=$key")?
+        let change = reverse(site.routes(),"custom_user_admin:auth_tests_uuiduser_change",[("id",user.id.clone())]) ?? fail bsqlite.Error.Usage
+        let first = site.dispatch(browser.get(change)?.web,mut db)?
+        assert first.status == 200
+        let password = reverse(site.routes(),"custom_user_admin:auth_user_password_change",[("id",user.id.clone())]) ?? fail bsqlite.Error.Usage
+        let second = site.dispatch(browser.get(password)?.web,mut db)?
+        assert second.status == 200
+        let html = std.text.from_utf8_lossy(second.body.as_bytes())
+        assert html.contains("<form method=\"post\" id=\"uuiduser_form\">")
+        assert !html.contains(" action=")
+        let data = ClientOptions.form([("password1","password1"),("password2","password1")])
+        let post = site.dispatch(browser.request(.Post,password,data)?.web,mut db)?
+        assert post.status == 302 && post.header("Location") == .Some(change.clone())
+        let rotated = reset_view_cookie(post,"briar_session")
+        assert !rotated.is_empty() && rotated != key
+        assert site.dispatch(browser.get(change)?.web,mut db)?.status == 403
+        assert site.backend.get_user(mut db,mut sibling)?.is_none()
+        let current = Session.open(mut db,.Some(rotated.clone()))?
+        assert current.get("locale") == .Some(.Text("es"))
+        browser.load_cookies("briar_session=$rotated")?
+        assert site.dispatch(browser.get(change)?.web,mut db)?.status == 200
+        let row = review_admin_log(mut db)?
+        assert row.user_id == 1 && row.object_id == user.id
+        assert row.get_change_message() == "Changed password."
+        assert row.action_flag == ADMIN_CHANGE && row.content_type == "auth_uuid_user"
+        assert site.backend.authenticate(mut db,"uuid","test")?.is_none()
+        assert site.backend.authenticate(mut db,"uuid","password1")?.is_some()
+        assert admin_log_model().delete(mut db,row.id)? == 1
+    }
+}
+
+test "UUID password administration rechecks access and rolls back a failed audit" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let db = identity_test_db()?
+        defer bsqlite.Database.close(move db)
+        let (user,site,session) = custom_uuid_admin_fixture(mut db)?
+        let path = uuid_site_url(site,"auth_user_password_change",user.id)?
+        let factory = RequestFactory.new()
+        factory.secure = true
+        let data = ClientOptions.form([("password1","password1"),("password2","password1")])
+        assert site.dispatch(factory.request(.Post,path,data)?.web,mut db)?.status == 403
+        let key = session.key() ?? fail bsqlite.Error.NotFound
+        factory.load_cookies("briar_session=$key")?
+        site.audit_actor = missing_user_audit_actor
+        let refused = site.dispatch(factory.request(.Post,path,data)?.web,mut db)?
+        assert refused.status == 403
+        assert site.backend.authenticate(mut db,"uuid","test")?.is_some()
+        assert site.backend.authenticate(mut db,"uuid","password1")?.is_none()
+        assert site.dispatch(factory.get(path)?.web,mut db)?.status == 200
+        let _ = db_exec(mut db,"UPDATE auth_uuid_user SET is_superuser=0 WHERE id=?",[user.id.clone()])?
+        site.audit_actor = custom_user_audit_actor
+        assert site.dispatch(factory.request(.Post,path,data)?.web,mut db)?.status == 403
+        assert admin_log_model().objects().all(mut db)?.is_empty()
+    }
+}

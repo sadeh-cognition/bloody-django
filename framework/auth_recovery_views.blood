@@ -34,6 +34,9 @@ pub struct ResetLogin {
 }
 
 pub struct PasswordResetViews {
+    /// UUID accounts require install_uuid_profiles and separately verified
+    /// contacts. Automatic login via the integer-only chain is not supported.
+    pub accounts: IdentityTable = .Accounts,
     pub mail: RecoveryMail,
     pub requested: ResetRedirect = .Path("/password_reset/done/"),
     pub completed: ResetRedirect = .Path("/reset/done/"),
@@ -102,7 +105,7 @@ priv fn reset_begin(mut db: bsqlite.Database, options: PasswordResetViews,
     tokens: PasswordResetTokens, uid: str, token: str, routes: [Route]) -> ResetPage
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, SignatureProvider, PasswordEngine }
     fails { bsqlite.Error, SigningError, ResetViewError } {
-    if !tokens.check(mut db,uid,token)? { return reset_invalid(options.show_username) }
+    if !reset_verify_for(options.accounts,mut db,tokens,uid,token)? { return reset_invalid(options.show_username) }
     let target = reverse(routes,"password_reset_confirm",[("uidb64",uid.clone()),("token",options.marker.clone())])
         ?? fail ResetViewError.UnsafeLocation
     if !target.starts_with("/reset/") || !local_location(target) { fail ResetViewError.UnsafeLocation }
@@ -124,7 +127,7 @@ priv fn reset_confirm(req: WebRequest, mut db: bsqlite.Database, options: Passwo
     let session = Session.from_request(req,mut db,reset_session_opts())?
     if session.get("_password_reset_user") != .Some(.Text(uid.clone())) { return reset_invalid(options.show_username) }
     let .Some(.Text(proof)) = session.get("_password_reset_token") else { return reset_invalid(options.show_username) }
-    let state = recovery_find(mut db,uid)? ?? return reset_invalid(options.show_username)
+    let state = reset_state_for(options.accounts,mut db,uid)? ?? return reset_invalid(options.show_username)
     if !recovery_verify(tokens,state,proof,now_seconds())? { return reset_invalid(options.show_username) }
     if req.method != .Post {
         let form = AuthForm.set_password(state.user,options.form_options.clone())
@@ -136,7 +139,12 @@ priv fn reset_confirm(req: WebRequest, mut db: bsqlite.Database, options: Passwo
     if options.login is .Some(login) { backend = .Some(login.chain.select_backend(login.backend)?) }
     if db.is_in_transaction() { fail RecoveryError.NestedTransaction }
     let form = AuthForm.set_password(state.user,options.form_options.clone())
-    form.bind(mut db,req.post.entries())?
+    if options.accounts is .UuidAccounts {
+        uuid_password_bind(mut form,req.post,state.encoded) catch {
+            AuthFormError.Invalid => return ResetPage { response: reset_response(http.Response.status(400)) },
+            e => fail e,
+        }
+    } else { form.bind(mut db,req.post.entries())? }
     if !form.is_valid() { return reset_password_page(req,form,options.show_username,state.user.username) }
     let password = form.cleaned("new_password1")
     let rotated = random_token() ?? fail bsqlite.Error.Io
@@ -146,8 +154,9 @@ priv fn reset_confirm(req: WebRequest, mut db: bsqlite.Database, options: Passwo
         let active = Session.from_request(req,mut tx,reset_session_opts())?
         if active.get("_password_reset_user") != .Some(.Text(uid.clone())) ||
             active.get("_password_reset_token") != .Some(.Text(proof.clone())) ||
-            !tokens.check(mut tx,uid,proof)? { return .None }
-        let user = auth_persist(form,mut tx,password)?
+            !reset_verify_for(options.accounts,mut tx,tokens,uid,proof)? { return .None }
+        let user = if options.accounts is .UuidAccounts { uuid_password_store(form,mut tx,password)? }
+            else { auth_persist(form,mut tx,password)? }
         active.flush(mut tx)?
         let response = redirect_to(target)
         if options.login is .Some(login) {
@@ -171,6 +180,9 @@ pub fn PasswordResetViews.dispatch(views: PasswordResetViews, req: WebRequest, m
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, SignatureProvider, PasswordEngine }
     fails { bsqlite.Error, SigningError, ResetViewError, AuthFormError, RecoveryError, BackendError, EmailError } {
     if !req.secure { return ResetPage { response: reset_response(http.Response.status(400)) } }
+    if views.accounts is .UuidAccounts && (views.login.is_some() || views.mail.user_schema.is_some()) {
+        fail RecoveryError.InvalidForm
+    }
     let name = req.match_info.name.clone()
     if req.method != .Get && req.method != .Head && req.method != .Post {
         return ResetPage { response: http.Response.status(405) }
@@ -180,7 +192,9 @@ pub fn PasswordResetViews.dispatch(views: PasswordResetViews, req: WebRequest, m
     if name == "password_reset" {
         let form = PasswordResetForm.new()
         let response = reset_request(views,req,paths,mut form)?
-        let messages = if response.status == 302 { form.messages(mut db,tokens,views.mail)? } else { [] }
+        let messages = if response.status != 302 { [] }
+            else if views.accounts is .UuidAccounts { form.uuid_messages(mut db,tokens,views.mail)? }
+            else { form.messages(mut db,tokens,views.mail)? }
         return ResetPage { response: move response, messages: move messages }
     }
     if name != "password_reset_done" && name != "password_reset_complete" { fail ResetViewError.UnknownView }
