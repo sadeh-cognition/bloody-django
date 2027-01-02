@@ -59,6 +59,15 @@ Use `--profile free` with a different unused directory for the [Oracle Free 23.2
 
 Read `union.json`, `reference.log`, `reference.json` and both native JSON verdicts. The observer recomputes the distance of each ordered vertex from the expected point. It checks the diagnostic against the first failing assertion in the Blood source. The report lists agreement with Django's observed vertices and compliance with its asserted tolerance separately. This diagnostic gives zero inventory credit. The probe runs both native modes after an assertion failure, exits unsuccessfully for any failed comparison and never changes the parity report. A server error before the assertion produces no completed comparison.
 
+The [XE](../compatibility/audits/oracle-union/xe/union.json) and
+[Free](../compatibility/audits/oracle-union/free/union.json) captures
+recorded an ordered second-vertex distance of 0.33579239054063076
+against a maximum of 0.00001 on both sides. The reference logs replace
+machine-specific path prefixes with /checkout, /python and /reference.
+Run `python3 scripts/check_dispositions.py` to recheck the native
+observations, captured coordinates, Django assertion and summary together.
+A changed outcome requires review of the open definition.
+
 ## Use the public driver in a generated project
 
 The [scaffolding helper](../scripts/start_oracle_project.py) runs `polls startproject` and adds the Oracle drivers to the generated project's vendored Briar package. It builds the bridge with the supplied OCI SDK and links it in the package manifest. It keeps the standard Notebook example and the SQLite APIs. It gives the private CLI validation function a distinct name so the public `oracle_identifier` function remains available to OCI users. The destination must be new.
