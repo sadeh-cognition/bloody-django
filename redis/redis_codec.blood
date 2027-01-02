@@ -1,0 +1,93 @@
+namespace briar
+
+// Django's RedisSerializer leaves integers unencoded. For the other
+// scalar types, write the same *data-only* protocol 5 literals as CPython.
+// No generic opcodes, imports, constructors, references or execution.
+
+priv fn redis_scalar(value: [u8], text: bool) -> Vec<u8> fails { RedisError } {
+    let n = value.len()
+    let framed = n < 65536
+    let small = n < 256
+    let payload = n + if small { 4u64 } else { 7u64 }
+    let overhead: u64 = if framed { 11 } else { 2 }
+    if payload + overhead > 1048576 { fail RedisError.Limit }
+    let out: Vec<u8> = [128,5]
+    if framed {
+        out.push(149)
+        for i in 0..8 { out.push(((payload >> (8*i)) & 255).to_u8()) }
+    }
+    if small {
+        out.push(if text { 140 } else { 'C' })
+        out.push(n.to_u8())
+    } else {
+        out.push(if text { 'X' } else { 'B' })
+        for i in 0..4 { out.push(((n >> (8*i)) & 255).to_u8()) }
+    }
+    for byte in value { out.push(byte) }
+    out.push(148)
+    out.push('.')
+    move out
+}
+
+pub fn RedisSerializer.dumps(_serializer: RedisSerializer,value: CacheValue) -> RedisEncoded fails { RedisError } {
+    match value {
+        .Integer(number) => .Integer(number),
+        .Boolean(flag) => .Bytes([128,5,if flag { 136 } else { 137 },'.']),
+        .Null => .Bytes([128,5,'N','.']),
+        .Text(text) => .Bytes(redis_scalar(text,true)?),
+        .Binary(bytes) => .Bytes(redis_scalar(bytes,false)?),
+        .Json(text) => {
+            // JSON has no corresponding Django primitive. Retain the
+            // existing private cache tag to distinguish JSON and text.
+            if text.len() > 1048576 { fail RedisError.Limit }
+            let raw = cache_store_text(value)
+            if raw.len() > 1048576 { fail RedisError.Limit }
+            .Bytes(std.bytes.of_str(raw))
+        },
+    }
+}
+
+priv fn redis_literal(data: [u8]) -> CacheValue fails { RedisError } {
+    let n = data.len()
+    if n < 4 || (data[1] != 4 && data[1] != 5) || data[n-1] != '.' { fail RedisError.Format }
+    if n == 4 {
+        match data[2] {
+            136 => return .Boolean(true),
+            137 => return .Boolean(false),
+            'N' => return .Null,
+            _ => fail RedisError.Format,
+        }
+    }
+    if data[n-2] != 148 { fail RedisError.Format }
+    let i: u64 = 2
+    if data[2] == 149 {
+        if n < 15 { fail RedisError.Format }
+        for j in 0..8 {
+            if data[3+j] != (((n-11) >> (j*8)) & 255).to_u8() { fail RedisError.Format }
+        }
+        i = 11
+    }
+    let op = data[i]
+    let text = op == 140 || op == 'X'
+    if !text && op != 'B' && op != 'C' { fail RedisError.Format }
+    let size: u64 = if op == 140 || op == 'C' { 1 } else { 4 }
+    i += 1
+    if i+size+2 > n { fail RedisError.Format }
+    let length: u64 = 0
+    for j in 0..size { length |= data[i+j].to_u64() << (8*j) }
+    i += size
+    if length != n-i-2 { fail RedisError.Format }
+    if text { return .Text(std.text.from_utf8_slice(data[i..n-2]) ?? fail RedisError.Format) }
+    .Binary(data[i..n-2].to_vec())
+}
+
+pub fn RedisSerializer.loads(_serializer: RedisSerializer,bytes: [u8]) -> CacheValue fails { RedisError } {
+    if bytes.is_empty() { fail RedisError.Format }
+    if bytes.len() > 1048576 { fail RedisError.Limit }
+    if bytes[0] == 128 { return redis_literal(bytes)? }
+    let raw = std.text.from_utf8_slice(bytes) ?? fail RedisError.Format
+    let parsed: Option<i64> = try std.num.parse_i64(raw)
+    if parsed is .Some(number) { return .Integer(number) }
+    // Accept old Briar tags on reads without falling back to an unpickler.
+    cache_load_text(raw) ?? fail RedisError.Format
+}
