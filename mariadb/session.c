@@ -32,7 +32,7 @@ static int read_result(MYSQL *db, struct buffer *buf) {
             && number(buf, 0) && number(buf, 0) ? 0 : -2;
     }
     MYSQL_RES *set = mysql_use_result(db);
-    if (!set) return -1;
+    if (!set) return mysql_errno(db) ? (int)mysql_errno(db) : -1;
     unsigned width = mysql_num_fields(set);
     size_t offset = buf->used;
     int status = -2;
@@ -54,7 +54,7 @@ static int read_result(MYSQL *db, struct buffer *buf) {
         }
     }
     if (mysql_errno(db)) {
-        status = -1;
+        status = (int)mysql_errno(db);
         goto done;
     }
     memcpy(buf->data + offset + 24, &count, sizeof count);
@@ -109,6 +109,13 @@ int briar_mysql_batch(const unsigned char *path, uint64_t path_len,
         }
         status = read_result(db, &buf);
         if (status) goto cleanup;
+        /* One result per input statement. A deferred server error must
+         * survive a preceding successful result from the same command. */
+        if (mysql_more_results(db)) {
+            int more = mysql_next_result(db);
+            status = more > 0 && mysql_errno(db) ? (int)mysql_errno(db) : -3;
+            goto cleanup;
+        }
         i += length + 1;
     }
     *used = buf.used;
