@@ -29,10 +29,19 @@ The [dashboard](../scripts/review_dashboard.py) shows both original database col
 The [GNU gettext](gettext.md), [admin documentation](admin-docs.md),
 [SMTP](smtp.md) and [command-line](python-boundaries.md) checks now pair
 88, 49, 34 and 7 of those 372 definitions with executable Blood tests.
-The [optional extensions](optional-ports.md) pair another 105 definitions
+The [optional extensions](optional-ports.md) pair another 106 definitions
 covering image fields, Jinja templates, YAML fixtures, typed arrays, deferred
-annotations, documentation indexes and password encodings. That leaves 89
-of these passing definitions open. For the original placeholder findings that still need a port,
+annotations, documentation indexes and password encodings. The [browser suite](changelist.md) pairs 24 more, leaving
+64 browser definitions from that replay open.
+
+Separate local services confirmed another 56 of the originally skipped
+methods on [MariaDB](mariadb.md), eight on [Redis](../redis/README.md)
+and 11 on [Memcached](../memcached/README.md). These 75 paired methods
+leave 71 of the 518 without a passing result in these runs. MariaDB also
+exercised two time zone methods that were absent from both earlier
+database runs and therefore outside the original 518.
+
+For the original placeholder findings that still need a port,
 choose **Original placeholders** under audit history or download
 `open-placeholders.csv` from the dashboard.
 

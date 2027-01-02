@@ -6,44 +6,46 @@ and verification outcomes. The audit lists describe different reviews.
 Use the [combined open list](../compatibility/reports/combined-outstanding.csv)
 for the number of unresolved methods across the whole project.
 
-The verified checkpoint has **16,378 named adaptations out of 16,802**.
+The verified checkpoint has **16,480 named adaptations out of 16,802**.
 That includes 14,671 core, 857 PostgreSQL, 567 GIS, 88 GNU gettext,
-49 admin documentation, 34 SMTP, seven command-line and 105 [optional extension](optional-ports.md) methods.
-**424 definitions remain open.** The strict gate fails while any definition is unresolved or a repeated body awaits review.
+49 admin documentation, 34 SMTP, seven command-line and 106 [optional extension](optional-ports.md) methods.
+The local service workspaces add 58 [MariaDB](mariadb.md), 24 [browser](changelist.md),
+eight [Redis](../redis/README.md) and 11 [Memcached](../memcached/README.md) methods.
+**322 definitions remain open.** The strict gate fails while any definition is unresolved or a repeated body awaits review.
 
 | Review | Adapted | Open |
 | --- | ---: | ---: |
 | 1,929 original placeholders | 1,926 | 3 |
-| 1,843 repeated checks | 1,656 | 187 |
+| 1,843 repeated checks | 1,711 | 132 |
 | 176 literal-only checks | 176 | 0 |
 | 129 fixture checks | 129 | 0 |
 | 387 rechecked methods | 387 | 0 |
 
-The 190 open audit findings already contribute to the combined list.
+The 135 open audit findings already contribute to the combined list.
 A replacement means the framework has a named test and paired results.
 Review the source and linked Django assertions before inferring behavioral
 equivalence.
 
 ## Which cases have a reference result?
 
-The 424 open definitions consist of 411 pending markers and 13 partial adaptations.
+The 322 open definitions consist of 310 pending markers and 12 partial adaptations.
 The three remaining original placeholders require [live tracing or caught assertion frames](python-boundaries.md).
-All three passed the original SQLite comparison. Of 235 open definitions skipped on both databases,
-the [supplemental replay](reference-replay.md) established passes for 88 browser tests and the validator table.
-The remaining 146 skipped definitions still lack a pass in those runs.
+All three passed the original SQLite comparison. Of 135 open definitions skipped on both databases,
+the [supplemental replay](reference-replay.md) established passes for 64 browser methods.
+The remaining 71 skipped definitions still lack a pass in those runs.
 
-The [discovery review](../compatibility/reports/discovery.csv) covers the other 186 definitions.
-It separates seven expected failures from 179 entries with no ordinary result.
+The [discovery review](../compatibility/reports/discovery.csv) covers the other 184 definitions.
+It separates seven expected failures from 177 entries with no ordinary result.
 Of the latter, 30 are nested definitions, 31 belong to runner fixtures, 31 use a translation decorator,
-76 belong to GIS, ten are other class members and one is a module-level function.
+76 belong to GIS, eight are other class members and one is a module-level function.
 These categories describe the source. They do not determine applicability.
 
 | Open findings | Passed on an original database | Passed only in a supplemental run | No passing run | Total |
 | --- | ---: | ---: | ---: | ---: |
 | Original placeholders | 3 | 0 | 0 | 3 |
-| Repeated checks | 0 | 0 | 187 | 187 |
-| Outside these five reviews | 0 | 89 | 145 | 234 |
-| **Distinct open definitions** | **3** | **89** | **332** | **424** |
+| Repeated checks | 0 | 0 | 132 | 132 |
+| Outside these five reviews | 0 | 64 | 123 | 187 |
+| **Distinct open definitions** | **3** | **64** | **255** | **322** |
 
 For a breakdown by Django test area, run
 `python3 scripts/review_dashboard.py /tmp/briar-review` in a clean checkout
@@ -60,9 +62,9 @@ Open audit findings include open placeholders. The `repeated_bodies` column coun
 ## New coverage and withdrawn credit
 
 Compared with [e977d0a](https://github.com/sadeh-cognition/bloody-django/commit/e977d0a),
-2,962 of the original 3,386 open methods acquired named adaptations. Every method credited at that checkpoint
+3,064 of the original 3,386 open methods acquired named adaptations. Every method credited at that checkpoint
 has a named adaptation again after the intervening withdrawals and replacements.
-The largest groups of newly linked cases were GIS (567), admin views (335), authentication (264),
+The largest groups of newly linked cases were GIS (567), admin views (345), authentication (264),
 utilities (174) and admin commands (149).
 
 The [third audit](../compatibility/audits/literals-3faacd3.csv)
