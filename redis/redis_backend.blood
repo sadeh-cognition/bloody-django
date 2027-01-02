@@ -1,0 +1,169 @@
+namespace briar
+
+// RedisCache routing and serialization adapted from Django 5.2.20,
+// django/core/cache/backends/redis.py. See compatibility/LICENSE.Django.
+
+@derive(Copy,std.Eq)
+pub struct RedisPoolOptions {
+    pub db: u32 = 0,
+    pub socket_timeout: f64 = 2.0,
+    pub retry_on_timeout: bool = false,
+}
+
+@derive(std.Eq)
+pub struct RedisConnectionPool {
+    pub path: str,
+    pub options: RedisPoolOptions,
+    priv index: u64,
+}
+
+pub enum RedisEncoded { Integer(i64), Bytes(Vec<u8>) }
+@derive(Copy)
+pub struct RedisSerializer {}
+
+/// Use the framework's non-executable cache encoding for non-integers.
+/// Integers stay native, so Redis INCRBY is atomic. Never unpickle data.
+pub fn RedisSerializer.dumps(_serializer: RedisSerializer,value: CacheValue) -> RedisEncoded {
+    if value is .Integer(n) { return .Integer(n) }
+    .Bytes(std.bytes.of_str(cache_store_text(value)))
+}
+
+pub fn RedisSerializer.loads(_serializer: RedisSerializer,bytes: [u8]) -> CacheValue fails { RedisError } {
+    let raw = std.text.from_utf8_slice(bytes) ?? fail RedisError.Format
+    let parsed: Option<i64> = try std.num.parse_i64(raw)
+    if parsed is .Some(number) { return .Integer(number) }
+    cache_load_text(raw) ?? fail RedisError.Format
+}
+
+pub struct RedisClient { pub pool: RedisConnectionPool }
+
+pub struct RedisCacheClient {
+    pub serializer: RedisSerializer = RedisSerializer {},
+    priv pools: Vec<RedisConnectionPool> = [],
+}
+
+/// The default client class dispatches reads to replicas. PrimaryOnly
+/// permits immediate read-after-write consistency without changing URLs.
+@derive(Copy,std.Eq)
+pub enum RedisClientClass { RedisCacheClient, PrimaryOnly }
+
+pub fn RedisClientClass.create(kind: RedisClientClass, servers: [str], options: RedisPoolOptions)
+    -> RedisCacheClient fails { RedisError } {
+    if servers.is_empty() || servers.len() > 64 || !options.socket_timeout.is_finite() ||
+        options.socket_timeout < 0.000001 || options.socket_timeout > 60.0 { fail RedisError.Configuration }
+    let client = RedisCacheClient {}
+    for i in 0..servers.len() {
+        let path = servers[i].strip_prefix("unix://") ?? servers[i].clone()
+        if path.len() > 107 || !path.starts_with("/") || path.contains("\0") { fail RedisError.Configuration }
+        client.pools.push(RedisConnectionPool { path: path.clone(),options,index: i })
+        if kind == .PrimaryOnly { break }
+    }
+    move client
+}
+
+pub fn RedisCacheClient.connection_pool_index(client: RedisCacheClient, write: bool)
+    -> u64 needs { std.sys.Random } fails { RedisError } {
+    if client.pools.is_empty() { fail RedisError.Configuration }
+    if write || client.pools.len() == 1 { return 0 }
+    let count = client.pools.len()-1
+    loop {
+        let random = std.sys.Random.bytes(1) ?? fail RedisError.Configuration
+        let n = random[0].to_u64()
+        if n < 256 - 256%count { return 1+n%count }
+    }
+}
+
+pub fn RedisCacheClient.connection_pool(client: RedisCacheClient,write: bool)
+    -> RedisConnectionPool needs { std.sys.Random } fails { RedisError } {
+    let i = client.connection_pool_index(write)?
+    client.pools[i].clone()
+}
+
+pub fn RedisCacheClient.get_client(client: RedisCacheClient, write: bool = false)
+    -> RedisClient needs { std.sys.Random } fails { RedisError } {
+    RedisClient { pool: client.connection_pool(write)? }
+}
+
+/// One reusable Unix connection per selected pool, owned exclusively by
+/// this cache. Consumer code must defer RedisCache.close(move cache).
+pub linear struct RedisCache {
+    priv kind: RedisClientClass,
+    priv client: RedisCacheClient,
+    priv sockets: Vec<i32>,
+    pub prefix: str = "",
+    pub version: i64 = 1,
+    pub default_timeout: Option<i64> = .Some(300),
+}
+
+pub fn RedisCache.new(servers: [str],options: RedisPoolOptions = RedisPoolOptions {},
+    kind: RedisClientClass = .RedisCacheClient) -> RedisCache fails { RedisError } {
+    let client = kind.create(servers,options)?
+    let sockets: Vec<i32> = Vec.filled(client.pools.len(),-1)
+    RedisCache { kind,client: move client,sockets: move sockets }
+}
+
+pub fn RedisCache.client_class(store: RedisCache) -> RedisClientClass { store.kind }
+pub fn RedisCache.backend(store: RedisCache) -> view RedisCacheClient from { store } { store.client }
+
+pub fn RedisCache.close(move store: RedisCache) needs { RedisUnix } {
+    let RedisCache { sockets,.. } = move store
+    for fd in sockets { redis_release(fd) }
+}
+
+pub fn RedisCache.get_backend_timeout(store: RedisCache, timeout: CacheTimeout = .Default)
+    -> Option<i64> fails { RedisError } {
+    let value = match timeout {
+        .Default => store.default_timeout,
+        .Forever => .None,
+        .Fraction(raw) => {
+            if !raw.is_finite() || raw >= 9223372036854775808.0 { fail RedisError.Configuration }
+            if raw < 0.0 { .Some(0) } else { .Some(raw.to_i64()) }
+        },
+        .Seconds(raw) => {
+            if raw > 9223372036854775807 { fail RedisError.Configuration }
+            .Some(raw.to_i64())
+        },
+    }
+    if value is .Some(seconds) && seconds < 0 { return .Some(0) }
+    value
+}
+
+priv fn redis_once(mut store: RedisCache, pool: RedisConnectionPool, args: [str]) -> RedisReply
+    needs { RedisUnix } fails { RedisError } {
+    let i = pool.index
+    if i >= store.sockets.len() || pool != store.client.pools[i] { fail RedisError.Configuration }
+    errdefer {
+        redis_release(store.sockets[i])
+        store.sockets[i] = -1
+    }
+    if store.sockets[i] < 0 {
+        store.sockets[i] = redis_connect(pool.path,pool.options.socket_timeout)?
+        if pool.options.db > 0 && redis_exchange(store.sockets[i],["SELECT","${pool.options.db}"])? != .Text("OK") {
+            fail RedisError.Configuration
+        }
+    }
+    redis_exchange(store.sockets[i],args)?
+}
+
+// Only idempotent reads may be retried after a lost response. In
+// particular never replay an increment whose result is unknown.
+priv fn redis_query(client: RedisClient, mut store: RedisCache, args: [str], retry: bool = false)
+    -> RedisReply needs { RedisUnix } fails { RedisError } {
+    redis_once(mut store,client.pool,args) catch {
+        error => {
+            if error == .Timeout && retry && client.pool.options.retry_on_timeout {
+                return redis_once(mut store,client.pool,args)?
+            }
+            fail error
+        },
+    }
+}
+
+pub fn RedisClient.ping(client: RedisClient,mut store: RedisCache) -> bool needs { RedisUnix } fails { RedisError } {
+    redis_query(client,mut store,["PING"],true)? == .Text("PONG")
+}
+
+pub fn RedisClient.connection_id(client: RedisClient, mut store: RedisCache) -> i64 needs { RedisUnix } fails { RedisError } {
+    let .Integer(id) = redis_query(client,mut store,["CLIENT","ID"],true)? else { fail RedisError.Format }
+    id
+}

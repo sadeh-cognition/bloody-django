@@ -1,0 +1,151 @@
+namespace briar
+
+// Adapted from Django 5.2.20 tests/cache/tests.py RedisCacheTests.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+// Two independent local Redis servers give observable, distinct read and
+// write routes without a mock. Neither server replicates to the other.
+priv fn redis_fixture(replica: bool = false) -> str needs { std.sys.Env } fails { RedisError } {
+    let name = if replica { "BRIAR_REDIS_READER" } else { "BRIAR_REDIS_SOCKET" }
+    std.sys.Env.var(name) ?? fail RedisError.Configuration
+}
+
+test "redis cache.tests.RedisCacheTests.test_cache_client_class" {
+    provide { std.sys.Host, RedisUnix } {
+        let store = RedisCache.new([redis_fixture()?,redis_fixture(true)?])?
+        defer RedisCache.close(move store)
+        assert store.client_class() == .RedisCacheClient
+        let actual: RedisCacheClient = store.backend().to_owned()
+        let client = actual.get_client()?
+        assert client.pool.path == redis_fixture(true)?
+        assert client.ping(mut store)?
+    }
+}
+
+test "redis cache.tests.RedisCacheTests.test_get_backend_timeout_method" {
+    provide { std.sys.Host, RedisUnix } {
+        let store = RedisCache.new([redis_fixture()?])?
+        defer RedisCache.close(move store)
+        assert store.get_backend_timeout(.Seconds(10))? == .Some(10)
+        assert store.get_backend_timeout(.Fraction(-5.0))? == .Some(0)
+        assert store.get_backend_timeout(.Forever)? == .None
+        store.set("expiry",.Integer(1),.Seconds(10))?
+        assert store.get("expiry")? == .Some(.Integer(1))
+        store.set("expiry",.Integer(2),.Fraction(-5.0))?
+        assert store.get("expiry")? == .None
+    }
+}
+
+test "redis cache.tests.RedisCacheTests.test_get_connection_pool_index" {
+    provide { std.sys.Host, RedisUnix } {
+        let path = redis_fixture()?
+        let single = RedisCache.new([path.clone()])?
+        defer RedisCache.close(move single)
+        assert single.backend().connection_pool_index(true)? == 0
+        assert single.backend().connection_pool_index(false)? == 0
+        let servers = [path.clone(),redis_fixture(true)?,redis_fixture(true)?]
+        let store = RedisCache.new(servers)?
+        defer RedisCache.close(move store)
+        assert store.backend().connection_pool_index(true)? == 0
+        for _ in 0..32 {
+            let index = store.backend().connection_pool_index(false)?
+            assert index > 0 && index < servers.len()
+        }
+    }
+}
+
+test "redis cache.tests.RedisCacheTests.test_get_connection_pool" {
+    provide { std.sys.Host, RedisUnix } {
+        let store = RedisCache.new([redis_fixture()?,redis_fixture(true)?])?
+        defer RedisCache.close(move store)
+        for write in [true,false] {
+            let pool: RedisConnectionPool = store.backend().connection_pool(write)?
+            let client = store.backend().get_client(write)?
+            assert pool == client.pool
+            assert client.ping(mut store)?
+            let id = client.connection_id(mut store)?
+            assert id > 0 && store.backend().get_client(write)?.connection_id(mut store)? == id
+        }
+    }
+}
+
+test "redis cache.tests.RedisCacheTests.test_get_client" {
+    provide { std.sys.Host, RedisUnix } {
+        let store = RedisCache.new([redis_fixture()?])?
+        defer RedisCache.close(move store)
+        let client: RedisClient = store.backend().get_client()?
+        assert client.ping(mut store)?
+    }
+}
+
+test "redis cache.tests.RedisCacheTests.test_serializer_dumps" {
+    provide { std.sys.Host, RedisUnix } {
+        let store = RedisCache.new([redis_fixture()?])?
+        defer RedisCache.close(move store)
+        let codec = store.backend().serializer
+        assert codec.dumps(.Integer(123)) is .Integer(123)
+        let .Bytes(flag) = codec.dumps(.Boolean(true)) else { fail RedisError.Format }
+        let .Bytes(text) = codec.dumps(.Text("abc")) else { fail RedisError.Format }
+        assert codec.loads(flag)? == .Boolean(true)
+        assert codec.loads(text)? == .Text("abc")
+        for value in [CacheValue.Integer(123),.Boolean(true),.Text("abc")] {
+            store.set("serialize",value)?
+            assert store.get("serialize")? == .Some(value.clone())
+        }
+    }
+}
+
+test "redis cache.tests.RedisCacheTests.test_incr_write_connection" {
+    provide { std.sys.Host, RedisUnix } {
+        let path = redis_fixture()?
+        let reader = redis_fixture(true)?
+        let store = RedisCache.new([path.clone(),reader.clone()])?
+        defer RedisCache.close(move store)
+        let primary = RedisCache.new([path.clone()])?
+        defer RedisCache.close(move primary)
+        let other = RedisCache.new([reader.clone()])?
+        defer RedisCache.close(move other)
+        store.set("number",.Integer(42))?
+        other.set("number",.Integer(7))?
+        assert store.get("number")? == .Some(.Integer(7))
+        assert store.incr("number")? == 43
+        assert primary.get("number")? == .Some(.Integer(43))
+        assert other.get("number")? == .Some(.Integer(7))
+    }
+}
+
+test "redis cache.tests.RedisCacheTests.test_redis_pool_options" {
+    provide { std.sys.Host, RedisUnix } {
+        let path = redis_fixture()?
+        let store = RedisCache.new([path.clone()],RedisPoolOptions { db: 5,socket_timeout: 0.1,retry_on_timeout: true })?
+        defer RedisCache.close(move store)
+        let pool = store.backend().connection_pool(false)?
+        assert pool.options.db == 5
+        assert pool.options.socket_timeout == 0.1
+        assert pool.options.retry_on_timeout
+        let default_db = RedisCache.new([path.clone()])?
+        defer RedisCache.close(move default_db)
+        default_db.set("selected",.Integer(0))?
+        store.set("selected",.Integer(5))?
+        assert store.get("selected")? == .Some(.Integer(5))
+        assert default_db.get("selected")? == .Some(.Integer(0))
+    }
+}
+
+test "Redis add, touch, binary framing, independent versions and missing increments" {
+    provide { std.sys.Host, RedisUnix } {
+        let store = RedisCache.new([redis_fixture()?,redis_fixture(true)?],RedisPoolOptions {},.PrimaryOnly)?
+        defer RedisCache.close(move store)
+        let key = "test\r\nx\0🙂"
+        assert store.add(key,.Binary([0,255,1]),.Forever)?
+        assert !store.add(key,.Integer(1))?
+        assert store.get(key)? == .Some(.Binary([0,255,1]))
+        assert store.touch(key,.Seconds(2))?
+        assert store.touch(key,.Forever)?
+        assert store.add(key,.Null,.Forever,.Some(2))?
+        assert store.get(key,.Some(2))? == .Some(.Null)
+        assert store.delete(key)?
+        assert (try store.incr(key)) is .Err(.Missing)
+        assert store.get(key,.Some(2))? == .Some(.Null)
+        assert store.delete(key,.Some(2))?
+    }
+}
