@@ -1,0 +1,109 @@
+namespace briar
+
+// Adapted from django/db/backends/{base,mysql}/creation.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(Copy,std.Eq,std.Show)
+pub enum MariaReservation { Created, Reused }
+
+@derive(Copy,std.Eq,std.Show)
+pub enum MariaCreationError { Invalid, Exit(i32), CloneFailed }
+
+/// A typed CREATE operation. The default socket implementation does not
+/// issue DROP DATABASE, even when a name is taken.
+pub service MariaSchemaExecutor {
+    fn create(connection: MariaConnection, name: str) fails { MariaError }
+}
+
+pub layer MariaSocketSchemas: MariaSchemaExecutor needs { MariaProvider } {
+    fn create(connection: MariaConnection, name: str) fails { MariaError } {
+        let quoted = maria_name(name)?
+        let _ = connection.batch(["CREATE DATABASE $quoted CHARACTER SET utf8mb4"])?
+    }
+}
+
+/// Reserve a test database. For a collision, either reuse it explicitly
+/// or let the caller handle the existing schema, returning true only if
+/// the name has been freed. Cancellation and errors carry Django exit codes.
+@inline
+pub fn MariaConnection.create_test_database(connection: MariaConnection, name: str, keepdb: bool,
+        on_existing: |str| -> bool from { on_existing }) -> MariaReservation
+        needs { MariaSchemaExecutor } fails { MariaCreationError } {
+    if name == connection.database || !(name.starts_with("test_") || name.starts_with("briar_test_")) {
+        fail MariaCreationError.Invalid
+    }
+    let _ = maria_name(name) ?? fail MariaCreationError.Invalid
+    MariaSchemaExecutor.create(connection,name) catch {
+        MariaError.Server(1007) => {
+            if keepdb { return .Reused }
+            let prompt = "Type 'yes' if you would like to try deleting the test database '$name', or 'no' to cancel: "
+            if !on_existing(prompt) { fail MariaCreationError.Exit(1) }
+            MariaSchemaExecutor.create(connection,name) catch { _ => fail MariaCreationError.Exit(2) }
+        },
+        _ => fail MariaCreationError.Exit(2),
+    }
+    .Created
+}
+
+@derive(Copy,std.Eq,std.Show)
+pub enum MariaChildOutput { Pipe, Discard }
+
+/// A trusted operator-supplied dispatcher pipes dump stdout to load stdin
+/// without a shell. It must wait for both children and report both statuses.
+/// Only passwordless local client profiles are accepted. Grant access to
+/// trusted defaults files only. No child environment override is necessary.
+pub struct MariaClonePipeline {
+    pub dump: Vec<str>,
+    pub load: Vec<str>,
+    pub dump_stdout: MariaChildOutput = .Pipe,
+    pub load_stdout: MariaChildOutput = .Discard,
+    pub environment: Option<Vec<(str,str)>> = .None,
+}
+
+@inline
+pub fn DbShellConnection.dispatch_mysql_clone(settings: DbShellConnection, target: str,
+        run: |MariaClonePipeline| -> (i32,i32) from { run }) fails { MariaCreationError } {
+    if settings.engine != "mysql" && settings.engine != "django.db.backends.mysql" {
+        fail MariaCreationError.Invalid
+    }
+    let _ = maria_name(target) ?? fail MariaCreationError.Invalid
+    let command = settings.settings_to_cmd_args_env() ?? fail MariaCreationError.Invalid
+    if command.environment().is_some() { fail MariaCreationError.Invalid }
+    let load = command.arguments()
+    if load.len() < 2 { fail MariaCreationError.Invalid }
+    let end = load.len()-1
+    let source = load[end].clone()
+    let _ = maria_name(source) ?? fail MariaCreationError.Invalid
+    if source == target { fail MariaCreationError.Invalid }
+    let dump: Vec<str> = ["mysqldump"]
+    for i in 1..end {
+        if load[i].starts_with("--host=") || load[i].starts_with("--port=") { fail MariaCreationError.Invalid }
+        dump.push(load[i].clone())
+    }
+    dump.push("--routines")
+    dump.push("--events")
+    dump.push(move source)
+    load[end] = target.clone()
+    let status = run(MariaClonePipeline { dump: move dump, load: move load })
+    if status != (0,0) { fail MariaCreationError.CloneFailed }
+}
+
+/// Never populate an existing test schema. Only the newly reserved
+/// destination is passed to the dispatcher. A failed transfer leaves the
+/// newly allocated schema for explicit cleanup by its owner.
+@inline
+pub fn MariaConnection.clone_test_database(conn: MariaConnection, suffix: str, keepdb: bool,
+        run: |MariaClonePipeline| -> (i32,i32) from { run }) -> MariaReservation
+        needs { MariaSchemaExecutor } fails { MariaCreationError } {
+    let source = conn.database.clone()
+    if suffix.is_empty() || !conn.socket.starts_with("/") { fail MariaCreationError.Invalid }
+    let target = std.text.join([source.clone(),suffix.clone()],"_")
+    let state = conn.create_test_database(target,keepdb,|_prompt: str| -> bool { false })?
+    if state == .Reused { return state }
+    let settings = DbShellConnection { engine: "mysql", settings: [
+        ("NAME",.Text(move source)),("USER",.Text(conn.user.clone())),("PASSWORD",.Text("")),
+        ("HOST",.Text(conn.socket.clone())),("PORT",.Text("")),("OPTIONS",.Mapping([])),
+    ] }
+    settings.dispatch_mysql_clone(target,run)?
+    state
+}

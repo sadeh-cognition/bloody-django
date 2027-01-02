@@ -1,0 +1,133 @@
+namespace briar
+
+// Adapted from django/db/backends/mysql/{base,introspection}.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Explicit None preserves the server's isolation level. The ordinary Django
+/// default is READ COMMITTED. No arbitrary SQL is accepted as a level name.
+pub struct MariaSessionOptions {
+    pub isolation_level: Option<str> = .Some("read committed"),
+}
+
+@derive(std.Eq,std.Show)
+pub enum MariaSessionError { Configuration(str) }
+
+pub struct MariaSessionBatch {
+    pub initial_auto_is_null: bool,
+    pub initialization: Vec<str>,
+    pub results: Vec<MariaRows>,
+}
+
+priv fn maria_isolation_statement(options: MariaSessionOptions) -> Option<str> fails { MariaSessionError } {
+    let .Some(level) = options.isolation_level else { return .None }
+    let normalized = std.text.lower(level)
+    match normalized {
+        "read committed" | "read uncommitted" | "repeatable read" | "serializable" => {
+            let value = std.text.upper(normalized)
+            .Some("SET SESSION TRANSACTION ISOLATION LEVEL $value")
+        },
+        _ => {
+            let message = "Invalid transaction isolation level '$level' specified.\n"
+            message.push("Use one of 'read committed', 'read uncommitted', 'repeatable read', 'serializable', or None.")
+            fail MariaSessionError.Configuration(message)
+        },
+    }
+}
+
+// MariaDB supports standalone compound statements. Test the assumption on
+// the socket that will run the batch. SIGNAL stops execution before any
+// application statement if the defaults changed after the profile read.
+priv fn maria_auto_guard(enabled: bool) -> str {
+    let flag = if enabled { "1" } else { "0" }
+    "IF @@SESSION.sql_auto_is_null <> $flag THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Session defaults changed'; END IF"
+}
+
+/// All application statements and session settings run in the same socket
+/// batch. As for MariaConnection.batch(), supply trusted SQL only. The report
+/// contains setup statements, never application SQL or credentials.
+pub fn MariaConnection.configured_batch(conn: MariaConnection, sql: [str],
+        options: MariaSessionOptions = MariaSessionOptions {}) -> MariaSessionBatch
+        needs { MariaProvider } fails { MariaError, MariaSessionError } {
+    let isolation = maria_isolation_statement(options)?
+    let profile = conn.batch(["SELECT @@GLOBAL.sql_auto_is_null"])?
+    let enabled = profile[0].value()? == "1"
+    let setup: Vec<str> = []
+    if enabled { setup.push("SET SQL_AUTO_IS_NULL = 0") }
+    if isolation is .Some(statement) { setup.push(statement.clone()) }
+    let requests: Vec<str> = [maria_auto_guard(enabled)]
+    for statement in setup { requests.push(statement.clone()) }
+    let start = requests.len()
+    for statement in sql { requests.push(statement.clone()) }
+    let blocks = conn.batch(requests)?
+    let results: Vec<MariaRows> = []
+    for i in start..blocks.len() { results.push(blocks[i].clone()) }
+    MariaSessionBatch { initial_auto_is_null: enabled, initialization: move setup, results: move results }
+}
+
+pub fn MariaConnection.storage_engine(conn: MariaConnection, table: str) -> str
+        needs { MariaProvider } fails { MariaError } {
+    let name = maria_text(table)?
+    let sql = "SELECT COALESCE((SELECT ENGINE FROM information_schema.tables WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = $name), @@default_storage_engine)"
+    let rows = conn.batch([sql])?
+    rows[0].value()?
+}
+
+@derive(std.Eq,std.Show)
+pub struct MariaRelation {
+    pub column: str,
+    pub target_table: str,
+    pub target_column: str,
+}
+
+/// Django intentionally excludes foreign keys referencing another database.
+pub fn MariaConnection.local_relations(conn: MariaConnection, table: str) -> Vec<MariaRelation>
+        needs { MariaProvider } fails { MariaError } {
+    let name = maria_text(table)?
+    let sql = "SELECT COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME FROM information_schema.key_column_usage"
+    sql.push(" WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = $name AND REFERENCED_TABLE_SCHEMA = DATABASE()")
+    sql.push(" AND REFERENCED_TABLE_NAME IS NOT NULL AND REFERENCED_COLUMN_NAME IS NOT NULL ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION")
+    let rows = conn.batch([sql])?
+    let relations: Vec<MariaRelation> = []
+    for i in 0..rows[0].data.len() {
+        relations.push(MariaRelation { column: rows[0].value(i,0)?, target_table: rows[0].value(i,1)?,
+            target_column: rows[0].value(i,2)? })
+    }
+    relations
+}
+
+@derive(std.Eq,std.Show)
+pub struct MariaKeyConstraint {
+    pub name: str,
+    pub kind: str,
+    pub columns: Vec<str> = [],
+    pub references: Vec<(str,str)> = [],
+}
+
+/// Primary, unique and schema-local foreign keys. A composite key preserves
+/// both column lists in ordinal order. CHECKs and independent indexes are
+/// outside this API.
+pub fn MariaConnection.key_constraints(conn: MariaConnection, table: str) -> Vec<MariaKeyConstraint>
+        needs { MariaProvider } fails { MariaError } {
+    let name = maria_text(table)?
+    let sql = "SELECT k.CONSTRAINT_NAME, c.CONSTRAINT_TYPE, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME"
+    sql.push(" FROM information_schema.key_column_usage k JOIN information_schema.table_constraints c")
+    sql.push(" ON k.TABLE_SCHEMA = c.TABLE_SCHEMA AND k.TABLE_NAME = c.TABLE_NAME AND k.CONSTRAINT_NAME = c.CONSTRAINT_NAME")
+    sql.push(" WHERE k.TABLE_SCHEMA = DATABASE() AND k.TABLE_NAME = $name")
+    sql.push(" AND (k.REFERENCED_TABLE_SCHEMA = DATABASE() OR k.REFERENCED_TABLE_SCHEMA IS NULL)")
+    sql.push(" ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION")
+    let rows = conn.batch([sql])?
+    let keys: Vec<MariaKeyConstraint> = []
+    for i in 0..rows[0].data.len() {
+        let key = rows[0].value(i,0)?
+        let n = keys.len()
+        if n == 0 || keys[n-1].name != key {
+            keys.push(MariaKeyConstraint { name: move key, kind: rows[0].value(i,1)? })
+        }
+        let index = keys.len()-1
+        keys[index].columns.push(rows[0].value(i,2)?)
+        if rows[0].data[i][3].is_some() {
+            keys[index].references.push((rows[0].value(i,3)?,rows[0].value(i,4)?))
+        }
+    }
+    keys
+}

@@ -1,0 +1,162 @@
+namespace briar
+
+pub enum MariaPredicate {
+    Boolean(str),
+    Equals(str,str),
+    CaseWhen(str,str),
+    Wrapped(str,str),
+    Exists(Model,str,str,str),
+    UnixAfter(str,str),
+}
+
+pub enum MariaProjection {
+    Field(str),
+    Date(str,str),
+    Extremum(Vec<str>,str,bool),
+    Average(str,Vec<str>,i64,i64,bool),
+}
+
+@derive(Copy)
+pub enum MariaExplain { Default, Text, Json }
+
+pub struct MariaSelect {
+    pub model: Model,
+    pub fields: Vec<MariaProjection>,
+    pub predicate: Option<MariaPredicate> = .None,
+    pub groups: Vec<str> = [],
+    pub order: Vec<str> = [],
+}
+
+priv fn maria_predicate(model: Model,predicate: MariaPredicate) -> str fails { MariaError } {
+    match predicate {
+        .Boolean(name) => {
+            if !((model.field(name) ?? fail MariaError.Invalid).kind is .Boolean) { fail MariaError.Invalid }
+            let col = maria_column(model,name)?
+            "$col = True"
+        },
+        .Equals(name,value) => {
+            let col = maria_column(model,name)?
+            let v = maria_text(value)?
+            "$col = $v"
+        },
+        .CaseWhen(name,value) => {
+            let col = maria_column(model,name)?
+            let v = maria_text(value)?
+            "(CASE WHEN $col = $v THEN True ELSE False END) = True"
+        },
+        .Wrapped(name,value) => {
+            let col = maria_column(model,name)?
+            let v = maria_text(value)?
+            "($col = $v) = True"
+        },
+        .Exists(inner,name,value,outer_key) => {
+            let table = maria_name(inner.table)?
+            let col = maria_column(inner,name)?
+            let outer = maria_name(model.table)?
+            let key = maria_column(model,outer_key)?
+            let v = maria_text(value)?
+            "EXISTS (SELECT 1 FROM $table AS t0 WHERE t0.$col = $v AND t0.`id` = $outer.$key)"
+        },
+        .UnixAfter(name,after) => {
+            let col = maria_column(model,name)?
+            let v = maria_text(after)?
+            "FROM_UNIXTIME($col) > CAST($v AS DATETIME)"
+        },
+    }
+}
+
+priv fn maria_projection(model: Model,projection: MariaProjection) -> str fails { MariaError } {
+    match projection {
+        .Field(name) => maria_column(model,name)?,
+        .Date(name,unit) => {
+            let field = maria_column(model,name)?
+            match unit {
+                "day" => "DATE($field)",
+                "month" => "CAST(DATE_FORMAT($field, '%Y-%m-01') AS DATE)",
+                "year" => "CAST(DATE_FORMAT($field, '%Y-01-01') AS DATE)",
+                _ => fail MariaError.Invalid,
+            }
+        },
+        .Extremum(names,fallback,maximum) => {
+            if names.len() < 2 { fail MariaError.Invalid }
+            let v = maria_text(fallback)?
+            let fn_name = if maximum { "GREATEST" } else { "LEAST" }
+            let terms: Vec<str> = []
+            for name in names {
+                let col = maria_column(model,name)?
+                terms.push("COALESCE($col, CAST($v AS DATETIME(6)))")
+            }
+            let args = std.text.join(terms,", ")
+            "$fn_name($args)"
+        },
+        .Average(name,sort,start,end,exclude_current) => {
+            if exclude_current { fail MariaError.FrameExclusion }
+            if start > 0 || end < 0 || start < -1000000 { fail MariaError.Invalid }
+            let col = maria_column(model,name)?
+            let preceding = 0-start
+            if sort.is_empty() { fail MariaError.Invalid }
+            let order = maria_sort(model,sort)?
+            "AVG($col) OVER (ORDER BY $order ROWS BETWEEN $preceding PRECEDING AND $end FOLLOWING)"
+        },
+    }
+}
+
+pub fn MariaSelect.sql(query: MariaSelect) -> str fails { MariaError } {
+    let table = maria_name(query.model.table)?
+    if query.fields.is_empty() { fail MariaError.Invalid }
+    let expressions: Vec<str> = []
+    for field in query.fields { expressions.push(maria_projection(query.model,field)?) }
+    let select = std.text.join(expressions,", ")
+    let sql = "SELECT $select FROM $table"
+    if query.predicate is .Some(condition) {
+        sql.push(" WHERE ")
+        sql.push(maria_predicate(query.model,condition)?)
+    }
+    if !query.groups.is_empty() {
+        let keys: Vec<str> = []
+        for field in query.groups { keys.push(maria_column(query.model,field)?) }
+        sql.push(" GROUP BY ")
+        sql.push(std.text.join(keys,", "))
+        if query.order.is_empty() { sql.push(" ORDER BY NULL") }
+    }
+    if !query.order.is_empty() {
+        sql.push(" ORDER BY ")
+        sql.push(maria_sort(query.model,query.order)?)
+    }
+    sql
+}
+
+pub fn MariaSelect.explain(query: MariaSelect,format: MariaExplain = .Default,analyze: bool = false) -> str fails { MariaError } {
+    let prefix = if analyze { "ANALYZE " } else { "EXPLAIN " }
+    match format {
+        .Text => prefix.push("FORMAT=TRADITIONAL "),
+        .Json => prefix.push("FORMAT=JSON "),
+        .Default => {},
+    }
+    prefix.push(query.sql()?)
+    prefix
+}
+
+priv fn maria_sort(model: Model,sort: [str]) -> str fails { MariaError } {
+    let keys: Vec<str> = []
+    for field in sort {
+        if field.starts_with("-") {
+            let name = maria_column(model,field[1..field.len()])?
+            keys.push("$name DESC")
+        } else { keys.push(maria_column(model,field)?) }
+    }
+    std.text.join(keys,", ")
+}
+
+/// Lock rows during one server transaction. Any extra statements here
+/// are explicitly trusted SQL, submitted before releasing the locks.
+pub fn MariaSelect.lock(query: MariaSelect,conn: MariaConnection,no_key: bool = false,
+    of: [str] = [],after: [str] = []) -> Vec<MariaRows> needs { MariaProvider } fails { MariaError } {
+    if no_key { fail MariaError.NoKey }
+    if !of.is_empty() { fail MariaError.LockOf }
+    let sql = query.sql()?
+    let batch: Vec<str> = ["START TRANSACTION","$sql FOR UPDATE"]
+    for statement in after { batch.push(statement.clone()) }
+    batch.push("COMMIT")
+    conn.batch(batch)?
+}
