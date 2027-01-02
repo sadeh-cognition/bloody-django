@@ -20,14 +20,35 @@ The [observer](../compatibility/consumer_reference.py) uses CPython function ent
 
 The [replay](../scripts/replay_consumers.py) checks every parent identity, result, observation and corresponding native source location. It rejects missing and unregistered pairs. The Blood locations refer to the regular core and GIS evidence. The replay runs three additional native comparisons against [eight observations](../runnerchecks/reference.py) from a separate Django process. It checks all native names in uncached release and AddressSanitizer builds.
 
-## Hidden differences in the runner fixtures
+## Runner fixture checks
 
-The older core tests for loader patterns and debug SQL use simplified fixture catalogs. Their original assertions on the count or duration heading can pass even when the wrong case runs. The [additional comparisons](../runnerchecks/loader_tests.blood) preserve the nested module and exercise both real and invalid labels through the public runner.
+The [runner matrix](../compatibility/audits/runner-fixtures.csv) lists 31 Django fixtures and the Blood assertions that detect their removal. The 18 Django parent tests exercised 53 links. They constructed all 31 fixtures and entered eight bodies, including the two duration cases. The registered catalog uses the real nested sample package and a load hook for the factorial example. The example computes factorials from decimal digits and checks invalid, fractional and overflowing inputs. It does not interpret arbitrary Python docstrings.
 
-| Input | Observation checked on both sides |
-| --- | --- |
-| The sample tests package and its shortened method label | The real case belongs to `sample.tests.tests`. The shortened label reports `_FailedTest.Test`. The loader patterns survive both selections. |
-| The duration label and its shortened debug SQL variant | The complete path runs two passing cases. The short form reports `_FailedTest.SimpleCase1`, one error and a duration heading. |
-| Four failure fixtures | The exact nested case and outcome are compared. Failure, error and unexpected success add one to the total. An expected failure adds zero. |
+A shortened dotted label now yields the first missing component in the failure ID, retains the complete requested label and reports a loader error in serial and worker execution. The suite applies the expected-failure flag to each callback result. It preserves the four distinct child outcomes, including the unexpected success. Explicit registration and typed outcomes still differ from dynamic Python imports, arbitrary decorators, exception hierarchies and Python traceback construction.
 
-Blood uses an explicit catalog. Its loader retains the full unresolved path. The comparison projects the first missing component for the two known package prefixes. The two APIs retain different error messages. Blood callbacks explicitly return outcomes and model the expected-failure marker around integer comparisons. Automatic Python package imports, exception classification, doctest discovery and the identity of every callback still need review. The register keeps every helper open.
+Run both controls on Linux from the repository root with the pinned Blood toolchain. Each command requires a fresh output directory.
+
+~~~sh
+BLOOD_JOBS=2 python3 -B scripts/runner_fixture_controls.py /tmp/briar-runner-omissions
+BLOOD_JOBS=2 uv run --project compatibility --locked python -B scripts/runner_nested_controls.py \
+    --archive "$DJANGO_ARCHIVE" --reports /tmp/briar-runner-nested
+~~~
+
+The first script copies the real parent assertions into a temporary package. Each pair retains the original catalog or removes exactly one registered case. All 31 positive controls passed. Every removal failed a direct parent assertion in release mode. The script maps each generated failure back to the original line in `assertions.csv`.
+
+The second script replays six original parents and compares 16 helper links for the two skip classes and the nested test-runner factory. It records the body counts before and after each gate change or bypass. For the two `test_foo` checks, the parent tests permission directly. A separate invocation through the same gate records whether the body could run. The positive count must match the upstream observation. The changed count must be reached before the expected parent assertion fails. See `nested-runner.csv` in the output directory.
+
+Both commands expect intentional failures in the private verdict. They exit successfully only when the expected positive and negative cases match exactly. These checks add no standalone Django passes.
+
+### GIS decorator controls
+
+Run the [GIS consumer replay](../scripts/check_gis_consumer.py) with the normal [GIS dependencies](gis.md), Python 3.12 and a fresh output directory.
+
+~~~sh
+BLOOD_JOBS=2 nice -n 8 uv run --project compatibility --locked --extra gis python -B scripts/check_gis_consumer.py \
+    --archive "$DJANGO_ARCHIVE" --reports /tmp/briar-gis-consumer
+~~~
+
+The observer requires five calls to the `test_mutation` decorator factory during import and five successful original parent tests. The replay then reuses that decorator with a different callback on one method per round. It replaces the attribute change, removal of expressions, expression rename and deep list mutation in turn with Django's unchanged compiler. It also introduces the attribute change in the unchanged case. Each round must fail only the selected assertion, while the other four parents still pass.
+
+The native workspace copies the corresponding five Blood tests and runs each alongside its altered variant. In both release and ASan the verifier requires all five originals to pass and each variant to fail at its specific assertion. It rejects skipped, cached or omitted cases, unexpected errors and compiler refusals. The altered unchanged case checks the exact mutation diagnostic before any other error can count. Inspect `gis-consumer.csv` for the declarations, callback substitutions and diagnostic sites in the generated source. This helper earns zero additional passes. The checks concern mutation during expression compilation. They do not test execution of spatial SQL.

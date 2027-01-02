@@ -28,7 +28,7 @@ EXPECTED = {
     "runner_databases_tests.blood": "4ef778a027eb151e1d3612fa9577ee262f61f7c84f31497803c60ccaa7d3ddcd",
     "runner_diagnostics.blood": "5e93289cffc58ec85d32e6d9e1a9fa9086f1235585b2a36aa719dd1ef55f9a23",
     "runner_diagnostics_tests.blood": "dda2f5953c5604113fec6f92858d4f3d7e4a1ac768593b71b39b35430c968344",
-    "runner_events.blood": "cd15d7c76977e09329366594e569c5decfcdfd49c13ceabb17f4a190281c3e4e",
+    "runner_events.blood": "5c40b0aa213c64fb39086325e6d23befc2d487d87eb884b8e1561248751a8f4a",
     "runner_transport.blood": "30a3b9dab203b605286ace165a7bb38153e8f6d23c9be570df4647400314e620",
     "runner_transport_tests.blood": "b4f43c4f6500df4ab01644bfc039a4d57f8fc06ed22bb755a0573642423e5af3",
 }
