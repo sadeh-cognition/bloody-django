@@ -39,6 +39,19 @@ EXTRA_METHODS = frozenset({
     "admin_views.test_nav_sidebar.SeleniumTests.test_sidebar_filter_persists",
     "admin_views.test_nav_sidebar.SeleniumTests.test_sidebar_starts_open",
     "admin_views.test_nav_sidebar.SeleniumTests.test_sidebar_state_persists",
+    "admin_views.test_skip_link_to_content.SeleniumTests.test_dont_use_skip_link_to_content",
+    "admin_views.test_skip_link_to_content.SeleniumTests.test_skip_link_with_RTL_language_doesnt_create_horizontal_scrolling",
+    "admin_views.test_skip_link_to_content.SeleniumTests.test_use_skip_link_to_content",
+    "admin_views.tests.SeleniumTests.test_cancel_delete_confirmation",
+    "admin_views.tests.SeleniumTests.test_cancel_delete_related_confirmation",
+    "admin_views.tests.SeleniumTests.test_collapsible_fieldset",
+    "admin_views.tests.SeleniumTests.test_first_field_focus",
+    "admin_views.tests.SeleniumTests.test_hidden_fields_small_window",
+    "admin_views.tests.SeleniumTests.test_input_element_font",
+    "admin_views.tests.SeleniumTests.test_login_button_centered",
+    "admin_views.tests.SeleniumTests.test_redirect_on_add_view_add_another_button",
+    "admin_views.tests.SeleniumTests.test_redirect_on_add_view_continue_button",
+    "admin_views.tests.SeleniumTests.test_search_input_filtered_page",
     "forms_tests.field_tests.test_floatfield.FloatFieldHTMLTest.test_float_field_rendering_passes_client_side_validation",
     "forms_tests.tests.test_widgets.LiveWidgetTests.test_textarea_trailing_newlines",
     "view_tests.tests.test_i18n.I18nSeleniumTests.test_javascript_gettext",
@@ -177,7 +190,7 @@ def run(archive, work, labels, env):
         "XDG_DATA_HOME": str(home / "data"),
     }
     subprocess.run([sys.executable, "-B", "tests/runtests.py", "--parallel", "1",
-                    "--settings", "replay_settings", "--selenium=chrome", "--headless", *sorted(labels)],
+                    "--settings", "browser_settings", "--selenium=chrome", "--headless", *sorted(labels)],
                    cwd=root, env=child, check=True, timeout=360)
     with data.open(encoding="utf-8", newline="") as stream:
         results = list(csv.DictReader(stream))

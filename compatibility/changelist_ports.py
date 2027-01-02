@@ -13,11 +13,11 @@ def plan():
     allowed = set(browser.names())
     entries, summary = platform.identify("changelist", allowed, [
         Path(__file__).resolve(), Path(browser.__file__).resolve(), browser.BASELINE,
-        platform.ROOT / "changelist/selenium_driver.py",
+        platform.ROOT / "changelist/selenium_driver.py", platform.ROOT / "scripts/browser_settings.py",
     ])
     if set(entries) != allowed:
         raise ValueError("Changelist browser coverage differs from Selenium replay")
-    summary.update(selenium=browser.SELENIUM, browser=browser.BROWSER, python_passed=len(entries))
+    summary.update(submit_wait="same-tab POST document replacement", selenium=browser.SELENIUM, browser=browser.BROWSER, python_passed=len(entries))
     return entries, summary
 
 

@@ -28,6 +28,16 @@ def execute(driver, origin, commands):
                 raise ValueError("Expected a local application path")
             driver.get(origin + path)
             continue
+        if operation == "resize":
+            width, height = map(int, args)
+            if not (320 <= width <= 2048 and 320 <= height <= 2048):
+                raise ValueError("Invalid browser dimensions")
+            driver.set_window_size(width, height)
+            continue
+        if operation == "keys":
+            keys = {"tab": Keys.TAB, "return": Keys.RETURN}
+            ActionChains(driver).send_keys(*(keys[key] for key in args)).perform()
+            continue
         if operation == "refresh":
             driver.refresh()
             continue
@@ -57,13 +67,33 @@ def execute(driver, origin, commands):
             observations.append([driver.current_url[len(origin):]])
             continue
         css, *params = args
+        if operation == "wait-visible":
+            node = WebDriverWait(driver, 12, poll_frequency=0.05).until(
+                EC.visibility_of_element_located((By.CSS_SELECTOR, css)))
+            observations.append([node.text])
+            continue
         nodes = driver.find_elements(By.CSS_SELECTOR, css)
         if operation == "count":
             observations.append([str(len(nodes))])
             continue
         if not nodes:
             raise LookupError(f"Missing element for {operation}: {css}")
-        if operation == "click":
+        if operation == "focus":
+            observations.append([str(driver.switch_to.active_element == node).lower() for node in nodes])
+        elif operation == "keys-to":
+            keys = {"tab": Keys.TAB, "return": Keys.RETURN}
+            nodes[0].send_keys(*(keys[key] for key in params))
+        elif operation == "enter-page":
+            nodes[0].send_keys(Keys.RETURN)
+            WebDriverWait(driver, 12, poll_frequency=0.05).until(EC.staleness_of(nodes[0]))
+        elif operation == "font":
+            observations.append([node.value_of_css_property("font-family") for node in nodes])
+        elif operation == "parent-width":
+            observations.append([str(node.get_property("offsetParent").get_property("offsetWidth"))
+                                 for node in nodes])
+        elif operation == "width":
+            observations.append([str(node.rect["width"]) for node in nodes])
+        elif operation == "click":
             # Django's admin_login() waits for the old document to be
             # replaced before reading the destination. Chrome may finish a
             # click before the response to a form POST has been committed.

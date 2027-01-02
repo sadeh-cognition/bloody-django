@@ -4,7 +4,7 @@ The optional `changelist/` overlay adds client-side controls to the SQL-backed [
 
 ## Add the overlay
 
-Copy `changelist.blood`, `changelist_assets.blood`, `changelist_browser.blood` and `changelist_controls.blood` from `changelist/` alongside the framework’s production sources in the same `briar` package. Keep the existing manifest, lock file and native libraries. Exclude `*_tests.blood` and `selenium_driver.py` from the deployment. Keep the existing `Gateway` and its host, session and CSRF checks.
+Copy `changelist.blood`, `changelist_assets.blood`, `changelist_browser.blood`, `changelist_controls.blood` and `changelist_navigation.blood` from `changelist/` alongside the framework’s production sources in the same `briar` package. Keep the existing manifest, lock file and native libraries. Exclude `*_tests.blood` and `selenium_driver.py` from the deployment. Keep the existing `Gateway` and its host, session and CSRF checks.
 
 ### Register and serve an interactive list
 
@@ -42,9 +42,30 @@ Use `portal.related_add(req, mut db)` on model creation GETs. It lists a foreign
 
 On object history routes, `portal.paged_history(req, mut db)` checks the portal’s access rules and renders 100 changes per page, earliest first, ordered by insertion within a timestamp. `?p=2` selects the second page. Dates use UTC.
 
+### Add keyboard navigation and confirmation pages
+
+Use `AdminNavigation` around the standard `AdminDisplay` handlers. Register the three static GET routes below on the same origin. Mount `navigation.serve(req, mut db)` behind `Gateway` for the portal’s dynamic routes. These helpers expect the built-in layout, submit controls and field markup. Applications with custom templates can use the underlying admin APIs directly.
+
+| Route | Handler |
+| --- | --- |
+| `/static/admin/navigation.css` | `AdminNavigation.styles()` |
+| `/static/admin/navigation.js` | `AdminNavigation.script()` |
+| `/static/admin/js/nav_sidebar.js` | `AdminPortal.sidebar_script()` |
+
+```blood
+let navigation = AdminNavigation {
+    display: admin_display,
+    collapse: [("article", "Some fields")],
+}
+```
+
+The first Tab reveals a link to the main content. Press Enter to bypass the toolbar and sidebar. The add page focuses the first usable control. To start a group collapsed, list its model table and `ModelAdmin.fieldsets` heading as above. Fields with validation errors stay visible. Configure `AdminDisplayModel.split_datetime` for split inputs in standard add forms. Search and add links follow the model’s registered options and the viewer’s permissions. Save actions continue through the existing `AdminDisplayModel.writable` allowlist.
+
+Per-object deletion is disabled by default. To enable it, list the model’s table in `deletable`, mount the corresponding change, delete and list URLs, and register dependencies with the admin. Use this for ordinary integer-key models with model-level authorization. The collector checks permissions and records dependent rows. Confirmation requires a CSRF-protected POST and a matching deletion stamp. Cancel returns to the preceding same-origin change page when it matches the selected object, with a direct change link as fallback. No popup management is provided.
+
 ## Verify the browser behavior
 
-The paired suite covers 24 Django 5.2.20 methods and four independent Blood regressions. Each native test starts a new loopback HTTP server and a disposable Chrome session. Blood owns the models, HTTP handlers, actions and assertions. The test-only Python driver issues a fixed set of browser commands and returns observations. It waits for the old document to be replaced after a submitted form before reporting its destination.
+The paired suite covers 37 Django 5.2.20 methods and five independent Blood regressions. Each native test starts a new loopback HTTP server and a disposable Chrome session. Blood owns the models, HTTP handlers, actions and assertions. The test-only Python driver issues a fixed set of browser commands and returns observations. It waits for the old document to be replaced after a submitted form before reporting its destination.
 
 | Django tests | Methods | Browser checks |
 | --- | ---: | --- |
@@ -53,10 +74,12 @@ The paired suite covers 24 Django 5.2.20 methods and four independent Blood regr
 | `admin_views.test_history_view` | 1 | Pagination over 1,100 journal entries |
 | `admin_views.test_password_form` | 2 | Password controls for new and existing accounts |
 | `admin_views.test_related_object_lookups` | 3 | Related icon attributes and selection-dependent links |
+| `admin_views.test_skip_link_to_content` | 3 | Tab order, keyboard activation and right-to-left overflow |
+| `admin_views.tests` | 10 | Forms, login layout, search, saves and cancelling deletion |
 | `forms_tests` | 2 | Decimal input validity and a textarea POST round trip |
 | `view_tests.tests.test_i18n` | 2 | German contextual plurals, format types and two French catalogs |
 
-The independent checks exercise saving and auditing an edit, selecting a row beyond the first hundred applying a numeric filter and submitting password-disabled accounts through the actual forms.
+The independent checks exercise saving and auditing an edit, selecting a row beyond the first hundred, applying a numeric filter, submitting password-disabled accounts and confirming a deletion with related records. The keyboard checks measure real browser focus. The filtered search fixture shows its integer and Boolean columns as read-only values. The test verifies the search control’s width, the active query and the matching database result. The right-to-left check measures `scrollWidth` and `offsetWidth`, correcting a spelling error in the original assertion. These checks cover browser behavior and layout measurements. They do not compare screenshots.
 
 Use a non-root Linux x86-64 environment with Chromium’s runtime libraries, a working browser sandbox, the project’s Blood toolchain and `uv`. From the repository root, run the paired verifier.
 
@@ -66,6 +89,10 @@ uv run --locked --with selenium==4.55.0 python changelist_ports.py --reports ../
 ```
 
 The verifier downloads and checks the locked Django source archive and the matching Chrome for Testing headless shell and ChromeDriver 153.0.8010.12. It runs the original methods, stages a private package with framework production files, checks and lints the package, and runs its native tests in release and ASan modes. It writes the browser evidence to the requested directory and refreshes the compatibility report. For a cached run supply `--archive django.tar.gz --zip-dir cft`. The ZIP directory must contain `chrome-headless-shell-linux64.zip` and `chromedriver-linux64.zip`. Cached files undergo the same size and SHA-256 checks.
+
+The initial 37-method reference run passed with unmodified Selenium. Four subsequent stock-driver runs exposed a race in three methods. Django queries SQLite immediately after clicking a submit input. In those runs a textarea still contained its pre-submit value or a newly created section was missing.
+
+The [reference driver](../scripts/browser_settings.py) extends Selenium's Chrome provider in the test subprocess. It observes same-tab POST submissions from submit inputs. After a successful click that dispatched an uncanceled submit event, the driver waits up to ten seconds for a replacement document. The test owns confirmation prompts. The driver neither dismisses nor accepts them. It changes no Django test body, assertion, record or response. The Blood driver separately waits for page replacement before reading the destination. A timeout fails the run. There are no automatic retries.
 
 To check the embedded resources independently, run this optional standard-library command from the repository root.
 
