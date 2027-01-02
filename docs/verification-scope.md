@@ -86,7 +86,22 @@ The [Python runtime guide](python-boundaries.md) describes the outstanding frame
 
 ## Async cache investigation
 
-An earlier AddressSanitizer run at [1fab34e](https://github.com/sadeh-cognition/bloody-django/commit/1fab34e) reported a 112-byte leak during `cache.tests_async.AsyncDummyCacheTests.test_aget_many`. The next 21 uncached replays of the 22-test async suite passed, as did later full sanitizer runs. At [bbcf7bf](https://github.com/sadeh-cognition/bloody-django/commit/bbcf7bf) all 22 focused tests passed separately under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer. These runs have not established the cause of the initial report. Keep investigating if it recurs. Preserve the failing process diagnostics and exact build, compiler and scheduler settings.
+An earlier AddressSanitizer run at [1fab34e](https://github.com/sadeh-cognition/bloody-django/commit/1fab34e) reported a 112-byte leak during `cache.tests_async.AsyncDummyCacheTests.test_aget_many`. The next 21 uncached replays of the 22-test async suite passed, as did later full sanitizer runs. At [bbcf7bf](https://github.com/sadeh-cognition/bloody-django/commit/bbcf7bf) all 22 focused tests passed separately under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer. The framework tests passed again, but the leak recurred in a standalone Blood program. Treat this as an unresolved runtime issue.
+
+The [worker pool diagnostic](../scripts/check_blood_pool.py) builds two dependency-free executables in separate packages. Each process forks and joins three integer calculations, checks the answers and exits. The only source difference is the selected task scheduler. Run this from the repository root on Linux with Clang's sanitizer support and GNU binutils, using a fresh output directory.
+
+~~~sh
+python3 scripts/check_blood_pool.py /tmp/briar-pool-check --jobs 10 --attempts 12000
+~~~
+
+| Compiler | Threaded pool | Deterministic scheduler |
+| --- | ---: | ---: |
+| 0.0.26, 9278c48e | 4 reports in 12,000 runs | 0 in 12,000 |
+| [0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), b47e811c | 6 reports in 12,000 runs | 0 in 12,000 |
+
+Every failure reported one 112-byte allocation. The resolved stacks point to `std.rt.pool_rescue_loop` at `std/rt/sync.blood` line 3931 on 0.0.26 and line 4446 on 0.0.30. The rescue thread allocates a `TelemetrySnapshot` there. In the generated `pool` directory, run `blood show std.rt.pool_rescue_loop std.rt.pool_rescue_main std.rt.pool_rescue_free_snap` with the corresponding compiler to inspect allocation and cleanup. The failed cache test had no source symbols. These results isolate a matching failure outside the application. They leave the exact shutdown sequence and the original allocation identity uncertain.
+
+The command exits unsuccessfully if any process fails. Preserve `summary.json`, `attempts.csv`, the two binaries, logs and symbolized stacks. A clean rerun alone cannot rule out the intermittent failure. The experiment measures fresh process exits. It cannot determine memory growth per request in a long-lived service. The deterministic scheduler is an experimental control and does not replace threaded execution in Briar.
 
 From `framework` in a clean checkout, repeat the three focused checks on Linux.
 

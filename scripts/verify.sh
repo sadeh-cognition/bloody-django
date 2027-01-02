@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
 # Run from any path in a Linux checkout or under WSL.
 set -euo pipefail
+edge=0 browser=0 gettext=0 postgres=0 load=0
+native_flags=()
+for option in "$@"; do
+  case "$option" in
+    --edge) edge=1 ;;
+    --browser) browser=1 ;;
+    --gettext) gettext=1 ;;
+    --postgres) postgres=1 ;;
+    --load) load=1 ;;
+    --all-sanitizers) native_flags=(--all-sanitizers) ;;
+    *) printf 'Unknown verification flag %s\n' "$option" >&2; exit 2 ;;
+  esac
+done
 ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT"
 python3 scripts/test_native_reports.py
@@ -29,10 +42,6 @@ blood lint --frozen
 cd "$ROOT/compatibility"
 export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
 uv run --locked python upstream.py --ports
-native_flags=()
-if [[ " $* " == *" --all-sanitizers "* ]]; then
-  native_flags+=(--all-sanitizers)
-fi
 uv run --locked python port_status.py "${native_flags[@]}"
 python3 ../scripts/port_report.py --csv reports/port-areas.csv --check-doc
 python3 ../scripts/test_port_document.py
@@ -53,7 +62,7 @@ python3 scripts/check_mail.py
 python3 scripts/check_apps.py
 python3 -B scripts/test_snapshot.py
 python3 -B scripts/check_snapshot.py
-if [[ " $* " == *"--edge"* ]]; then
+if (( edge )); then
   python3 scripts/check_deployment.py
   python3 scripts/check_recovery.py --report compatibility/reports/recovery.json
 fi
@@ -61,22 +70,22 @@ cd compatibility
 BRIAR_WORKERS=0 uv run --locked python check.py --upstream --report reports/comparison.json
 BRIAR_WORKERS=4 uv run --locked python compare.py --concurrency 16 --report reports/workercomparison.json
 python3 ../scripts/check_comparisons.py
-if [[ " $* " == *"--browser"* ]]; then
+if (( browser )); then
   export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/browser"
   uv run --locked --extra browser python browser_smoke.py
   uv run --locked --extra browser python popup_smoke.py
 fi
-if [[ " $* " == *"--gettext"* ]]; then
+if (( gettext )); then
   export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
   uv run --locked python gettext_ports.py
 fi
-if [[ " $* " == *"--postgres"* ]]; then
+if (( postgres )); then
   python3 ../postgres/test_pg.py --upstream --version 16
   python3 ../postgres/test_pg.py --upstream --version 17
   export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
   uv run --locked --extra postgres --extra gis python gis_ports.py
 fi
-if [[ " $* " == *"--postgres"* || " $* " == *"--gettext"* ]]; then
+if (( postgres || gettext )); then
   export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
   uv run --locked --with docutils==0.23.2 python doc_ports.py
   uv run --locked --with Pillow==13.0.0 python optional_ports.py images
@@ -92,24 +101,35 @@ if [[ " $* " == *"--postgres"* || " $* " == *"--gettext"* ]]; then
   uv run --locked --with aiosmtpd==1.4.6 python smtp_comparison.py
   python3 ../scripts/check_browser_fixtures.py
   uv run --locked --with selenium==4.55.0 --with Pillow==13.0.0 --with tzdata==2026.6 python -B changelist_ports.py
-  uv run --locked python -B mariadb_ports.py
+  if (( postgres )); then
+    uv run --locked python -B mariadb_ports.py
+  fi
   python3 -B watchman_ports.py
-  python3 -B oldsqlite_ports.py
-  uv run --locked python -B gdal39_ports.py
+  if (( postgres )); then
+    python3 -B oldsqlite_ports.py
+    uv run --locked python -B gdal39_ports.py
+  fi
   python3 -B winpaths_ports.py
-  uv run --locked python -B mysql80_ports.py
-  uv run --locked python -B geomysql_ports.py
-  uv run --locked --extra postgres python -B postgis_ports.py
-  uv run --locked python -B maria105_ports.py
+  if (( postgres )); then
+    uv run --locked python -B mysql80_ports.py
+    uv run --locked python -B geomysql_ports.py
+    uv run --locked --extra postgres python -B postgis_ports.py
+    uv run --locked python -B maria105_ports.py
+  fi
   uv run --locked python -B zoned_ports.py
   uv run --locked python -B ../scripts/check_zoned_templates.py
   python3 -B redis_ports.py
   python3 -B memcached_ports.py
   uv run --no-project --python 3.13.11 --with Django==5.2.20 --with redis==5.2.1 python3 -B ../scripts/check_redis_interop.py
+fi
+# The combined report consumes fresh evidence from both groups.
+if (( postgres && gettext )); then
   python3 ../scripts/postgres_report.py --write
   python3 ../scripts/check_remaining.py
+else
+  printf '%s\n' 'Partial verification. Combined reports were not refreshed. Use both --postgres and --gettext to rebuild them.' >&2
 fi
-if [[ " $* " == *"--load"* ]]; then
+if (( load )); then
   python3 ../scripts/check_load.py --seconds "${BRIAR_LOAD_DURATION:-120}" --report reports/load.json
   python3 ../scripts/test_workload.py
 fi
