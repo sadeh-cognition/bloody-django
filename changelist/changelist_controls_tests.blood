@@ -1,0 +1,239 @@
+namespace briar
+
+// Adapted from tests/admin_views/{test_password_form,test_related_object_lookups,
+// test_history_view,models}.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn cl_album() -> Model {
+    Model { table: "album",fields: [Field { name: "owner",kind: .Foreign("auth_user"),nullable: true },
+        Field { name: "title",kind: .Text,max_length: 30 }] }
+}
+
+priv fn cl_controls_urls() -> Vec<Route> {
+    [route("admin:index","/admin/",[.Get]),route("admin:login","/admin/login/",[.Get,.Post]),
+     route("auth_test_admin:auth_user_add","/admin/auth/user/add/",[.Get,.Post]),
+     route("auth_test_admin:auth_user_password_change","/admin/auth/user/<int:id>/password/",[.Get,.Post]),
+     route("auth_test_admin:auth_user_change","/admin/auth/user/<int:id>/change/",[.Get,.Post]),
+     route("admin:auth_user_history","/admin/auth/user/<int:id>/history/",[.Get]),
+     route("admin:admin_views_album_add","/admin/admin_views/album/add/",[.Get]),
+     route("controls","/static/admin/js/controls.js",[.Get])]
+}
+
+priv fn cl_controls_serve(req: WebRequest,mut db: bsqlite.Database) -> http.Response
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AdminError,AuthCatalogError,AuthFormError } {
+    if req.path == "/admin/" || req.path == "/admin/login/" { return cl_list(req,mut db)? }
+    if req.path.ends_with("/history/") || req.path.ends_with("/album/add/") {
+        let portal = AdminPortal.new()?
+        portal.register(AdminPortalModel { model: user_model(),app_label: "auth",object_name: "User",
+            options: ModelAdmin { list_display: ["username"],object_label: "username" } })?
+        portal.register(AdminPortalModel { model: cl_album(),app_label: "admin_views",object_name: "Album",
+            options: ModelAdmin { list_filter: ["title"] } })?
+        if req.path.ends_with("/history/") { return portal.paged_history(req,mut db)? }
+        return portal.related_add(req,mut db)?
+    }
+    let users = UserAdminPortal.new("/admin/","auth_test_admin")?
+    let connection = DatabaseWrapper.sqlite("default",true)
+    users.dispatch_interactive(req,mut db,mut connection)?
+}
+
+priv layer ChangelistControls(move filename: str): Site needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } {
+    fn patterns() -> Vec<Route> { cl_controls_urls() }
+    fn respond(req: WebRequest) -> http.Response {
+        if req.path == "/static/admin/js/controls.js" { return AdminPortal.controls_script() }
+        let db = open_database(filename) ?? return http.Response.status(500)
+        defer bsqlite.Database.close(move db)
+        let answer = cl_controls_serve(req,mut db) ?? return http.Response.status(500)
+        answer.with_header("Content-Security-Policy","default-src 'self'")
+    }
+}
+
+@derive(Copy,std.Eq)
+priv enum ChangelistEditor { AddUser, Password, Album, History }
+
+priv fn cl_controls_prepare(mut db: bsqlite.Database,view: ChangelistEditor) -> str
+    needs { std.sys.Fs,std.sys.Clock,PasswordEngine }
+    fails { bsqlite.Error,UserManagerError,AdminError,AuthCatalogError } {
+    let models = auth_models()
+    models.push(auth_user_profile_model())
+    models.push(admin_user_dates())
+    models.push(cl_album())
+    models.append_cloned(auth_catalog_models())
+    db_migrate(mut db,[Migration { version: 1,models }],1)?
+    ensure_catalog_indexes(mut db)?
+    install_admin_log(mut db)?
+    let site = UserAdminPortal.new()?
+    let _ = site.catalog.create_permissions(mut db)?
+    let manager = UserManager { minimum_password_bytes: 6,rules: [] }
+    let account = manager.create_superuser(mut db,"super",.Some("super@example.com"),.Some("secret"))?
+    let urls = cl_controls_urls()
+    if view == .Password {
+        let ada = manager.create_user(mut db,"ada",.Some("ada@example.com"),.Some("charles"))?
+        return reverse(urls,"auth_test_admin:auth_user_password_change",[],[ada.user.id.clone()]) ?? fail bsqlite.Error.Usage
+    }
+    if view == .History {
+        let key = db_integer(account.user.id)?
+        db_atomic(mut db,|mut tx: bsqlite.Database| {
+            let model = user_model()
+            for index in 1..1101 {
+                let _ = admin_log_actions(mut tx,key,model,[(key,"super")],ADMIN_CHANGE,"Changed something $index")?
+            }
+        })?
+        return reverse(urls,"admin:auth_user_history",[],[account.user.id.clone()]) ?? fail bsqlite.Error.Usage
+    }
+    let name = if view == .Album { "admin:admin_views_album_add" } else { "auth_test_admin:auth_user_add" }
+    reverse(urls,name,[]) ?? fail bsqlite.Error.Usage
+}
+
+priv fn cl_controls(view: ChangelistEditor,observations: [Vec<str>],changed: str = "") -> Vec<Vec<str>>
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Net,
+            std.sys.Poll,PasswordEngine,std.tasks.Tasks }
+    fails { std.sys.IoError,bsqlite.Error,UserManagerError,AdminError,AuthCatalogError,std.json.Bad } {
+    let dir = std.r#test.TempDir.with_prefix("admin-controls")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let filename = dir.join("site.db")?
+    let db = open_database(filename)?
+    defer bsqlite.Database.close(move db)
+    let target = cl_controls_prepare(mut db,view)?
+    let steps: Vec<Vec<str>> = [
+        ["get","/admin/"],["type","[name=username]","super"],["type","[name=password]","secret"],
+        ["click","input[value='Log in']"],["path"],["get",target.clone()],["path"],
+    ]
+    for action in observations { steps.push(action.clone()) }
+    provide { ChangelistControls(filename.clone()) } {
+        let result = cl_live(steps)?
+        assert result[0] == ["/admin/"] && result[1] == [target.clone()]
+        let _ = result.remove(0) ?? []
+        let _ = result.remove(0) ?? []
+        if view == .History {
+            let count = admin_log_model().objects().count(mut db)?
+            assert count == 1100 && result[1][0].contains("$count entries")
+        }
+        if !changed.is_empty() {
+            let user = find_user(mut db,changed)? ?? fail bsqlite.Error.NotFound
+            assert !user_has_password(mut db,user)?
+            let logs = admin_log_model().objects().all(mut db)?
+            assert logs.len() == 1
+            let entry = admin_log_decode(logs[0])?
+            assert entry.object_id == user.id && entry.content_type == user_model().table
+            assert entry.action_flag == (if view == .Password { ADMIN_CHANGE } else { ADMIN_ADDITION })
+        }
+        move result
+    }
+}
+
+test "changelist admin_views.test_password_form.SeleniumAuthTests.test_add_new_user" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let result = cl_controls(.AddUser,[
+            ["selected","input[name=usable_password][value=true]"],["selected","input[name=usable_password][value=false]"],
+            ["displayed","input[name=password1]"],["displayed","input[name=password2]"],
+            ["click","input[name=usable_password][value=false]"],
+            ["selected","input[name=usable_password][value=true]"],["selected","input[name=usable_password][value=false]"],
+            ["displayed","input[name=password1]"],["displayed","input[name=password2]"],["count","#id_unusable_warning"],
+        ])?
+        assert result == [["true"],["false"],["true"],["true"],["false"],["true"],["false"],["false"],["0"]]
+    }
+}
+
+test "changelist admin_views.test_password_form.SeleniumAuthTests.test_change_password_for_existing_user" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let actions: Vec<Vec<str>> = []
+        for state in ["","false","true"] {
+            if !state.is_empty() { actions.push(["click","input[name=usable_password][value=$state]"]) }
+            actions.push(["selected","input[name=usable_password][value=true]"])
+            actions.push(["selected","input[name=usable_password][value=false]"])
+            actions.push(["displayed","input[name=password1]"])
+            actions.push(["displayed","input[name=password2]"])
+            actions.push(["displayed","input[type=submit].set-password"])
+            actions.push(["displayed","input[type=submit].unset-password"])
+            actions.push(["displayed","#id_unusable_warning"])
+        }
+        let result = cl_controls(.Password,actions)?
+        assert result == [
+            ["true"],["false"],["true"],["true"],["true"],["false"],["false"],
+            ["false"],["true"],["false"],["false"],["false"],["true"],["true"],
+            ["true"],["false"],["true"],["true"],["true"],["false"],["false"],
+        ]
+    }
+}
+
+test "changelist admin_views.test_related_object_lookups.SeleniumTests.test_related_object_link_images_attributes" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let actions: Vec<Vec<str>> = []
+        for link in ["add","change","delete","view"] {
+            for attr in ["alt","width","height"] { actions.push(["attr","#${link}_id_owner > img",attr.clone()]) }
+        }
+        let result = cl_controls(.Album,actions)?
+        assert result.len() == 12
+        for index in 0..4 {
+            assert result[3*index] == [""]
+            assert result[3*index+1] == ["24"]
+            assert result[3*index+2] == ["24"]
+        }
+    }
+}
+
+test "changelist admin_views.test_related_object_lookups.SeleniumTests.test_related_object_lookup_link_initial_state" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let actions: Vec<Vec<str>> = []
+        for link in ["change","delete","view"] {
+            actions.push(["attr","#${link}_id_owner","aria-disabled"])
+            actions.push(["attr","#${link}_id_owner","href"])
+        }
+        let result = cl_controls(.Album,actions)?
+        assert result == [["true"],["<missing>"],["true"],["<missing>"],["true"],["<missing>"]]
+    }
+}
+
+test "changelist admin_views.test_related_object_lookups.SeleniumTests.test_related_object_lookup_link_enabled" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let actions: Vec<Vec<str>> = [["text","#id_owner option:last-child"],["click","#id_owner"],
+            ["click","#id_owner option:last-child"],["prop","#id_owner","value"]]
+        for link in ["add","change","delete","view"] {
+            actions.push(["attr","#${link}_id_owner","aria-disabled"])
+            actions.push(["attr","#${link}_id_owner","href"])
+        }
+        let result = cl_controls(.Album,actions)?
+        assert result[0] == ["super"]
+        let id = result[1][0].clone()
+        assert !id.is_empty()
+        for index in 0..4 {
+            assert result[2*index+2] == ["<missing>"]
+            let href = result[2*index+3][0].clone()
+            let action = ["add","change","delete","change"][index]
+            let path = if index == 0 { "/auth/user/add/" } else { "/auth/user/$id/$action/" }
+            assert href.contains(path) && !href.contains("__fk__")
+        }
+    }
+}
+
+test "changelist admin_views.test_history_view.SeleniumTests.test_pagination" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let result = cl_controls(.History,[
+            ["displayed",".paginator"],["text",".paginator"],["text","span.this-page"],["text",".end"],
+            ["text",".paginator a:first-of-type"],["click",".paginator a:first-of-type"],["path"],
+            ["text","#change-history tbody tr"],
+        ])?
+        assert result[0] == ["true"] && result[1][0].contains("…")
+        // The upstream assertTrue uses "20" as its failure message. 1,100
+        // changes at 100 per page give an actual last page of eleven.
+        assert result[2] == ["1"] && result[3] == ["11"]
+        assert result[4] == ["2"] && result[5][0].contains("?p=2")
+        assert result[6].len() == 100
+        for index in 0..100 { assert result[6][index].ends_with("Changed something ${101+index}") }
+    }
+}
+
+test "disabling password login submits the chosen operation and writes an audit entry" {
+    provide { std.sys.Host,PasswordEngine,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let result = cl_controls(.Password,[
+            ["click","input[name=usable_password][value=false]"],["click",".unset-password"],["path"],
+        ],"ada")?
+        assert result[0][0].ends_with("/change/")
+        let added = cl_controls(.AddUser,[
+            ["type","input[name=username]","newuser"],["click","input[name=usable_password][value=false]"],
+            ["click","[name=_addanother]"],["path"],
+        ],"newuser")?
+        assert added[0] == ["/admin/auth/user/add/"]
+    }
+}

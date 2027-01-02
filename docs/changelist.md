@@ -4,7 +4,7 @@ The optional `changelist/` overlay adds client-side controls to the SQL-backed [
 
 ## Add the overlay
 
-Copy `changelist.blood`, `changelist_assets.blood` and `changelist_browser.blood` from `changelist/` alongside the framework’s production sources in the same `briar` package. Keep the existing manifest, lock file and native libraries. Exclude `*_tests.blood` and `selenium_driver.py` from the deployment. Keep the existing `Gateway` and its host, session and CSRF checks.
+Copy `changelist.blood`, `changelist_assets.blood`, `changelist_browser.blood` and `changelist_controls.blood` from `changelist/` alongside the framework’s production sources in the same `briar` package. Keep the existing manifest, lock file and native libraries. Exclude `*_tests.blood` and `selenium_driver.py` from the deployment. Keep the existing `Gateway` and its host, session and CSRF checks.
 
 ### Register and serve an interactive list
 
@@ -34,18 +34,29 @@ Call `ModelForm.update_page(mut db, req, scope, id, options, template, success_u
 
 Configure `JavaScriptCatalog` with trusted package catalogs and the resolved request locale. Serve `view.browser_script(req)` from a same-origin GET route. It adds `interpolate`, `gettext_noop`, `get_format` and locale formats to the existing gettext runtime. Load the external script before code that uses it. Use DOM text nodes for untrusted strings. The catalog API does not automatically translate the list controls.
 
+### Add user controls, related selectors and history
+
+Mount `AdminPortal.controls_script()` at `/static/admin/js/controls.js`. Call `UserAdminPortal.dispatch_interactive(req, mut db, mut connection)` on user creation and password routes. It keeps the existing superuser checks, password policy, server-side form validation, transaction and log. Disabling password login clears and hides both password fields. For an existing usable credential the form displays a loss warning and switches to the disable button.
+
+Use `portal.related_add(req, mut db)` on model creation GETs. It lists a foreign key’s choices only when the related model grants view access, has an explicit `object_label` and fits the 200-row limit. Use this for models where a viewer can list every row. The underlying integer field remains available otherwise. The script activates the change, view and delete links for a selection. Configure the linked routes and POST handler separately. Related-object popup management is outside this helper’s scope.
+
+On object history routes, `portal.paged_history(req, mut db)` checks the portal’s access rules and renders 100 changes per page, earliest first, ordered by insertion within a timestamp. `?p=2` selects the second page. Dates use UTC.
+
 ## Verify the browser behavior
 
-The paired suite covers 18 Django 5.2.20 methods and three independent Blood regressions. Each native test starts a new loopback HTTP server and a disposable Chrome session. Blood owns the models, HTTP handlers, actions and assertions. The test-only Python driver issues a fixed set of browser commands and returns observations. It waits for the old document to be replaced after a submitted form before reporting its destination.
+The paired suite covers 24 Django 5.2.20 methods and four independent Blood regressions. Each native test starts a new loopback HTTP server and a disposable Chrome session. Blood owns the models, HTTP handlers, actions and assertions. The test-only Python driver issues a fixed set of browser commands and returns observations. It waits for the old document to be replaced after a submitted form before reporting its destination.
 
 | Django tests | Methods | Browser checks |
 | --- | ---: | --- |
 | `admin_changelist` | 10 | Selection, pending-edit prompts, filters, ordering and history |
 | `admin_views.test_nav_sidebar` | 4 | Opening, accessibility state, persistence and filtering |
+| `admin_views.test_history_view` | 1 | Pagination over 1,100 journal entries |
+| `admin_views.test_password_form` | 2 | Password controls for new and existing accounts |
+| `admin_views.test_related_object_lookups` | 3 | Related icon attributes and selection-dependent links |
 | `forms_tests` | 2 | Decimal input validity and a textarea POST round trip |
 | `view_tests.tests.test_i18n` | 2 | German contextual plurals, format types and two French catalogs |
 
-The independent checks exercise saving and auditing an edit, selecting a row beyond the first hundred and applying a numeric filter.
+The independent checks exercise saving and auditing an edit, selecting a row beyond the first hundred applying a numeric filter and submitting password-disabled accounts through the actual forms.
 
 Use a non-root Linux x86-64 environment with Chromium’s runtime libraries, a working browser sandbox, the project’s Blood toolchain and `uv`. From the repository root, run the paired verifier.
 

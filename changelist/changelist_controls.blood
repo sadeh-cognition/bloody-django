@@ -1,0 +1,217 @@
+namespace briar
+
+// Adapted from django/contrib/admin/{options.py,templates/admin/object_history.html}
+// and admin/js/{unusable_password_field.js,admin/RelatedObjectLookups.js}.
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// Mount at the same origin as the admin. This enhances the existing password
+/// forms and enables links only on controls rendered by AdminRelatedWidget.
+pub fn AdminPortal.controls_script() -> http.Response {
+    http.Response.ok(r#"
+(() => {
+    'use strict';
+    for (const select of document.querySelectorAll('.related-widget-wrapper select:not([multiple])')) {
+        const links = select.closest('.related-widget-wrapper').querySelectorAll('a[data-href-template]');
+        function updateLinks() {
+            for (const a of links) {
+                const value = select.value;
+                const href = a.dataset.hrefTemplate.replace('__fk__', encodeURIComponent(value));
+                if (/^[0-9]+$/.test(value) && new URL(href, document.baseURI).origin === location.origin) {
+                    a.href = href;
+                    a.removeAttribute('aria-disabled');
+                } else {
+                    a.removeAttribute('href');
+                    a.setAttribute('aria-disabled', 'true');
+                }
+            }
+        }
+        select.addEventListener('change', updateLinks);
+        window.addEventListener('pageshow', updateLinks);
+        updateLinks();
+    }
+    for (const select of document.querySelectorAll('form select[name=usable_password]')) {
+        const form = select.form;
+        const passwords = Array.from(form.querySelectorAll('input[type=password][name=password1],input[type=password][name=password2]'));
+        if (passwords.length !== 2 || !select.querySelector('option[value=true]') || !select.querySelector('option[value=false]')) continue;
+        const radios = document.createElement('fieldset');
+        const legend = document.createElement('legend');
+        const label = select.labels[0];
+        legend.textContent = label?.textContent || 'Password-based authentication';
+        if (label) label.remove();
+        radios.append(legend);
+        for (const option of select.options) {
+            if (!['true','false'].includes(option.value)) continue;
+            const wrapper = document.createElement('label');
+            const button = document.createElement('input');
+            button.type = 'radio';
+            button.name = select.name;
+            button.value = option.value;
+            button.checked = option.selected;
+            button.defaultChecked = option.selected;
+            wrapper.append(button, option.text);
+            radios.append(wrapper);
+        }
+        select.replaceWith(radios);
+        for (const name of ['set-password', 'unset-password']) {
+            const submit = form.elements.namedItem(name);
+            if (!submit) continue;
+            const input = document.createElement('input');
+            input.name = input.className = name;
+            input.type = 'submit';
+            input.value = submit.value || submit.textContent;
+            submit.replaceWith(input);
+        }
+        const set = form.elements.namedItem('set-password');
+        const unset = form.elements.namedItem('unset-password');
+        const warning = radios.parentElement.querySelector('p');
+        if (warning && unset) {
+            warning.id = 'id_unusable_warning';
+            warning.setAttribute('role', 'alert');
+        }
+        function updatePassword() {
+            const usable = form.elements.namedItem('usable_password').value === 'true';
+            for (const field of passwords) {
+                (field.closest('div') || field).hidden = !usable;
+                field.disabled = !usable;
+                if (!usable) field.value = '';
+            }
+            if (set && unset) {
+                set.disabled = set.hidden = !usable;
+                unset.disabled = unset.hidden = usable;
+                if (warning) warning.hidden = usable;
+            }
+        }
+        radios.addEventListener('change', updatePassword);
+        form.addEventListener('reset', () => setTimeout(updatePassword, 0));
+        window.addEventListener('pageshow', updatePassword);
+        updatePassword();
+    }
+})();
+"#).with_content_type("text/javascript; charset=utf-8").with_header("X-Content-Type-Options","nosniff")
+}
+
+priv fn cl_attach_controls(move response: http.Response,script_url: str) -> http.Response {
+    if response.status != 200 { return move response }
+    if response.body is .Text(content) {
+        response.body = .Text("$content<script src=\"${html_escape(script_url)}\" defer></script>")
+    }
+    move response
+}
+
+/// Use instead of dispatch for user add and password routes. The core
+/// UserAdminPortal still handles the form, authorization, write and redirect.
+/// Host behind the site's normal session and CSRF middleware.
+pub fn UserAdminPortal.dispatch_interactive(mut site: UserAdminPortal,req: WebRequest,mut db: bsqlite.Database,
+    mut connection: DatabaseWrapper,script_url: str = "/static/admin/js/controls.js") -> http.Response
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error,AuthFormError } {
+    if !local_location(script_url) { return http.Response.status(400) }
+    let page = site.dispatch(req,mut db,mut connection)?
+    cl_attach_controls(move page.response,script_url)
+}
+
+/// Render numeric foreign keys as selects when the registered target grants
+/// view access, has a display field and fits the bounded choice list. Use
+/// only for models whose rows may be listed to all authorized viewers.
+pub fn AdminPortal.related_add(portal: AdminPortal,req: WebRequest,mut db: bsqlite.Database,
+    script_url: str = "/static/admin/js/controls.js") -> http.Response
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    if !local_location(script_url) { return http.Response.status(400) }
+    let page = portal.read(req,mut db)?
+    if page.response.status != 200 || req.method != .Get { return move page.response }
+    let route = portal.resolve(req.path_info.clone() ?? req.path.clone()) ?? return http.Response.status(404)
+    if route.view != .Add { return http.Response.status(404) }
+    let entry = route.entry ?? fail bsqlite.Error.Usage
+    let ctx = page.context
+    let actor = ctx.actor ?? return http.Response.status(403)
+    let item = portal_item(ctx,entry.model) ?? return http.Response.status(403)
+    let form = entry.options.form(entry.model)
+    for field in mut form.fields {
+        let column = entry.model.field(field.name) ?? continue
+        let .Foreign(table) = column.kind else { continue }
+        if ctx.related_widget(field.name).is_none() { continue }
+        for target in portal.models {
+            if target.model.table != table { continue }
+            let related = portal_item(ctx,target.model) ?? break
+            let label = target.options.object_label
+            if !related.perms.view || label.is_empty() || target.options.exclude.contains(label) { break }
+            let config = admin_lookup(portal.site,table) ?? break
+            let query = admin_ordered_scope(config,actor,target.model.objects())?
+            if query.ordering.is_empty() { query.order_by("id",false) }
+            query.limit(201)
+            let choices = query.values(mut db,["id",label.clone()])?
+            if choices.len() > 200 { break }
+            field.kind = .Select
+            field.choices = [("","---------")]
+            for row in choices { field.choices.push((row[0].clone(),row[1].clone())) }
+            break
+        }
+    }
+    let submit = ctx.submit ?? fail bsqlite.Error.Usage
+    let buttons = portal_buttons(portal,item,submit)?
+    let content = portal_form_content(req,form,Record.new(),false,buttons,ctx.related_controls)
+    content.push(portal_fragment(portal,entry,"prepopulated_fields_js",submit.context(portal_extra(portal)))?)
+    content.push("<script src=\"${html_escape(script_url)}\" defer></script>")
+    let output = portal_layout(portal,ctx,req,route,content)?
+    move output.response
+}
+
+/// Page through the object's own log after the normal portal guard, including
+/// the model's history_access hook. Ties in the event time follow insertion order.
+pub fn AdminPortal.paged_history(portal: AdminPortal,req: WebRequest,mut db: bsqlite.Database) -> http.Response
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let source = portal.read(req,mut db)?
+    if source.response.status != 200 || req.method != .Get { return move source.response }
+    let route = portal.resolve(req.path_info.clone() ?? req.path.clone()) ?? return http.Response.status(404)
+    if route.view != .History { return http.Response.status(404) }
+    let entry = route.entry ?? fail bsqlite.Error.Usage
+    let key = db_integer(route.object_id)?
+    let logs = admin_log_model().objects()
+    logs.filter("content_type",.Eq,entry.model.table)
+    logs.filter("object_id",.Eq,"$key")
+    logs.order_by("action_time",false)
+    logs.order_by("id",false)
+    let records = logs.get_page(mut db,100,req.query.get("p") ?? "1")?
+    let content = cl_history_markup(mut db,records)?
+    let output = portal_layout(portal,source.context,req,route,content)?
+    move output.response
+}
+
+priv fn cl_history_markup(mut db: bsqlite.Database,records: ResultPage)
+    -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if records.rows.is_empty() { return "<p>This object doesn’t have a change history. It probably wasn’t added via this admin site.</p>" }
+    let actors: Vec<str> = []
+    for row in records.rows { if !actors.contains(row[2]) { actors.push(row[2].clone()) } }
+    let users = user_model().objects()
+    users.where_q(Q.one_of("id",actors))
+    let names = Record.new()
+    for row in users.values(mut db,["id","username"])? { names.set(row[0],row[1]) }
+    let content = "<div id=\"change-history\" class=\"module\"><table><thead><tr>"
+    content.push("<th scope=\"col\">Date/time</th><th scope=\"col\">User</th><th scope=\"col\">Action</th></tr></thead><tbody>")
+    for row in records.rows {
+        let event = admin_log_decode(row)?
+        let actor = html_escape(names.get(row[2]))
+        let ns = std.i64.checked_mul(event.action_time,1000000000) ?? fail bsqlite.Error.Corrupt
+        let stamp = std.time.format_rfc3339(std.time.Timestamp { ns })
+        let message = html_escape(event.get_change_message())
+        content.push("<tr><th scope=\"row\">$stamp</th><td>$actor</td><td>$message</td></tr>")
+    }
+    content.push("</tbody></table><p class=\"paginator\">")
+    let paginator = Paginator.new(records.count,100) ?? fail bsqlite.Error.Usage
+    if paginator.num_pages > 1 {
+        let links = paginator.get_elided_page_range(.Natural(records.range.number)) ?? fail bsqlite.Error.Usage
+        loop {
+            let item = links.next() ?? break
+            if item is .Number(n) {
+                if n == records.range.number { content.push("<span class=\"this-page\" aria-current=\"page\">$n</span> ") }
+                else {
+                    let end = if n == paginator.num_pages { " class=\"end\"" } else { "" }
+                    content.push("<a href=\"?p=$n\"$end>$n</a> ")
+                }
+            } else { content.push("… ") }
+        }
+    }
+    let word = if records.count == 1 { "entry" } else { "entries" }
+    content.push("${records.count} $word</p></div>")
+    content
+}

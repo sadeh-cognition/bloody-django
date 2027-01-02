@@ -29,6 +29,12 @@ COMPAT = ROOT / "compatibility"
 BASELINE = COMPAT / "audits" / "selenium-42e6c3b.csv"
 SCOPE = "admin_changelist.tests.SeleniumTests."
 EXTRA_METHODS = frozenset({
+    "admin_views.test_history_view.SeleniumTests.test_pagination",
+    "admin_views.test_password_form.SeleniumAuthTests.test_add_new_user",
+    "admin_views.test_password_form.SeleniumAuthTests.test_change_password_for_existing_user",
+    "admin_views.test_related_object_lookups.SeleniumTests.test_related_object_link_images_attributes",
+    "admin_views.test_related_object_lookups.SeleniumTests.test_related_object_lookup_link_enabled",
+    "admin_views.test_related_object_lookups.SeleniumTests.test_related_object_lookup_link_initial_state",
     "admin_views.test_nav_sidebar.SeleniumTests.test_sidebar_can_be_closed",
     "admin_views.test_nav_sidebar.SeleniumTests.test_sidebar_filter_persists",
     "admin_views.test_nav_sidebar.SeleniumTests.test_sidebar_starts_open",
