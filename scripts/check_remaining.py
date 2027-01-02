@@ -78,6 +78,36 @@ def check_source(archive, todo, review, discovery):
                 raise ValueError("GIS mutation factory consumers differ from pinned Django")
 
 
+def check_observations(rows, review, status, gis):
+    expected = {(name, parent) for name, note in review.items() if reason(note) == "consumed definition"
+                for parent in note["parents"].split(" | ")}
+    seen = set()
+    for row in rows:
+        key = name, parent = row["helper"], row["parent"]
+        if key in seen or key not in expected:
+            raise ValueError(f"Unexpected helper observation {key}")
+        seen.add(key)
+        if name == FACTORY:
+            file, line = gis[parent]
+            source = f"gis/{file}"
+        else:
+            source, line = "framework/" + status[parent]["native_file"], status[parent]["line"]
+        if (row["parent_blood_file"], row["parent_blood_line"]) != (source, str(line)):
+            raise ValueError(f"Stale Blood location for {parent}")
+        entered = int(row["entries_during_parent"])
+        outside = int(row["entries_outside_tests_for_helper"])
+        constructed = row["runner_cases_constructed_during_parent"]
+        if entered < 0 or outside != (len(review[name]["parents"].split(" | ")) if name == FACTORY else 0):
+            raise ValueError(f"Unexpected call count for {key}")
+        if name.startswith("test_runner_apps."):
+            if int(constructed) < 1:
+                raise ValueError(f"Missing runner fixture {key}")
+        elif constructed:
+            raise ValueError(f"Unexpected runner fixture {key}")
+    if expected != seen:
+        raise ValueError(f"Missing helper observations {sorted(expected - seen)[:3]}")
+
+
 def verify(archive=None):
     todo = keyed(COMPAT / "reports/combined-outstanding.csv")
     review = keyed(COMPAT / "audits/remaining-review.csv")
@@ -89,6 +119,7 @@ def verify(archive=None):
                 if {"unobserved", "expected failure"} & {row["django_sqlite"], row["django_postgres"]}}
     if expected != discovery.keys():
         raise ValueError("Discovery review is stale")
+    gis = {}
     if FACTORY in todo:
         sys.path.insert(0, str(COMPAT))
         import gis_ports
@@ -129,6 +160,8 @@ def verify(archive=None):
             if (parent.get("status") != "ported" or name in todo or
                     any(parent.get(field) != "pass" for field in ("release", "asan", "python"))):
                 raise ValueError(f"Missing or unverified parent {name} for {method}")
+    with (COMPAT / "audits/helper-observations.csv").open(newline="", encoding="utf-8") as stream:
+        check_observations(csv.DictReader(stream), review, status, gis)
     if archive:
         check_source(archive, todo, review, discovery)
     return len(todo)

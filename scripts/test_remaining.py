@@ -6,6 +6,20 @@ import check_remaining as checks
 
 
 class ReviewTests(unittest.TestCase):
+    def test_observations_require_the_exact_pair_and_source_location(self):
+        name = "test_runner_apps.simple.tests.SimpleCase1.test_1"
+        review = {name: dict(category="Discovery", detail="test runner fixture", parents="a.test")}
+        status = {"a.test": dict(native_file="x.blood", line="30")}
+        row = dict(helper=name, parent="a.test", entries_during_parent="0",
+                   entries_outside_tests_for_helper="0", runner_cases_constructed_during_parent="1",
+                   parent_blood_file="framework/x.blood", parent_blood_line="30")
+        checks.check_observations([row], review, status, {})
+        for rows in ([], [row, row], [dict(row, parent="b.test")], [dict(row, parent_blood_line="31")],
+                     [dict(row, runner_cases_constructed_during_parent="0")],
+                     [dict(row, entries_during_parent="-1")], [dict(row, entries_outside_tests_for_helper="1")]):
+            with self.assertRaises(ValueError):
+                checks.check_observations(rows, review, status, {})
+
     def test_skip_requires_an_unconditional_django_decorator_and_empty_body(self):
         note = {"evidence": "does not apply", "method": "test_skip"}
         valid = '@unittest.skip("does not apply")\ndef test_skip():\n    pass\n'

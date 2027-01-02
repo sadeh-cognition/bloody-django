@@ -30,7 +30,7 @@ The constraint column in the source review describes the condition inferred from
 
 ## Discovery
 
-The [discovery report](../compatibility/reports/discovery.csv) classifies definitions by their location in the original source. Thirty-one runner fixtures, 30 nested definitions, eight other class members and one module function map to 49 distinct consuming tests. Some are deliberate failures used to test the runner. Counting the helpers as additional standalone successes would inflate the result. Three consuming tests were strengthened during this review. See [model callbacks, descriptors and template lookup](typed-lookups.md).
+The [discovery report](../compatibility/reports/discovery.csv) classifies definitions by their location in the original source. Thirty-one runner fixtures, 30 nested definitions, eight other class members and one module function map to 50 distinct consuming tests. The [runtime replay](consumers.md) also checks the five GIS parents and compares eight nested runner outcomes. Some are deliberate failures used to test the runner. Counting the helpers as additional standalone successes would inflate the result. Three consuming tests were strengthened during this review. See [model callbacks, descriptors and template lookup](typed-lookups.md).
 
 The seven remaining expected failures have no successful original result. The [expected failure replay](expected-failures.md) verifies the original exception, failing method and SQLSTATE where present. It checks seven native diagnostics separately. None receives a passing method label.
 
