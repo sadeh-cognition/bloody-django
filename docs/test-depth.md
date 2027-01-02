@@ -34,7 +34,7 @@ passes and assigns no automatic failures.
 
 | Pattern | Cases | What to check |
 | --- | ---: | --- |
-| Direct SQL with basic helpers | 637 | Compare each query with the original operation. Where Django tests ORM compilation, call the public builder and verify its generated statements and returned data. Preserve cases where the original interface really is SQL. |
+| Direct SQL with basic helpers | 546 | Compare each query with the original operation. Where Django tests ORM compilation, call the public builder and verify its generated statements and returned data. Preserve cases where the original interface really is SQL. |
 | Operation writer only | 44 | Check deconstruction, serialized arguments and output imports against migrations, including round trips and error paths. |
 | Create-table SQL only | 42 | Determine whether the original asserts actual schema state. Run such migrations on a disposable database and inspect constraints and data. |
 | Literal success branch | 2 | Both branches are guarded. One requires OutputFieldIsNoneError. The other requires IntegrityError on the intermediate model. Each has an explicit failure branch. |

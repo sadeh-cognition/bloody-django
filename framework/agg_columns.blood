@@ -1,0 +1,143 @@
+namespace briar
+
+/// Physical column metadata for existing SQLite tables. Logical names
+/// keep the normal ORM identifier grammar. Physical names may use spaces.
+pub struct SummaryColumns {
+    priv model: Model,
+    priv mapping: Vec<(str,str)>,
+}
+
+pub fn Model.summary_columns(model: Model, mapping: [(str,str)]) -> SummaryColumns fails { bsqlite.Error } {
+    let _ = model.create_sql()?
+    let logical: Vec<str> = []
+    let physical: Vec<str> = []
+    for (field,column) in mapping {
+        let _ = db_name(column.replace(" ","_"))?
+        if model.field(field).is_none() || logical.contains(field) { fail bsqlite.Error.Usage }
+        logical.push(field.clone())
+    }
+    let columns = SummaryColumns { model:model.clone(),mapping:mapping.to_vec() }
+    for field in model.objects().summaries()?.columns() {
+        let name = std.text.ascii_lower_str(columns.physical(field)?)
+        if physical.contains(name) { fail bsqlite.Error.Usage }
+        physical.push(move name)
+    }
+    columns
+}
+
+priv fn SummaryColumns.physical(columns: SummaryColumns, name: str) -> str fails { bsqlite.Error } {
+    for (logical,actual) in columns.mapping {
+        if logical == name { return schema_quote_ident(actual) }
+    }
+    columns.model.column(name)?
+}
+
+/// Create a table, resolving the referenced physical keys of any
+/// nonstandard FK targets from the same mappings used for selection.
+pub fn SummaryColumns.create(columns: SummaryColumns, mut db: bsqlite.Database, parents: [SummaryColumns] = [])
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db_name(columns.model.table)?
+    let primary = columns.physical("id")?
+    let fields: Vec<str> = ["$primary INTEGER PRIMARY KEY AUTOINCREMENT"]
+    for field in columns.model.fields {
+        let name = columns.physical(field.name)?
+        let definition = name.clone()
+        definition.push(if field.kind == .Text { " TEXT" } else { " INTEGER" })
+        if !field.nullable { definition.push(" NOT NULL") }
+        if field.unique { definition.push(" UNIQUE") }
+        if db_field_default_sql(field)? is .Some(value) { definition.push(" DEFAULT $value") }
+        if field.kind is .Foreign(target) {
+            let parent = db_name(target)?
+            let key = db_name("id")?
+            for referenced in parents {
+                if referenced.model.table == target { key = referenced.physical("id")? }
+            }
+            definition.push(" REFERENCES $parent($key) ON DELETE CASCADE")
+        }
+        if field.kind == .Boolean { definition.push(" CHECK ($name IN (0,1))") }
+        if field.max_length != 0 { definition.push(" CHECK (length($name) <= ${field.max_length})") }
+        fields.push(move definition)
+    }
+    let ddl = std.text.join(fields,", ")
+    let _ = db.exec("CREATE TABLE $table ($ddl)")?
+}
+
+pub fn SummaryColumns.insert(columns: SummaryColumns, mut db: bsqlite.Database, values: [(str,str)])
+    -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db_name(columns.model.table)?
+    let (_,params) = db_write_sql(columns.model,.None,values)?
+    let names: Vec<str> = []
+    let slots: Vec<str> = []
+    for (key,_) in values {
+        names.push(columns.physical(key)?)
+        slots.push("?")
+    }
+    let list = std.text.join(names,", ")
+    let placeholders = std.text.join(slots,", ")
+    let clause = if values.len == 0 { "DEFAULT VALUES" } else { "($list) VALUES ($placeholders)" }
+    let _ = db.exec_params("INSERT INTO $table $clause",params)?
+    db.last_insert_rowid()
+}
+
+pub fn SummaryColumns.summaries(columns: SummaryColumns) -> SummaryQuery fails { bsqlite.Error } {
+    let q = columns.model.objects().summaries()?
+    let table = db_name(columns.model.table)?
+    let fields: Vec<str> = []
+    for name in q.names {
+        let physical = columns.physical(name)?
+        let alias = db_name(name)?
+        fields.push("t.$physical AS $alias")
+    }
+    let projection = std.text.join(fields,", ")
+    q.sql = "SELECT $projection FROM $table AS t"
+    q.count_plan = .None
+    q
+}
+
+pub fn SummaryQuery.join_columns(q: SummaryQuery, edge: DbRelation, target: SummaryColumns)
+    -> SummaryQuery fails { bsqlite.Error } {
+    if edge.target != target.model || !q.sources.contains(("",edge.owner.clone())) { fail bsqlite.Error.Usage }
+    let inner = target.summaries()?.filter(edge.scope)?
+    let out = q.clone()
+    let nested = summary_nested(inner,mut out.args)?
+    let on = match edge.edge {
+        .Forward(key) => {
+            let left = db_name(summary_column(q,key)?)?
+            "s.$left = t.id"
+        }
+        .Reverse(key,_) => {
+            let right = db_name(summary_column(inner,key)?)?
+            "s.id = t.$right"
+        }
+        .Through(_) => fail bsqlite.Error.Usage,
+    }
+    let columns: Vec<str> = ["s.*"]
+    for field in inner.fields {
+        let key = "${edge.name}__${field.name}"
+        summary_register(mut out,Field { name:key.clone(),kind:field.kind.clone(),nullable:true })?
+        let source = db_name(field.name)?
+        let alias = db_name(key)?
+        columns.push("t.$source AS $alias")
+    }
+    let projection = std.text.join(columns,", ")
+    out.sql = "SELECT $projection FROM (${q.sql}) AS s LEFT JOIN ($nested) AS t ON $on"
+    out.sources.push((edge.name.clone(),edge.target.clone()))
+    out.count_plan = .None
+    out
+}
+
+/// Convert a selected Boolean through its declared field type. Keep a
+/// NULL distinct from false, including for fields of unmatched LEFT joins.
+pub fn SummaryQuery.boolean_cell(q: SummaryQuery, rows: bsqlite.RowSet, row: u64, name: str)
+    -> Option<bool> fails { bsqlite.Error } {
+    let field = summary_field(q,name)?
+    if field.kind != .Boolean { fail bsqlite.Error.Mismatch }
+    for i in 0..q.names.len() {
+        if q.names[i] != field.name { continue }
+        let value = rows.cell(row,i) ?? fail bsqlite.Error.Usage
+        if value is .Null { return .None }
+        if value is .Int(n) && (n == 0 || n == 1) { return .Some(n == 1) }
+        fail bsqlite.Error.Mismatch
+    }
+    fail bsqlite.Error.Usage
+}

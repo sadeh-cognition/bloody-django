@@ -1,0 +1,231 @@
+namespace briar
+
+/// Project a CASE expression without pre-filtering the rows. A new
+/// annotation participates in grouping on the next annotate() call.
+pub fn SummaryQuery.flag(q: SummaryQuery, name: str, predicate: Q) -> SummaryQuery fails { bsqlite.Error } {
+    let out = q.clone()
+    let alias = db_name(name)?
+    let test_sql = summary_predicate(q,predicate,mut out.args)?
+    summary_register(mut out,Field { name: name.clone(), kind: .Boolean })?
+    out.sql = "SELECT s.*, CASE WHEN $test_sql THEN 1 ELSE 0 END AS $alias FROM (${q.sql}) AS s"
+    if !out.roots.is_empty() { out.roots.push(name.clone()) }
+    summary_scalar_count(mut out,q)
+    out
+}
+
+/// The projections must agree in width and compatible type. Output column
+/// names are those of the left operand, following SQL set semantics.
+pub fn SummaryQuery.union_rows(q: SummaryQuery, other: SummaryQuery, all: bool = false)
+    -> SummaryQuery fails { bsqlite.Error } {
+    if q.fields.len() != other.fields.len() { fail bsqlite.Error.Usage }
+    for i in 0..q.fields.len() {
+        if (q.fields[i].kind == .Text) != (other.fields[i].kind == .Text) { fail bsqlite.Error.Mismatch }
+    }
+    let out = q.clone()
+    let right = summary_nested(other,mut out.args)?
+    let op = if all { "UNION ALL" } else { "UNION" }
+    out.sql = "SELECT * FROM (${q.sql}) AS lhs $op SELECT * FROM ($right) AS rhs"
+    out.ordering = []
+    out.count_plan = .None
+    out
+}
+
+/// Preserve the query's existing grouping when randomly ordering output.
+pub fn SummaryQuery.shuffled(q: SummaryQuery) -> SummaryQuery {
+    let out = q.clone()
+    out.sql = "SELECT * FROM (${q.sql}) AS s ORDER BY RANDOM()"
+    out.ordering = []
+    summary_scalar_count(mut out,q)
+    out
+}
+
+/// Bind a limit on the current projection, including ordered joins.
+pub fn SummaryQuery.take_rows(q: SummaryQuery, amount: i64) -> SummaryQuery fails { bsqlite.Error } {
+    if amount < 0 { fail bsqlite.Error.Usage }
+    let out = q.clone()
+    out.args.push(.Int(amount))
+    out.sql = "SELECT * FROM (${q.sql}) AS s LIMIT ?${out.args.len()}"
+    out
+}
+
+/// Pass the actual generated statement through the standard logging,
+/// parameter redaction and execution wrappers of a real connection.
+pub fn SummaryQuery.execute_on(q: SummaryQuery, mut conn: DatabaseWrapper, mut db: bsqlite.Database)
+    -> Vec<Vec<str>> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(rows) = q.select_logged(mut conn,mut db)? else { return [] }
+    db_strings(rows)?
+}
+
+/// Return None only when an execution wrapper elects to suppress the query.
+pub fn SummaryQuery.select_logged(q: SummaryQuery, mut conn: DatabaseWrapper, mut db: bsqlite.Database)
+    -> Option<bsqlite.RowSet> needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    // Already compiled with numbered SQLite parameters. The general
+    // DatabaseWrapper.query() entry point expects uncompiled %s slots.
+    let event = wrapper_event(conn,q.sql,q.args)
+    for wrapper in conn.wrappers {
+        if !wrapper(mut event,mut conn.state) { return .None }
+    }
+    if event.many || event.batches.len() > 1 { fail bsqlite.Error.Usage }
+    let params: Vec<bsqlite.OwnedVal> = if event.batches.is_empty() { [] } else { event.batches[0].clone() }
+    let start = std.sys.Clock.now()
+    let rows = db.query_params(event.sql,params)?
+    wrapper_record(mut conn,event.sql,start,!params.is_empty())
+    .Some(move rows)
+}
+
+/// Direct projection of a scalar expression onto a column with a new
+/// name. Only the selected columns are carried into the next stage.
+pub fn SummaryQuery.aliased(q: SummaryQuery, fields: [(str,str)]) -> SummaryQuery fails { bsqlite.Error } {
+    if fields.len == 0 { fail bsqlite.Error.Usage }
+    let out = SummaryQuery { sql: "", args: q.args.clone() }
+    let selected: Vec<str> = []
+    for (name,alias) in fields {
+        let field = summary_field(q,name)?
+        let col = db_name(field.name)?
+        let label = db_name(alias)?
+        let real = q.reals.contains(field.name)
+        field.name = alias.clone()
+        summary_register(mut out,field,real)?
+        selected.push("s.$col AS $label")
+    }
+    let exprs = std.text.join(selected,", ")
+    out.sql = "SELECT $exprs FROM (${q.sql}) AS s"
+    out
+}
+
+/// The result of a membership subquery can be filtered in combination
+/// with other annotations, including disjunction and negation.
+pub fn SummaryQuery.member_of(q: SummaryQuery, name: str, field: str, inner: SummaryQuery, selected: str)
+    -> SummaryQuery fails { bsqlite.Error } {
+    let left = summary_field(q,field)?
+    let right = summary_field(inner,selected)?
+    if (left.kind == .Text) != (right.kind == .Text) { fail bsqlite.Error.Mismatch }
+    let out = q.clone()
+    let lhs = db_name(left.name)?
+    let rhs = db_name(right.name)?
+    let label = db_name(name)?
+    let nested = summary_nested(inner,mut out.args)?
+    summary_register(mut out,Field { name: name.clone(), kind: .Boolean, nullable: true })?
+    out.sql = "SELECT s.*, s.$lhs IN (SELECT i.$rhs FROM ($nested) AS i) AS $label FROM (${q.sql}) AS s"
+    if !out.roots.is_empty() { out.roots.push(name.clone()) }
+    summary_scalar_count(mut out,q)
+    out
+}
+
+/// GROUP BY select ordinals. Useful when a key is an expression with
+/// bound parameters or a column that would otherwise be ambiguous.
+pub fn SummaryQuery.group_at(q: SummaryQuery, keys: [str], measures: [(str, Metric)])
+    -> SummaryQuery fails { bsqlite.Error, DbFunctionError } {
+    if keys.len == 0 { fail bsqlite.Error.Usage }
+    let source = q.clone()
+    // Bypass the specialised join rewrite, which emits qualified keys.
+    source.count_plan = .None
+    let out = source.group(keys,measures)?
+    let names: Vec<str> = []
+    let positions: Vec<str> = []
+    for i in 0..keys.len {
+        names.push(db_name(summary_field(q,keys[i])?.name)?)
+        positions.push("${i + 1}")
+    }
+    let part = std.text.join(names,", ")
+    let suffix = " GROUP BY $part"
+    if !out.sql.ends_with(suffix) { fail bsqlite.Error.Usage }
+    let statement = out.sql[0..out.sql.len()-suffix.len()]
+    let ordinals = std.text.join(positions,", ")
+    out.sql = "$statement GROUP BY $ordinals"
+    out
+}
+
+/// ORDER BY field expressions need not be included in the projection.
+/// Numeric and text functions share the normal expression type checks.
+pub fn SummaryQuery.order_expression(q: SummaryQuery, value: DbExpr, descending: bool = false)
+    -> SummaryQuery fails { bsqlite.Error, DbFunctionError } {
+    let out = q.clone()
+    let expr = metric_scalar(q,value,q.names,mut out.args)?
+    let direction = if descending { "DESC" } else { "ASC" }
+    out.sql = "SELECT * FROM (${q.sql}) AS s ORDER BY ${expr.sql} $direction"
+    out.ordering = []
+    summary_scalar_count(mut out,q)
+    out
+}
+
+/// Resolve a registered field transform on an aggregate without creating
+/// a visible annotation. The lookup is scoped to a single field and plan.
+pub fn SummaryQuery.order_transform(q: SummaryQuery, path: str, column: str, name: str, fn_name: DbFn,
+    argument: DbExpr) -> SummaryQuery fails { bsqlite.Error, DbFunctionError } {
+    let (key,descending) = window_key(path)
+    let _ = db_name(name)?
+    if key != "${column}__$name" { fail bsqlite.Error.Usage }
+    q.order_expression(DbExpr.field(column).pair(fn_name,argument),descending)?
+}
+
+pub enum SummaryTime { Date, DateTime, DateTimeHour, TimeHour, UnixNanoseconds }
+
+/// Database-clock defaults are evaluated in the same statement as the
+/// reduction. UTC timestamps and calendar fields use ISO 8601 text.
+pub fn SummaryQuery.database_time(q: SummaryQuery, alias: str, kind: SummaryTime)
+    -> SummaryQuery fails { bsqlite.Error } {
+    let out = q.clone()
+    let label = db_name(alias)?
+    let expr = match kind {
+        .Date => "date('now')",
+        .DateTime => "strftime('%Y-%m-%dT%H:%M:%S','now')",
+        .DateTimeHour => "strftime('%Y-%m-%dT%H:00:00','now')",
+        .TimeHour => "strftime('%H:00:00','now')",
+        .UnixNanoseconds => "(CAST(strftime('%s','now') AS INTEGER) * 1000000000 + CAST(substr(strftime('%f','now'),4,3) AS INTEGER) * 1000000)",
+    }
+    let field: FieldKind = if kind is .UnixNanoseconds { .Integer } else { .Text }
+    summary_register(mut out,Field { name: alias.clone(), kind: field })?
+    out.sql = "SELECT s.*, $expr AS $label FROM (${q.sql}) AS s"
+    if !out.roots.is_empty() { out.roots.push(alias.clone()) }
+    summary_scalar_count(mut out,q)
+    out
+}
+
+/// A generic foreign key stores an object id and a discriminator, rather
+/// than a database FK to a single table. Filter the target *inside* the
+/// LEFT JOIN to preserve owners without matches and prevent id collisions.
+pub fn DbRelation.generic_reverse(owner: Model, name: str, child: Model, object_id: str,
+    discriminator: str, type_id: str) -> DbRelation fails { bsqlite.Error } {
+    prefetch_name(name)?
+    if owner.field(name).is_some() || object_id == discriminator { fail bsqlite.Error.Usage }
+    let .Some(key) = child.field(object_id) else { fail bsqlite.Error.Usage }
+    let .Some(kind) = child.field(discriminator) else { fail bsqlite.Error.Usage }
+    if key.kind != .Integer || kind.kind == .Boolean { fail bsqlite.Error.Mismatch }
+    let _ = db_bound(kind.kind,type_id)?
+    DbRelation { owner: owner.clone(), target: child.clone(), name: name.clone(),
+        edge: .Reverse(object_id.clone(),key.unique), scope: Q.compare(discriminator,.Eq,type_id) }
+}
+
+/// A backend hook may choose a new typed reduction or delegate to the
+/// supplied reduction. It cannot inject SQL fragments or raw arguments.
+pub struct MetricImplementation {
+    pub metric: Metric,
+    pub lowercase: bool = false,
+}
+
+pub fn SummaryQuery.annotate_with(q: SummaryQuery, name: str, original: Metric,
+    implementation: |DbDialect,Metric| -> MetricImplementation from { implementation })
+    -> SummaryQuery fails { bsqlite.Error,DbFunctionError } {
+    let chosen = implementation(.SQLite,original)
+    if !chosen.lowercase { return q.annotate([(name.clone(),chosen.metric.clone())])? }
+    if q.roots.is_empty() || chosen.metric.steps.len() != 1 { fail bsqlite.Error.Usage }
+    let .Reduce(input) = chosen.metric.steps[0] else { fail bsqlite.Error.Usage }
+    let out = SummaryQuery { sql:"",args:q.args.clone() }
+    let columns: Vec<str> = []
+    for field in q.roots {
+        summary_register(mut out,summary_field(q,field)?,q.reals.contains(field))?
+        columns.push(db_name(field)?)
+    }
+    let partition = std.text.join(columns,", ")
+    let stats = SummaryStats { partition:"PARTITION BY $partition" }
+    let term = metric_compile(q,chosen.metric,q.roots,mut out.args,mut stats)?
+    let function = metric_function(input.op)
+    if !term.sql.starts_with("$function(") || !stats.values.is_empty() { fail bsqlite.Error.Usage }
+    let lower = std.text.ascii_lower_str(function)
+    let remainder = term.sql[function.len()..term.sql.len()]
+    summary_output(mut out,name,term.kind)?
+    let label = db_name(name)?
+    out.sql = "SELECT $partition, $lower$remainder AS $label FROM (${q.sql}) AS s GROUP BY $partition"
+    out
+}

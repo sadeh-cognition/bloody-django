@@ -1,0 +1,79 @@
+namespace briar
+
+/// User-defined functions can withhold empty-set metadata. Such an
+/// expression, or a database-dependent fallback, forces a real query.
+pub enum EmptyMetric { Inferred(Metric), Opaque(Metric), ClockDefault(Metric,SummaryTime) }
+
+pub fn Metric.coalesced(values: [Metric]) -> Metric fails { bsqlite.Error } {
+    if values.len < 2 { fail bsqlite.Error.Usage }
+    let metric = Metric { steps:[] }
+    for value in values { metric.steps.append_cloned(value.steps) }
+    metric.steps.push(.Apply(.Coalesce,values.len))
+    metric
+}
+
+priv fn agg_known_empty(metric: Metric) -> Option<bsqlite.OwnedVal> {
+    let stack: Vec<bsqlite.OwnedVal> = []
+    for step in metric.steps {
+        match step {
+            .Reduce(input) => {
+                if input.op == .Count { stack.push(.Int(0)) } else { stack.push(.Null) }
+            }
+            .Scalar(expr) => {
+                if expr.steps.len() != 1 { return .None }
+                let .Value(v) = expr.steps[0] else { return .None }
+                stack.push(v.clone())
+            }
+            .Apply(op,n) => {
+                if op != .Coalesce || n > stack.len() { return .None }
+                let chosen: bsqlite.OwnedVal = .Null
+                for _ in 0..n {
+                    let v = stack.pop() ?? return .None
+                    if !(v is .Null) { chosen = v.clone() }
+                }
+                stack.push(move chosen)
+            }
+        }
+    }
+    if stack.len() != 1 { return .None }
+    let result = stack.pop() ?? return .None
+    .Some(result)
+}
+
+/// Summarize an explicit none() selection. Validate the query even when
+/// every value can be computed without touching the connection.
+pub fn SummaryQuery.aggregate_none(q: SummaryQuery, mut conn: DatabaseWrapper, mut db: bsqlite.Database,
+    specs: [(str,EmptyMetric)]) -> Vec<(str,bsqlite.OwnedVal)>
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,DbFunctionError } {
+    let terms: Vec<(str,Metric)> = []
+    let inferred: Vec<(str,bsqlite.OwnedVal)> = []
+    for (name,spec) in specs {
+        let term = match spec {
+            .Inferred(value) => {
+                if agg_known_empty(value) is .Some(v) { inferred.push((name.clone(),v.clone())) }
+                value.clone()
+            }
+            .Opaque(value) => value.clone(),
+            .ClockDefault(value,_) => value.clone(),
+        }
+        if name.is_empty() { fail bsqlite.Error.Usage }
+        terms.push((name.clone(),move term))
+    }
+    let plan = q.filter(Q.one_of("id",[]))?.group([],terms)?
+    if inferred.len() == specs.len { return inferred }
+    let columns: Vec<str> = []
+    for i in 0..specs.len {
+        let (key,spec) = specs[i].clone()
+        if spec is .ClockDefault(_,kind) {
+            let time = "_clock_$i"
+            let resolved = "_fallback_$i"
+            plan = plan.database_time(time,kind)?.compute(resolved,DbExpr.field(key).pair(.Coalesce,DbExpr.field(time)))?
+            columns.push(move resolved)
+        } else { columns.push(key.clone()) }
+    }
+    let .Some(rows) = plan.project(columns)?.select_logged(mut conn,mut db)? else { fail bsqlite.Error.Usage }
+    if rows.rows.len() != 1 { fail bsqlite.Error.Mismatch }
+    let result: Vec<(str,bsqlite.OwnedVal)> = []
+    for i in 0..specs.len { result.push((specs[i].0.clone(),rows.rows[0].vals[i].clone())) }
+    result
+}

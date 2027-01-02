@@ -100,3 +100,13 @@ tests of explicit raw SQL expressions.
 
 The combined 180 replacements at this step passed fresh Linux SQLite
 release and ASan runs with zero skipped, cached or refused cases.
+
+[Aggregation](../framework/sql_aggregation_tests.blood) replaces 91 checks
+across aggregation and aggregation_regress. New SummaryQuery operations
+cover grouped and filtered metrics, projected aliases, nested membership,
+computed ordering and query logging. The SQLite implementation uses a
+distinct semijoin for nested membership. Fixtures use integer cents and
+nanosecond durations. These conversions test the selected results, leaving
+arbitrary decimal precision and other backends outside this evidence.
+All 271 replacements through this batch passed fresh release and ASan
+runs. A full workspace type check also passed.

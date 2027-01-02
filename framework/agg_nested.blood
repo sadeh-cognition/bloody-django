@@ -1,0 +1,158 @@
+namespace briar
+
+// Two levels of subqueries need distinct correlation scopes. A lookup
+// joins the innermost columns to the outermost query while the middle
+// relation is tested for membership of the inner projection.
+pub enum MembershipSummary { Exists, Count(str) }
+
+priv fn agg_outer_equality(outer: SummaryQuery, outer_key: str, inner: SummaryQuery,
+    inner_key: str, nested: bool, unequal: bool) -> str fails { bsqlite.Error } {
+    let a = summary_field(outer,outer_key)?
+    let b = summary_field(inner,inner_key)?
+    if (a.kind == .Text) != (b.kind == .Text) { fail bsqlite.Error.Mismatch }
+    let left = db_name(a.name)?
+    let right = db_name(b.name)?
+    let op = if unequal { "<>" } else { "=" }
+    let source = if nested { "n" } else { "i" }
+    "$source.$right $op s.$left"
+}
+
+pub fn SummaryQuery.nested_membership(q: SummaryQuery, alias: str, middle: SummaryQuery, field: str,
+    inner: SummaryQuery, selected: str, on: [(str,str)], reduction: MembershipSummary,
+    exclude_equal: [(str,str)] = []) -> SummaryQuery fails { bsqlite.Error } {
+    let left = summary_field(middle,field)?
+    let right = summary_field(inner,selected)?
+    if (left.kind == .Text) != (right.kind == .Text) || on.len == 0 { fail bsqlite.Error.Usage }
+    let out = q.clone()
+    let label = db_name(alias)?
+    let lhs = db_name(left.name)?
+    let rhs = db_name(right.name)?
+    let mid = summary_nested(middle,mut out.args)?
+    let nested = summary_nested(inner,mut out.args)?
+    // Decorrelate the second-level reference into a DISTINCT semijoin.
+    // Group the membership key with its correlation keys to retain IN
+    // semantics even when the inner dataset contains duplicate matches.
+    let predicates: Vec<str> = []
+    let columns: Vec<str> = [rhs.clone()]
+    for (x,y) in on {
+        let field = db_name(summary_column(inner,y)?)?
+        if !columns.contains(field) { columns.push(field.clone()) }
+        predicates.push(agg_outer_equality(q,x,inner,y,true,false)?)
+    }
+    let keys = std.text.join(columns,", ")
+    let source = "($mid) AS i JOIN (SELECT DISTINCT $keys FROM ($nested) AS matches) AS n ON i.$lhs = n.$rhs"
+    for (x,y) in exclude_equal { predicates.push(agg_outer_equality(q,x,middle,y,false,true)?) }
+    let condition = std.text.join(predicates," AND ")
+    let expr = match reduction {
+        .Exists => "EXISTS (SELECT 1 FROM $source WHERE $condition)",
+        .Count(key) => {
+            let count = db_name(summary_column(middle,key)?)?
+            "(SELECT COUNT(i.$count) FROM $source WHERE $condition)"
+        }
+    }
+    let kind: FieldKind = if reduction is .Exists { .Boolean } else { .Integer }
+    summary_register(mut out,Field { name:alias.clone(),kind })?
+    out.sql = "SELECT s.*, $expr AS $label FROM (${q.sql}) AS s"
+    if !out.roots.is_empty() { out.roots.push(alias.clone()) }
+    summary_scalar_count(mut out,q)
+    out
+}
+
+/// Select the first grouped count whose conditional expression reads
+/// fields of the parent row. Filtering inside the reduction preserves
+/// zero for a nonmatching group and NULL for an empty relation.
+pub fn SummaryQuery.lookup_count(q: SummaryQuery, alias: str, inner: SummaryQuery, selected: str,
+    groups: [str], on: [(str,str)], order: [str] = []) -> SummaryQuery fails { bsqlite.Error } {
+    if groups.len == 0 || on.len == 0 { fail bsqlite.Error.Usage }
+    let out = q.clone()
+    let label = db_name(alias)?
+    let col = db_name(summary_column(inner,selected)?)?
+    let source = summary_nested(inner,mut out.args)?
+    let predicates: Vec<str> = []
+    for (x,y) in on { predicates.push(agg_outer_equality(q,x,inner,y,false,false)?) }
+    let predicate = std.text.join(predicates," AND ")
+    let keys: Vec<str> = []
+    for key in groups {
+        let field = db_name(summary_column(inner,key)?)?
+        keys.push("i.$field")
+    }
+    let grouping = std.text.join(keys,", ")
+    let terms: Vec<str> = []
+    for term in order {
+        let (key,descending) = window_key(term)
+        let field = db_name(summary_column(inner,key)?)?
+        if !keys.contains("i.$field") { fail bsqlite.Error.Usage }
+        let dir = if descending { "DESC" } else { "ASC" }
+        terms.push("i.$field $dir")
+    }
+    let ordering = std.text.join(terms,", ")
+    let suffix = if terms.is_empty() { "" } else { " ORDER BY $ordering" }
+    let query = "SELECT COUNT(CASE WHEN $predicate THEN i.$col END) FROM ($source) AS i GROUP BY $grouping$suffix LIMIT 1"
+    summary_register(mut out,Field { name:alias.clone(),kind:.Integer,nullable:true })?
+    out.sql = "SELECT s.*, ($query) AS $label FROM (${q.sql}) AS s"
+    if !out.roots.is_empty() { out.roots.push(alias.clone()) }
+    summary_scalar_count(mut out,q)
+    out
+}
+
+/// Fuse a forward FK, a required scalar lookup and an M2M count. The
+/// scalar expression is computed at the joined relation level, before
+/// the outer filter and aggregation. Group by every projected column.
+pub fn Model.required_lookup_count(model: Model, related: DbRelation, target: Model,
+    on: [(str,str)], selected: str, alias: str, many: DbRelation, count_name: str)
+    -> SummaryQuery fails { bsqlite.Error } {
+    let .Forward(fk) = related.edge else { fail bsqlite.Error.Usage }
+    let .Through(link) = many.edge else { fail bsqlite.Error.Usage }
+    if on.len == 0 || related.owner != model || many.owner != model || !related.scope.is_empty() ||
+        !many.scope.is_empty() { fail bsqlite.Error.Usage }
+    let output = model.objects().summaries()?
+    let reference = model.objects().summaries()?.join(related)?
+    let main = db_name(model.table)?
+    let joined = db_name(related.target.table)?
+    let lookup = db_name(target.table)?
+    let through = db_name(link.link.table)?
+    let from = model.column(fk)?
+    let left = link.link.column(link.local)?
+    let right = link.link.column(link.remote)?
+    let key = target.column(selected)?
+    let .Some(field) = target.field(selected) else { fail bsqlite.Error.Usage }
+    let name = db_name(alias)?
+    let count = db_name(count_name)?
+    let prefix = "${related.name}__"
+    let conditions: Vec<str> = []
+    for (x,y) in on {
+        let outer = summary_field(reference,x)?
+        let .Some(inner) = target.field(y) else { fail bsqlite.Error.Usage }
+        if (outer.kind == .Text) != (inner.kind == .Text) { fail bsqlite.Error.Mismatch }
+        let a = if outer.name.starts_with(prefix) {
+            let column = related.target.column(outer.name[prefix.len()..outer.name.len()])?
+            "r.$column"
+        } else {
+            let column = model.column(outer.name)?
+            "s.$column"
+        }
+        let b = target.column(y)?
+        conditions.push("i.$b = $a")
+    }
+    let predicate = std.text.join(conditions," AND ")
+    let scalar = "(SELECT i.$key FROM $lookup AS i WHERE $predicate LIMIT 1)"
+    let names: Vec<str> = []
+    let keys: Vec<str> = []
+    for n in output.names {
+        let column = model.column(n)?
+        names.push("s.$column")
+        keys.push("b.$column")
+    }
+    names.push("$scalar AS $name")
+    keys.push("b.$name")
+    let projection = std.text.join(names,", ")
+    let grouping = std.text.join(keys,", ")
+    summary_register(mut output,Field { name:alias.clone(),kind:field.kind.clone() })?
+    summary_register(mut output,Field { name:count_name.clone(),kind:.Integer })?
+    let forward = "SELECT $projection FROM $main AS s LEFT JOIN $joined AS r ON s.$from = r.id"
+    output.sql = "SELECT b.*, COUNT(l.$right) AS $count FROM ($forward) AS b LEFT JOIN $through AS l ON l.$left = b.id WHERE b.$name IS NOT NULL GROUP BY $grouping"
+    output.count_plan = .None
+    output.sources = []
+    output.roots = []
+    output
+}
