@@ -1,0 +1,152 @@
+namespace briar
+
+/// Focused Django tz tag library. Accept trusted templates only. Keep
+/// datetimes typed until filters and local-time conversion are complete.
+pub enum ZonedItem { Moment(ZonedDateTime), Zone(TimeZone), Text(str), Null }
+
+pub struct ZonedTemplate {
+    pub scope: ZoneContext,
+    pub pattern: str = "c",
+    priv bindings: Map<str,ZonedItem> = Map.new(),
+}
+
+pub fn ZonedTemplate.new(scope: ZoneContext) -> ZonedTemplate { ZonedTemplate { scope: scope.clone() } }
+
+pub fn ZonedTemplate.set(mut ctx: ZonedTemplate,name: str,item: ZonedItem) {
+    let _ = ctx.bindings.insert(name.clone(),item.clone())
+}
+
+priv fn ZonedTemplate.zone(ctx: ZonedTemplate,key: str) -> Option<TimeZone> needs { std.sys.Fs } {
+    if template_literal(key) is .Some(literal) { return .Some(zoneinfo(literal.text) ?? return .None) }
+    match ctx.bindings.lookup(key) {
+        .Some(.Zone(tz)) => .Some(tz.clone()),
+        .Some(.Text(name)) => .Some(zoneinfo(name) ?? return .None),
+        _ => .None,
+    }
+}
+
+priv fn zoned_syntax(message: str) -> TemplateDiagnostic { TemplateDiagnostic { message: message.clone() } }
+
+priv fn zoned_render_date(dt: ZonedDateTime,pattern: str,zone: TimeZone) -> str fails { TemplateDiagnostic } {
+    format_datetime(dt,pattern,zone) ?? fail zoned_syntax("Invalid date format")
+}
+
+priv fn ZonedTemplate.variable(ctx: ZonedTemplate,expression: str,convert: bool) -> str
+        needs { std.sys.Fs } fails { TemplateDiagnostic } {
+    let bad = zoned_syntax("Invalid time zone expression")
+    let parts = template_split(expression,'|') ?? fail bad
+    if parts.is_empty() || parts[0].is_empty() { fail bad }
+    let item = ctx.bindings.lookup(parts[0]) ?? .Text("")
+    let implicit = convert
+    for i in 1..parts.len() {
+        let terms = template_split(parts[i],':') ?? fail bad
+        if terms.len() > 2 || terms.is_empty() { fail bad }
+        let name = terms[0].clone()
+        if name == "date" || name == "time" {
+            if terms.len() != 2 { fail bad }
+            let pattern = template_literal(terms[1]) ?? fail bad
+            if item is .Moment(dt) {
+                let current = ctx.scope.current()
+                let source = if implicit && dt.is_aware() { localtime(dt,current) ?? fail bad } else { dt.clone() }
+                item = .Text(zoned_render_date(source,pattern.text,current)?)
+            } else { item = .Text("") }
+        } else {
+            let zone = match name {
+                "localtime" => ctx.scope.current(),
+                "utc" => TimeZone.utc(),
+                "timezone" => {
+                    if terms.len() != 2 { fail bad }
+                    ctx.zone(terms[1]) ?? return ""
+                },
+                _ => fail bad,
+            }
+            if name != "timezone" && terms.len() != 1 { fail bad }
+            let .Moment(value) = item else { return "" }
+            let aware = if value.is_naive() { make_aware(value,ctx.scope.default_zone()) ?? return "" } else { value.clone() }
+            item = .Moment(localtime(aware,zone) ?? return "")
+            implicit = false
+        }
+    }
+    let text = match item {
+        .Text(value) => value.clone(),
+        .Zone(zone) => zone.name(),
+        .Null => "None",
+        .Moment(value) => {
+            let tz = ctx.scope.current()
+            let actual = if implicit && value.is_aware() { localtime(value,tz) ?? fail bad } else { value.clone() }
+            zoned_render_date(actual,ctx.pattern,tz)?
+        },
+    }
+    html_escape(text)
+}
+
+priv enum ZonedBlock { Zone(ZoneContext), Local(bool) }
+
+pub fn ZonedTemplate.render(ctx: ZonedTemplate,source: str,request_context: bool = false) -> str
+        needs { std.sys.Fs,std.sys.Clock } fails { TemplateDiagnostic } {
+    let bad = zoned_syntax("Invalid time zone block")
+    if source.len() > 1048576 { fail bad }
+    let state = ctx.clone()
+    if request_context { state.set("TIME_ZONE",.Text(state.scope.current().name())) }
+    let stack: Vec<ZonedBlock> = []
+    let local = state.scope.use_tz
+    let out = ""
+    for token in template_lex(source) {
+        match token.kind {
+            .Text => out.push(token.contents),
+            .Variable => out.push(state.variable(token.contents,local)?),
+            .Comment => {},
+            .Block => {
+                let words = token.split_contents() ?? fail bad
+                if words.is_empty() { fail bad }
+                match words[0] {
+                    "load" => { if words.len() != 2 || words[1] != "tz" { fail bad } },
+                    "localtime" => {
+                        if words.len() > 2 || stack.len() >= 32 { fail bad }
+                        stack.push(.Local(local))
+                        if words.len() == 1 || words[1] == "on" { local = true }
+                        else if words[1] == "off" { local = false }
+                        else { fail bad }
+                    },
+                    "endlocaltime" => {
+                        let .Local(before) = stack.pop() ?? fail bad else { fail bad }
+                        if words.len() != 1 { fail bad }
+                        local = before
+                    },
+                    "timezone" => {
+                        if words.len() != 2 || stack.len() >= 32 { fail bad }
+                        let next = state.zone(words[1])
+                        let current = state.bindings.lookup(words[1])
+                        if next.is_none() && !(current is .Some(.Null)) && words[1] != "None" { fail bad }
+                        stack.push(.Zone(state.scope.clone()))
+                        state.scope = state.scope.override(next)
+                    },
+                    "endtimezone" => {
+                        let .Zone(before) = stack.pop() ?? fail bad else { fail bad }
+                        if words.len() != 1 { fail bad }
+                        state.scope = before.clone()
+                    },
+                    "get_current_timezone" => {
+                        if words.len() != 3 || words[1] != "as" {
+                            let args = std.text.join(words,"', '")
+                            fail zoned_syntax("'get_current_timezone' requires 'as variable' (got ['$args'])")
+                        }
+                        state.set(words[2],.Text(state.scope.current().name()))
+                    },
+                    "now" => {
+                        if words.len() != 2 { fail bad }
+                        let pattern = template_literal(words[1]) ?? fail bad
+                        let now = state.scope.now() ?? fail bad
+                        let tz = state.scope.current()
+                        let display = if now.is_aware() { localtime(now,tz) ?? fail bad } else { now.clone() }
+                        out.push(html_escape(zoned_render_date(display,pattern.text,tz)?))
+                    },
+                    _ => fail bad,
+                }
+            },
+        }
+        if out.len() > 4194304 { fail bad }
+    }
+    if !stack.is_empty() { fail bad }
+    out
+}
