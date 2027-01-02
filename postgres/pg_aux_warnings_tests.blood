@@ -1,0 +1,89 @@
+namespace briar
+
+// Adapted from tests/backends/tests.py and tests/postgres_tests/test_aggregates.py
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django. The line numbers designate the operation
+// immediately following capture creation. The assertions read each actual
+// line independently to catch stale or misattributed locations.
+
+priv fn pg_aux_check_source(event: PgDiagnostic,operation: str) needs { std.sys.Fs }
+    fails { std.sys.IoError,std.Malformed } {
+    assert event.filename == "pg_aux_warnings_tests.blood"
+    let lines = std.sys.Fs.read_text(event.filename)?.split("\n")
+    assert event.line > 0 && event.line <= lines.len()
+    assert std.text.trim(lines[event.line-1]) == operation
+}
+
+test "postgres backends.tests.BackendTestCase.test_queries_limit" {
+    provide { std.sys.Host } {
+        let backend = PgBackend.open(pg_session_url(),PgSessionSettings { log_queries: true,queries_limit: 3 })?
+        defer PgBackend.close(move backend)
+        let primary = backend.session()
+        defer backend.finish(move primary)
+        let _ = backend.query(mut primary,"SELECT 0")?
+        let copy = backend.session()
+        defer backend.finish(move copy)
+        let init = backend.cursor(mut copy)?
+        init.close()
+        assert copy.backend_pid().is_some() && copy.backend_pid() != primary.backend_pid()
+        copy.reset_queries()
+        let first = backend.cursor(mut copy)?
+        assert backend.execute(mut copy,first,"SELECT 1")?.scalar()? == "1"
+        assert backend.execute(mut copy,first,"SELECT 2")?.scalar()? == "2"
+        first.close()
+        let before = PgWarningSite.read("pg_aux_warnings_tests.blood",35)?.capture()
+        let these = copy.logged_queries(mut before)
+        assert these.len() == 2 && before.events.is_empty()
+        let next = backend.cursor(mut copy)?
+        assert backend.execute(mut copy,next,"SELECT 3")?.scalar()? == "3"
+        assert backend.execute(mut copy,next,"SELECT 4")?.scalar()? == "4"
+        next.close()
+        let after = PgWarningSite.read("pg_aux_warnings_tests.blood",42)?.capture()
+        let recent = copy.logged_queries(mut after)
+        assert recent.len() == 3 && recent == ["SELECT 2","SELECT 3","SELECT 4"]
+        assert after.events.len() == 1
+        let event = after.events[0]
+        assert event.category == .UserWarning
+        assert event.message == "Limit for query logging exceeded, only the last 3 queries will be returned."
+        pg_aux_check_source(event,"let recent = copy.logged_queries(mut after)")?
+        assert primary.query_log().statements == ["SELECT 0"]
+    }
+}
+
+test "postgres postgres_tests.test_aggregates.TestGeneralAggregate.test_ordering_warns_of_deprecation" {
+    provide { std.sys.Host } {
+        let pool = pg_metric_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            defer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                let query = pg_metric_setup(.General)?
+                let metric = PgMetric { op: .ArrayAgg,source: .Field("integer_field") }
+                let descending = PgOrder.by("-integer_field")
+                let warnings = PgWarningSite.read("pg_aux_warnings_tests.blood",65)?.capture()
+                metric.ordering([descending],mut warnings)?
+                let values = query.pg_measure("arrayagg",metric)?
+                assert values == PgSummary { alias: "arrayagg",value: .Some("[2,1,0,0]") }
+                assert warnings.events.len() == 1
+                let event = warnings.events[0]
+                assert event.category == .RemovedInDjango61Warning
+                assert event.message == "The ordering argument is deprecated. Use order_by instead."
+                pg_aux_check_source(event,"metric.ordering([descending],mut warnings)?")?
+            }
+        }
+    }
+}
+
+test "PostgreSQL deprecations retain the caller on conflicting aggregate orderings" {
+    provide { std.sys.Host } {
+        let metric = PgMetric { op: .ArrayAgg,source: .Field("id"),order_by: [PgOrder.by("id")] }
+        let warnings = PgWarningSite.read("pg_aux_warnings_tests.blood",82)?.capture()
+        let result = try metric.ordering([PgOrder.by("-id")],mut warnings)
+        assert result is .Err(.Type("Cannot specify both order_by and ordering."))
+        assert warnings.events.len() == 1 && warnings.events[0].category == .RemovedInDjango61Warning
+        pg_aux_check_source(warnings.events[0],"let result = try metric.ordering([PgOrder.by(\"-id\")],mut warnings)")?
+        assert (try PgWarningSite.read("pg_aux_warnings_tests.blood",0)) is .Err(.Configuration(_))
+        assert (try PgWarningSite.read("pg_aux_warnings_tests.blood",999999)) is .Err(.Configuration(_))
+    }
+}

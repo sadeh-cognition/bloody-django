@@ -1,0 +1,91 @@
+namespace briar
+
+// Adapted from tests/postgres_tests/test_integration.py and integration_settings.py,
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django. The worker uses the real production
+// package in an isolated directory and receives no connection configuration.
+priv fn pg_integration_config() -> str {
+    r#"{"SECRET_KEY":"abcdefg","INSTALLED_APPS":["django.contrib.postgres"]}"#
+}
+
+test "postgres postgres_tests.test_integration.PostgresIntegrationTests.test_check" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("pg-app")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("project")?
+        std.sys.Fs.create_dir(root)?
+        for item in std.sys.Fs.list(".")? {
+            let name = item.name.clone()
+            if item.kind != .File || name.ends_with("_tests.blood") { continue }
+            if name == "package.lock" || name.ends_with(".blood") {
+                let data = std.sys.Fs.read_regular_bounded_nofollow(name,4194304)?
+                std.sys.Fs.write("$root/$name",data.view_of().to_vec())?
+            }
+        }
+        let worker = r#"namespace briar
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { pg_check() }
+}
+"#
+        std.sys.Fs.write("$root/worker.blood",std.bytes.of_str(worker))?
+        std.sys.Fs.write("$root/integration_settings.json",std.bytes.of_str(pg_integration_config()))?
+        let cmd = std.sys.command("blood")
+        let env: Vec<str> = []
+        for name in ["HOME","PATH","BLOOD_HOME","BLOOD_CACHE_DIR","BLOOD_CC","BLOOD_JOBS",
+            "XDG_DATA_HOME","XDG_CACHE_HOME","XDG_CONFIG_HOME","LD_LIBRARY_PATH","LIBRARY_PATH","CPATH","TMPDIR"] {
+            if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
+        }
+        cmd.env = .Some(move env)
+        cmd.cwd = root.clone()
+        cmd.args = ["run","--frozen","--offline","briar.main","--","check","--settings","integration_settings"]
+        cmd.timeout_ns = 180000000000
+        let result = std.sys.run_bytes(cmd,65536)?
+        assert !result.timed_out && !result.truncated
+        if !(result.status is .Code { code } && code == 0) {
+            std.sys.Stdio.write_err_bytes(result.stderr)?
+            fail PgCheckFailure.InvalidSettings
+        }
+        let out = std.text.from_utf8_lossy(result.stdout)
+        assert out.contains("PostgreSQL application registered.") && out.contains("System check identified no issues.")
+    }
+}
+
+test "PostgreSQL settings validate apps and model checks without a configured connection" {
+    let absent = try PgAppSettings.parse(std.bytes.of_str(r#"{"INSTALLED_APPS":[]}"#))
+    assert absent is .Err(.MissingKey)
+    let registry = PgTypeRegistry {}
+    let duplicate = PgAppSettings { installed_apps: ["django.contrib.postgres","briar.postgres"] }
+    assert (try duplicate.configure(mut registry)) is .Err(.DuplicateApp(_))
+    assert !registry.subscribed()
+    let config = PgAppSettings.parse(std.bytes.of_str(pg_integration_config()))?
+    let model = PgModelRules { name: "Legacy",members: [PgModelMember { name: "old",kind: .Removed(.Json) }] }
+    let issues = config.check(mut registry,[model])?
+    assert registry.subscribed() && issues.len() == 1
+    assert issues[0].id == "fields.E904"
+    let none = PgAppSettings { installed_apps: [] }
+    none.configure(mut registry)?
+    assert !registry.subscribed()
+}
+
+test "PostgreSQL application can configure handlers before the first database opens" {
+    provide { std.sys.Host } {
+        let config = PgAppSettings.parse(std.bytes.of_str(pg_integration_config()))?
+        let registry = PgTypeRegistry {}
+        defer registry.uninstall()
+        assert config.check(mut registry)?.is_empty()
+        let pool = hs_test_pool()?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let tx = sql.Db.begin(.Deferred)?
+            errdefer { let _ = try sql.Db.rollback(tx) }
+            provide { sql.InTx(tx) } {
+                pg_types_test_setup()?
+                let handlers = registry.connection_created(.Some("default"))? ?? fail sql.Error.Decode
+                pg_assert_oids(handlers.hstore)
+                pg_assert_oids(handlers.citext)
+            }
+            sql.Db.rollback(tx)?
+        }
+    }
+}
