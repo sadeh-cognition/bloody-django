@@ -4,7 +4,7 @@ For the latest results, see the [live gap register](remaining.md) and [runtime t
 
 Run `python3 scripts/review_dashboard.py /path/to/new/review` in a verified checkout. Expand **Original 3,386 gaps** for current totals by feature, including the reason each definition remains open. Download `plan-methods.csv` for current source locations and `plan-progress.csv` for dependencies, checks and totals. The [frozen method list](../compatibility/audits/plan-baseline.csv) projects method and reference outcomes from the original combined open list at `e977d0a`. The [feature assignments](../compatibility/audits/plan-features.csv) use the directories below. Each method must map to exactly one named comparison or one open definition. Repeated bodies remain flagged in the named count.
 
-**Start two investigations now.** Prototype recoverable assertion frames and live locals in Blood, then check warning attribution and object lifetimes. In parallel, prepare a disposable Oracle 19–22 environment with Spatial. These two dependencies determine whether 55 definitions can be paired. The rest of the review can proceed while they are being resolved.
+**Original starting point.** Prototype recoverable assertion frames and live locals in Blood, then check warning attribution and object lifetimes. In parallel, prepare a disposable Oracle 19–22 environment with Spatial. These two dependencies determine whether 55 definitions can be paired. The rest of the review can proceed while they are being resolved.
 
 The [original 3,386 definitions](https://github.com/sadeh-cognition/bloody-django/blob/e977d0a/compatibility/reports/combined-outstanding.csv) are the scope of this plan. At [1c09a84](https://github.com/sadeh-cognition/bloody-django/tree/1c09a84), **3,245 have named Blood adaptations and 141 remain open**. Across Django, the corresponding totals are 16,661 named and 141 open out of 16,802 definitions. A name and a passing run are evidence for one comparison. Full feature parity also requires checking what applications can actually do.
 
@@ -22,7 +22,7 @@ Work from a clean revision. Preserve the tracked linker input and the fingerprin
 
 Join the earlier CSV to the current dashboard's `named-adaptations.csv` and `open-methods.csv` by the full defining method name. Require one match, identical upstream location and no duplicates. Keep all inherited executions in the evidence. Count their defining method once.
 
-**Audit the count before using it.** Of 1,448 original placeholders pending at the baseline, 1,445 now have adaptations. The three left are the tracing cases below. Of 1,159 repeated-helper findings pending then, 1,098 now have adaptations and 61 are open. Those findings already occur in the 3,386. The [14 names sharing seven bodies](../compatibility/reports/repeated-bodies.csv) are outside the 3,386. Review them separately because they also block the strict check.
+**Audit the count before using it.** Of 1,448 original placeholders pending at the baseline, 1,445 now have adaptations. The three left are the tracing cases below. Of 1,159 repeated-helper findings pending then, 1,098 now have adaptations and 61 are open. Those findings already occur in the 3,386. The [14 names sharing seven bodies](../compatibility/audits/shared-5083def.csv) are outside the 3,386. Review them separately because they also block the strict check.
 
 ## 2. Resolve the 141 open definitions
 

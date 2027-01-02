@@ -100,6 +100,15 @@ def panel(totals):
                     f'<td>{group["named"]} / {group["baseline"]}</td>'
                     f'<td>{group["open"]}</td><td>{", ".join(reasons) or "—"}</td></tr>')
     return f"""<details class="plan" id="plan"><summary>Original 3,386 gaps · {named:,} named · {opened:,} open</summary>
+    <p>See <a href="definition-verdicts.csv">each unresolved definition</a>,
+    <a href="runner-fixtures.csv">runner fixture omissions</a>,
+    <a href="nested-runner.csv">nested runner checks</a>,
+    <a href="helper-controls.csv">application callbacks</a> and
+    <a href="gis-consumer.csv">GIS decorator checks</a>. These checks grant no extra passes.</p>
+    <p>Review the <a href="shared-5083def.csv">14 former shared bodies</a>,
+    <a href="shallow-5083def.csv">41 other replacements</a> and
+    <a href="test-depth-review.csv">additional screening candidates</a>.
+    Each candidate needs comparison with its original assertions.</p>
     <p>These counts track the original plan. They exclude later additions to the inventory.
     Review <a href="plan-methods.csv">individual methods</a>,
     <a href="plan-progress.csv">dependencies and checks</a> and
@@ -132,7 +141,12 @@ def summary(out, revision, named, remaining, repeated, blocked):
         lines.append(f'| {row["order"]}. {row["feature"]} | {int(row["named"]):,} | {int(row["open"]):,} |')
     lines.extend([
         f'| Total | {sum(int(row["named"]) for row in groups):,} | {sum(int(row["open"]) for row in groups):,} |',
-        "", "## Production decision", "",
+        "", "## Additional review", "",
+        "See [definition-verdicts.csv](definition-verdicts.csv) for control evidence on all open definitions. "
+        "See [test-depth-review.csv](test-depth-review.csv) for a separate lexical review of named tests. "
+        "Neither adds passing methods.", "",
+        "## Production decision", "",
+        "The local qualification target is Linux with SQLite. External approval is pending.",
         "This run grants no deployment approval. Review independent security findings, the selected runtime, "
         "service objectives, target load and recovery results, monitoring and rollback with the operator.",
         "", "See the searchable review and its method-level CSV files for exact sources.", "",

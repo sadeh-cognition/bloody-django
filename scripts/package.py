@@ -52,7 +52,10 @@ PATTERNS = (
     "compatibility/reports/oracle-ports.json",
     "georuntime/*.blood", "georuntime/support/trace_entry.blood", "georuntime/typed_pointer.c",
     "compatibility/reports/georuntime-ports.json",
-    "applicability/*.blood",
+    "compatibility/audits/oracle-union/*/*",
+    "migrationwriter/*.blood", "migrationwriter/package.lock", "migrationwriter/README.md",
+    "depthchecks/*.blood", "depthchecks/*.md",
+    "applicability/*.blood", "applicability/observations.json",
     "runnerchecks/*.blood", "runnerchecks/reference.py",
     "controls/*.blood", "tracing/*.blood", "tracing/support/trace_entry.blood", "tracing/trace.py",
     "compatibility/reports/tracing-ports.json",
@@ -251,6 +254,8 @@ def main():
     check_reports(check_binary())
     subprocess.run([sys.executable, ROOT / "scripts/runtime_report.py", "--check"], check=True)
     subprocess.run([sys.executable, ROOT / "scripts/postgres_report.py"], check=True)
+    for script in ("check_dispositions.py", "check_runner_evidence.py", "audit_test_depth.py"):
+        subprocess.run([sys.executable, ROOT / "scripts" / script], check=True)
     if args.verify_only:
         print(f"Verified the executable and evidence for {len(files)} package inputs")
         return

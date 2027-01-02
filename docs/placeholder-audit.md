@@ -130,18 +130,12 @@ file and line, Django source link, number of uses and digest of the body
 after trimming indentation and trailing whitespace on each line. Sort by
 digest to compare the cases side by side.
 
-There are 14 named methods in seven groups at this checkpoint. They are
-already in the named total and separate from the open list. Equal text
-can be legitimate, especially if two names describe the same behavior.
-Other groups reuse a check where Django expects distinct actions or state
-changes. A different body can also be insufficient. Compare the upstream
-inputs, assertions and observable effects before accepting a port. The
-strict gate requires resolution of this queue as well as the open list.
-
-The [source comparison](../scripts/review_matches.py) found matching
-functions in all seven remaining pairs after removing names and docstrings.
-The following source details explain why they match. They remain visible
-in the review queue for independent inspection.
+At [5083def](../compatibility/audits/shared-5083def.csv), 14 named
+methods shared seven bodies. All seven original pairs have matching
+normalized Python syntax. Their [replacements](control-pairs.md) retain
+the original assertions and exercise different additional inputs or
+effects. The current review has zero identical bodies. The [depth
+screen](test-depth.md) tracks a separate class of weak evidence.
 
 | Django cases | What the original methods do |
 | --- | --- |

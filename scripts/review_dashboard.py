@@ -124,7 +124,7 @@ def render(out, revision, remaining, historical, repeated, named, probes=None, n
         rows.append([0, r["method"], r["status"], "framework/" + r["blood_file"], r["line"],
                      r["upstream"], r["django_sqlite"], r["django_postgres"], *probes.get(r["method"], ("", "", "")), details["audits"],
                      *[notes.get(r["method"], {}).get(key, "") for key in
-                       ("category", "detail", "constraint", "parents", "evidence")]])
+                       ("category", "detail", "constraint", "parents", "evidence", "classification")]])
     for r in historical:
         tab = {"placeholders": 1, "repetitions": 2, "literals": 5, "fixtures": 6, "rechecks": 7}[r["review"].split("-", 1)[0]]
         rows.append([tab, r["method"], r["status"], r["source"], r["line"], r["upstream"],
@@ -203,11 +203,22 @@ def main():
             detail = "MariaDB 10.11.14" + (" · previously " + previous if previous else "")
             probes[name] = ("passed", reason, detail)
     check_remaining.verify()
+    import check_dispositions
+    import audit_test_depth
+    if check_dispositions.REPORT.read_text() != check_dispositions.render():
+        raise ValueError("Stale control evidence")
+    if audit_test_depth.REPORT.read_text() != audit_test_depth.render()[0]:
+        raise ValueError("Stale test-depth review")
     notes = check_remaining.keyed(audits / "remaining-review.csv")
     plan = plan_progress.export(out, names, notes)
     render(out, rev, remaining, historical, repeated, names, probes, notes, plan)
     shutil.copyfile(audits / "remaining-review.csv", out / "remaining-review.csv")
     shutil.copyfile(audits / "helper-observations.csv", out / "helper-observations.csv")
+    for name in ("definition-verdicts", "runner-fixtures", "nested-runner", "helper-controls", "gis-consumer",
+                 "runner-evidence", "shared-5083def", "shallow-5083def", "test-depth-review"):
+        shutil.copyfile(audits / (name + ".csv"), out / (name + ".csv"))
+    for profile in ("xe", "free"):
+        shutil.copyfile(audits / "oracle-union" / profile / "union.json", out / f"union-{profile}.json")
     for name in (baseline, extended, selenium, py314):
         shutil.copyfile(audits / (name + ".csv"), out / (name + ".csv"))
     for name in ["discovery.csv", *(t + ".csv" for t in TABLES), *(s + ".json" for s in SUMMARIES)]:
@@ -241,11 +252,13 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:10px 
 <p>COUNTS. A named adaptation links a passing Blood test to a Django method. It does not establish full behavior or production readiness.</p>
 <p>OPENDETAILS <b>STRICTSTATUS</b></p>
 PLANPANEL
+<p><a href="definition-verdicts.csv">All roles and controls</a> · <a href="union-xe.json">XE vertex comparison</a> · <a href="union-free.json">Free vertex comparison</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-checkpoint.md">Linux and SQLite qualification</a></p>
 <p><a href="summary.md">Review summary</a> · <a href="open-methods.csv">Download open methods and evidence</a> · <a href="remaining-review.csv">Reasons and parent tests</a> · <a href="helper-observations.csv">Observed helper calls</a> · <a href="open-placeholders.csv">Open original placeholders</a> · <a href="area-summary.csv">Summary by area</a> · <a href="discovery.csv">Discovery review</a> · <a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="gettext-ports.json">GNU gettext</a> · <a href="docutils-ports.json">Admin docs</a> · <a href="smtp-ports.json">SMTP</a> · <a href="cli-ports.json">CLI</a> · <a href="images-ports.json">Images</a> · <a href="jinja-ports.json">Jinja</a> · <a href="yaml-ports.json">YAML</a> · <a href="watchman-ports.json">watchman</a> · <a href="oldsqlite-ports.json">SQLite 3.34</a> · <a href="mysql80-ports.json">MySQL 8.0.28</a> · <a href="geomysql-ports.json">Spatial MySQL</a> · <a href="tracing-ports.json">Blood traces</a> · <a href="georuntime-ports.json">GIS runtime</a> · <a href="oracle-ports.json">Oracle</a> · <a href="thirdparty-ports.json">Firebird and ClickHouse</a> · <a href="postgis-ports.json">PostGIS</a> · <a href="maria105-ports.json">MariaDB 10.5</a> · <a href="gdal39-ports.json">GDAL 3.10</a> · <a href="winpaths-ports.json">Windows paths</a> · <a href="zoned-ports.json">zoned</a> · <a href="memcached-ports.json">memcached</a> · <a href="redis-ports.json">redis</a> · <a href="mariadb-ports.json">mariadb</a> · <a href="changelist-ports.json">changelist</a> · <a href="arrays-ports.json">arrays</a> · <a href="docviews-ports.json">docviews</a> · <a href="hashers-ports.json">hashers</a> · <a href="annotations-ports.json">annotations</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="skips-42e6c3b.csv">Original skips</a> · <a href="expanded-42e6c3b.csv">Expanded replay</a> · <a href="selenium-42e6c3b.csv">Selenium</a> · <a href="py314-42e6c3b.csv">Python 3.14</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
 <nav aria-label="Report"><button>Open methods</button><button>Original placeholders</button><button>Repeated helpers</button><button>Current body review</button><button>Named adaptations</button><button>Literal checks</button><button>Fixture checks</button><button>Rechecked methods</button></nav>
 <p id="info"></p>
 <div class="line"><input type="search" id="search" aria-label="Search methods" placeholder="Search a test name or Blood file">
-<select id="area" aria-label="Test area"></select><select id="state" aria-label="Filter results"></select><select id="review" aria-label="Filter open methods by audit">
+<select id="area" aria-label="Test area"></select><select id="state" aria-label="Filter results"></select><select id="role" aria-label="Filter open methods by role"></select>
+<select id="review" aria-label="Filter open methods by audit">
 <option value="">All audit histories</option><option value="any">Flagged in any audit</option>
 <option value="placeholders">Original placeholders</option><option value="repetitions">Repeated helpers</option>
 <option value="literals">Literal checks</option><option value="fixtures">Fixture checks</option>
@@ -257,7 +270,7 @@ PLANPANEL
 <script>
 const data=DATA;
 const q=x=>document.getElementById(x), tabs=[...document.querySelectorAll('nav button')], per=35;
-const search=q('search'),area=q('area'),state=q('state'),review=q('review');
+const search=q('search'),area=q('area'),state=q('state'),role=q('role'),review=q('review');
 let which=0,page=0,source=[],filtered=[];
 function link(text,url){let a=document.createElement('a');a.textContent=text;if(url.startsWith('https://github.com/'))a.href=url;a.rel='noopener';a.target='_blank';return a}
 function show(){
@@ -270,7 +283,7 @@ function show(){
    a.append(link(r[1],r[5]));if(which===1||which===2||which===5||which===6||which===7)b.append(link(r[6],r[8]));else b.textContent=r[6];
    if(!which && r[12]){
      const section=document.createElement('details'), title=document.createElement('summary');
-     title.textContent=r[12]+' · '+r[13];
+     title.textContent=[r[17],r[12],r[13]].filter(Boolean).join(' · ');
      section.append(title);
      for(const text of [r[14],r[16],r[15]?'Parent tests · '+r[15]:'']){
        if(text){const p=document.createElement('p');p.textContent=text;section.append(p)}
@@ -303,12 +316,18 @@ function inReview(row){
 }
 function filter(){
  page=0;let term=search.value.toLowerCase().trim();
- filtered=source.filter(r=>inReview(r)&&(!term||[r[1],r[3],r[6],r[9],r[10],...r.slice(12)].join(' ').toLowerCase().includes(term))&&(!area.value||r[1].startsWith(area.value+'.'))&&
+ filtered=source.filter(r=>inReview(r)&&(!role.value||r[17]===role.value)&&(!term||[r[1],r[3],r[6],r[9],r[10],...r.slice(12)].join(' ').toLowerCase().includes(term))&&(!area.value||r[1].startsWith(area.value+'.'))&&
  (!state.value||(which===4?(state.value==='inspect'?r[7]==='Repeated body':r[6]===state.value):which?(state.value==='adapted')===(r[2]==='ported'):state.value==='expanded'?r[8]==='passed':state.value==='original'?(r[6]==='passed'||r[7]==='passed'):(state.value==='observed')===(r[6]==='passed'||r[7]==='passed'||r[8]==='passed'))));show()
 }
 function choose(index){
  which=index;tabs.forEach((b,i)=>b.setAttribute('aria-pressed',String(i===index)));source=data.filter(r=>r[0]===index);
  review.hidden=index!==0;review.value='';
+ role.hidden=index!==0;role.replaceChildren(new Option('All roles',''));
+ if(!index){
+  const groups=new Map();
+  for(const row of source)if(row[17])groups.set(row[17],1+(groups.get(row[17])||0));
+  for(const [name,n] of [...groups].sort((a,b)=>b[1]-a[1]))role.add(new Option(name+' ('+n+')',name));
+ }
  search.value='';area.replaceChildren(new Option('All test areas',''));state.replaceChildren(new Option('All results',''));
  for(let s of [...new Set(source.map(r=>r[1].split('.')[0]))].sort())area.add(new Option(s,s));
  state.disabled=index===3; if(index===4){for(const option of ['core','postgres','gis','gettext','docutils','smtp','cli','images','jinja','yaml','watchman','oldsqlite','mysql80','geomysql','postgis','thirdparty','oracle','georuntime','tracing','maria105','gdal39','winpaths','zoned','memcached','redis','mariadb','changelist','arrays','docviews','hashers','annotations','inspect'])state.add(new Option(option==='inspect'?'Needs review':option,option))} else if(index===3){} else if(index){state.add(new Option('Still open','open'));state.add(new Option('Adapted','adapted'))}
@@ -320,7 +339,7 @@ function choose(index){
  filter()
 }
 tabs.forEach((b,i)=>b.onclick=()=>choose(i));q('reset').onclick=()=>choose(which);
-area.onchange=state.onchange=review.onchange=search.oninput=filter;
+area.onchange=state.onchange=role.onchange=review.onchange=search.oninput=filter;
 q('prev').onclick=()=>{page--;show()};q('next').onclick=()=>{page++;show()};choose(0);
 </script></html>"""
 

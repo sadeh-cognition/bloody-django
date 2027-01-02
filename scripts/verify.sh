@@ -26,6 +26,8 @@ python3 scripts/test_cli_ports.py
 python3 scripts/test_optional_ports.py
 python3 scripts/test_platform_ports.py
 python3 scripts/test_control_pairs.py
+python3 scripts/test_pair_mutations.py
+python3 scripts/test_helper_controls.py
 python3 scripts/test_smtp_ports.py
 python3 scripts/test_gettext_controls.py
 python3 scripts/test_repeated_bodies.py
@@ -42,9 +44,15 @@ python3 scripts/check_runner_evidence.py
 python3 scripts/test_depth_screen.py
 python3 scripts/audit_test_depth.py
 python3 scripts/test_unconditional.py
+python3 scripts/test_dispositions.py
+python3 scripts/check_dispositions.py
 python3 scripts/test_project_workflow.py
 python3 compatibility/port_status.py --check-index
 python3 scripts/outstanding.py
+cd "$ROOT/migrationwriter"
+blood lint --frozen
+BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --engine native --release
+BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --engine native --asan
 cd "$ROOT/framework"
 blood --version | grep -F 'blood 0.0.26 '
 blood pkg fetch
@@ -74,6 +82,7 @@ python3 scripts/check_apps.py
 (cd compatibility && uv run --locked python -B ../scripts/check_project_workflow.py)
 python3 -B scripts/test_snapshot.py
 python3 -B scripts/check_snapshot.py
+python3 -B scripts/check_concurrent_writers.py
 if (( edge )); then
   python3 scripts/check_deployment.py
   python3 -B scripts/check_health_events.py
