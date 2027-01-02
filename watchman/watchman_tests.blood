@@ -1,0 +1,226 @@
+namespace briar
+
+// Adapted from tests/utils_tests/test_autoreload.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv service WatchmanHistory {
+    fn record(cause: Option<WatchmanFault>)
+    fn statuses() -> Vec<Option<WatchmanFault>>
+}
+
+priv layer WatchmanRecorder: WatchmanHistory {
+    let calls: std.sync.Mutex<Vec<Option<WatchmanFault>>> = std.sync.Mutex.new<Vec<Option<WatchmanFault>>>([])
+    fn record(cause: Option<WatchmanFault>) {
+        calls.with(|mut entries: Vec<Option<WatchmanFault>>| { entries.push(cause.clone()) })
+    }
+    fn statuses() -> Vec<Option<WatchmanFault>> {
+        calls.with(|mut entries: Vec<Option<WatchmanFault>>| -> Vec<Option<WatchmanFault>> { entries.clone() })
+    }
+}
+
+/// The original tests inject a failing provider, capability probe or version
+/// operation. The production client is required for successful live calls.
+@derive(Copy)
+priv enum WatchmanScenario { Offline, Missing, Old, RejectUpdates }
+priv layer WatchmanInjected(scene: WatchmanScenario): WatchmanQueries needs { WatchmanHistory } {
+    fn installed() -> bool { !(scene is .Missing) }
+
+    fn query(request: WatchmanRequest,timeout_ns: u64) -> WatchmanResponse fails { WatchmanFault } {
+        match request {
+            .Capability => {
+                assert timeout_ns == 100000000
+                if scene is .Offline { fail WatchmanFault.Transport }
+                if scene is .Old { return WatchmanResponse { version: "4.8.10" } }
+            },
+            .Version(cause) => {
+                WatchmanHistory.record(cause)
+                if scene is .Offline { fail WatchmanFault.Transport }
+                if scene is .RejectUpdates {
+                    assert cause == .Some(.Rejected("TestException"))
+                    return WatchmanResponse { version: "4.9.0" }
+                }
+            },
+            .Project(_) => {
+                if scene is .RejectUpdates { fail WatchmanFault.Rejected("TestException") }
+            },
+            _ => {},
+        }
+        fail WatchmanFault.Protocol
+    }
+}
+
+test "watchman utils_tests.test_autoreload.WatchmanReloaderTests.test_watch_glob_ignores_non_existing_directories_two_levels" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("app")?
+        std.sys.Fs.create_dir(root)?
+        let monitor = WatchmanMonitor { cwd: root.clone() }
+        assert monitor.watch_glob("$root/does_not_exist/more",["*"])? == .None
+    }
+}
+
+test "watchman utils_tests.test_autoreload.WatchmanReloaderTests.test_watch_glob_uses_existing_parent_directories" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("app")?
+        std.sys.Fs.create_dir(root)?
+        let monitor = WatchmanMonitor { cwd: root.clone() }
+        let call = monitor.watch_glob("$root/does_not_exist",["*"])? ?? fail WatchmanFault.Protocol
+        assert call.directory == root
+        assert call.name == "glob-parent-does_not_exist:$root"
+        assert call.expression.json() == "[\"anyof\",[\"match\",\"does_not_exist/*\",\"wholename\"]]"
+    }
+}
+
+test "watchman utils_tests.test_autoreload.WatchmanReloaderTests.test_watch_glob_multiple_patterns" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("app")?
+        std.sys.Fs.create_dir(root)?
+        let monitor = WatchmanMonitor { cwd: root.clone() }
+        let call = monitor.watch_glob(root,["*","*.py"])? ?? fail WatchmanFault.Protocol
+        assert call.directory == root
+        assert call.name == "glob:$root"
+        assert call.expression.json() == "[\"anyof\",[\"match\",\"*\",\"wholename\"],[\"match\",\"*.py\",\"wholename\"]]"
+    }
+}
+
+test "watchman utils_tests.test_autoreload.WatchmanReloaderTests.test_watched_roots_contains_files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("app")?
+        std.sys.Fs.create_dir(root)?
+        let file = "$root/existing_file.py"
+        std.sys.Fs.write(file,[])?
+        let monitor = WatchmanMonitor { cwd: "/" }
+        assert monitor.watched_roots([file.clone()])?.contains(root)
+    }
+}
+
+test "watchman utils_tests.test_autoreload.WatchmanReloaderTests.test_watched_roots_contains_directory_globs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("app")?
+        std.sys.Fs.create_dir(root)?
+        let monitor = WatchmanMonitor { cwd: "/" }
+        monitor.watch_dir(root,"*.py")?
+        assert monitor.watched_roots([])?.contains(root)
+    }
+}
+
+test "watchman utils_tests.test_autoreload.WatchmanReloaderTests.test_watched_roots_contains_sys_path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("app")?
+        std.sys.Fs.create_dir(root)?
+        let monitor = WatchmanMonitor { cwd: "/" }
+        assert !monitor.watched_roots([])?.contains(root)
+        monitor.search_path.push(root.clone())
+        assert monitor.watched_roots([])?.contains(root)
+    }
+}
+
+test "watchman utils_tests.test_autoreload.WatchmanReloaderTests.test_check_server_status" {
+    provide { std.sys.Host } {
+        let program = std.sys.Env.var("BRIAR_WATCHMAN_BIN") ?? fail WatchmanFault.Path
+        let socket = std.sys.Env.var("WATCHMAN_SOCK") ?? fail WatchmanFault.Path
+        let root = std.sys.Env.var("BRIAR_WATCHMAN_ROOT") ?? fail WatchmanFault.Path
+        provide { WatchmanCli(move program,move socket) } {
+            let monitor = WatchmanMonitor.from_environment(root)?
+            assert monitor.check_server_status()?
+        }
+    }
+}
+
+test "watchman utils_tests.test_autoreload.WatchmanReloaderTests.test_check_server_status_raises_error" {
+    provide { WatchmanRecorder,WatchmanInjected(.Offline) } {
+        let monitor = WatchmanMonitor { cwd: "/app" }
+        assert (try monitor.check_server_status()) == .Err(.Unavailable(.None))
+        assert WatchmanHistory.statuses() == [.None]
+    }
+}
+
+test "watchman utils_tests.test_autoreload.WatchmanReloaderTests.test_check_availability" {
+    provide { WatchmanRecorder,WatchmanInjected(.Offline) } {
+        let .Err(error) = try WatchmanMonitor.check_availability() else { assert false; return }
+        assert error == .Unreachable
+        assert error.message().contains("Cannot connect to the watchman service")
+    }
+}
+
+test "watchman utils_tests.test_autoreload.WatchmanReloaderTests.test_check_availability_lower_version" {
+    provide { WatchmanRecorder,WatchmanInjected(.Old) } {
+        let .Err(error) = try WatchmanMonitor.check_availability() else { assert false; return }
+        assert error == .Version
+        assert error.message() == "Watchman 4.9 or later is required."
+    }
+}
+
+test "watchman utils_tests.test_autoreload.WatchmanReloaderTests.test_pywatchman_not_available" {
+    provide { WatchmanRecorder,WatchmanInjected(.Missing) } {
+        let .Err(error) = try WatchmanMonitor.check_availability() else { assert false; return }
+        assert error == .Missing
+        assert error.message() == "pywatchman not installed."
+    }
+}
+
+test "watchman utils_tests.test_autoreload.WatchmanReloaderTests.test_update_watches_raises_exceptions" {
+    provide { std.sys.Host,WatchmanRecorder,WatchmanInjected(.RejectUpdates) } {
+        let tmp = std.r#test.TempDir.with_prefix("wm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("app")?
+        std.sys.Fs.create_dir(root)?
+        let monitor = WatchmanMonitor { cwd: root.clone() }
+        monitor.watch_dir(root,"*.py")?
+        assert (try monitor.update_watches()) == .Err(.Update(.Rejected("TestException")))
+        assert WatchmanHistory.statuses() == [.Some(.Rejected("TestException"))]
+    }
+}
+
+test "watchman utils_tests.test_autoreload.WatchmanReloaderTests.test_setting_timeout_from_environment_variable" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("DJANGO_WATCHMAN_TIMEOUT","10")
+        assert WatchmanMonitor.from_environment("/app")?.client_timeout == 10
+    }
+}
+
+test "Watchman live query uses project-relative clocks, glob and file filters with no duplicate events" {
+    provide { std.sys.Host } {
+        let program = std.sys.Env.var("BRIAR_WATCHMAN_BIN") ?? fail WatchmanFault.Path
+        let socket = std.sys.Env.var("WATCHMAN_SOCK") ?? fail WatchmanFault.Path
+        let fixture = std.sys.Env.var("BRIAR_WATCHMAN_ROOT") ?? fail WatchmanFault.Path
+        provide { WatchmanCli(move program,move socket) } {
+            WatchmanMonitor.check_availability()?
+            let tmp = std.r#test.TempDir.with_prefix("wm")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.join("app")?
+            assert root.starts_with("$fixture/")
+            std.sys.Fs.create_dir(root)?
+            let monitor = WatchmanMonitor.from_environment(root)?
+            monitor.watch_dir(root,"*.py")?
+            monitor.watch_dir(root,"*.html")?
+            monitor.watch_dir("$root/next","*.css")?
+            monitor.update_watches(["settings.ini","views.py"])?
+            assert monitor.tick()?.is_empty()
+            std.sys.Fs.write("$root/ignored.txt",[])?
+            std.sys.Fs.write("$root/views.py",[])?
+            std.sys.Fs.write("$root/settings.ini",[])?
+            std.sys.Fs.write("$root/form.html",[])?
+            std.sys.Fs.create_dir("$root/next")?
+            std.sys.Fs.write("$root/next/new.css",[])?
+            let changed = monitor.tick()?
+            changed.sort()
+            assert changed == ["$root/form.html","$root/next/new.css","$root/settings.ini","$root/views.py"]
+            assert monitor.tick()?.is_empty()
+            std.sys.Fs.write("$root/views.py",[112,97,115,115])?
+            monitor.update_watches(["settings.ini","views.py"])?
+            assert monitor.tick()? == ["$root/views.py"]
+        }
+    }
+}

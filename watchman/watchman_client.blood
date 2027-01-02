@@ -1,0 +1,153 @@
+namespace briar
+
+// Adapted from django/utils/autoreload.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq,std.Show)
+pub enum WatchmanFault { Path, InvalidPattern, InvalidTimeout, Transport, Protocol, Limit, Rejected(str) }
+
+@derive(std.Eq,std.Show)
+pub enum WatchmanError { Unavailable(Option<WatchmanFault>), Update(WatchmanFault) }
+
+pub fn WatchmanUnavailable.message(reason: WatchmanUnavailable) -> str {
+    match reason {
+        // Preserve the upstream diagnostic for a missing client provider.
+        .Missing => "pywatchman not installed.",
+        .Version => "Watchman 4.9 or later is required.",
+        .Unreachable => "Cannot connect to the watchman service.",
+    }
+}
+
+@derive(std.Eq,std.Show)
+pub enum WatchmanExpression { Glob(Vec<str>), Files(Vec<str>,bool) }
+
+/// The directory and name are kept separately because a directory itself can contain ':'.
+@derive(std.Eq,std.Show)
+pub struct WatchmanSubscription {
+    pub directory: str,
+    pub name: str,
+    pub expression: WatchmanExpression,
+}
+
+pub fn WatchmanExpression.json(expression: WatchmanExpression) -> str {
+    match expression {
+        .Glob(patterns) => {
+            let terms: Vec<str> = ["\"anyof\""]
+            for pattern in patterns {
+                let value = std.json.encode(pattern)
+                terms.push("[\"match\",$value,\"wholename\"]")
+            }
+            let body = std.text.join(terms,",")
+            "[$body]"
+        },
+        .Files(names,whole) => {
+            let value = std.json.encode(names)
+            if whole { "[\"name\",$value,\"wholename\"]" } else { "[\"name\",$value]" }
+        },
+    }
+}
+
+@derive(std.Eq,std.Show)
+pub struct WatchmanCursor {
+    pub subscription: WatchmanSubscription,
+    pub root: str,
+    pub relative: str,
+    pub clock: str,
+}
+
+pub enum WatchmanRequest {
+    Capability,
+    Version(Option<WatchmanFault>),
+    Project(str),
+    Clock(str),
+    Changes(WatchmanCursor),
+}
+
+pub struct WatchmanResponse {
+    pub version: str = "",
+    pub watch: str = "",
+    pub relative: str = "",
+    pub clock: str = "",
+    pub files: Option<Vec<str>> = .None,
+}
+
+/// Providers must not autostart a daemon as a side effect of discovery.
+pub service WatchmanQueries {
+    fn installed() -> bool
+    fn query(request: WatchmanRequest,timeout_ns: u64) -> WatchmanResponse fails { WatchmanFault }
+}
+
+priv fn wm_changes_json(cursor: WatchmanCursor) -> str {
+    let root = std.json.encode(cursor.root)
+    let term = cursor.subscription.expression.json()
+    let since = std.json.encode(cursor.clock)
+    let relative = if cursor.relative.is_empty() { "" } else {
+        let path = std.json.encode(cursor.relative)
+        ",\"relative_root\":$path"
+    }
+    let expression = "[\"allof\",[\"anyof\",[\"type\",\"f\"],[\"type\",\"l\"]],$term]"
+    "[\"query\",$root,{\"expression\":$expression,\"fields\":[\"name\"],\"since\":$since,\"dedup_results\":true$relative}]"
+}
+
+priv fn wm_request_json(request: WatchmanRequest) -> str {
+    match request {
+        .Capability => "[\"version\",{\"optional\":[],\"required\":[]}]",
+        .Version(_) => "[\"version\"]",
+        .Project(directory) => {
+            let root = std.json.encode(directory)
+            "[\"watch-project\",$root]"
+        },
+        .Clock(directory) => {
+            let root = std.json.encode(directory)
+            "[\"clock\",$root]"
+        },
+        .Changes(cursor) => wm_changes_json(cursor),
+    }
+}
+
+priv fn wm_text(values: Map<str,std.json.Value>,key: str) -> str fails { WatchmanFault } {
+    let value = values.get(key) ?? return ""
+    std.json.decode<str>(std.json.encode(value)) ?? fail WatchmanFault.Protocol
+}
+
+priv fn wm_read_response(body: str) -> WatchmanResponse fails { WatchmanFault } {
+    if body.len() > 4194304 { fail WatchmanFault.Limit }
+    let values = std.json.decode<Map<str,std.json.Value>>(body) ?? fail WatchmanFault.Protocol
+    if values.contains("error") { fail WatchmanFault.Rejected(wm_text(values,"error")?) }
+    let files: Option<Vec<str>> = .None
+    if (try values.get("files")) is .Ok(data) {
+        let names = std.json.decode<Vec<str>>(std.json.encode(data)) ?? fail WatchmanFault.Protocol
+        if names.len() > 65536 { fail WatchmanFault.Limit }
+        files = .Some(move names)
+    }
+    WatchmanResponse { version: wm_text(values,"version")?,watch: wm_text(values,"watch")?,
+        relative: wm_text(values,"relative_path")?,clock: wm_text(values,"clock")?,files: move files }
+}
+
+/// Use an operator-supplied absolute executable and Unix socket. JSON is sent
+/// only on stdin. The command never starts a daemon or falls back to local mode.
+pub layer WatchmanCli(move executable: str,move socket: str): WatchmanQueries needs { std.sys.Process,std.sys.Fs } {
+    fn installed() -> bool {
+        executable.starts_with("/") && ((try std.sys.Fs.stat(executable)) is .Ok(info) && info.kind == .File)
+    }
+
+    fn query(request: WatchmanRequest,timeout_ns: u64) -> WatchmanResponse fails { WatchmanFault } {
+        if !executable.starts_with("/") || !socket.starts_with("/") || socket.contains("\0") { fail WatchmanFault.Path }
+        if timeout_ns == 0 || timeout_ns > 3600000000000 { fail WatchmanFault.InvalidTimeout }
+        let line = wm_request_json(request)
+        if line.len() > 1048576 { fail WatchmanFault.Limit }
+        let cmd = std.sys.command(executable)
+        cmd.args = ["--no-spawn","--no-local","--no-pretty","--sockname=$socket","--output-encoding=json","-j"]
+        cmd.timeout_ns = timeout_ns
+        let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+            stdin: .Pipe,stdout: .Capture,stderr: .Null,own_group: true,reset_sigpipe: true,
+        }) ?? fail WatchmanFault.Transport
+        if (try child.write_all("$line\n")).is_err() {
+            std.sys.IoChild.abort(move child)
+            fail WatchmanFault.Transport
+        }
+        let result = std.sys.IoChild.close(move child) ?? fail WatchmanFault.Transport
+        if result.timed_out || result.status != (std.sys.Exit.Code { code: 0 }) { fail WatchmanFault.Transport }
+        wm_read_response(result.stdout)?
+    }
+}

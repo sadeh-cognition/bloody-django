@@ -1,0 +1,219 @@
+namespace briar
+
+// Adapted from django/utils/autoreload.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv struct WatchmanGroup { root: str, values: Vec<str> = [] }
+
+/// Development-only POSIX monitor. Search directories are the application's
+/// explicit module registry paths. No filesystem walk or dynamic import.
+pub struct WatchmanMonitor {
+    pub cwd: str,
+    pub search_path: Vec<str> = [],
+    pub client_timeout: u64 = 5,
+    priv directories: Vec<WatchmanGroup> = [],
+    priv cursors: Vec<WatchmanCursor> = [],
+}
+
+pub fn WatchmanMonitor.from_environment(cwd: str) -> WatchmanMonitor needs { std.sys.Env } fails { WatchmanFault } {
+    let seconds = std.num.parse_u64(std.sys.Env.var("DJANGO_WATCHMAN_TIMEOUT") ?? "5") ?? fail WatchmanFault.InvalidTimeout
+    if seconds == 0 || seconds > 3600 { fail WatchmanFault.InvalidTimeout }
+    let root = reload_absolute(cwd,".") ?? fail WatchmanFault.Path
+    WatchmanMonitor { cwd: move root,client_timeout: seconds }
+}
+
+pub fn WatchmanMonitor.check_availability() needs { WatchmanQueries } fails { WatchmanUnavailable } {
+    if !WatchmanQueries.installed() { fail WatchmanUnavailable.Missing }
+    let reply = WatchmanQueries.query(.Capability,100000000) ?? fail WatchmanUnavailable.Unreachable
+    let parts = reply.version.split(".")
+    if parts.is_empty() { fail WatchmanUnavailable.Version }
+    let major = std.num.parse_u64(parts[0]) ?? fail WatchmanUnavailable.Version
+    if major > 4 { return }
+    if major < 4 || parts.len() < 2 { fail WatchmanUnavailable.Version }
+    let minor = std.num.parse_u64(parts[1]) ?? fail WatchmanUnavailable.Version
+    if minor < 9 { fail WatchmanUnavailable.Version }
+}
+
+priv fn wm_timeout(seconds: u64) -> u64 fails { WatchmanFault } {
+    if seconds == 0 || seconds > 3600 { fail WatchmanFault.InvalidTimeout }
+    seconds * 1000000000
+}
+
+pub fn WatchmanMonitor.check_server_status(monitor: WatchmanMonitor,cause: Option<WatchmanFault> = .None)
+    -> bool needs { WatchmanQueries } fails { WatchmanError } {
+    let budget = wm_timeout(monitor.client_timeout) ?? fail WatchmanError.Update(.InvalidTimeout)
+    let reply = WatchmanQueries.query(.Version(cause.clone()),budget) ?? fail WatchmanError.Unavailable(cause.clone())
+    if reply.version.is_empty() { fail WatchmanError.Unavailable(cause.clone()) }
+    true
+}
+
+priv fn wm_add(mut groups: Vec<WatchmanGroup>,root: str,value: str) fails { WatchmanFault } {
+    for index in 0..groups.len() {
+        if groups[index].root != root { continue }
+        if groups[index].values.contains(value) { return }
+        if groups[index].values.len() >= 4096 { fail WatchmanFault.Limit }
+        groups[index].values.push(value.clone())
+        return
+    }
+    if groups.len() >= 512 { fail WatchmanFault.Limit }
+    groups.push(WatchmanGroup { root: root.clone(),values: [value.clone()] })
+}
+
+priv fn wm_relative(value: str) -> bool {
+    if value.is_empty() || value.len() > 4095 || value.contains("\0") || value.starts_with("/") { return false }
+    for part in value.split("/") {
+        if part == ".." || part == "." || part.is_empty() { return false }
+    }
+    true
+}
+
+pub fn WatchmanMonitor.watch_dir(mut monitor: WatchmanMonitor,path: str,pattern: str) fails { WatchmanFault } {
+    let root = reload_absolute(monitor.cwd,path) ?? fail WatchmanFault.Path
+    if !wm_relative(pattern) { fail WatchmanFault.InvalidPattern }
+    wm_add(mut monitor.directories,root,pattern)?
+}
+
+pub fn WatchmanMonitor.watched_roots(monitor: WatchmanMonitor,files: [str])
+    -> Vec<str> needs { std.sys.Fs } fails { WatchmanFault } {
+    if files.len() > 65536 || monitor.search_path.len() > 512 { fail WatchmanFault.Limit }
+    let result: Vec<str> = []
+    for group in monitor.directories { result.push(group.root.clone()) }
+    for file in files {
+        let path = reload_absolute(monitor.cwd,file) ?? fail WatchmanFault.Path
+        let parent = reload_parent(path)
+        if !result.contains(parent) { result.push(move parent) }
+        if result.len() > 1024 { fail WatchmanFault.Limit }
+    }
+    for root in reload_search_directories(monitor.cwd,monitor.search_path) {
+        if !result.contains(root) { result.push(root.clone()) }
+    }
+    result
+}
+
+priv fn wm_exists(directory: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(directory) ?? return false
+    stat.kind == .Dir
+}
+
+priv fn wm_leaf(path: str) -> str {
+    let offset = path.rfind("/") ?? return path.clone()
+    path[(offset + 1)..path.len()].clone()
+}
+
+/// Prepare a typed subscription for the transport. If only the last
+/// component is missing, qualify the patterns against the existing parent.
+priv fn wm_subscription(directory: str,values: [str],glob: bool)
+    -> Option<WatchmanSubscription> needs { std.sys.Fs } fails { WatchmanFault } {
+    if values.is_empty() { return .None }
+    if values.len() > 4096 { fail WatchmanFault.Limit }
+    let missing = !wm_exists(directory)
+    let base = if missing { reload_parent(directory) } else { directory.clone() }
+    if missing && !wm_exists(base) { return .None }
+    let leaf = wm_leaf(directory)
+    let kind = if glob { "glob" } else { "files" }
+    let name = if missing { "$kind-parent-$leaf:$base" } else { "$kind:$base" }
+    let names: Vec<str> = []
+    for value in values {
+        if !wm_relative(value) { fail WatchmanFault.InvalidPattern }
+        names.push(if missing { "$leaf/$value" } else { value.clone() })
+    }
+    let expression = if glob { WatchmanExpression.Glob(move names) } else { WatchmanExpression.Files(move names,missing) }
+    .Some(WatchmanSubscription { directory: move base,name: move name,expression: move expression })
+}
+
+pub fn WatchmanMonitor.watch_glob(monitor: WatchmanMonitor,path: str,patterns: [str])
+    -> Option<WatchmanSubscription> needs { std.sys.Fs } fails { WatchmanFault } {
+    let directory = reload_absolute(monitor.cwd,path) ?? fail WatchmanFault.Path
+    wm_subscription(directory,patterns,true)?
+}
+
+priv fn wm_project(path: str,budget: u64) -> WatchmanResponse needs { WatchmanQueries } fails { WatchmanFault } {
+    let project = WatchmanQueries.query(.Project(path.clone()),budget)?
+    if !project.watch.starts_with("/") { fail WatchmanFault.Protocol }
+    if project.relative.is_empty() {
+        if project.watch != path { fail WatchmanFault.Protocol }
+    } else {
+        if !wm_relative(project.relative) || std.path.join(project.watch,project.relative) != path { fail WatchmanFault.Protocol }
+    }
+    project
+}
+
+priv fn wm_prepare(monitor: WatchmanMonitor,files: [str])
+    -> Vec<WatchmanCursor> needs { std.sys.Fs,WatchmanQueries } fails { WatchmanFault } {
+    let budget = wm_timeout(monitor.client_timeout)?
+    let paths = monitor.watched_roots(files)?
+    let roots = reload_common_roots(paths) ?? fail WatchmanFault.Path
+    for root in roots {
+        let watch = if wm_exists(root) { root.clone() } else { reload_parent(root) }
+        if wm_exists(watch) { let _ = wm_project(watch,budget)? }
+    }
+    let plans: Vec<WatchmanSubscription> = []
+    for group in monitor.directories {
+        let plan = monitor.watch_glob(group.root,group.values)? ?? continue
+        plans.push(move plan)
+    }
+    let groups: Vec<WatchmanGroup> = []
+    for file in files {
+        let path = reload_absolute(monitor.cwd,file) ?? fail WatchmanFault.Path
+        wm_add(mut groups,reload_parent(path),wm_leaf(path))?
+    }
+    for group in groups {
+        let plan = wm_subscription(group.root,group.values,false)? ?? continue
+        plans.push(move plan)
+    }
+    let cursors: Vec<WatchmanCursor> = []
+    let clocks = Map.new<str,str>()
+    for plan in plans {
+        let project = wm_project(plan.directory,budget)?
+        let root = project.watch
+        let clock = clocks.get(root) ?? ""
+        if clock.is_empty() {
+            clock = WatchmanQueries.query(.Clock(root.clone()),budget)?.clock
+            if clock.is_empty() { fail WatchmanFault.Protocol }
+            clocks.insert(root.clone(),clock.clone())
+        }
+        // Refreshing registrations must not drop events still awaiting a tick.
+        for prior in monitor.cursors {
+            if prior.root == root && prior.subscription == plan { clock = prior.clock.clone(); break }
+        }
+        cursors.push(WatchmanCursor { subscription: plan.clone(),root: root.clone(),relative: project.relative.clone(),clock: clock.clone() })
+    }
+    cursors
+}
+
+pub fn WatchmanMonitor.update_watches(mut monitor: WatchmanMonitor,files: [str] = [])
+    needs { std.sys.Fs,WatchmanQueries } fails { WatchmanError } {
+    let pending = wm_prepare(monitor,files) catch {
+        error => {
+            let _ = monitor.check_server_status(.Some(error.clone()))?
+            fail WatchmanError.Update(error.clone())
+        },
+    }
+    monitor.cursors = move pending
+}
+
+/// Poll changes since each registration's clock. Only advance any of the
+/// clocks after every query succeeds, so a failed poll can be retried.
+pub fn WatchmanMonitor.tick(mut monitor: WatchmanMonitor)
+    -> Vec<str> needs { WatchmanQueries } fails { WatchmanFault } {
+    let budget = wm_timeout(monitor.client_timeout)?
+    let changes: Vec<str> = []
+    let seen = Map.new<str,bool>()
+    let next: Vec<str> = []
+    for cursor in monitor.cursors {
+        let response = WatchmanQueries.query(.Changes(cursor.clone()),budget)?
+        if response.clock.is_empty() { fail WatchmanFault.Protocol }
+        let files = response.files ?? fail WatchmanFault.Protocol
+        for file in files {
+            if !wm_relative(file) { fail WatchmanFault.Protocol }
+            let path = std.path.join(cursor.subscription.directory,file)
+            if seen.contains(path) { continue }
+            if changes.len() >= 65536 { fail WatchmanFault.Limit }
+            seen.insert(path.clone(),true)
+            changes.push(move path)
+        }
+        next.push(response.clock.clone())
+    }
+    for i in 0..next.len() { monitor.cursors[i].clock = next[i].clone() }
+    changes
+}
