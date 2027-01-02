@@ -68,6 +68,7 @@ python3 -B scripts/test_snapshot.py
 python3 -B scripts/check_snapshot.py
 if (( edge )); then
   python3 scripts/check_deployment.py
+  python3 -B scripts/check_health_events.py
   python3 scripts/check_recovery.py --report compatibility/reports/recovery.json
 fi
 cd compatibility

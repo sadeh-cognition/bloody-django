@@ -48,6 +48,10 @@ Use GET or HEAD with the configured host over the same protected route as applic
 
 `database_ready(path, history, minimum)` takes the lowest version supported by the running application. Polls supports both published versions. A successful response cannot establish write access, free disk space, physical index integrity or sustained capacity. The [proxy test](../scripts/check_deployment.py) covers GET, HEAD, method rejection, an absent volume, a wrong schema, a missing or extra column, changed type, default or nullability, a missing foreign key and recovery after restoring a private fixture.
 
+Run `python3 scripts/polls_health.py 8000` on the application host, substituting the loopback port of the Polls server. A single sample prints one JSON record and exits with status 0 for `ready` and 1 for a failed probe. With `--watch --interval 10 --timeout 3` it samples repeatedly, pausing ten seconds between observations with a three-second timeout per socket operation. It emits the initial state, alerts on changes into `not_ready`, `unreachable` or `unexpected_response`, and reports recovery. Check the timestamps and the monitor process separately. Silence can mean either a stable state or a stopped monitor.
+
+`python3 scripts/check_health_events.py` exercises both process profiles on temporary databases. It checks state transitions and vote persistence across a missing database, restoration, process shutdown and restart. The monitor writes to stdout. External alert routing, notification delivery, public proxy reachability and response by an operator still need verification on the deployment target.
+
 ## Mixed workload
 
 `python3 scripts/check_load.py --seconds 120 --clients 6` creates a disposable database and uses four workers. It alternates page reads, static assets, form requests, valid votes and expected CSRF denials. It checks every response and compares the committed vote count and database integrity after shutdown, then restarts the server. [Recorded results](../compatibility/reports/load.json) include the executable digest. The verification script accepts `BRIAR_LOAD_DURATION` in seconds from 5 through 1800.
