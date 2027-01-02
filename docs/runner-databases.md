@@ -36,3 +36,26 @@ For a custom scheduler use `SuiteRunner.run_with_pool()`. On the parallel path i
 Case metadata, exception data and remote results use typed JSON. A packet is limited to 4 MiB and a result can include at most 100,000 events. Local callbacks stay in the application. A case that cannot be matched to exactly one registered executable is rejected. Custom exception adapters should be registered consistently at both ends. This supports data round trips and constructor validation without Python pickle interoperability.
 
 `SuiteRunner.discover()` accepts host callbacks for checking and installing a process fault handler. It respects `--no-faulthandler`, preserves an existing handler and falls back to the original standard error descriptor if output is captured. Signal installation belongs to the host. Constructing a plain `SuiteRunner` never installs a process signal handler.
+
+## Check the runner tests
+
+Run the [negative controls](../scripts/runner_controls.py) on Linux with Python 3.11 or later and the pinned Blood toolchain. Choose a new output directory.
+
+~~~sh
+work=$(mktemp -d)
+python3 scripts/runner_controls.py framework "$work/results"
+cat "$work/results/status.csv"
+~~~
+
+The script checks the runner source digests and runs 23 native tests in a private copy. It makes four temporary changes, one at a time.
+
+| Change to the runner | Expected failing assertions |
+| --- | --- |
+| Leave the test database name in place when retaining a database | The original connection name must be restored. |
+| Invert the sequence reset flag | Each of two tests must receive primary key 1 after resetting the SQLite sequences. |
+| Serialize a local callback as an empty attribute | The worker packet must omit the attribute. |
+| Reinstall an active process fault handler | The installer must receive no call. |
+
+A control passes only if the expected tests fail at the specified assertion lines. Crashes, timeouts, missing tests, cached verdicts, skips, refusals and other failures invalidate the check. The script restores the source between changes and runs the unchanged suite again. It records source and compiler information, patches, a CSV summary and native JSON reports. Local failure details can contain temporary paths. Review the expected assertions and source digests together after changing the implementation.
+
+These controls check five existing Django adaptations. They add no new method coverage.
