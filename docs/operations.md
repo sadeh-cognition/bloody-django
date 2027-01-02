@@ -60,6 +60,22 @@ On Linux the driver samples the server process through `/proc` at startup, about
 
 The workload reports median, 95th and 99th percentile latency for each operation and the full run. Each write must appear exactly once after restart.
 
+## Two writers on one SQLite file
+
+Run [the concurrent writer exercise](../scripts/check_concurrent_writers.py) with
+`python3 scripts/check_concurrent_writers.py --report /tmp/writers.json`
+and a fresh report path. Two four-worker servers share one disposable
+database and the same advisory lock. Eight clients submit 352 votes.
+Both servers must show the expected totals for each choice. After one
+server stops, the other commits three more writes. The check stops the
+second process, restores an offline snapshot and writes to the restored
+copy. It verifies database integrity, foreign keys, the original rows
+and the snapshot digest. Ten requests without a token must return 403.
+
+This covers a single local filesystem and the threaded Polls handler.
+It does not qualify separate hosts, network filesystems, uncoordinated
+external writers or serial processes sharing a file.
+
 ## Restart with outstanding requests
 
 Run `python3 scripts/check_recovery.py` against the compiled Polls executable. The test starts five disposable instances in turn, issues one acknowledged vote followed by four outstanding writes, and forcibly stops only its own child process at different delays. Each trial restarts on a new loopback port, checks readiness, records a new vote, and verifies the visible and stored counts, SQLite integrity and foreign keys.
