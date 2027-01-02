@@ -1,0 +1,184 @@
+namespace briar
+
+priv fn image_set_dimension(mut state: DbInstance,axis: str,value: Option<u64>) fails { InstanceError } {
+    if axis.is_empty() { return }
+    if value is .Some(n) { state.assign(axis,"$n")? } else { state.set_null(axis)? }
+}
+
+priv fn image_recalculate(mut state: DbInstance,mut file: ImageFieldFile)
+    needs { std.sys.Fs } fails { FileError,InstanceError } {
+    if file.field.width.is_empty() && file.field.height.is_empty() { return }
+    if !file.present() {
+        image_set_dimension(mut state,file.field.width,.None)?
+        image_set_dimension(mut state,file.field.height,.None)?
+        return
+    }
+    let size = file.dimensions()?
+    image_set_dimension(mut state,file.field.width,.Some(size.width))?
+    image_set_dimension(mut state,file.field.height,.Some(size.height))?
+}
+
+priv fn image_bind_row(spec: ImageModel,record: DbInstance) -> ImageRow
+    needs { std.sys.Fs } fails { bsqlite.Error,FileError,InstanceError } {
+    if record.state.scope.model != spec.model { fail bsqlite.Error.Usage }
+    let row = ImageRow { schema: spec.clone(),state: record.clone() }
+    let fields = record.deferred()
+    for col in spec.columns {
+        if fields.contains(col.name) { continue }
+        let name = instance_cell(record.state,col.name)?
+        if name == .Some("") { name = .None }
+        let file = ImageFieldFile { field: col.clone(),store: spec.store.clone(),name }
+        if file.present() && spec.receivers.contains(col.name) {
+            for axis in [col.width.clone(),col.height.clone()] {
+                if axis.is_empty() || fields.contains(axis) { continue }
+                if instance_cell(record.state,axis)?.is_none() {
+                    image_recalculate(mut row.state,mut file)?
+                    break
+                }
+            }
+        }
+        row.files.push(move file)
+    }
+    row
+}
+
+pub fn ImageModel.instantiate(spec: ImageModel,values: [(str,str)] = [],images: [(str,ContentFile)] = [])
+    -> ImageRow needs { std.sys.Fs } fails { bsqlite.Error,FileError,InstanceError } {
+    let row = image_bind_row(spec,spec.model.instance(values)?)?
+    for (column,content) in images { row.assign(column,content)? }
+    row
+}
+
+pub fn ImageModel.create(spec: ImageModel,mut db: bsqlite.Database,values: [(str,str)] = [],images: [(str,ContentFile)] = [])
+    -> ImageRow needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,FileError,InstanceError } {
+    let row = spec.instantiate(values,images)?
+    row.save(mut db)?
+    row
+}
+
+pub fn ImageModel.fetch(spec: ImageModel,mut db: bsqlite.Database,query: InstancePlan)
+    -> Vec<ImageRow> needs { std.sys.Fs } fails { bsqlite.Error,FileError,InstanceError,DbFunctionError } {
+    let items: Vec<ImageRow> = []
+    for item in query.all(mut db)? { items.push(image_bind_row(spec,item)?) }
+    items
+}
+
+pub fn ImageModel.get(spec: ImageModel,mut db: bsqlite.Database,filter: Q)
+    -> ImageRow needs { std.sys.Fs } fails { bsqlite.Error,FileError,InstanceError,DbFunctionError } {
+    let loaded = spec.model.objects().load_plan()?.filter(filter).get(mut db)?
+    image_bind_row(spec,loaded)?
+}
+
+pub fn ImageRow.assign(mut row: ImageRow,name: str,content: ContentFile,filename: str = "")
+    needs { std.sys.Fs } fails { FileError,InstanceError } {
+    if !content.readable() { fail FileError.Closed }
+    if content.size() > 8388608 { fail FileError.Limit }
+    let key = if !filename.is_empty() { filename.clone() } else { content.name.clone() ?? fail FileError.NoName }
+    if key.contains("/") || key.contains("\\") { fail FileError.InvalidName(key.clone()) }
+    let leaf = storage_key(key,false,true)?
+    let i = image_field_index(row,name)?
+    let file = ImageFieldFile { field: row.files[i].field.clone(),store: row.schema.store.clone(),
+        name: .Some(leaf.clone()),pending: true,handle: .Some(content.clone()),opens: row.files[i].opens }
+    image_recalculate(mut row.state,mut file)?
+    row.state.assign(name,leaf)?
+    row.files[i] = move file
+}
+
+/// Clear the binding without deleting the old file from storage.
+pub fn ImageRow.clear(mut row: ImageRow,name: str)
+    needs { std.sys.Fs } fails { FileError,InstanceError } {
+    let i = image_field_index(row,name)?
+    let file = ImageFieldFile { field: row.files[i].field.clone(),store: row.schema.store.clone() }
+    image_recalculate(mut row.state,mut file)?
+    if row.schema.model.field(name) is .Some(field) && field.nullable { row.state.set_null(name)? }
+    else { row.state.assign(name,"")? }
+    row.files[i] = move file
+}
+
+priv fn image_target(file: ImageFieldFile,state: DbInstance) -> str fails { FileError,bsqlite.Error } {
+    let leaf = file.name ?? fail FileError.NoName
+    let path = match file.field.location {
+        .Fixed(key) => key.clone(),
+        .Directory(prefix) => if prefix.is_empty() { leaf.clone() } else { "$prefix/$leaf" },
+        .FromField(source,fallback) => {
+            let code = instance_cell(state.state,source)? ?? ""
+            let prefix = if code.is_empty() { fallback.clone() } else { code.clone() }
+            if prefix.contains("/") || prefix.contains("\\") { fail FileError.InvalidName(prefix.clone()) }
+            "$prefix/$leaf"
+        },
+    }
+    generate_filename(path)?
+}
+
+priv fn image_discard_written(mut row: ImageRow,keys: [str]) needs { std.sys.Fs } {
+    for key in keys {
+        if (try row.schema.store.delete(.Some(key.clone()))) is .Err(_) {
+            row.cleanup_failures.push(key.clone())
+        }
+    }
+}
+
+/// A failed upload preserves its original error. If compensation also
+/// failed, drain the newly allocated keys for reconciliation.
+pub fn ImageRow.take_cleanup_failures(mut row: ImageRow) -> Vec<str> {
+    std.mem.take(mut row.cleanup_failures)
+}
+
+/// Save through the regular instance writer. The storage backend must use
+/// exclusive creates so that a failed SQL write can safely discard new files.
+/// Cross-resource transaction rollback would require commit callbacks.
+pub fn ImageRow.save(mut row: ImageRow,mut db: bsqlite.Database)
+    needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,FileError,InstanceError } {
+    if row.read_only { fail FileError.ReadOnly }
+    let pending = row.clone()
+    let keys: Vec<str> = []
+    errdefer image_discard_written(mut row,keys)
+    for i in 0..pending.files.len() {
+        let file = pending.files[i].clone()
+        if !file.pending { continue }
+        if db.is_in_transaction() { fail bsqlite.Error.Usage }
+        let source = file.handle.clone() ?? fail FileError.Closed
+        source.open()
+        let column = file.field.name.clone()
+        let field = pending.schema.model.field(column) ?? fail bsqlite.Error.Usage
+        let bound = if field.max_length == 0 { 4096 } else { field.max_length }
+        let target = image_target(file,pending.state)?
+        let key = pending.schema.store.save(.Some(target),source,bound)?
+        keys.push(key.clone())
+        pending.state.assign(column,key)?
+        file.name = .Some(move key)
+        file.pending = false
+        file.handle = .None
+        pending.files[i] = move file
+    }
+    pending.state.save(mut db)?
+    row = move pending
+}
+
+pub fn ImageRow.save_file(mut row: ImageRow,mut db: bsqlite.Database,column: str,name: str,source: ContentFile)
+    needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,FileError,InstanceError } {
+    row.assign(column,source,name)?
+    row.save(mut db)?
+}
+
+/// Unlink a field's file explicitly. Deleting the model alone leaves
+/// storage untouched. A failed unlink after a database save leaves an
+/// orphan that the application can retry deleting by the original key.
+pub fn ImageRow.delete_file(mut row: ImageRow,mut db: bsqlite.Database,column: str,save: bool = true)
+    needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,FileError,InstanceError } {
+    if db.is_in_transaction() { fail bsqlite.Error.Usage }
+    if row.read_only { fail FileError.ReadOnly }
+    let original = row.file(column)?
+    if !original.present() { return }
+    let next = row.clone()
+    next.clear(column)?
+    if save { next.save(mut db)? }
+    row = move next
+    if !original.pending { row.schema.store.delete(original.name)? }
+}
+
+pub fn ImageRow.delete(mut row: ImageRow,mut db: bsqlite.Database)
+    needs { std.sys.Fs } fails { bsqlite.Error,InstanceError } {
+    if row.read_only { fail InstanceError.Invalid("Cannot delete a read-only image snapshot.") }
+    row.state.delete(mut db)?
+}

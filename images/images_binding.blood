@@ -1,0 +1,182 @@
+namespace briar
+
+// Adapted from django/db/models/fields/files.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq,std.Show)
+pub enum ImageLocation {
+    Directory(str),
+    // Use another model field as a single safe directory component.
+    FromField(str,str),
+    // Use an application-selected storage key, e.g. for extensionless URLs.
+    Fixed(str),
+}
+
+@derive(std.Eq,std.Show)
+pub struct ImageColumn {
+    pub name: str,
+    pub width: str = "",
+    pub height: str = "",
+    pub location: ImageLocation = .Directory(""),
+    pub readable: bool = true,
+}
+
+pub struct ImageModel {
+    priv model: Model,
+    priv store: FileStorage,
+    priv columns: Vec<ImageColumn>,
+    priv receivers: Vec<str> = [],
+}
+
+/// Bind to existing Text keys and optional Integer dimension fields.
+/// Persisted data is read lazily. Only columns with dimension targets
+/// participate in the post-init hook.
+pub fn ImageModel.bind(model: Model,store: FileStorage,columns: [ImageColumn]) -> ImageModel
+    fails { bsqlite.Error,InstanceError } {
+    let _ = model.create_sql()?
+    if store.allow_overwrite || columns.len == 0 { fail bsqlite.Error.Usage }
+    let spec = ImageModel { model: model.clone(),store: store.clone(),columns: columns.to_vec() }
+    let seen: Vec<str> = []
+    for field in columns {
+        let key = model.field(field.name) ?? fail InstanceError.Missing(field.name.clone())
+        if key.kind != .Text || seen.contains(field.name) { fail bsqlite.Error.Usage }
+        seen.push(field.name.clone())
+        if field.location is .FromField(source,_) {
+            if source == field.name || !(model.field(source) is .Some(item) && item.kind == .Text) { fail bsqlite.Error.Usage }
+        }
+        for axis in [field.width.clone(),field.height.clone()] {
+            if axis.is_empty() { continue }
+            let target = model.field(axis) ?? fail InstanceError.Missing(axis.clone())
+            if axis == "id" || target.kind != .Integer || seen.contains(axis) { fail bsqlite.Error.Usage }
+            seen.push(axis.clone())
+        }
+        if !field.width.is_empty() || !field.height.is_empty() { spec.receivers.push(field.name.clone()) }
+    }
+    spec
+}
+
+pub fn ImageModel.post_init_fields(spec: ImageModel) -> Vec<str> { spec.receivers.clone() }
+
+pub struct ImageFieldFile {
+    pub name: Option<str> = .None,
+    pub field: ImageColumn,
+    priv store: FileStorage,
+    priv handle: Option<ContentFile> = .None,
+    priv pending: bool = false,
+    priv cache: Option<ImageMetadata> = .None,
+    priv opens: u64 = 0,
+}
+
+pub fn ImageFieldFile.present(file: ImageFieldFile) -> bool { !(file.name.clone() ?? "").is_empty() }
+pub fn ImageFieldFile.key(file: ImageFieldFile) -> str { file.name.clone() ?? "" }
+pub fn ImageFieldFile.equals(file: ImageFieldFile,other: ImageFieldFile) -> bool { file.name == other.name }
+pub fn ImageFieldFile.hash(file: ImageFieldFile) -> u32 { std.hash.crc32(file.key()) }
+pub fn ImageFieldFile.open_count(file: ImageFieldFile) -> u64 { file.opens }
+pub fn ImageFieldFile.closed(file: ImageFieldFile) -> bool {
+    if file.handle is .Some(content) { return !content.readable() }
+    true
+}
+
+pub fn ImageFieldFile.size(file: ImageFieldFile) -> u64 needs { std.sys.Fs } fails { FileError } {
+    if file.pending && file.handle is .Some(content) { return content.size() }
+    file.store.size(file.name ?? fail FileError.NoName)?
+}
+
+pub fn ImageFieldFile.path(file: ImageFieldFile) -> str needs { std.sys.Fs } fails { FileError } {
+    file.store.path(file.name ?? fail FileError.NoName)?
+}
+
+pub fn ImageFieldFile.url(file: ImageFieldFile) -> str fails { FileError } {
+    file.store.url(file.name)?
+}
+
+pub fn ImageFieldFile.open(mut file: ImageFieldFile) needs { std.sys.Fs } fails { FileError } {
+    let key = file.name ?? fail FileError.NoName
+    let content = if file.handle is .Some(existing) { existing.clone() } else {
+        if !file.field.readable { fail FileError.PermissionDenied }
+        file.store.open(key)?
+    }
+    content.open()
+    file.opens += 1
+    file.handle = .Some(move content)
+}
+
+pub fn ImageFieldFile.close(mut file: ImageFieldFile) {
+    if !file.pending { file.handle = .None; return }
+    if file.handle is .Some(content) {
+        let copy = content.clone()
+        copy.close()
+        file.handle = .Some(move copy)
+    }
+}
+
+pub fn ImageFieldFile.tell(file: ImageFieldFile) -> u64 fails { FileError } {
+    if file.handle is .Some(content) && content.readable() { return content.tell() }
+    fail FileError.Closed
+}
+
+pub fn ImageFieldFile.dimensions(mut file: ImageFieldFile) -> ImageMetadata
+    needs { std.sys.Fs } fails { FileError } {
+    if file.cache is .Some(size) { return size }
+    let release = file.closed()
+    file.open()?
+    defer { if release { file.close() } }
+    let bytes = file.handle.clone() ?? fail FileError.Closed
+    let info = bytes.image_dimensions() ?? fail FileError.Encoding
+    file.cache = .Some(info)
+    info
+}
+
+pub fn ImageFieldFile.width(mut file: ImageFieldFile) -> u64 needs { std.sys.Fs } fails { FileError } {
+    file.dimensions()?.width
+}
+
+pub fn ImageFieldFile.height(mut file: ImageFieldFile) -> u64 needs { std.sys.Fs } fails { FileError } {
+    file.dimensions()?.height
+}
+
+pub struct ImageRow {
+    priv schema: ImageModel,
+    priv state: DbInstance,
+    priv files: Vec<ImageFieldFile> = [],
+    priv read_only: bool = false,
+    priv cleanup_failures: Vec<str> = [],
+}
+
+pub fn ImageRow.pk(row: ImageRow) -> Option<i64> { row.state.pk() }
+pub fn ImageRow.queries(row: ImageRow) -> u64 { row.state.queries() }
+pub fn ImageRow.deferred(row: ImageRow) -> Vec<str> { row.state.deferred() }
+pub fn ImageRow.load(mut row: ImageRow,mut db: bsqlite.Database,name: str) -> Option<str>
+    needs { std.sys.Fs } fails { bsqlite.Error,InstanceError } {
+    row.state.load(mut db,name)?
+}
+
+priv fn image_field_index(row: ImageRow,name: str) -> u64 fails { FileError } {
+    for i in 0..row.files.len() {
+        if row.files[i].field.name == name { return i }
+    }
+    fail FileError.InvalidName(name.clone())
+}
+
+/// Return a detached snapshot of a non-deferred field. Use width() and
+/// height() on the row to retain the lazy dimensions cache across calls.
+pub fn ImageRow.file(row: ImageRow,name: str) -> ImageFieldFile fails { FileError } {
+    row.files[image_field_index(row,name)?].clone()
+}
+
+pub fn ImageRow.width(mut row: ImageRow,name: str) -> u64 needs { std.sys.Fs } fails { FileError } {
+    let i = image_field_index(row,name)?
+    row.files[i].width()?
+}
+
+pub fn ImageRow.height(mut row: ImageRow,name: str) -> u64 needs { std.sys.Fs } fails { FileError } {
+    let i = image_field_index(row,name)?
+    row.files[i].height()?
+}
+
+/// Enter a file context without resetting an open stream or reopening a
+/// closed one. A file with no handle yet is opened lazily.
+pub fn ImageFieldFile.enter(mut file: ImageFieldFile) needs { std.sys.Fs } fails { FileError } {
+    if file.handle.is_none() { file.open()? }
+    if file.closed() { fail FileError.Closed }
+}
