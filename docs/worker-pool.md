@@ -1,5 +1,7 @@
 # Threaded pool leaves a 112-byte telemetry allocation at process exit
 
+See the [isolated runtime patch and paired 12,000-exit checks](worker-pool-experiment.md). The default toolchain remains unchanged.
+
 ## Reproduction on a standalone executable
 
 On Linux x86-64 (kernel 6.18.58.1-microsoft-standard-WSL2, Ubuntu Clang
