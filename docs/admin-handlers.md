@@ -53,3 +53,17 @@ The optional `enabled` callback for `AdminSite.add_inline` receives the request,
 `AdminForeignSelector` on an `AdminDisplayField` or `AdminListing` requires view permission on the target. Provide an application scope for the actor. The selector limits results to 1,000 choices and rechecks the submitted value in the write transaction. `ModelAdmin.relation_form` chooses ordinary or autocomplete widgets for registered relations. `ModelAdmin.log_deletions` records a materialized selection through `AdminLogManager`.
 
 `InlineAddLayout` renders GET forms. Its optional diagnostics report unresolved output expressions in the current renderer. They do not trace every condition, filter or nested template.
+
+## Relation filtering and record editing
+
+`AdminSite.relation_page` handles a read-only GET route for declared relationships. Its result exposes IDs and labels. Send rejected filters from `AdminRelationPage.security` to your security log. `AdminSite.edit_choice` supports up to 1,000 choices for a foreign key or many-to-many selector. It rechecks allowed IDs under the write lock and logs changed labels. A selector proxy must be a registered representation and grants no additional access.
+
+Use `AdminSite.formsets_if` or the change callback on `add_inline` to select forms using the instance as it was before editing. The callback sees no instance on add. With `register_integer_key`, the editable key must be a positive SQLite integer primary key. Changing it creates a separate row and requires permission to add.
+
+`AdminUserProxy` restricts staff access to non-staff accounts. Install `auth_models()`, `account_attribute_model()`, `admin_user_dates()` and the admin log. Configure explicit proxy permissions. An edit verifies any supplied current password and cannot reset credentials. Keep the fixture's short password minimum out of a deployment. Both the proxy and the record lists show the first 100 rows.
+
+`AdminRecordView.serve` handles simple records. Its optional access callback replaces the default permission decision for active staff. Treat this callback as a grant of authority. Deletion previews can reveal a link to a user with permission for every item in the graph even when the labels are hidden. Optional notifications go to a local outbox after commit. This writer is intended for top-level transactions. Use `AdminSite` for editable inlines and raw ID fields.
+
+`UserAdminPortal.password_document` delegates to the credential editor. `AdminFormLayout.read` renders GET forms. Applications handle POST and must escape model-derived values in their HTML callbacks. The renderer uses a changelist search field in place of the browser-side navigation filter. Dates depend on the supplied time zone and locale.
+
+Use `python3 scripts/admin_display_controls.py framework /tmp/admin-display-receipt` with a fresh directory for five isolated negative controls. The success notice check compares the entire message so a matching link elsewhere on the page cannot satisfy it.
