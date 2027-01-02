@@ -1,0 +1,133 @@
+namespace briar
+
+/// A concrete multi-table inheritance relationship. The child's primary
+/// column is also its foreign key to the parent's primary key. For an
+/// abstract intermediate class use the nearest concrete parent.
+pub struct FixtureParent {
+    pub child: str,
+    pub parent: str,
+    pub link: str,
+}
+
+priv fn fixture_parent(command: FixtureCommand,label: str) -> Option<FixtureParent> {
+    for entry in command.parents { if entry.child == label { return .Some(entry.clone()) } }
+    .None
+}
+
+@derive(Copy)
+priv enum FixtureProjection { Input, Storage, Natural }
+
+/// Raw child saves do not update a parent's scalar columns. Its implicit
+/// many-to-many relations still write through to the parent's join table.
+/// A natural document uses the parent link in place of the numeric child PK.
+priv fn fixture_project(command: FixtureCommand,kind: FixtureProjection) -> FixtureCodec fails { FixtureError } {
+    let output = command.codec.clone()
+    let registered: Vec<str> = []
+    for edge in command.parents {
+        let child = command.codec.model(edge.child)?
+        let parent = command.codec.model(edge.parent)?
+        if registered.contains(edge.child) || child.text_pk != parent.text_pk || child.field(edge.link).is_some() {
+            fail FixtureError.Schema("Invalid fixture parent link.")
+        }
+        fixture_identifier(edge.link)?
+        registered.push(edge.child.clone())
+        let chain: Vec<str> = [edge.child.clone()]
+        let cursor = edge.parent.clone()
+        loop {
+            if chain.contains(cursor) { fail FixtureError.Schema("Cyclic fixture inheritance.") }
+            chain.push(cursor.clone())
+            let .Some(next) = fixture_parent(command,cursor) else { break }
+            cursor = next.parent.clone()
+        }
+        for i in 0..output.models.len() {
+            if output.models[i].label != edge.child { continue }
+            if kind is .Natural {
+                // In this wire-only schema the link occupies a field slot.
+                if child.primary == edge.link { output.models[i].primary = "fixture_virtual_pk" }
+                output.models[i].fields.push(FixtureField { name: edge.link.clone(),kind: .Foreign(edge.parent.clone()) })
+                continue
+            }
+            for j in 1..chain.len() {
+                let ancestor = command.codec.model(chain[j])?
+                for field in ancestor.fields {
+                    if !(kind is .Input) && !(field.kind is .Many(_)) { continue }
+                    if output.models[i].field(field.name).is_some() { fail FixtureError.Schema("Ambiguous inherited field.") }
+                    output.models[i].fields.push(field.clone())
+                }
+            }
+        }
+    }
+    let _ = FixtureCodec.new(output.models)?
+    output
+}
+
+priv fn fixture_local_rows(command: FixtureCommand,move rows: Vec<FixtureRecord>) -> Vec<FixtureRecord> fails { FixtureError } {
+    let out: Vec<FixtureRecord> = []
+    for row in move rows {
+        if fixture_parent(command,row.model).is_none() {
+            out.push(move row)
+            continue
+        }
+        if row.pk is .Null { fail FixtureError.Invalid("Missing concrete parent key.") }
+        let child = command.codec.model(row.model)?
+        let record = FixtureRecord { model: row.model.clone(),pk: row.pk.clone() }
+        for (name,value) in row.fields {
+            if child.field(name).is_some() || value is .Ids(_) || value is .NaturalIds(_) {
+                record.fields.push((name.clone(),value.clone()))
+            }
+        }
+        out.push(move record)
+    }
+    out
+}
+
+/// Emit rows in the supplied order. Parent references in child objects are
+/// expressed as natural keys, so a restore can remap database-generated IDs.
+pub fn FixtureCommand.natural_document(command: FixtureCommand,mut db: bsqlite.Database,
+    rows: [FixtureRecord],format: ObjectFormat)
+    -> FixtureDocument needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    if rows.len > command.codec.max_objects { fail FixtureError.Limit }
+    let wire = fixture_project(command,.Natural)?
+    let encoded = db_atomic(mut db,|mut tx: bsqlite.Database| -> Vec<FixtureRecord> {
+        let output: Vec<FixtureRecord> = []
+        for row in rows {
+            let item = command.codec.natural_record(mut tx,row)?
+            if fixture_parent(command,row.model) is .Some(edge) {
+                let parent = command.codec.model(edge.parent)?
+                if parent.natural_key.is_empty() || row.pk is .Null { fail FixtureError.Invalid("Missing parent natural key.") }
+                let key = graph_key(parent,mut tx,row.pk)?
+                item.pk = .Null
+                item.fields.push((edge.link.clone(),.Natural(move key)))
+            }
+            output.push(move item)
+        }
+        output
+    })?
+    wire.document(encoded,format)?
+}
+
+/// Restore a natural document in dependency order, preserving the object
+/// sequence. A missing parent, ambiguous identity or failed insert rolls
+/// back all writes, including newly allocated parent keys.
+pub fn FixtureCommand.restore_document(command: FixtureCommand,mut db: bsqlite.Database,doc: FixtureDocument)
+    -> Vec<FixtureRecord> needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    let wire = fixture_project(command,.Natural)?
+    let input = wire.read_document(doc)?
+    db_atomic(mut db,|mut tx: bsqlite.Database| -> Vec<FixtureRecord> {
+        let output: Vec<FixtureRecord> = []
+        for row in input {
+            let item = FixtureRecord { model: row.model.clone(),pk: row.pk.clone() }
+            if fixture_parent(command,row.model) is .Some(edge) {
+                let .Some(.Natural(key)) = row.get(edge.link) else { fail FixtureError.Invalid("Missing parent natural key.") }
+                if !(row.pk is .Null) { fail FixtureError.Invalid("Ambiguous parent identity.") }
+                item.pk = fixture_natural_lookup(command.codec,mut tx,edge.parent,row,key)?
+                for (name,value) in row.fields {
+                    if name != edge.link { item.fields.push((name.clone(),value.clone())) }
+                }
+            } else { item = command.codec.restore_primary(mut tx,row)? }
+            let saved = command.codec.save(mut tx,[move item])?
+            output.push(saved[0].clone())
+        }
+        output
+    })?
+}

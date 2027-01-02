@@ -1,0 +1,175 @@
+namespace briar
+
+// Django's XML fixture format allows extra type and relation attributes,
+// reversed attribute order and indentation. The HTML comparison parser
+// normalizes whitespace. These readers share its tokenizer and entity
+// checks but preserve whitespace in field values.
+priv fn fixture_xml_element(source: str,mut i: u64,mut nodes: u64,depth: u64)
+    -> MarkupNode fails { FixtureError } {
+    if depth > 8 || nodes >= 100000 { fail FixtureError.Limit }
+    nodes += 1
+    if i >= source.len() || source.byte(i) != '<' { fail xml_fixture_bad() }
+    i += 1
+    let name = markup_name(source,mut i,true) ?? fail xml_fixture_bad()
+    let node = MarkupNode { name: name.clone(),kind: .Element }
+    loop {
+        let start = i
+        markup_skip(source,mut i)
+        if i >= source.len() { fail xml_fixture_bad() }
+        if source.byte(i) == '>' { i += 1; break }
+        if source.byte(i) == '/' && i+1 < source.len() && source.byte(i+1) == '>' {
+            i += 2
+            return move node
+        }
+        if i == start || node.attributes.len() >= 16 { fail xml_fixture_bad() }
+        let key = markup_name(source,mut i,true) ?? fail xml_fixture_bad()
+        for attr in node.attributes { if attr.name == key { fail xml_fixture_bad() } }
+        markup_skip(source,mut i)
+        if i >= source.len() || source.byte(i) != '=' { fail xml_fixture_bad() }
+        i += 1
+        let value = markup_value(source,mut i,true) ?? fail xml_fixture_bad()
+        node.attributes.push(MarkupAttribute { name: move key,value: .Some(move value) })
+    }
+    loop {
+        let next = source.find_from("<",i) ?? fail xml_fixture_bad()
+        if next > i {
+            let text = source[i..next].clone()
+            if text.contains("]]>") { fail xml_fixture_bad() }
+            node.text.push(xml_decode(text) ?? fail xml_fixture_bad())
+        }
+        i = next
+        if i+1 >= source.len() { fail xml_fixture_bad() }
+        if source.byte(i+1) == '/' {
+            i += 2
+            let closing = markup_name(source,mut i,true) ?? fail xml_fixture_bad()
+            markup_skip(source,mut i)
+            if closing != name || i >= source.len() || source.byte(i) != '>' { fail xml_fixture_bad() }
+            i += 1
+            break
+        }
+        node.children.push(fixture_xml_element(source,mut i,mut nodes,depth+1)?)
+    }
+    move node
+}
+
+priv fn fixture_xml_attr(node: MarkupNode,name: str) -> Option<str> {
+    for attr in node.attributes { if attr.name == name { return attr.value.clone() } }
+    .None
+}
+
+priv fn fixture_xml_key(node: MarkupNode) -> Vec<str> fails { FixtureError } {
+    if node.children.is_empty() || node.children.len() > 128 || !node.text.trim().is_empty() { fail xml_fixture_bad() }
+    let parts: Vec<str> = []
+    for part in node.children {
+        if part.name != "natural" || !part.children.is_empty() { fail xml_fixture_bad() }
+        parts.push(part.text.clone())
+    }
+    parts
+}
+
+priv fn fixture_xml_links(node: MarkupNode) -> FixtureValue fails { FixtureError } {
+    if !node.text.trim().is_empty() { fail xml_fixture_bad() }
+    if node.children.len() > 10000 { fail FixtureError.Limit }
+    let ids: Vec<i64> = []
+    let keys: Vec<Vec<str>> = []
+    for child in node.children {
+        if child.name != "object" || !child.text.trim().is_empty() { fail xml_fixture_bad() }
+        if fixture_xml_attr(child,"pk") is .Some(pk) {
+            if !keys.is_empty() || !child.children.is_empty() { fail xml_fixture_bad() }
+            ids.push(std.num.parse_i64(pk) ?? fail xml_fixture_bad())
+        } else {
+            if !ids.is_empty() { fail xml_fixture_bad() }
+            keys.push(fixture_xml_key(child)?)
+        }
+    }
+    if keys.is_empty() { return .Ids(move ids) }
+    .NaturalIds(move keys)
+}
+
+priv fn fixture_xml_value(codec: FixtureCodec,field: FixtureField,node: MarkupNode)
+    -> FixtureValue fails { FixtureError } {
+    if field.kind is .Many(_) { return fixture_xml_links(node)? }
+    if !node.children.is_empty() {
+        let first = node.children[0]
+        if first.name == "None" && node.children.len() == 1 && node.text.trim().is_empty() &&
+            first.children.is_empty() && first.text.trim().is_empty() { return .Null }
+        if field.kind is .Foreign(_) { return .Natural(fixture_xml_key(node)?) }
+        fail xml_fixture_bad()
+    }
+    let text = node.text.trim()
+    match field.kind {
+        .Integer => .Integer(std.num.parse_i64(text) ?? fail xml_fixture_bad()),
+        .Text => .Text(node.text.clone()),
+        .Float => {
+            let value = std.num.parse_f64(text) ?? fail xml_fixture_bad()
+            if !value.is_finite() { fail xml_fixture_bad() }
+            .Float(value)
+        },
+        .Boolean => match text {
+            "1" | "True" | "true" => .Boolean(true),
+            "0" | "False" | "false" => .Boolean(false),
+            _ => fail xml_fixture_bad(),
+        },
+        .Decimal => .Decimal(DbDecimal.parse(text) ?? fail xml_fixture_bad()),
+        .Binary => .Binary(std.enc.base64_decode_vec(text,.Standard) ?? fail xml_fixture_bad()),
+        .Foreign(label) => {
+            if fixture_related(codec,label)?.text_pk { return .Text(node.text.clone()) }
+            .Integer(std.num.parse_i64(text) ?? fail xml_fixture_bad())
+        },
+        .Many(_) => fail xml_fixture_bad(),
+    }
+}
+
+/// Read a bounded UTF-8 Django XML fixture. External entities, DTDs,
+/// processing instructions and unrecognized mixed-content syntax fail closed.
+pub fn FixtureCodec.read_xml(codec: FixtureCodec,raw: str,ignore_missing: bool = false)
+    -> Vec<FixtureRecord> fails { FixtureError } {
+    if raw.len() > codec.max_bytes { fail FixtureError.Limit }
+    if raw.contains("<!DOCTYPE") { fail FixtureError.Invalid("DTDForbidden") }
+    for ch in raw.chars() { if !xml_character(ch) { fail xml_fixture_bad() } }
+    let i = 0u64
+    if raw.starts_with("<?xml ") {
+        let end = raw.find("?>") ?? fail xml_fixture_bad()
+        if end > 256 || raw[1..end].contains("<") { fail xml_fixture_bad() }
+        i = end+2
+    }
+    markup_skip(raw,mut i)
+    let nodes = 0u64
+    let root = fixture_xml_element(raw,mut i,mut nodes,0)?
+    markup_skip(raw,mut i)
+    if i != raw.len() || !root.text.trim().is_empty() { fail xml_fixture_bad() }
+    let rows: Vec<FixtureRecord> = []
+    for item in root.children {
+        // The Django deserializer enumerates <object> elements. An XML
+        // document containing no objects triggers loaddata's empty warning.
+        if item.name != "object" { continue }
+        if root.name != "django-objects" || !item.text.trim().is_empty() { fail xml_fixture_bad() }
+        if rows.len() >= codec.max_objects { fail FixtureError.Limit }
+        let label = fixture_xml_attr(item,"model") ?? fail xml_fixture_bad()
+        if codec.model_resolver is .Some(resolve) { label = resolve(label.clone()).clone() }
+        let model = codec.model(label) catch {
+            FixtureError.UnknownModel(name) => {
+                if ignore_missing { continue }
+                fail FixtureError.UnknownModel(name.clone())
+            }
+            e => fail e,
+        }
+        let row = FixtureRecord { model: move label }
+        if fixture_xml_attr(item,"pk") is .Some(pk) {
+            if model.text_pk { row.pk = .Text(pk.clone()) }
+            else { row.pk = .Integer(std.num.parse_i64(pk) ?? fail xml_fixture_bad()) }
+        }
+        for element in item.children {
+            if element.name != "field" { fail xml_fixture_bad() }
+            let name = fixture_xml_attr(element,"name") ?? fail xml_fixture_bad()
+            let .Some(field) = model.field(name) else {
+                if ignore_missing { continue }
+                fail FixtureError.Invalid("Unknown fixture field '$name'.")
+            }
+            row.fields.push((name.clone(),fixture_xml_value(codec,field,element)?))
+        }
+        fixture_check_record(model,row)?
+        rows.push(move row)
+    }
+    rows
+}

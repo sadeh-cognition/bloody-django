@@ -17,6 +17,9 @@ pub struct FixtureCommand {
     pub verbosity: u64 = 1,
     pub ignore_missing: bool = false,
     pub deferred_natural_keys: bool = false,
+    pub stdin: Option<FixtureStream> = .None,
+    pub managers: Vec<FixtureManager> = [],
+    pub parents: Vec<FixtureParent> = [],
 }
 
 pub struct FixtureInstall {
@@ -74,13 +77,13 @@ priv fn fixture_candidate(command: FixtureCommand,dir: FixtureDirectory,requeste
         if base.ends_with(ext) { archive = ext.clone(); base = base[0..base.len()-ext.len()].clone(); break }
     }
     let format = ""
-    for ext in [".json",".jsonl"] {
+    for ext in [".json",".jsonl",".xml"] {
         if base.ends_with(ext) { format = ext.clone(); base = base[0..base.len()-ext.len()].clone(); break }
     }
     let found: Option<str> = .None
     let db_suffix = ".${command.database}"
     for suffix in [db_suffix,""] {
-        for ext in [".json",".jsonl"] {
+        for ext in [".json",".jsonl",".xml"] {
             if !format.is_empty() && format != ext { continue }
             for compression in ["",".gz",".zip"] {
                 if !archive.is_empty() && archive != compression { continue }
@@ -101,12 +104,17 @@ priv fn fixture_install_read(command: FixtureCommand,mut install: FixtureInstall
         else if path.ends_with(".gz") { std.compress.gzip.decompress(raw.view_of(),limit) ?? fail FixtureError.Invalid("Invalid gzip fixture.") }
         else { raw.view_of().to_vec() }
     if data.len() > limit { fail FixtureError.Limit }
-    let format: FixtureFormat = if strip_compression_ext(path).ends_with(".jsonl") { .JsonLines } else { .Json }
-    let reader = command.codec.deserialize_bytes(data,format)?
-    reader.ignore_missing = command.ignore_missing
+    let plain = strip_compression_ext(path)
+    let format: ObjectFormat = if plain.ends_with(".xml") { .Xml } else if plain.ends_with(".jsonl") { .JsonLines } else { .Json }
+    fixture_install_source(command,mut install,path,data,format)?
+    data.len()
+}
+
+priv fn fixture_install_source(command: FixtureCommand,mut install: FixtureInstall,path: str,data: [u8],format: ObjectFormat)
+    fails { FixtureError } {
+    let rows = command.read_objects(data,format)?
     let seen = false
-    loop {
-        let row = reader.next()? ?? break
+    for row in move rows {
         seen = true
         let excluded = for name in command.exclude {
             if std.text.eq_ignore_ascii_case(row.model,name) || row.model.split(".")[0] == name { break true }
@@ -122,10 +130,9 @@ priv fn fixture_install_read(command: FixtureCommand,mut install: FixtureInstall
         let name = parts[parts.len()-1].split(".")[0]
         install.warnings.push("No fixture data found for '$name'. (File format may be invalid.)")
     }
-    data.len()
 }
 
-pub fn FixtureCommand.loaddata(command: FixtureCommand,mut db: bsqlite.Database,names: [str])
+priv fn fixture_discover(command: FixtureCommand,names: [str])
     -> FixtureInstall needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
     if names.len == 0 { fail FixtureError.Invalid("No database fixture specified. Please provide the path of at least one fixture in the command line.") }
     if names.len > 1024 || command.directories.len() > 256 { fail FixtureError.Limit }
@@ -133,8 +140,17 @@ pub fn FixtureCommand.loaddata(command: FixtureCommand,mut db: bsqlite.Database,
     let _ = db_name(command.database)?
     let install = FixtureInstall {}
     let budget = command.codec.max_bytes
+    let consumed = false
     for name in names {
-        if name == "-" { fail FixtureError.Invalid("--format must be specified when reading from stdin.") }
+        if name == "-" {
+            let .Some(input) = command.stdin else { fail FixtureError.Invalid("--format must be specified when reading from stdin.") }
+            if consumed { fail FixtureError.Invalid("Standard input can only be used once.") }
+            if input.bytes.len() > budget { fail FixtureError.Limit }
+            fixture_install_source(command,mut install,name,input.bytes,input.format)?
+            budget -= input.bytes.len()
+            consumed = true
+            continue
+        }
         if name.is_empty() || name.contains("\\") || name.contains("\0") || name.len() > 4096 {
             fail FixtureError.Invalid("Expected a fixture name.")
         }
@@ -146,13 +162,39 @@ pub fn FixtureCommand.loaddata(command: FixtureCommand,mut db: bsqlite.Database,
                 if name.starts_with("/") { break }
             }
         }
-        if !loaded { fail FixtureError.Invalid("No fixture named '$name' found.") }
+        if !loaded {
+            fixture_check_format(name)?
+            fail FixtureError.Invalid("No fixture named '$name' found.")
+        }
     }
+    install
+}
+
+pub fn FixtureCommand.loaddata(command: FixtureCommand,mut db: bsqlite.Database,names: [str])
+    -> FixtureInstall needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    let install = fixture_discover(command,names)?
+    fixture_commit(command,mut db,move install)?
+}
+
+/// Inspect typed values before any write. Callback failures abort the whole
+/// batch, including records decoded before the failing object.
+pub fn FixtureCommand.loaddata_with(command: FixtureCommand,mut db: bsqlite.Database,names: [str],
+    before_save: |FixtureRecord| from { before_save } fails E)
+    -> FixtureInstall needs { std.sys.Fs } fails { FixtureError,bsqlite.Error,E } {
+    let install = fixture_discover(command,names)?
+    for row in install.records { before_save(row)? }
+    fixture_commit(command,mut db,move install)?
+}
+
+priv fn fixture_commit(command: FixtureCommand,mut db: bsqlite.Database,move pending: FixtureInstall)
+    -> FixtureInstall needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    let install = move pending
+    let codec = if command.parents.is_empty() { command.codec.clone() } else { fixture_project(command,.Storage)? }
     if command.deferred_natural_keys {
-        let _ = command.codec.load_forward(mut db,install.records)?
+        let _ = codec.load_forward(mut db,install.records)?
         return move install
     }
-    install.records = command.codec.save(mut db,install.records) catch {
+    install.records = codec.save(mut db,install.records) catch {
         bsqlite.Error.Constraint => {
             if install.records.len() == 1 {
                 let row = fixture_record_label(install.records[0])

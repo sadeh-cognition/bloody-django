@@ -1,0 +1,226 @@
+namespace briar
+
+/// The manager's model describes the selected storage columns. The
+/// FixtureModel describes exported fields, which may be a strict subset
+/// (for example fields declared on a child rather than its parent).
+pub struct FixtureManager {
+    pub label: str,
+    pub objects: QuerySet,
+    pub base: QuerySet,
+    pub relations: Vec<DbRelation> = [],
+    pub prefetch: Vec<str> = [],
+}
+
+pub fn FixtureManager.new(label: str,model: Model) -> FixtureManager {
+    FixtureManager { label: label.clone(),objects: model.objects(),base: model.objects() }
+}
+
+pub struct FixtureSelection {
+    pub records: Vec<FixtureRecord> = [],
+    pub statements: Vec<str> = [],
+}
+
+priv fn fixture_logged(mut db: bsqlite.Database,mut log: Vec<str>,sql: str,params: [bsqlite.OwnedVal])
+    -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(sql,params)?
+    log.push(sql.clone())
+    rows
+}
+
+priv fn fixture_natural_columns(model: FixtureModel,prefix: str) -> str fails { FixtureError,bsqlite.Error } {
+    let columns: Vec<str> = []
+    for name in model.natural_key {
+        let field = model.field(name) ?? fail FixtureError.Schema("Missing natural key column.")
+        let column = db_name(field.storage())?
+        columns.push("$prefix$column")
+    }
+    std.text.join(columns,", ")
+}
+
+priv fn fixture_natural_cells(cells: [bsqlite.OwnedVal]) -> Vec<str> fails { FixtureError } {
+    let key: Vec<str> = []
+    for cell in cells {
+        let .Text(value) = fixture_value(cell,.Text)? else { fail FixtureError.Invalid("Expected a text natural key.") }
+        key.push(value.clone())
+    }
+    key
+}
+
+priv fn fixture_direct_key(mut db: bsqlite.Database,mut log: Vec<str>,model: FixtureModel,key: FixtureValue)
+    -> FixtureValue needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    if key is .Null || model.natural_key.is_empty() { return key.clone() }
+    let columns = fixture_natural_columns(model,"")?
+    let table = db_name(model.table)?
+    let pk = db_name(model.primary)?
+    let result = fixture_logged(mut db,mut log,"SELECT $columns FROM $table WHERE $pk=? LIMIT 2",[fixture_bound(key)?])?
+    if result.len() != 1 { fail FixtureError.Invalid("Missing or ambiguous target.") }
+    .Natural(fixture_natural_cells(result.rows[0].vals)?)
+}
+
+priv fn fixture_select_links(mut db: bsqlite.Database,mut log: Vec<str>,target: FixtureModel,
+    join: FixtureJoin,pk: i64,natural: bool) -> FixtureValue needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    let table = db_name(target.table)?
+    let key = db_name(target.primary)?
+    let through = db_name(join.table)?
+    let src = db_name(join.source)?
+    let dest = db_name(join.target)?
+    let as_keys = natural && !target.natural_key.is_empty()
+    let columns = if as_keys { fixture_natural_columns(target,"t.")? } else { "t.$key" }
+    let sql = "SELECT $columns FROM $table t JOIN $through j ON j.$dest=t.$key WHERE j.$src=? ORDER BY t.$key"
+    let results = fixture_logged(mut db,mut log,sql,[.Int(pk)])?
+    if as_keys {
+        let keys: Vec<Vec<str>> = []
+        for record in results.rows { keys.push(fixture_natural_cells(record.vals)?) }
+        return .NaturalIds(move keys)
+    }
+    let ids: Vec<i64> = []
+    for record in results.rows {
+        let .Int(id) = record.vals[0] else { fail bsqlite.Error.Mismatch }
+        ids.push(id)
+    }
+    .Ids(move ids)
+}
+
+priv fn fixture_cached_links(cache: Prefetched,owner: FetchedRow,target: FixtureModel,
+    field: FixtureField,join: FixtureJoin,natural: bool) -> FixtureValue fails { FixtureError,bsqlite.Error } {
+    let plan = cache.preloaded ?? fail bsqlite.Error.Usage
+    let matches = false
+    for relation in plan.relations {
+        if relation.owner != owner.model || relation.name != field.name { continue }
+        if relation.edge is .Through(link) {
+            matches = link.link.table == join.table && link.local == join.source && link.remote == join.target &&
+                link.target.table == target.table && target.primary == "id"
+        }
+    }
+    if !matches { fail FixtureError.Schema("Mismatched fixture prefetch relation.") }
+    if !natural || target.natural_key.is_empty() { return .Ids(cache.ids(owner,field.name)?) }
+    let keys: Vec<Vec<str>> = []
+    for row in cache.related(owner,field.name)? {
+        let key: Vec<str> = []
+        for name in target.natural_key {
+            let item = target.field(name) ?? fail FixtureError.Schema("Missing natural key component.")
+            key.push(row.value(item.storage())?)
+        }
+        keys.push(move key)
+    }
+    .NaturalIds(move keys)
+}
+
+priv fn fixture_select_rows(codec: FixtureCodec,mut db: bsqlite.Database,manager: FixtureManager,
+    base: bool,options: NaturalKeyOptions) -> FixtureSelection needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    let query = if base { manager.base.clone() } else { manager.objects.clone() }
+    let model = codec.model(manager.label)?
+    if query.model.table != model.table || model.primary != "id" || model.text_pk {
+        fail FixtureError.Schema("Fixture managers require a matching integer id model.")
+    }
+    if query.ordering.is_empty() { query.order_by("id",false) }
+    let cap = std.num.min<u64>(codec.max_objects,10000000)
+    if (query.max_rows ?? cap+1) > cap { query.limit(cap+1) }
+    let columns: Vec<str> = [db_name("id")?]
+    let positions: Map<str,u64> = Map.new()
+    for item in query.model.fields {
+        positions.insert(item.name.clone(),columns.len())
+        columns.push(db_name(item.name)?)
+    }
+    let names = std.text.join(columns,", ")
+    let table = db_name(model.table)?
+    let args: Vec<bsqlite.OwnedVal> = []
+    let suffix = db_suffix(query,.SQLite,mut args)?
+    let output = FixtureSelection {}
+    let data = fixture_logged(mut db,mut output.statements,"SELECT $names FROM $table$suffix",args)?
+    if data.len() > cap { fail FixtureError.Limit }
+    let values = db_strings(data)?
+    let owners: Vec<FetchedRow> = []
+    for i in 0..data.len() { owners.push(prefetch_row(query.model,data,values[i],i,0)?) }
+    let lookups: Vec<Prefetch> = []
+    let loaded: Vec<str> = []
+    for path in manager.prefetch {
+        lookups.push(Prefetch.new(path))
+        let parts = path.split("__")
+        loaded.push(parts[0].clone())
+    }
+    let cache = prefetch_related_objects(mut db,query.model,owners,manager.relations,lookups) catch {
+        PrefetchError.Invalid(msg) => fail FixtureError.Schema(msg.clone()),
+        e => fail e,
+    }
+    for event in cache.statements { output.statements.push(event.sql.clone()) }
+    for i in 0..data.len() {
+        let owner = owners[i]
+        let row = FixtureRecord { model: model.label.clone(),pk: .Integer(owner.id) }
+        for field in model.fields {
+            let value: FixtureValue = .Null
+            if field.kind is .Many(join) {
+                let target = fixture_related(codec,join.related)?
+                if loaded.contains(field.name) {
+                    value = fixture_cached_links(cache,owner,target,field,join,options.foreign)?
+                } else {
+                    value = fixture_select_links(mut db,mut output.statements,target,join,owner.id,options.foreign)?
+                }
+            } else {
+                let pos = positions.get_cloned(field.storage()) ?? fail FixtureError.Schema("Missing fixture column.")
+                value = fixture_value(data.rows[i].vals[pos],field.kind)?
+                if options.foreign && field.kind is .Foreign(label) {
+                    let target = fixture_related(codec,label)?
+                    let linked = fixture_direct_key(mut db,mut output.statements,target,value)?
+                    value = move linked
+                }
+            }
+            row.fields.push((field.name.clone(),move value))
+        }
+        if options.primary && !model.natural_key.is_empty() {
+            for name in model.natural_key {
+                if !(row.get(name) is .Some(.Text(_))) { fail FixtureError.Invalid("Incomplete natural key.") }
+            }
+            row.pk = .Null
+        }
+        fixture_check_record(model,row)?
+        output.records.push(move row)
+    }
+    move output
+}
+
+/// Return projected records and an execution trace without parameter values.
+/// Prefetched M2M relations share the owner's snapshot. Uncached relations
+/// read only the key columns required by the requested representation.
+pub fn FixtureCodec.select_objects(codec: FixtureCodec,mut db: bsqlite.Database,manager: FixtureManager,
+    options: NaturalKeyOptions = NaturalKeyOptions { primary: false,foreign: false },base: bool = false)
+    -> FixtureSelection needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    if db.is_in_transaction() { return fixture_select_rows(codec,mut db,manager,base,options)? }
+    db.transaction(|mut tx: bsqlite.Database| -> FixtureSelection {
+        fixture_select_rows(codec,mut tx,manager,base,options)?
+    })?
+}
+
+priv fn fixture_progress(count: u64,total: u64) -> str {
+    if total == 0 { return "" }
+    let output = ""
+    let last = 0u64
+    for i in 0..std.num.min<u64>(count,total) {
+        let dots = ((i+1)*100/total)*75/100
+        if dots == last { continue }
+        let done = std.text.repeat(".",dots)
+        let blank = std.text.repeat(" ",75-dots)
+        output.push("\r[$done$blank]")
+        last = dots
+    }
+    if last == 75 { output.push("\n") }
+    output
+}
+
+pub struct FixtureQueryResult {
+    pub document: FixtureDocument,
+    pub statements: Vec<str>,
+    pub progress: str,
+}
+
+/// Serialize a queryset against one read snapshot. If object_count is set,
+/// report progress in the same format as the dumpdata terminal output.
+pub fn FixtureCodec.serialize_query(codec: FixtureCodec,mut db: bsqlite.Database,manager: FixtureManager,
+    format: ObjectFormat,options: NaturalKeyOptions = NaturalKeyOptions { primary: false,foreign: false },
+    object_count: Option<u64> = .None)
+    -> FixtureQueryResult needs { std.sys.Fs } fails { FixtureError,bsqlite.Error } {
+    let source = codec.select_objects(mut db,manager,options)?
+    let document = codec.document(source.records,format)?
+    let progress = fixture_progress(source.records.len(),object_count ?? 0)
+    FixtureQueryResult { document: move document,statements: source.statements.clone(),progress: move progress }
+}
