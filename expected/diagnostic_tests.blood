@@ -1,0 +1,131 @@
+namespace briar
+
+// Adapted from tests/model_inheritance_regress, tests/queries and
+// tests/sessions_tests in Django 5.2.20. See compatibility/LICENSE.Django.
+// Expected failures are diagnostics. No case receives method credit.
+
+priv fn diagnostic_parent(child: Model, name: str, parent: Model) -> DbRelation {
+    DbRelation { owner: child.clone(),target: parent.clone(),name: name.clone(),
+        edge: .Forward("id"),scope: Q.empty() }
+}
+
+test "diagnostic model_inheritance_regress.tests.ModelInheritanceTest.test_inheritance_values_joins" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        // Each child primary key is its parent link. Restrict the shortcut
+        // to this shared-key case, never to an arbitrary foreign-key chain.
+        db.exec("CREATE TABLE place (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+        db.exec("CREATE TABLE restaurant (id INTEGER PRIMARY KEY REFERENCES place(id))")?
+        db.exec("CREATE TABLE italian_restaurant (id INTEGER PRIMARY KEY REFERENCES restaurant(id), serves_gnocchi INTEGER NOT NULL)")?
+        db.exec("INSERT INTO place VALUES (5,'foo'), (12,'elsewhere'), (22,'foo')")?
+        db.exec("INSERT INTO restaurant VALUES (5),(12)")?
+        db.exec("INSERT INTO italian_restaurant VALUES (5,1),(12,0)")?
+        let place = Model { table: "place",fields: [Field { name: "name",kind: .Text }] }
+        let restaurants = Model { table: "restaurant",fields: [] }
+        let children = Model { table: "italian_restaurant",fields: [
+            Field { name: "serves_gnocchi",kind: .Integer },
+        ] }
+        let named = Q.compare("name",.Eq,"foo")
+        let path = children.objects().joined([
+            diagnostic_parent(children,"restaurant",restaurants),
+            diagnostic_parent(restaurants,"place",place),
+        ])
+        let full = path.matching("restaurant__place",named).project(["serves_gnocchi"])?
+        assert full.statement().sql.split("JOIN").len() - 1 == 2
+        let actual = full.flat(mut db)?
+        assert actual == ["1"]
+        let direct = children.objects().joined([diagnostic_parent(children,"place",place)])
+        let short = direct.matching("place",named).project(["serves_gnocchi"])?
+        assert short.statement().sql.split("JOIN").len() - 1 == 1
+        assert short.flat(mut db)? == actual
+    }
+}
+
+test "diagnostic queries.tests.ExcludeTest17600.test_only_orders_with_all_items_having_status_1" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let order = Model { table: "customer_order",fields: [Field { name: "reference",kind: .Text }] }
+        let item = Model { table: "order_item",fields: [
+            Field { name: "order_id",kind: .Foreign("customer_order") },
+            Field { name: "status",kind: .Integer },
+        ] }
+        order.create(mut db)?
+        item.create(mut db)?
+        for (reference,statuses) in [("o1",["1","1","1"]),("o2",["1","2","3"]),("o3",["2","3","4"])] {
+            let id = order.insert(mut db,[("reference",reference.clone())])?
+            for status in statuses {
+                let _ = item.insert(mut db,[("order_id","$id"),("status",status.clone())])?
+            }
+        }
+        let relation = DbRelation.reverse(order,"items",item,"order_id")?
+        let orders = order.objects().filtered_relations([relation])
+        let target = Q.compare("items__status",.Eq,"1")
+        let some = orders.filter(target).distinct().project(["id"])?
+        assert some.flat(mut db)? == ["1","2"]
+        let all_items = orders.exclude(target.negate()).distinct().project(["id"])?
+        assert all_items.flat(mut db)? == ["1"]
+    }
+}
+
+// Q.one_of accepts an array of non-null strings. Split out SQL nulls
+// explicitly, keeping the outer exclusion on the whole predicate.
+priv fn diagnostic_in(name: str,options: [Option<str>]) -> Q {
+    let list: Vec<str> = []
+    let nulls = false
+    for value in options {
+        if value is .Some(text) { list.push(text.clone()) } else { nulls = true }
+    }
+    let test_values = Q.one_of(name,list)
+    if !nulls { return test_values }
+    let is_null = Q.compare(name,.IsNull,"1")
+    if list.is_empty() { return is_null }
+    test_values.or_q(is_null)
+}
+
+test "diagnostic queries.tests.NullInExcludeTest.test_col_not_in_list_containing_null" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let model = Model { table: "nullable_name",fields: [Field { name: "name",kind: .Text,nullable: true }] }
+        model.create(mut db)?
+        let _ = model.insert(mut db,[("name","i1")])?
+        db.exec("INSERT INTO nullable_name(name) VALUES (NULL)")?
+        let actual = model.objects()
+        actual.exclude(Q.one_of("name",[]))
+        assert actual.values(mut db,["id"])? == [["1"],["2"]]
+        let wanted = model.objects()
+        wanted.exclude(diagnostic_in("name",[.None]))
+        assert wanted.values(mut db,["name"])? == [["i1"]]
+        let both = model.objects()
+        both.exclude(diagnostic_in("name",[.Some("i1"),.None]))
+        assert both.values(mut db,["id"])?.is_empty()
+    }
+}
+
+test "diagnostic sessions_tests.tests.CookieSessionTests.test_actual_expiry" {
+    provide { std.sys.Host,PasswordEngine,SignatureProvider } {
+        let store = CookieSessionStore.new(b"known failure diagnostic key")?
+        let now = 1000i64
+        let first = store.load_at("",now)?
+        first.set("foo",.Text("bar"))
+        first.expire_after(now,-10)?
+        let reply = store.finish_at(mut first,http.Response.empty(200),now)?
+        assert reply.header("Set-Cookie").is_none()
+        let reopened = store.load_at(reply.header("Set-Cookie") ?? "",now)?
+        assert !reopened.has_key("foo")
+        let valid = store.load_at("",now)?
+        valid.set("foo",.Text("bar"))
+        valid.expire_after(now,30)?
+        let pair = store.finish_at(mut valid,http.Response.empty(200),now)?.header("Set-Cookie") ?? ""
+        let alive = store.load_at(pair,now)?
+        assert alive.get("foo") == .Some(.Text("bar"))
+        alive.expire_after(now,-10)?
+        let cleared = store.finish_at(mut alive,http.Response.empty(200),now)?
+        let deletion = cleared.header("Set-Cookie") ?? ""
+        assert deletion.contains("Max-Age=0")
+        let empty = store.load_at(deletion,now)?
+        assert !empty.has_key("foo")
+    }
+}

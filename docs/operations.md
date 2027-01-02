@@ -62,6 +62,18 @@ Run `python3 scripts/check_recovery.py` against the compiled Polls executable. T
 
 A lost connection leaves the client uncertain whether a vote was committed. The test requires all acknowledged votes to persist and allows each interrupted request to account for zero or one extra vote in the total. It cannot identify an exact point within a storage transaction or prove exactly-once delivery. Do not retry a write blindly after a lost response. Power loss, network partitions and loss of storage require separate exercises.
 
+## Rehearse a compatible binary rollback
+
+Run [the rollback drill](../scripts/check_binary_rollback.py) from a checkout with the candidate Polls executable. Supply a trusted earlier Polls binary and its digest from the verified earlier package. The drill runs only on temporary loopback ports and new databases.
+
+~~~sh
+python3 scripts/check_binary_rollback.py "$PREVIOUS_POLLS" --previous-sha256 "$PREVIOUS_DIGEST" --report /tmp/rollback-results.json
+~~~
+
+Both the serial and four-worker profiles exercise the earlier binary, candidate, earlier binary and candidate in that order. The script confirms readiness and commits an HTTP vote at each stage. Between stages it stops the service, saves and verifies an offline snapshot, restores into a separate file and compares database contents. The return to the earlier binary uses the database **after** candidate writes. The check fails if a successful write disappears, a source file changes, the old executable cannot serve the upgraded schema or integrity checks fail.
+
+This exercises a compatible Polls schema. A schema change that prevents the old binary reading current writes still needs its own tested data migration. Elapsed times include local snapshot and request checks and cannot establish a production recovery target.
+
 ## Data handling
 
 The demo launcher uses a private data directory and a restrictive umask. Credentials are set via a transient environment variable for management commands. Do not put them in command arguments, code, shell history or generated reports. Keep uploads, outbox files and databases in directories controlled by the local account. Do not publish the upload directory under a static URL.

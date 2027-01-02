@@ -86,6 +86,10 @@ fi
 if (( postgres )); then
   python3 ../postgres/test_pg.py --upstream --version 16
   python3 ../postgres/test_pg.py --upstream --version 17
+  expected_work=$(mktemp -d)
+  uv run --locked --extra postgres python -B expected_failures.py --reports "$expected_work/replay"
+  cp "$expected_work/replay/expected-failures.json" ../expected/
+  python3 -B ../scripts/test_expected_failures.py
   export UV_PROJECT_ENVIRONMENT="$HOME/.cache/briar/reference"
   uv run --locked --extra postgres --extra gis python gis_ports.py
   uv run --locked --extra postgres --extra gis python -B georuntime_ports.py
@@ -119,6 +123,7 @@ if (( postgres || gettext )); then
   fi
   uv run --locked python -B tracing_ports.py
   uv run --locked python -B control_pairs.py
+  uv run --locked python -B control_pairs.py --probe-slice
   python3 -B winpaths_ports.py
   if (( postgres )); then
     uv run --locked python -B mysql80_ports.py
@@ -127,6 +132,7 @@ if (( postgres || gettext )); then
     uv run --locked python -B maria105_ports.py
     python3 -B thirdparty_ports.py
     uv run --locked --with oracledb==26.2.0 --with Pillow==13.0.0 python -B oracle_ports.py
+    uv run --locked --with oracledb==26.2.0 python -B ../scripts/check_oracle_project.py
   fi
   uv run --locked python -B zoned_ports.py
   uv run --locked python -B ../scripts/check_zoned_templates.py

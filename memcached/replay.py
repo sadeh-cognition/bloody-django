@@ -30,11 +30,18 @@ def servers(sysroot, logs):
             stack.callback(stop, process)
             for _ in range(150):
                 if process.poll() is not None: raise RuntimeError(f'{label} server failed')
-                if path.exists():
-                    with socket.socket(socket.AF_UNIX) as s:
-                        s.settimeout(2)
-                        s.connect(str(path));s.sendall(b'version\r\n')
-                        if s.recv(64).startswith(b'VERSION '):break
+                # bind() publishes the path before listen() can accept clients.
+                # Keep checking the child and require a real protocol response.
+                with socket.socket(socket.AF_UNIX) as s:
+                    s.settimeout(2)
+                    try:
+                        s.connect(str(path))
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        pass
+                    else:
+                        s.sendall(b'version\r\n')
+                        if s.recv(64).startswith(b'VERSION '):
+                            break
                 time.sleep(.02)
             else:raise RuntimeError('memcached did not become ready')
             env['BRIAR_MEMCACHED_'+label]=str(path)

@@ -37,3 +37,24 @@ uv run --project compatibility --locked --with oracledb==26.2.0 --with Pillow==1
 ```
 
 This separate probe runs the original and both native modes even when the original fails. It returns a nonzero exit code for a failed comparison and never writes a parity report. Investigate ordering and aggregation on another supported server version before adding this case to the selection.
+
+## Use the public driver in a generated project
+
+The [scaffolding helper](../scripts/start_oracle_project.py) runs `polls startproject` and adds the Oracle drivers to the generated project's vendored Briar package. It builds the bridge with the supplied OCI SDK and links it in the package manifest. It keeps the standard Notebook example and the SQLite APIs. It gives the private CLI validation function a distinct name so the public `oracle_identifier` function remains available to OCI users. The destination must be new.
+
+~~~sh
+(cd framework && blood pkg fetch && blood build --frozen -o polls)
+python3 scripts/start_oracle_project.py /tmp/new-oracle-project --sdk /path/to/instantclient/sdk
+~~~
+
+The project depends on a compatible Linux Oracle client at runtime. The generator does not distribute that client, install a system library or change the default database backend. The [example site](../examples/oracle/site.blood) uses the public `OracleConnection` methods directly. Handlers acquire a separate session per request and close it on every return. The shared service uses a threaded OCI environment and a synchronized handle registry. Keep each session under one request's ownership.
+
+Run the [disposable HTTP comparison](../scripts/check_oracle_project.py) from a checkout with the built Polls executable, Docker and build prerequisites listed above. It provisions the SDK and client inside a temporary directory for this check.
+
+~~~sh
+uv run --project compatibility --locked --with oracledb==26.2.0 python -B scripts/check_oracle_project.py
+~~~
+
+Django creates the reference table from a model and uses the Django client with CSRF checks. Blood creates its own table, handles real loopback requests and restarts the server after a failed transaction. On XE 21.3, the serial and four-worker runs each matched all twelve statuses, including the missing token, empty title, length limit and duplicate-title cases. Seven accepted writes were present in each schema. Six were submitted concurrently to each Blood site. The comparison allows different commit order and checks the exact row multiset. The rendered response must follow the server's own primary-key order and preserve escaping.
+
+This comparison covers explicitly bound SQL. The SQLite model, authentication and admin APIs still require SQLite. The test does not provide an Oracle implementation of those APIs or establish backend interchangeability.

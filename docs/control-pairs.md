@@ -52,5 +52,8 @@ For a separate diagnostic add `--probe-slice` with a fresh report directory.
 This substitutes a slice of a five-element list for the two upstream
 methods' custom filter. It exposed a sequence bug on revision `6416647`.
 Django selected three entries while Blood retained all five. This extra
-input goes beyond the original pair. It needs a separate successful run on
-any revision claiming the slice fix.
+input goes beyond the original pair. The [sequence regression tests](../framework/template_slice_tests.blood)
+now cover language lists, tuples, records, reverse steps and escaping. All
+four failed before the change. The extended control selected the same
+three items as Django in uncached release and ASan after the fix. Run both
+control profiles when checking a new template build.
