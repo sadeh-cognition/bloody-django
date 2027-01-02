@@ -48,6 +48,7 @@ SCOPES = (
     "gis_tests.gdal_tests.tests.GDALTest.",
     "gis_tests.gdal_tests.tests.BindingsTests.",
     "gis_tests.tests.TestPostGISVersionCheck.",
+    "gis_tests.tests.TestPostGISBackend.",
     "gis_tests.geos_tests.test_coordseq.GEOSCoordSeqTest.",
     "gis_tests.gdal_tests.test_ds.DataSourceTest.",
     "gis_tests.test_geoforms.SpecializedFieldTest.",
@@ -200,12 +201,16 @@ def run_environment(root, originals, spatial):
     aliases = ("default", "other") if spatial == "gis_tests.layermap" else ("default",)
     admin = ["django.contrib.contenttypes", "django.contrib.auth", "django.contrib.admin",
              "django.contrib.sessions", "django.contrib.messages"] if spatial == "gis_tests.geoadmin" else []
+    # OGR opens an independent, read-only SQLite connection during inspection.
+    # Give only this application a disk-backed DB inside the private extraction.
+    test_settings = ({"NAME": str(root / "inspectapp-test.sqlite3")}
+                     if spatial == "gis_tests.inspectapp" else {})
     settings.configure(
         SECRET_KEY="gis-test-only",
         INSTALLED_APPS=["django.contrib.gis", "django.contrib.sites",
                         "django.contrib.sitemaps", *admin, spatial],
         DATABASES={alias: {"ENGINE": "django.contrib.gis.db.backends.spatialite",
-                           "NAME": ":memory:"} for alias in aliases},
+                           "NAME": ":memory:", "TEST": test_settings.copy()} for alias in aliases},
         STATIC_URL="/static/", SITE_ID=1, DEFAULT_AUTO_FIELD="django.db.models.AutoField",
         # Match the source distribution's tests/test_sqlite.py.
         USE_TZ=False,

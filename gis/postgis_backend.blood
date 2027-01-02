@@ -1,0 +1,147 @@
+namespace briar
+
+// Adapted from django/contrib/gis/db/backends/postgis/{base,features,
+// introspection,operations}.py and django/db/backends/postgresql/introspection.py.
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// Maintenance connections use PostgreSQL helpers only. The target database
+/// may not exist yet, so discovery of PostGIS types must not be attempted.
+pub const NO_DB_ALIAS: str = "__no_db__"
+
+@derive(Copy,std.Eq)
+pub struct PgCapabilities {
+    pub supports_transactions: bool = true,
+    pub can_return_columns_from_insert: bool = true,
+    pub supports_native_uuid: bool = true,
+    pub has_select_for_update: bool = true,
+}
+
+@derive(Copy,std.Eq)
+pub struct PostgisCapabilities {
+    pub postgres: PgCapabilities = PgCapabilities {},
+    pub supports_geography: bool = true,
+    pub supports_3d_storage: bool = true,
+    pub supports_3d_functions: bool = true,
+    pub supports_raster: bool = true,
+    pub supports_empty_geometries: bool = true,
+}
+
+@derive(Copy,std.Eq)
+pub enum SpatialPgFeatures { Postgres(PgCapabilities),Postgis(PostgisCapabilities) }
+
+pub struct PgOperations { pub database: str }
+
+/// Quote one database identifier, treating embedded quotes as literal
+/// characters. No caller-supplied SQL or prequoted expressions are accepted.
+pub fn PgOperations.quote_identifier(_ops: PgOperations,identifier: str) -> str fails { GisError } {
+    if identifier.is_empty() || identifier.contains("\0") || identifier.len() > 63 {
+        fail GisError.ValueError("Expected a PostgreSQL identifier between 1 and 63 bytes.")
+    }
+    let quoted = identifier.replace("\"","\"\"")
+    "\"$quoted\""
+}
+
+pub fn PostgisOperations.geo_db_type(_ops: PostgisOperations,column: SpatialMemberKind)
+    -> str fails { GisError } {
+    match column {
+        .Raster(_) => "raster",
+        .Geometry(field) => {
+            if field.geography && field.srid != 4326 {
+                fail GisError.ValueError("PostGIS only supports geography columns with an SRID of 4326.")
+            }
+            if field.dim != 2 && field.dim != 3 { fail GisError.ValueError("Expected a 2D or 3D geometry.") }
+            let kind = std.text.upper(field.kind.name())
+            if field.dim == 3 { kind.push("Z") }
+            let storage = if field.geography { "geography" } else { "geometry" }
+            "$storage($kind,${field.srid})"
+        },
+    }
+}
+
+pub enum SpatialPgOperations { Postgres(PgOperations),Postgis(PostgisOperations) }
+
+@derive(Copy,std.Eq)
+pub struct PgIntrospection {}
+
+/// OIDs for the ordinary PostgreSQL built-in types and serial columns.
+/// Extension OIDs are database-specific and never guessed here.
+pub fn PgIntrospection.field_type(_schema: PgIntrospection,oid: u32,automatic: bool = false) -> Option<str> {
+    let name = match oid {
+        16 => "BooleanField",17 => "BinaryField",
+        20 => if automatic { "BigAutoField" } else { "BigIntegerField" },
+        21 => if automatic { "SmallAutoField" } else { "SmallIntegerField" },
+        23 => if automatic { "AutoField" } else { "IntegerField" },
+        25 => "TextField",700 | 701 => "FloatField",869 => "GenericIPAddressField",
+        1042 | 1043 => "CharField",1082 => "DateField",1083 | 1266 => "TimeField",
+        1114 | 1184 => "DateTimeField",1186 => "DurationField",1700 => "DecimalField",
+        2950 => "UUIDField",3802 => "JSONField",
+        _ => return .None,
+    }
+    .Some(name)
+}
+
+@derive(Copy,std.Eq)
+pub struct PostgisIntrospection {
+    priv builtin: PgIntrospection = PgIntrospection {},
+    priv geometry: Option<u32> = .None,
+    priv geography: Option<u32> = .None,
+}
+
+/// Populate this connection's extension OIDs from its own pg_type catalog.
+/// No process-wide cache can leak a different database's type identifiers.
+pub fn PostgisIntrospection.install_types(mut schema: PostgisIntrospection,rows: [(u32,str)]) fails { GisError } {
+    let staged = PostgisIntrospection {}
+    for (oid,key) in rows {
+        if oid == 0 || schema.builtin.field_type(oid).is_some() ||
+            staged.geometry == .Some(oid) || staged.geography == .Some(oid) {
+            fail GisError.ValueError("Invalid spatial type identifier.")
+        }
+        if key == "geometry" && staged.geometry.is_none() { staged.geometry = .Some(oid) }
+        else if key == "geography" && staged.geography.is_none() { staged.geography = .Some(oid) }
+        else { fail GisError.ValueError("Expected distinct geometry or geography catalog entries.") }
+    }
+    schema.geometry = staged.geometry
+    schema.geography = staged.geography
+}
+
+pub fn PostgisIntrospection.field_type(schema: PostgisIntrospection,oid: u32,automatic: bool = false) -> Option<str> {
+    if schema.geometry == .Some(oid) || schema.geography == .Some(oid) { return .Some("GeometryField") }
+    schema.builtin.field_type(oid,automatic)
+}
+
+pub fn PostgisIntrospection.is_geography(schema: PostgisIntrospection,oid: u32) -> bool {
+    schema.geography == .Some(oid)
+}
+
+@derive(Copy,std.Eq)
+pub enum SpatialPgIntrospection { Postgres(PgIntrospection),Postgis(PostgisIntrospection) }
+
+pub fn SpatialPgIntrospection.ignored_tables(schema: SpatialPgIntrospection) -> Vec<str> {
+    if schema is .Postgres(_) { return [] }
+    ["geography_columns","geometry_columns","raster_columns","spatial_ref_sys","raster_overviews"]
+}
+
+/// Choose real helper implementations eagerly, without making a network
+/// connection. Applications can subsequently supply the PostgisConnection
+/// service to the spatial operations instance to perform version discovery.
+pub struct PostgisBackend {
+    pub features: SpatialPgFeatures,
+    pub operations: SpatialPgOperations,
+    pub introspection: SpatialPgIntrospection,
+}
+
+pub fn PostgisBackend.new(alias: str,database: str = "",version: Option<(u64,u64,u64)> = .None) -> PostgisBackend {
+    if alias == NO_DB_ALIAS {
+        return PostgisBackend {
+            features: .Postgres(PgCapabilities {}),
+            operations: .Postgres(PgOperations { database: database.clone() }),
+            introspection: .Postgres(PgIntrospection {}),
+        }
+    }
+    PostgisBackend {
+        features: .Postgis(PostgisCapabilities {}),
+        operations: .Postgis(PostgisOperations.new(database,version)),
+        introspection: .Postgis(PostgisIntrospection {}),
+    }
+}

@@ -13,7 +13,13 @@ python3 compatibility/gis_ports.py --prepare /tmp/briar-gis-workspace
 python3 scripts/test_gis_ports.py
 ~~~
 
-Choose a fresh workspace for `--prepare`. Both preparation and replay obtain seven GeoIP test databases from the hash-verified Django archive. To prepare offline, pass `--archive /path/to/django-5.2.20.tar.gz` to the first command as well as the replay. The last two commands replay the original Django cases and both Blood modes, then test the evidence checks. Pass `--archive` to use a local Django source distribution matching `compatibility/uv.lock`. Use `--reports` with a dedicated directory to keep raw native JSON. The [GIS report](../compatibility/reports/gis-ports.json) records distinct definitions, actual Django invocations, the complete Blood manifest and a digest over the source and build inputs.
+Choose a fresh workspace for `--prepare`. Both preparation and replay obtain seven GeoIP test databases from the hash-verified Django archive. To prepare offline, pass `--archive /path/to/django-5.2.20.tar.gz` to the first command as well as the replay. The last two commands replay the original Django cases and both Blood modes, then test the evidence checks. Pass `--archive` to use a local Django source distribution matching `compatibility/uv.lock`. Use `--reports` with a dedicated directory to keep raw native JSON. [Geometry templates](../gis/geometry_template.blood) can resolve explicitly bound sequences of OGR or GEOS objects and render escaped values such as `{{ polygons.0.wkt }}`. This small renderer supports dotted lookup in a geometry context. It has no application template loader, filters or arbitrary method calls.
+
+[Schema inspection](../gis/spatial_catalog_ogr.blood) constructs an isolated SpatiaLite image from typed field descriptions and opens it through GDAL’s SQLite driver. The Django comparison uses a private, file-backed test database for `inspectapp` so that OGR can read the tables created by the original runner. Use a disposable directory and keep the databases local.
+
+[Backend selection](../gis/postgis_backend.blood) uses plain PostgreSQL operations, capabilities and introspection for the maintenance alias. A configured spatial connection can select the PostGIS types. The tests exercise this dispatch offline. Actual PostGIS and raster database operations still require a live service for verification.
+
+The [GIS report](../compatibility/reports/gis-ports.json) records distinct definitions, actual Django invocations, the complete Blood manifest and a digest over the source and build inputs.
 
 ## What the public methods do
 
@@ -84,6 +90,12 @@ Run this code in a scope with `std.sys.Fs` and handle `GeoIpError`. The query ac
 [The original cases](https://github.com/django/django/blob/5.2.20/tests/gis_tests/test_geoip2.py) run against all three database families for each inherited method. The native tests also check an explicit close and two warnings. Those checks cannot establish Python destructor behavior or automatic source attribution. The [fixture provenance](https://github.com/django/django/blob/5.2.20/tests/gis_tests/data/geoip2/README.md) is in Django. The package does not include the MMDB databases.
 
 ## Limits
+
+[Geometry templates](../gis/geometry_template.blood) can resolve explicitly bound sequences of OGR or GEOS objects and render escaped values such as `{{ polygons.0.wkt }}`. This small renderer supports dotted lookup in a geometry context. It has no application template loader, filters or arbitrary method calls.
+
+[Schema inspection](../gis/spatial_catalog_ogr.blood) constructs an isolated SpatiaLite image from typed field descriptions and opens it through GDAL’s SQLite driver. The Django comparison uses a private, file-backed test database for `inspectapp` so that OGR can read the tables created by the original runner. Use a disposable directory and keep the databases local.
+
+[Backend selection](../gis/postgis_backend.blood) uses plain PostgreSQL operations, capabilities and introspection for the maintenance alias. A configured spatial connection can select the PostGIS types. The tests exercise this dispatch offline. Actual PostGIS and raster database operations still require a live service for verification.
 
 The [GIS report](../compatibility/reports/gis-ports.json) counts only distinct methods whose original executions and both native modes passed. The verified environment uses GDAL 3.8.4 and GEOS 3.12.1. Two spatial-reference tests require GDAL 3.9 or later. SpatiaLite rejects a distance in miles for the geography `DWithin` case. Its original test failed in a separate probe and remains open. Geographic types use SpatiaLite geometry. PostGIS, persistent database integration, general migration inference, arbitrary reprojection pipelines, multi-band raster processing and live browser map behavior remain outside this evidence.
 

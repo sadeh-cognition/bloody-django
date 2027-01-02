@@ -1,0 +1,191 @@
+namespace briar
+
+// Variable lookup adapted from django/template/{base,defaultfilters}.py in
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+/// Template variables are actual geometry objects. WKT, measurements and
+/// other attributes are resolved lazily from the selected object. There is
+/// no access to the filesystem, arbitrary methods, or raw native handles.
+pub enum GeometryVariable {
+    Text(str),
+    Ogr(OgrGeometry),
+    Geos(Topology),
+    OgrList(Vec<OgrGeometry>),
+    GeosList(Vec<Topology>),
+}
+
+priv struct GeoLookup {
+    root: str,
+    index: Option<u64> = .None,
+    attribute: str = "",
+    filters: Vec<str> = [],
+}
+
+priv enum GeoFragment { Text(str), Variable(GeoLookup) }
+
+/// A standalone template for geometry reports. Supports literals, comments,
+/// dotted variables, decimal list indexes, and upper/lower/length/escape.
+/// Template authors are trusted. Variable output is always HTML-escaped.
+pub struct GeometryTemplate {
+    priv fragments: Vec<GeoFragment>,
+}
+
+priv fn geo_template_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 || !std.text.is_ascii_alpha(name.byte(0)) { return false }
+    for ch in std.bytes.of_str(name) {
+        if ch != '_' && !std.text.is_ascii_alnum(ch) { return false }
+    }
+    true
+}
+
+priv fn geo_lookup(expression: str) -> GeoLookup fails { GisError } {
+    let bad = GisError.ValueError("Invalid geometry variable.")
+    if expression.len() > 512 || expression.contains("\n") { fail bad.clone() }
+    let parts = expression.split("|")
+    if parts.is_empty() || parts.len() > 9 { fail bad.clone() }
+    let tokens = parts[0].trim().split(".")
+    if tokens.is_empty() || !geo_template_name(tokens[0]) { fail bad.clone() }
+    let lookup = GeoLookup { root: tokens[0].clone() }
+    let i = 1u64
+    if i < tokens.len() && !tokens[i].is_empty() && std.text.is_ascii_digit(tokens[i].byte(0)) {
+        for digit in std.bytes.of_str(tokens[i]) { if !std.text.is_ascii_digit(digit) { fail bad.clone() } }
+        lookup.index = .Some(std.num.parse_u64(tokens[i]) ?? fail bad.clone())
+        i += 1
+    }
+    if i < tokens.len() {
+        if !geo_template_name(tokens[i]) { fail bad.clone() }
+        lookup.attribute = tokens[i].clone()
+        i += 1
+    }
+    if i != tokens.len() { fail bad.clone() }
+    for f in 1..parts.len() {
+        let name = parts[f].trim()
+        if name != "upper" && name != "lower" && name != "length" && name != "escape" {
+            fail GisError.ValueError("Unsupported geometry template filter.")
+        }
+        lookup.filters.push(name.clone())
+    }
+    lookup
+}
+
+pub fn GeometryTemplate.compile(text: str) -> GeometryTemplate fails { GisError } {
+    if text.len() > 65536 { fail GisError.ValueError("Geometry template exceeds 65536 bytes.") }
+    let result: Vec<GeoFragment> = []
+    let literal = 0u64
+    let at = 0u64
+    while at+1 < text.len() {
+        if text.byte(at) != '{' { at += 1; continue }
+        let mode = text.byte(at+1)
+        if mode == '%' { fail GisError.ValueError("Block tags are not supported in geometry templates.") }
+        if mode != '{' && mode != '#' { at += 1; continue }
+        if result.len() >= 512 { fail GisError.ValueError("Too many geometry template expressions.") }
+        if literal < at { result.push(.Text(text[literal..at].clone())) }
+        let start = at+2
+        let close = if mode == '#' { "#}" } else { "}}" }
+        let end = start+(text[start..text.len()].find(close) ?? fail GisError.ValueError("Unclosed geometry template tag."))
+        if mode == '{' { result.push(.Variable(geo_lookup(text[start..end])?)) }
+        at = end+2
+        literal = at
+    }
+    if literal < text.len() { result.push(.Text(text[literal..text.len()].clone())) }
+    GeometryTemplate { fragments: move result }
+}
+
+priv fn geo_template_srid(srid: Option<i64>) -> str {
+    if srid is .Some(code) { return "$code" }
+    "None"
+}
+
+priv fn geo_template_ogr(value: OgrGeometry,lookup: GeoLookup) -> str needs { OgrApi } fails { OgrError } {
+    match lookup.attribute {
+        "" | "wkt" => value.wkt()?,
+        "ewkt" => value.ewkt()?,
+        "geom_name" => value.geom_name.clone(),
+        "srid" => geo_template_srid(value.srid),
+        "area" => "${value.area}",
+        "coord_dim" => "${value.coord_dim}",
+        "geom_count" => "${value.geom_count}",
+        "point_count" => "${value.point_count()?}",
+        "empty" => if value.empty { "True" } else { "False" },
+        _ => "",
+    }
+}
+
+priv fn geo_template_geos(value: Topology,lookup: GeoLookup) -> str needs { TopologyApi } fails { GisError } {
+    match lookup.attribute {
+        "wkt" => value.wkt()?,
+        "" | "ewkt" => value.ewkt()?,
+        "geom_type" => value.geom_type.clone(),
+        "srid" => geo_template_srid(value.srid),
+        "num_geom" => "${value.num_geom()?}",
+        "num_coords" => "${value.num_coords}",
+        "length" => "${value.length()?}",
+        "area" => "${value.area()?}",
+        "empty" => if value.empty()? { "True" } else { "False" },
+        _ => "",
+    }
+}
+
+priv fn geo_template_resolve(value: GeometryVariable,lookup: GeoLookup) -> str
+    needs { OgrApi,TopologyApi } fails { OgrError,GisError } {
+    if lookup.index is .Some(i) {
+        return match value {
+            .OgrList(items) => if i < items.len() { geo_template_ogr(items[i],lookup)? } else { "" },
+            .GeosList(items) => if i < items.len() { geo_template_geos(items[i],lookup)? } else { "" },
+            _ => "",
+        }
+    }
+    match value {
+        .Ogr(shape) => geo_template_ogr(shape,lookup)?,
+        .Geos(shape) => geo_template_geos(shape,lookup)?,
+        .Text(text) => if lookup.attribute.is_empty() { text.clone() } else { "" },
+        .GeosList(_) | .OgrList(_) => "",
+    }
+}
+
+priv fn geo_template_filtered(value: GeometryVariable,lookup: GeoLookup) -> str
+    needs { OgrApi,TopologyApi } fails { OgrError,GisError } {
+    let output = geo_template_resolve(value,lookup)?
+    for i in 0..lookup.filters.len() {
+        let f = lookup.filters[i]
+        if f == "length" {
+            let count = 0u64
+            for b in std.bytes.of_str(output) { if b < 128 || b >= 192 { count += 1 } }
+            if i == 0 && lookup.index.is_none() && lookup.attribute.is_empty() {
+                if value is .OgrList(items) { count = items.len() }
+                if value is .GeosList(items) { count = items.len() }
+            }
+            output = "$count"
+        } else if f == "upper" { output = std.text.upper(output) }
+        else if f == "lower" { output = std.text.lower(output) }
+    }
+    if output.len() > 8388608 { fail GisError.ValueError("Geometry output limit exceeded.") }
+    map_escape(output)
+}
+
+/// Later bindings override earlier bindings. Missing variables, unsupported
+/// public attributes and out-of-range list entries render as empty strings.
+pub fn GeometryTemplate.render(template: GeometryTemplate,values: [(str,GeometryVariable)]) -> str
+    needs { OgrApi,TopologyApi } fails { OgrError,GisError } {
+    if values.len > 1024 { fail GisError.ValueError("Too many geometry template bindings.") }
+    let out = ""
+    for fragment in template.fragments {
+        match fragment {
+            .Text(text) => out.push(text),
+            .Variable(lookup) => {
+                let i = values.len
+                while i > 0 {
+                    i -= 1
+                    if values[i].0 != lookup.root { continue }
+                    let value = geo_template_filtered(values[i].1,lookup)?
+                    if value.len() > 8388608-out.len() { fail GisError.ValueError("Geometry output limit exceeded.") }
+                    out.push(value)
+                    break
+                }
+            },
+        }
+        if out.len() > 8388608 { fail GisError.ValueError("Geometry output limit exceeded.") }
+    }
+    out
+}
