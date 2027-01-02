@@ -1,0 +1,120 @@
+namespace briar
+
+// Template input for startapp and startproject. Trusted USTAR templates
+// are parsed in memory. Never unpack links, ownership, or mode metadata.
+@derive(std.Eq,std.Show)
+pub enum TemplateArchiveError { Invalid, Limit, UnsafeName, Duplicate, Io, Download, Status(u16) }
+
+priv fn project_tar_text(block: [u8]) -> str fails { TemplateArchiveError } {
+    let count: u64 = 0
+    while count < block.len && block[count] != 0 { count += 1 }
+    for i in count..block.len { if block[i] != 0 { fail TemplateArchiveError.Invalid } }
+    std.text.from_utf8_slice(block[0..count]) ?? fail TemplateArchiveError.Invalid
+}
+
+priv fn project_tar_number(field: [u8]) -> u64 fails { TemplateArchiveError } {
+    let value: u64 = 0
+    let found = false
+    let ended = false
+    for ch in field {
+        if ch == 0 || ch == 32 {
+            if found || ch == 0 { ended = true }
+            continue
+        }
+        if ended || ch < '0' || ch > '7' { fail TemplateArchiveError.Invalid }
+        found = true
+        value = value * 8 + (ch-'0').to_u64()
+    }
+    if !found { fail TemplateArchiveError.Invalid }
+    value
+}
+
+priv fn project_tar_key(block: [u8],directory: bool) -> str fails { TemplateArchiveError } {
+    let prefix = project_tar_text(block[345..500])?
+    let base = project_tar_text(block[0..100])?
+    let path = if prefix.is_empty() { base.clone() } else { "$prefix/$base" }
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") { fail TemplateArchiveError.UnsafeName }
+    let key = storage_key(path,directory) ?? fail TemplateArchiveError.UnsafeName
+    if key.is_empty() || (key != path && !(directory && path == "$key/")) { fail TemplateArchiveError.UnsafeName }
+    move key
+}
+
+priv struct ProjectTarItem { key: str, offset: u64, size: u64 }
+
+priv fn project_tar_members(data: [u8]) -> Vec<ProjectTarItem> fails { TemplateArchiveError } {
+    if data.len % 512 != 0 { fail TemplateArchiveError.Invalid }
+    let items: Vec<ProjectTarItem> = []
+    let names: Set<str> = Set.new()
+    let pos: u64 = 0
+    let entries: u64 = 0
+    while pos+1024 <= data.len {
+        let header = data[pos..pos+512]
+        let sum: u64 = 0
+        for i in 0..512 { sum += if i >= 148 && i < 156 { 32 } else { header[i].to_u64() } }
+        if header[0] == 0 {
+            for c in data[pos..data.len] { if c != 0 { fail TemplateArchiveError.Invalid } }
+            if items.is_empty() { fail TemplateArchiveError.Invalid }
+            return move items
+        }
+        entries += 1
+        if entries > 4096 { fail TemplateArchiveError.Limit }
+        if sum != project_tar_number(header[148..156])? || project_tar_text(header[257..263])? != "ustar" {
+            fail TemplateArchiveError.Invalid
+        }
+        let directory = header[156] == '5'
+        if !directory && header[156] != 0 && header[156] != '0' { fail TemplateArchiveError.UnsafeName }
+        let key = project_tar_key(header,directory)?
+        if names.contains(key) { fail TemplateArchiveError.Duplicate }
+        let _ = names.insert(key.clone())
+        let size = project_tar_number(header[124..136])?
+        pos += 512
+        if size > data.len-pos || (directory && size != 0) { fail TemplateArchiveError.Invalid }
+        if !directory { items.push(ProjectTarItem { key: move key,offset: pos,size }) }
+        pos += ((size+511)/512)*512
+    }
+    fail TemplateArchiveError.Invalid
+}
+
+pub fn StarterTemplate.from_archive(raw: [u8]) -> StarterTemplate fails { TemplateArchiveError } {
+    if raw.len > 16777216 { fail TemplateArchiveError.Limit }
+    let data = if raw.len > 1 && raw[0] == 31 && raw[1] == 139 {
+        std.compress.gzip.decompress(raw,16777216) ?? fail TemplateArchiveError.Invalid
+    } else { raw.to_vec() }
+    let members = project_tar_members(data)?
+    let strip: u64 = 0
+    let slash = members[0].key.find("/") ?? 0
+    if slash > 0 {
+        strip = slash+1
+        let prefix = members[0].key[0..strip].clone()
+        for item in members { if !item.key.starts_with(prefix) { strip = 0; break } }
+    }
+    let result = StarterTemplate {}
+    for item in members {
+        let key = item.key[strip..item.key.len()].clone()
+        let bytes = data.slice(item.offset,item.offset+item.size)
+        let text = try std.text.from_utf8_slice(bytes)
+        if text is .Ok(body) { result.files.push((key.clone(),body.clone())) }
+        else {
+            result.binary.insert(key.clone(),move bytes)
+            result.files.push((key.clone(),""))
+        }
+    }
+    move result
+}
+
+pub fn StarterTemplate.from_tarball(path: str) -> StarterTemplate needs { std.sys.Fs } fails { TemplateArchiveError } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path,16777216) ?? fail TemplateArchiveError.Io
+    StarterTemplate.from_archive(raw.view_of())?
+}
+
+
+/// Use only trusted template URLs. Transport policy and certificate roots
+/// come from the supplied Client. The normal ClientFetch defaults reject
+/// private hosts and HTTP, and do not follow redirects.
+pub fn StarterTemplate.download(url: str) -> StarterTemplate needs { http.Client } fails { TemplateArchiveError } {
+    let request = http.ClientRequest.get(url).with_max_response_bytes(16777216)
+        .with_header("User-Agent","Briar/0.4.0 Django/5.2.20") ?? fail TemplateArchiveError.Download
+    let response = http.Client.execute(request) ?? fail TemplateArchiveError.Download
+    if response.status != 200 { fail TemplateArchiveError.Status(response.status) }
+    StarterTemplate.from_archive(response.bytes())?
+}
