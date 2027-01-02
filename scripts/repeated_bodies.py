@@ -9,7 +9,7 @@ import hashlib
 import io
 import re
 
-DECLARATION = re.compile(r'^test "(django|postgres|related|images|jinja|yaml|watchman|zoned|memcached|redis|mariadb|changelist|arrays|docviews|hashers|annotations) ([\w.]+)"\s*\{', re.MULTILINE)
+DECLARATION = re.compile(r'^test "(django|postgres|related|images|jinja|yaml|watchman|oldsqlite|maria105|mysql80|geomysql|postgis|gdal39|winpaths|zoned|memcached|redis|mariadb|changelist|arrays|docviews|hashers|annotations) ([\w.]+)"\s*\{', re.MULTILINE)
 END = re.compile(r'^\}[ \t]*$', re.MULTILINE)
 HEADER = ("body_sha256", "group_size", "method", "source", "line", "upstream")
 

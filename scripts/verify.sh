@@ -94,12 +94,20 @@ if [[ " $* " == *"--postgres"* || " $* " == *"--gettext"* ]]; then
   uv run --locked --with selenium==4.55.0 --with Pillow==13.0.0 --with tzdata==2026.6 python -B changelist_ports.py
   uv run --locked python -B mariadb_ports.py
   python3 -B watchman_ports.py
+  python3 -B oldsqlite_ports.py
+  uv run --locked python -B gdal39_ports.py
+  python3 -B winpaths_ports.py
+  uv run --locked python -B mysql80_ports.py
+  uv run --locked python -B geomysql_ports.py
+  uv run --locked --extra postgres python -B postgis_ports.py
+  uv run --locked python -B maria105_ports.py
   uv run --locked python -B zoned_ports.py
   uv run --locked python -B ../scripts/check_zoned_templates.py
   python3 -B redis_ports.py
   python3 -B memcached_ports.py
   uv run --no-project --python 3.13.11 --with Django==5.2.20 --with redis==5.2.1 python3 -B ../scripts/check_redis_interop.py
   python3 ../scripts/postgres_report.py --write
+  python3 ../scripts/check_remaining.py
 fi
 if [[ " $* " == *"--load"* ]]; then
   python3 ../scripts/check_load.py --seconds "${BRIAR_LOAD_DURATION:-120}" --report reports/load.json

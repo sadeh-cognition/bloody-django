@@ -1,4 +1,9 @@
 """Cross-check platform-dependent execution plans and reject inflated counts."""
+import json
+from pathlib import Path
+import runpy
+import shutil
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -85,6 +90,78 @@ class Services(unittest.TestCase):
             entry[mode] = ""
             with self.assertRaisesRegex(ValueError, "No paired native result"):
                 zoned.form_entries({method: ("related", zoned.FORM_FILE, 11)}, {method: entry}, {method})
+
+    def test_sqlite_334_needs_all_four_unmodified_reference_names(self):
+        older = reports.oldsqlite_ports
+        names = older.labels()
+        self.assertEqual(len(set(names)), 4)
+        rows = [outcome(name) for name in names]
+        older.validate_reference(rows)
+        for actual in [rows[:-1], [*rows, rows[0]], [outcome(names[0], "skipped"), *rows[1:]],
+                       [dict(rows[0], defining_method=names[1]), *rows[1:]]]:
+            with self.assertRaises(ValueError):
+                older.validate_reference(actual)
+        with self.assertRaisesRegex(ValueError, "Unexpected SQLite"):
+            reports.combine("method\n", {}, extensions={"oldsqlite": {"unknown": ("test.blood", 1)}})
+
+    def test_windows_profile_requires_actual_windows_path_semantics(self):
+        suite = reports.winpaths_ports
+        validate = runpy.run_path(str(suite.DRIVER))["validate"]
+        self.assertEqual(validate(suite.REFERENCE), suite.labels())
+        with tempfile.TemporaryDirectory() as work:
+            target = Path(work) / "copy"
+            shutil.copytree(suite.REFERENCE, target)
+            probe = target / "probe.json"
+            source = json.loads(probe.read_bytes())
+            for key, value in [("platform", "linux"), ("skip_unless", False), ("normcase", "/TEST"),
+                               ("test_sha256", "0" * 64), ("python", [3, 10, 0])]:
+                with self.subTest(key=key):
+                    changed = dict(source, runtime={**source["runtime"], key: value})
+                    probe.write_text(json.dumps(changed))
+                    with self.assertRaises(ValueError):
+                        validate(target)
+            probe.write_text(json.dumps(source))
+            (target / "results.csv").write_text("")
+            with self.assertRaises(ValueError):
+                validate(target)
+
+    def test_gdal_denials_require_both_results(self):
+        suite = reports.gdal39_ports
+        first, second = suite.labels()
+        a, b = [f"{n},{n},passed" for n in (first, second)]
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "django.csv"
+            header = "runtime_name,defining_method,python\n"
+            path.write_text(header + a + "\n" + b + "\n")
+            suite.verify_django(path)
+            for pair in [[a], [b, b], [a, b.replace("passed", "skipped")], [a, f"{second},{first},passed"]]:
+                path.write_text(header + "\n".join(pair) + "\n")
+                with self.assertRaises(ValueError):
+                    suite.verify_django(path)
+
+    def test_spatial_replays_detect_missing_or_duplicate_passes(self):
+        for suite in (reports.postgis_ports, reports.geomysql_ports):
+            rows = [outcome(n) for n in suite.labels()]
+            def verify(cases):
+                if suite is reports.postgis_ports:
+                    suite.validate_reference(cases)
+                else:
+                    suite.validate_reference(cases, [])
+            verify(rows)
+            for changed in [rows[:-1], [*rows, rows[0]], [*rows[:-1], rows[0]],
+                            [*rows[:-1], dict(rows[-1], python="skipped")]]:
+                with self.assertRaises(ValueError):
+                    verify(changed)
+
+    def test_profile_selection_rejects_unrelated_or_wrong_backend_cases(self):
+        for adapter in ("postgis", "mysql80", "maria105", "geomysql", "winpaths", "gdal39"):
+            with self.subTest(adapter=adapter), self.assertRaises(ValueError):
+                reports.combine("method\n", {}, extensions={adapter: {"unknown": ("test.blood", 1)}})
+        source = "method,status,django_sqlite,django_postgres\n"
+        name = reports.postgis_ports.labels()[0]
+        with self.assertRaises(ValueError):
+            reports.combine(source + name + ",unreviewed,skipped,skipped\n",
+                            {}, extensions={"postgis": {name: ("test.blood", 1)}})
 
     def test_watchman_scope(self):
         labels = reports.watchman_ports.labels()

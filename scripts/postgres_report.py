@@ -12,6 +12,13 @@ import changelist_ports
 import mariadb_ports
 import redis_ports
 import memcached_ports
+import gdal39_ports
+import geomysql_ports
+import postgis_ports
+import winpaths_ports
+import mysql80_ports
+import maria105_ports
+import oldsqlite_ports
 import watchman_ports
 import zoned_ports
 import doc_ports
@@ -24,7 +31,10 @@ import repeated_bodies
 
 
 SERVICES = {"changelist": changelist_ports, "mariadb": mariadb_ports, "redis": redis_ports,
-            "memcached": memcached_ports, "watchman": watchman_ports, "zoned": zoned_ports}
+            "memcached": memcached_ports, "watchman": watchman_ports, "zoned": zoned_ports,
+            "oldsqlite": oldsqlite_ports, "gdal39": gdal39_ports, "winpaths": winpaths_ports,
+            "maria105": maria105_ports, "mysql80": mysql80_ports, "geomysql": geomysql_ports,
+            "postgis": postgis_ports}
 TIMEZONE_CASES = {"timezones.tests.ForcedTimeZoneDatabaseTests.test_" + action + "_datetime"
                   for action in ("read", "write")}
 
@@ -47,6 +57,20 @@ def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=No
     decorated = zoned_ports.labels()
     if not set(extensions.get("zoned", {})) <= decorated:
         raise ValueError("Unexpected decorated case")
+    if not set(extensions.get("oldsqlite", {})) <= set(oldsqlite_ports.labels()):
+        raise ValueError("Unexpected SQLite 3.34 case")
+    if not set(extensions.get("gdal39", {})) <= set(gdal39_ports.labels()):
+        raise ValueError("Unexpected GDAL version-specific case")
+    if not set(extensions.get("geomysql", {})) <= set(geomysql_ports.labels()):
+        raise ValueError("Unexpected spatial MySQL case")
+    spatial_pg = set(postgis_ports.labels())
+    if not set(extensions.get("postgis", {})) <= spatial_pg:
+        raise ValueError("Unexpected spatial PostgreSQL case")
+    if not set(extensions.get("winpaths", {})) <= set(winpaths_ports.labels()):
+        raise ValueError("Unexpected Windows case")
+    for kind, module in (("mysql80", mysql80_ports), ("maria105", maria105_ports)):
+        if not set(extensions.get(kind, {})) <= set(module.labels()):
+            raise ValueError(f"Unexpected case for {kind}")
     all_labels = set().union(*groups)
     if len(all_labels) != sum(map(len, groups)):
         raise ValueError("Duplicate method across adapters")
@@ -77,6 +101,18 @@ def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=No
             if name in decorated:
                 if name not in extensions.get("zoned", {}):
                     raise ValueError(f"Incorrect class factory adapter: {name}")
+                expected = "unobserved"
+            if name in gdal39_ports.labels():
+                if name not in extensions.get("gdal39", {}):
+                    raise ValueError(f"Incorrect GDAL adapter: {name}")
+                expected = "unobserved"
+            if name in geomysql_ports.labels():
+                if name not in extensions.get("geomysql", {}):
+                    raise ValueError(f"Incorrect GeoDjango MySQL adapter: {name}")
+                expected = "unobserved"
+            if name in spatial_pg:
+                if name not in extensions.get("postgis", {}):
+                    raise ValueError(f"Incorrect PostGIS adapter: {name}")
                 expected = "unobserved"
             if name in TIMEZONE_CASES:
                 if name not in extensions.get("mariadb", {}):

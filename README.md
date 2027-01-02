@@ -12,7 +12,7 @@ The [open list](compatibility/reports/combined-outstanding.csv) and
 [review of credited tests](compatibility/reports/repeated-bodies.csv)
 cover separate sets of methods. The [verification guide](docs/verification-scope.md)
 explains the evidence and deployment limits. The [replacement audit](docs/placeholder-audit.md)
-tracks historical findings and how to inspect shared test bodies.
+tracks historical findings and how to inspect shared test bodies. The [remaining work guide](docs/remaining.md) links each unresolved definition to its source and verification requirement.
 See [Python runtime differences](docs/python-boundaries.md) and
 [fixture interchange](docs/fixture-formats.md) before porting an application.
 
@@ -100,7 +100,7 @@ bash scripts/verify.sh
 
 The combined verification with `--postgres` also runs the [GIS suite](docs/gis.md), which requires `libgdal-dev`, `libgeos-dev`, `libspatialite-dev`, `libsqlite3-dev`, `libsqlite3-mod-spatialite` and `binutils` on Ubuntu 24.04. The [gettext checks](docs/gettext.md) use the Ubuntu `gettext` package. Combined verification also installs the pinned Python dependencies temporarily for the [documentation replay](docs/admin-docs.md) and [local SMTP comparison](docs/smtp.md). For the additional browser and PostgreSQL checks, install the Playwright browser shown in the [compatibility guide](compatibility/README.md) and have local Docker images for `postgres:16` and `postgres:17`. For the loopback proxy test, make Nginx and OpenSSL available on the command path or set `NGINX` to the Nginx binary. Run `bash scripts/verify.sh --browser --postgres --gettext --edge --load` for the complete local checks, including a two-minute read/write test and the [operating checks](docs/operations.md). The [CI workflow](.github/workflows/verify.yml) defines the same checks for a Linux runner.
 
-Combined runs also replay [local service comparisons](docs/optional-ports.md) with a pinned Chrome Headless Shell, private database and cache processes. Run as an ordinary user. They require a writable temporary directory and downloads of verified archives.
+Combined runs also replay [local service comparisons](docs/optional-ports.md) with a pinned Chrome Headless Shell, private database and cache processes. Run as an ordinary user. They require a writable temporary directory and downloads of verified archives. The [older SQLite build](docs/sqlite-reference.md) requires GCC and Ubuntu’s system Python. The [GDAL 3.10](gdal39/README.md) profile requires `libseccomp2`. The [PostGIS runner](docs/postgis.md) retrieves a pinned image if absent. See [database versions](docs/database-versions.md) for private socket checks and [Windows paths](docs/windows-paths.md) for reproducing the Windows reference separately.
 
 ## Package the checked build
 

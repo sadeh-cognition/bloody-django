@@ -22,6 +22,10 @@ def navigate(driver, action):
     """Wait for a replacement document without probing an obsolete DOM node."""
     driver.execute_script("document[Symbol.for('briar.test.navigation')] = true")
     action()
+    wait_for_navigation(driver)
+
+
+def wait_for_navigation(driver):
     WebDriverWait(driver, 12, poll_frequency=0.05).until(
         lambda d: d.execute_script("""
             return !document[Symbol.for('briar.test.navigation')] &&
@@ -33,6 +37,7 @@ def navigate(driver, action):
 def execute(driver, origin, commands):
     observations = []
     view_handles = [driver.current_window_handle]
+    pending_confirmation = False
     for index, (operation, *args) in enumerate(commands):
         if operation == "widget_zone":
             zone, = args
@@ -44,8 +49,13 @@ def execute(driver, origin, commands):
         if operation in ("widget_popup", "widget_main"):
             size = 2 if operation == "widget_popup" else 1
             WebDriverWait(driver, 10, poll_frequency=.05).until(EC.number_of_windows_to_be(size))
-            driver.switch_to.window(driver.window_handles[size - 1])
-            WebDriverWait(driver, 10, poll_frequency=.05).until(lambda w: w.current_url.startswith(origin + "/"))
+            handle = view_handles[0]
+            if size == 2:
+                handle, = set(driver.window_handles) - {handle}
+            driver.switch_to.window(handle)
+            WebDriverWait(driver, 10, poll_frequency=.05).until(
+                lambda w: w.current_url.startswith(origin + "/")
+                and w.execute_script("return document.readyState") == "complete")
             continue
         if operation == "get":
             path, = args
@@ -86,6 +96,9 @@ def execute(driver, origin, commands):
                 observations.append([alert.text])
             finally:
                 getattr(alert, operation)()
+            if operation == "accept" and pending_confirmation:
+                wait_for_navigation(driver)
+            pending_confirmation = False
             continue
         if operation == "path":
             if not driver.current_url.startswith(origin + "/"):
@@ -133,7 +146,7 @@ def execute(driver, origin, commands):
             continue
         # Wait on the target of an interaction. Read-only counts and
         # attribute assertions still observe the current DOM immediately.
-        if operation in ("view_append", "click", "type", "select", "view_open"):
+        if operation in ("view_append", "click", "click-page", "type", "select", "view_open"):
             WebDriverWait(driver, 10, poll_frequency=0.05).until(
                 EC.presence_of_element_located((By.CSS_SELECTOR, css)))
         nodes = driver.find_elements(By.CSS_SELECTOR, css)
@@ -203,13 +216,23 @@ def execute(driver, origin, commands):
                                  for node in nodes])
         elif operation == "width":
             observations.append([str(node.rect["width"]) for node in nodes])
+        elif operation == "click-page":
+            navigate(driver, nodes[0].click)
         elif operation == "click":
             # Django's admin_login() waits for the old document to be
             # replaced before reading the destination. Chrome may finish a
             # click before the response to a form POST has been committed.
             wait_for_post = (commands[index + 1:index + 2] == [["path"]]
                              and nodes[0].get_property("type") == "submit")
-            if wait_for_post:
+            # Sorting replaces the document on each click. Observing the
+            # old table can either race its removal or return stale rows.
+            if (commands[index + 1:index + 3] == [["accept"], ["path"]]
+                    and nodes[0].get_property("type") == "submit"):
+                # The browser blocks script execution until the test accepts.
+                driver.execute_script("document[Symbol.for('briar.test.navigation')] = true")
+                pending_confirmation = True
+                nodes[0].click()
+            elif wait_for_post or css.startswith("th.sortable.column-"):
                 navigate(driver, nodes[0].click)
             else:
                 nodes[0].click()

@@ -1,4 +1,4 @@
-"""Pair command-line cases skipped on Python 3.12 with a fresh Python 3.14 run."""
+"""Pair command-line cases skipped on Python 3.12 with Python 3.11 and 3.14 runs."""
 import argparse
 import csv
 import hashlib
@@ -19,12 +19,15 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import replay_skips
 
 PYTHON = "3.14.2"
+LEGACY_PYTHON = "3.11.14"
+LEGACY = "test_runner.tests.ManageCommandTests.test_durations_lt_py312"
 ORACLEDB = "26.2.0"
 REPORT = ports.FILES / "cli-ports.json"
 HISTORY = ports.HOME / "audits" / "py314-42e6c3b.csv"
 ORACLE = "dbshell.test_oracle.OracleDbshellTests."
 COMMAND = "user_commands.tests.CommandTests."
 FILES = {
+    LEGACY: "runner_legacy_tests.blood",
     **{ORACLE + suffix: "oracle_client_tests.blood"
        for suffix in ("test_without_rlwrap", "test_with_rlwrap", "test_parameters")},
     **{COMMAND + suffix: "management_color_tests.blood"
@@ -41,6 +44,7 @@ def original_cases():
     with HISTORY.open(newline="", encoding="utf-8") as f:
         baseline = {r["runtime_name"]: r["defining_method"] for r in csv.DictReader(f)
                     if r["defining_method"] in FILES and r["python"] == "passed"}
+    baseline[LEGACY] = LEGACY
     if set(baseline.values()) != FILES.keys():
         raise ValueError("Missing historical CLI label")
     with (ports.FILES / "django-runtime.csv").open(newline="", encoding="utf-8") as f:
@@ -58,6 +62,7 @@ def summary(cases):
         digest.update(path.relative_to(ROOT).as_posix().encode() + b"\0")
         digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
     return dict(reference_sha256=digest.hexdigest(), python_version=PYTHON, oracledb=ORACLEDB,
+                legacy_python=LEGACY_PYTHON, legacy_methods=[LEGACY],
                 python_passed=len(cases), cases=cases, oracle_scope="client arguments only")
 
 
@@ -107,15 +112,29 @@ def run(archive, work, cases):
         "DATABASES = {**DATABASES, 'default': {'ENGINE': 'django.db.backends.oracle', 'NAME': 'unused_local_alias'}}\n",
         encoding="utf-8",
     )
-    for oracle in (False, True):
-        group = {k: v for k, v in cases.items() if v.startswith(ORACLE) == oracle}
-        settings = "client_settings" if oracle else "replay_settings"
-        data = work / (settings + ".csv")
-        reasons = work / (settings + ".json")
+    # The runner reads its feature flags at import time. Use the actual
+    # interpreter that predates unittest's --durations option.
+    environment = work / "python311"
+    subprocess.run(["uv", "venv", "--python", LEGACY_PYTHON, str(environment)], check=True)
+    legacy = str(environment / "bin/python")
+    requirements = [p["name"] + "==" + p["version"] for p in lock["package"]
+                    if p["name"] in ("asgiref", "sqlparse")]
+    subprocess.run(["uv", "pip", "install", "--python", legacy, *requirements], check=True)
+    if subprocess.check_output([legacy, "-c", "import platform; print(platform.python_version())"],
+                               text=True).strip() != LEGACY_PYTHON:
+        raise ValueError("Unexpected legacy Python version")
+    for key, prefix, executable in (("colors", COMMAND, sys.executable), ("oracle", ORACLE, sys.executable),
+                                    ("durations", LEGACY, legacy)):
+        group = {k: v for k, v in cases.items() if v.startswith(prefix)}
+        if not group:
+            raise ValueError(f"No command-line cases for {key}")
+        settings = "client_settings" if prefix == ORACLE else "replay_settings"
+        data = work / (key + ".csv")
+        reasons = work / (key + ".json")
         env = dict(HOME=str(work), PATH="/usr/bin:/bin", LANG="C.UTF-8",
                    PYTHONPATH=":".join(map(str, (work, root, ROOT / "scripts", ports.HOME))),
                    BRIAR_RUNTIME_CSV=str(data), BRIAR_REASONS=str(reasons))
-        subprocess.run([sys.executable, "-B", "runtests.py", "--parallel=1", "--verbosity=2",
+        subprocess.run([executable, "-B", "runtests.py", "--parallel=1", "--verbosity=2",
                         "--settings=" + settings, *sorted(group)], env=env, cwd=root / "tests", check=True, timeout=180)
         with data.open(newline="", encoding="utf-8") as f:
             actual = replay_skips.reconcile(group, csv.DictReader(f), json.loads(reasons.read_bytes()))

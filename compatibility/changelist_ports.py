@@ -24,7 +24,8 @@ def plan():
     ])
     if set(entries) != allowed:
         raise ValueError("Changelist browser coverage differs from Selenium replay")
-    summary.update(submit_wait="same-tab POST document replacement", selenium=browser.SELENIUM,
+    summary.update(sort_wait="sortable header document replacement",
+                   submit_wait="same-tab POST document replacement", selenium=browser.SELENIUM,
                    browser=browser.BROWSER, python_passed=len(browser.cases(entries)),
                    tzdata="2026.6", pillow="13.0.0",
                    upload_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
@@ -57,9 +58,14 @@ def run(archive, zip_dir, work, reports):
                 raise ValueError(f"{path.name} differs from Django's original fixture")
         shutil.copyfile(path, target)
     platform.check(native, env)
+    # This one case opens five browser sessions and checks all 85 locales.
+    calendar = "briar.changelist admin_widgets.tests.DateTimePickerSeleniumTests.test_calendar_show_date_from_input"
+    if calendar not in expected["native_tests"]:
+        raise ValueError("Missing calendar comparison")
     for mode in platform.ports.PRIMARY:
         with (reports / (mode + ".json")).open("wb") as stream:
-            subprocess.run(["blood", "test", "--engine", "native", "--frozen", "--" + mode, "--json"],
+            subprocess.run(["blood", "test", "--engine", "native", "--frozen", "--" + mode, "--json",
+                            "--timeout=" + calendar + "=120"],
                            cwd=native, env=env, stdout=stream, check=True)
     platform.finish(plan, "changelist", expected, reports)
 

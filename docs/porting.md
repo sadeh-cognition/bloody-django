@@ -75,7 +75,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 
 ### Areas with native adaptations
 
-**2,131 unresolved in the core suite** across 208 areas. The core inventory includes 14,671 named ports, 84 partial and 2,047 unreviewed methods. See the [combined list](../compatibility/reports/combined-outstanding.csv) after adapter checks. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
+**2,131 unresolved in the core suite** across 208 areas. The core inventory includes 14,671 named ports, 85 partial and 2,046 unreviewed methods. See the [combined list](../compatibility/reports/combined-outstanding.csv) after adapter checks. The [full CSV](../compatibility/reports/port-areas.csv) includes areas with no adaptations.
 
 | Django area | Named ports | Partial | Remaining | Source definitions |
 | --- | ---: | ---: | ---: | ---: |
@@ -265,7 +265,7 @@ Use the [area breakdown](../compatibility/reports/runtime-areas.csv) for the SQL
 | `test_client` | 118 | 0 | 0 | 118 |
 | `test_client_regress` | 97 | 0 | 0 | 97 |
 | `test_exceptions` | 5 | 0 | 0 | 5 |
-| `test_runner` | 150 | 0 | 8 | 158 |
+| `test_runner` | 150 | 1 | 8 | 158 |
 | `test_utils` | 190 | 0 | 19 | 209 |
 | `timezones` | 58 | 0 | 28 | 86 |
 | `transaction_hooks` | 20 | 0 | 1 | 21 |

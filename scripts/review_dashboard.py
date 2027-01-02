@@ -11,12 +11,13 @@ import re
 import shutil
 import subprocess
 
+import check_remaining
 import postgres_report as reports
 import replay_skips
 
 ROOT = Path(__file__).resolve().parents[1]
 TABLES = ("combined-outstanding", "replacement-status", "repeated-bodies", "port-status")
-SUMMARIES = ("native", "gis-ports", "gettext-ports", "docutils-ports", "smtp-ports", "cli-ports", "images-ports", "jinja-ports", "yaml-ports", "watchman-ports", "zoned-ports", "memcached-ports", "redis-ports", "mariadb-ports", "changelist-ports", "arrays-ports", "docviews-ports", "hashers-ports", "annotations-ports", "postgres-ports-16", "postgres-ports-17")
+SUMMARIES = ("native", "gis-ports", "gettext-ports", "docutils-ports", "smtp-ports", "cli-ports", "images-ports", "jinja-ports", "yaml-ports", "watchman-ports", "oldsqlite-ports", "mysql80-ports", "geomysql-ports", "postgis-ports", "maria105-ports", "gdal39-ports", "winpaths-ports", "zoned-ports", "memcached-ports", "redis-ports", "mariadb-ports", "changelist-ports", "arrays-ports", "docviews-ports", "hashers-ports", "annotations-ports", "postgres-ports-16", "postgres-ports-17")
 
 
 def records(directory, name):
@@ -93,21 +94,22 @@ def export_areas(out):
                 counts[row["implementation"]] += 1
                 counts["repeated_bodies"] += row["review"] == "Repeated body"
     keys = ("definitions", "open", "original", "supplement", "unconfirmed", "open_audit_findings",
-            "open_placeholders", "named", "core", "postgres", "gis", "gettext", "docutils", "smtp", "cli", "images", "jinja", "yaml", "watchman", "zoned", "memcached", "redis", "mariadb", "changelist", "arrays", "docviews", "hashers", "annotations", "repeated_bodies")
+            "open_placeholders", "named", "core", "postgres", "gis", "gettext", "docutils", "smtp", "cli", "images", "jinja", "yaml", "watchman", "oldsqlite", "mysql80", "geomysql", "postgis", "maria105", "gdal39", "winpaths", "zoned", "memcached", "redis", "mariadb", "changelist", "arrays", "docviews", "hashers", "annotations", "repeated_bodies")
     with (out / "area-summary.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream, lineterminator="\n")
         writer.writerow(("area", *keys))
         for area, counts in sorted(areas.items(), key=lambda item: (-item[1]["open"], item[0])):
             if (counts["open"] != sum(counts[k] for k in ("original", "supplement", "unconfirmed"))
-                    or counts["named"] != sum(counts[k] for k in ("core", "postgres", "gis", "gettext", "docutils", "smtp", "cli", "images", "jinja", "yaml", "watchman", "zoned", "memcached", "redis", "mariadb", "changelist", "arrays", "docviews", "hashers", "annotations"))):
+                    or counts["named"] != sum(counts[k] for k in ("core", "postgres", "gis", "gettext", "docutils", "smtp", "cli", "images", "jinja", "yaml", "watchman", "oldsqlite", "mysql80", "geomysql", "postgis", "maria105", "gdal39", "winpaths", "zoned", "memcached", "redis", "mariadb", "changelist", "arrays", "docviews", "hashers", "annotations"))):
                 raise ValueError(f"Unrecognized reference outcome or adapter in {area}")
             writer.writerow((area, *(counts[k] for k in keys)))
 
 
-def render(out, revision, remaining, historical, repeated, named, probes=None):
+def render(out, revision, remaining, historical, repeated, named, probes=None, notes=None):
     if not re.fullmatch(r"[a-f0-9]{7,40}", revision):
         raise ValueError("Use a hexadecimal Git revision")
     probes = probes or {}
+    notes = notes or {}
     export_open(out, revision, remaining, historical, probes)
     open_rows = records(out, "open-methods")
     with (out / "open-placeholders.csv").open("w", newline="", encoding="utf-8") as file:
@@ -119,7 +121,9 @@ def render(out, revision, remaining, historical, repeated, named, probes=None):
     rows = []
     for r, details in zip(remaining, open_rows, strict=True):
         rows.append([0, r["method"], r["status"], "framework/" + r["blood_file"], r["line"],
-                     r["upstream"], r["django_sqlite"], r["django_postgres"], *probes.get(r["method"], ("", "", "")), details["audits"]])
+                     r["upstream"], r["django_sqlite"], r["django_postgres"], *probes.get(r["method"], ("", "", "")), details["audits"],
+                     *[notes.get(r["method"], {}).get(key, "") for key in
+                       ("category", "detail", "constraint", "parents", "evidence")]])
     for r in historical:
         tab = {"placeholders": 1, "repetitions": 2, "literals": 5, "fixtures": 6, "rechecks": 7}[r["review"].split("-", 1)[0]]
         rows.append([tab, r["method"], r["status"], r["source"], r["line"], r["upstream"],
@@ -135,7 +139,7 @@ def render(out, revision, remaining, historical, repeated, named, probes=None):
     extra = sum(result[0] == "passed" for result in probes.values())
     detail = (f"{observed:,} open methods passed in the original database runs. "
               f"Another {extra:,} passed with additional dependencies. "
-              f"{len(remaining)-observed-extra:,} have no passing reference run. "
+              f"{len(remaining)-observed-extra:,} have no pass in the recorded comparison suites. "
               f"A separate review flags {len(repeated):,} credited methods with repeated test bodies.")
     strict = "The strict gate fails." if remaining or repeated else "No open cases in the current inventory."
     payload = json.dumps(rows, separators=(",", ":")).replace("<", r"\u003c")
@@ -197,7 +201,10 @@ def main():
             _, reason, previous = probes.get(name, ("", "", ""))
             detail = "MariaDB 10.11.14" + (" · previously " + previous if previous else "")
             probes[name] = ("passed", reason, detail)
-    render(out, rev, remaining, historical, repeated, names, probes)
+    check_remaining.verify()
+    notes = check_remaining.keyed(audits / "remaining-review.csv")
+    render(out, rev, remaining, historical, repeated, names, probes, notes)
+    shutil.copyfile(audits / "remaining-review.csv", out / "remaining-review.csv")
     for name in (baseline, extended, selenium, py314):
         shutil.copyfile(audits / (name + ".csv"), out / (name + ".csv"))
     for name in ["discovery.csv", *(t + ".csv" for t in TABLES), *(s + ".json" for s in SUMMARIES)]:
@@ -226,7 +233,7 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:10px 
 <h1>Remaining Django work</h1>
 <p>COUNTS. A named adaptation links a passing Blood test to a Django method. It does not establish full behavior or production readiness.</p>
 <p>OPENDETAILS <b>STRICTSTATUS</b></p>
-<p><a href="open-methods.csv">Download open methods and evidence</a> · <a href="open-placeholders.csv">Open original placeholders</a> · <a href="area-summary.csv">Summary by area</a> · <a href="discovery.csv">Discovery review</a> · <a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="gettext-ports.json">GNU gettext</a> · <a href="docutils-ports.json">Admin docs</a> · <a href="smtp-ports.json">SMTP</a> · <a href="cli-ports.json">CLI</a> · <a href="images-ports.json">Images</a> · <a href="jinja-ports.json">Jinja</a> · <a href="yaml-ports.json">YAML</a> · <a href="watchman-ports.json">watchman</a> · <a href="zoned-ports.json">zoned</a> · <a href="memcached-ports.json">memcached</a> · <a href="redis-ports.json">redis</a> · <a href="mariadb-ports.json">mariadb</a> · <a href="changelist-ports.json">changelist</a> · <a href="arrays-ports.json">arrays</a> · <a href="docviews-ports.json">docviews</a> · <a href="hashers-ports.json">hashers</a> · <a href="annotations-ports.json">annotations</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="skips-42e6c3b.csv">Original skips</a> · <a href="expanded-42e6c3b.csv">Expanded replay</a> · <a href="selenium-42e6c3b.csv">Selenium</a> · <a href="py314-42e6c3b.csv">Python 3.14</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
+<p><a href="open-methods.csv">Download open methods and evidence</a> · <a href="remaining-review.csv">Reasons and parent tests</a> · <a href="open-placeholders.csv">Open original placeholders</a> · <a href="area-summary.csv">Summary by area</a> · <a href="discovery.csv">Discovery review</a> · <a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="gettext-ports.json">GNU gettext</a> · <a href="docutils-ports.json">Admin docs</a> · <a href="smtp-ports.json">SMTP</a> · <a href="cli-ports.json">CLI</a> · <a href="images-ports.json">Images</a> · <a href="jinja-ports.json">Jinja</a> · <a href="yaml-ports.json">YAML</a> · <a href="watchman-ports.json">watchman</a> · <a href="oldsqlite-ports.json">SQLite 3.34</a> · <a href="mysql80-ports.json">MySQL 8.0.28</a> · <a href="geomysql-ports.json">Spatial MySQL</a> · <a href="postgis-ports.json">PostGIS</a> · <a href="maria105-ports.json">MariaDB 10.5</a> · <a href="gdal39-ports.json">GDAL 3.10</a> · <a href="winpaths-ports.json">Windows paths</a> · <a href="zoned-ports.json">zoned</a> · <a href="memcached-ports.json">memcached</a> · <a href="redis-ports.json">redis</a> · <a href="mariadb-ports.json">mariadb</a> · <a href="changelist-ports.json">changelist</a> · <a href="arrays-ports.json">arrays</a> · <a href="docviews-ports.json">docviews</a> · <a href="hashers-ports.json">hashers</a> · <a href="annotations-ports.json">annotations</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="skips-42e6c3b.csv">Original skips</a> · <a href="expanded-42e6c3b.csv">Expanded replay</a> · <a href="selenium-42e6c3b.csv">Selenium</a> · <a href="py314-42e6c3b.csv">Python 3.14</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
 <nav aria-label="Report"><button>Open methods</button><button>Original placeholders</button><button>Repeated helpers</button><button>Current body review</button><button>Named adaptations</button><button>Literal checks</button><button>Fixture checks</button><button>Rechecked methods</button></nav>
 <p id="info"></p>
 <div class="line"><input type="search" id="search" aria-label="Search methods" placeholder="Search a test name or Blood file">
@@ -253,6 +260,15 @@ function show(){
   for(let r of filtered.slice(start,end)){
    const tr=q('results').insertRow(),a=tr.insertCell(),b=tr.insertCell(),c=tr.insertCell(),d=tr.insertCell();
    a.append(link(r[1],r[5]));if(which===1||which===2||which===5||which===6||which===7)b.append(link(r[6],r[8]));else b.textContent=r[6];
+   if(!which && r[12]){
+     const section=document.createElement('details'), title=document.createElement('summary');
+     title.textContent=r[12]+' · '+r[13];
+     section.append(title);
+     for(const text of [r[14],r[16],r[15]?'Parent tests · '+r[15]:'']){
+       if(text){const p=document.createElement('p');p.textContent=text;section.append(p)}
+     }
+     a.append(section);
+   }
    if(!which && r[11]){
      const history=document.createElement('p');
      history.textContent='Audit · '+r[11].split(' | ').map(x=>x.split('-')[0]).join(', ');
@@ -279,7 +295,7 @@ function inReview(row){
 }
 function filter(){
  page=0;let term=search.value.toLowerCase().trim();
- filtered=source.filter(r=>inReview(r)&&(!term||[r[1],r[3],r[6],r[9],r[10]].join(' ').toLowerCase().includes(term))&&(!area.value||r[1].startsWith(area.value+'.'))&&
+ filtered=source.filter(r=>inReview(r)&&(!term||[r[1],r[3],r[6],r[9],r[10],...r.slice(12)].join(' ').toLowerCase().includes(term))&&(!area.value||r[1].startsWith(area.value+'.'))&&
  (!state.value||(which===4?(state.value==='inspect'?r[7]==='Repeated body':r[6]===state.value):which?(state.value==='adapted')===(r[2]==='ported'):state.value==='expanded'?r[8]==='passed':state.value==='original'?(r[6]==='passed'||r[7]==='passed'):(state.value==='observed')===(r[6]==='passed'||r[7]==='passed'||r[8]==='passed'))));show()
 }
 function choose(index){
@@ -287,7 +303,7 @@ function choose(index){
  review.hidden=index!==0;review.value='';
  search.value='';area.replaceChildren(new Option('All test areas',''));state.replaceChildren(new Option('All results',''));
  for(let s of [...new Set(source.map(r=>r[1].split('.')[0]))].sort())area.add(new Option(s,s));
- state.disabled=index===3; if(index===4){for(const option of ['core','postgres','gis','gettext','docutils','smtp','cli','images','jinja','yaml','watchman','zoned','memcached','redis','mariadb','changelist','arrays','docviews','hashers','annotations','inspect'])state.add(new Option(option==='inspect'?'Needs review':option,option))} else if(index===3){} else if(index){state.add(new Option('Still open','open'));state.add(new Option('Adapted','adapted'))}
+ state.disabled=index===3; if(index===4){for(const option of ['core','postgres','gis','gettext','docutils','smtp','cli','images','jinja','yaml','watchman','oldsqlite','mysql80','geomysql','postgis','maria105','gdal39','winpaths','zoned','memcached','redis','mariadb','changelist','arrays','docviews','hashers','annotations','inspect'])state.add(new Option(option==='inspect'?'Needs review':option,option))} else if(index===3){} else if(index){state.add(new Option('Still open','open'));state.add(new Option('Adapted','adapted'))}
  else{state.add(new Option('Passed in Django','observed'));state.add(new Option('Original database passes','original'));state.add(new Option('Passed with extra dependencies','expanded'));state.add(new Option('No passing run','absent'))}
  q('col1').textContent=index===4?'Implementation':index===3?'Body digest':index?'Previous check':'SQLite';q('col2').textContent=index===4?'Body review':index===3?'Uses':index?'Implementation':'PostgreSQL';
  q('download').href=index===4?'named-adaptations.csv':index===3?'repeated-bodies.csv':index?'replacement-status.csv':'combined-outstanding.csv';

@@ -9,7 +9,9 @@ from postgres_report import cli_ports as cli
 class CommandLineEvidence(unittest.TestCase):
     def test_require_exact_results(self):
         cases = cli.original_cases()
-        self.assertEqual(len(cases), 7)
+        self.assertEqual(len(cases), 8)
+        self.assertEqual(cases[cli.LEGACY], cli.LEGACY)
+        self.assertEqual(cli.summary(cases)['legacy_python'], '3.11.14')
         index = {name: ("related", file, i) for i, (name, file) in enumerate(cli.FILES.items(), 1)}
         rows = {name: dict(status="partial", native_file=file, line=str(line), release="pass", asan="pass")
                 for name, (_, file, line) in index.items()}

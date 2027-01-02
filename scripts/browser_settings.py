@@ -1,4 +1,4 @@
-"""Selenium navigation synchronization for live Django POST forms.
+"""Selenium navigation synchronization for live Django POST forms and sortable columns.
 
 Use only in the isolated comparison subprocess. Keep Django tests, site code,
 assertions, database connections and the browser's default actions unchanged.
@@ -12,12 +12,16 @@ from replay_settings import DATABASES, DEFAULT_AUTO_FIELD, PASSWORD_HASHERS, SEC
 
 
 class NavigationElement(WebElement):
-    """Wait for a same-tab POST navigation if the browser actually submitted."""
+    """Wait for sortable column navigation and same-tab form submissions."""
 
     def click(self):
         driver = self.parent
-        observes_post = driver.execute_script("""
+        navigation = driver.execute_script("""
             const el = arguments[0], form = el.form;
+            if (!window.opener && el.matches("th.sortable") && el.querySelector("a[href]")) {
+                document[Symbol.for('django.replay.sort')] = true;
+                return 'sort';
+            }
             // Popup responses close their own window. The caller waits for closure.
             if (window.opener || el.tagName !== 'INPUT' || el.type !== 'submit' || !form ||
                 form.method !== 'post' || (form.target && form.target !== '_self') ||
@@ -32,7 +36,15 @@ class NavigationElement(WebElement):
         super().click()
         # A dialog belongs to the test. Do not send a DOM command that
         # would trigger ChromeDriver's unhandled prompt policy.
-        if not observes_post or conditions.alert_is_present()(driver):
+        if not navigation or conditions.alert_is_present()(driver):
+            return
+        if navigation == "sort":
+            WebDriverWait(driver, 10, poll_frequency=0.05).until(
+                lambda browser: browser.execute_script("""
+                    return !document[Symbol.for('django.replay.sort')] &&
+                        document.readyState === 'complete';
+                """)
+            )
             return
         # Avoid accessing a previous document's elements during a pending
         # navigation. Only a submitted, uncanceled form requires a new page.
