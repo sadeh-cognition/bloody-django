@@ -100,6 +100,6 @@ To check the embedded resources independently, run this optional standard-librar
 python3 scripts/check_browser_fixtures.py
 ```
 
-Pass `--archive django.tar.gz` to work offline. The script checks the archive against `compatibility/uv.lock` and compares the bytes and declared digests of four compiled translation catalogs and three HTML templates. It reads tar members without extracting the archive or running Django.
+Pass `--archive django.tar.gz` to work offline. The script checks the archive against `compatibility/uv.lock` and compares the bytes and declared digests of four compiled translation catalogs and three HTML templates. It also checks the valid and damaged PNG upload fixtures byte for byte. It reads tar members without extracting the archive or running Django.
 
 The implementation and tests adapt Django’s `django/contrib/admin`, `django/views`, `tests/admin_changelist`, `tests/admin_views`, `tests/forms_tests` and `tests/view_tests`. Copyright Django Software Foundation and contributors. See [Django’s license](../compatibility/LICENSE.Django).

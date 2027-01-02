@@ -1,4 +1,4 @@
-"""Verify the changelist overlay's seven browser fixtures against the locked Django sdist.
+"""Verify the changelist overlay's browser fixtures against the locked Django sdist.
 
 Run with Python 3.12. Supply --archive django.tar.gz to work entirely offline.
 This reads individual tar members without extracting the archive or executing Django.
@@ -67,6 +67,8 @@ def verify(archive, temporary):
         archive = temporary / "django.tar.gz"
         replay._download(spec["url"], archive, spec["size"])
     data = embedded(SOURCE.read_text(encoding="utf-8"))
+    for name in ("test.png", "brokenimg.png"):
+        data[f"tests/files/{name}"] = (replay.ROOT / "images/fixtures/files" / name).read_bytes()
     with archive.open("rb") as stream:
         replay._verify(stream, spec["size"], spec["hash"].removeprefix("sha256:"))
         with tarfile.open(fileobj=stream, mode="r:gz") as source:
@@ -88,7 +90,7 @@ def main():
         data = verify(args.archive, Path(directory))
     for name in sorted(data):
         print(hashlib.sha256(data[name]).hexdigest(), name)
-    print(f"Verified {len(data)} embedded browser fixtures against the locked Django sdist.")
+    print(f"Verified {len(data)} browser fixtures against the locked Django sdist.")
 
 
 if __name__ == "__main__":
