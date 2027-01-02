@@ -40,6 +40,7 @@ blood build --frozen -o polls
 cd "$ROOT"
 python3 scripts/check_accounts.py
 python3 scripts/check_storage.py
+python3 scripts/check_fixture_compression.py
 (cd compatibility && uv run --locked python ../scripts/check_multivalue.py)
 (cd compatibility && uv run --locked python ../scripts/check_route_segments.py)
 python3 scripts/check_staticfiles.py
