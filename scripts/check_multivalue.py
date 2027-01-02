@@ -1,5 +1,6 @@
 """Cross-check Django MultiValueDict protocol 4 and 5 in a disposable workspace."""
 import io
+import json
 import pickle
 from pathlib import Path
 import random
@@ -19,6 +20,12 @@ pub fn main() -> u8 fails { std.sys.IoError,briar.MultiValueCodecError,briar.Pic
             ("enabled",briar.PickleValue.Bool(true))])
         std.sys.Fs.write("state4",briar.pickle_dumps(data,4)?)?
         std.sys.Fs.write("state5",briar.pickle_dumps(data,5)?)?
+        let example: Vec<str> = ["東京😀","café","tabs\\\\\\tand\\nlines","", "🧪"]
+        let wrapped = briar.LazyObject.wrap(example)
+        for i in 0..6 {
+            let frame = wrapped.pickle("auth.sample",i.to_u8())?
+            std.sys.Fs.write("lazy$i",frame)?
+        }
         for entry in std.sys.Fs.list("cases")? {
             let path = std.path.join("cases",entry.name)
             let raw = std.sys.Fs.read_regular_bounded_nofollow(path,65535)?
@@ -77,6 +84,15 @@ def run(root):
         if raw[:2] != bytes([128, protocol]) or value != {"users": ["東京", False, None], "enabled": True}:
             raise ValueError(f"Data-only protocol {protocol} export mismatch")
     print("Both data-only exports matched CPython")
+    for protocol in range(6):
+        raw = (root / f"lazy{protocol}").read_bytes()
+        value = OnlyMapping(io.BytesIO(raw)).load()
+        prefix = [b"(d", b"}"][protocol] if protocol < 2 else bytes([128, protocol])
+        if (not raw.startswith(prefix) or type(value) is not dict or set(value) != {"schema", "state"}
+                or value["schema"] != "auth.sample"
+                or json.loads(value["state"]) != ["東京😀", "café", "tabs\\\tand\nlines", "", "🧪"]):
+            raise ValueError(f"Data-only lazy snapshot mismatch at protocol {protocol}")
+    print("All 6 lazy object snapshots matched CPython")
     for name, entries in expected.items():
         raw = (root / "results" / name).read_bytes()
         value = OnlyMapping(io.BytesIO(raw)).load()

@@ -1,0 +1,157 @@
+namespace briar
+
+// Adapted from tests/utils_tests/test_lazyobject.py and test_simplelazyobject.py
+// in Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+@derive(std.Eq,std.Json)
+priv struct WrappedFoo { pub foo: str = "bar",pub bar: str = "" }
+
+test "django utils_tests.test_lazyobject.LazyObjectTestCase.test_pickle" {
+    let obj = LazyObject.wrap(WrappedFoo {})
+    let value = obj.get() ?? fail PickleError.Protocol
+    value.bar = "baz"
+    obj.set(value)
+    let encoded = obj.pickle("Foo")?
+    let restored = lazy_unpickle<WrappedFoo>(encoded,"Foo")?
+    assert obj.get() == .Some(restored.clone())
+    assert restored.foo == value.foo && restored.bar == value.bar
+}
+
+test "passive lazy snapshots preserve Unicode and reject malformed frames" {
+    let value = WrappedFoo { foo: "東京😀",bar: "café\n\\q" }
+    for i in 0..6 {
+        let obj = LazyObject.wrap(value)
+        let raw = obj.pickle("Foo",i.to_u8())?
+        assert lazy_unpickle<WrappedFoo>(raw,"Foo")? == value
+        assert (try lazy_unpickle<WrappedFoo>(raw,"Bar")).is_err()
+        let n = raw.len()
+        for cut in 0..n { assert (try lazy_unpickle<WrappedFoo>(raw.view_of()[0..cut],"Foo")).is_err() }
+        raw[n-1] = 'R'
+        assert (try lazy_unpickle<WrappedFoo>(raw,"Foo")).is_err()
+    }
+}
+
+@derive(std.Eq,std.Json)
+priv struct WrappedBaseBaz { pub baz: str = "wrong" }
+
+@derive(std.Eq,std.Json)
+priv struct WrappedBaz {
+    pub base: WrappedBaseBaz,
+    pub bar: i64,
+    pub quux: Option<str> = .None,
+    pub protocol: Option<u8> = .None,
+}
+
+@derive(std.Eq,std.Json)
+priv struct WrappedBazProxy { pub target: WrappedBaz }
+
+priv fn reduce_base(mut value: WrappedBaseBaz) { value.baz = "right" }
+
+priv fn reduce_baz(mut current: WrappedBaz,protocol: u8) {
+    current.quux = .Some("quux")
+    current.protocol = .Some(protocol)
+    reduce_base(mut current.base)
+}
+
+test "django utils_tests.test_lazyobject.SimpleLazyObjectPickleTestCase.test_pickle_with_reduce" {
+    for i in 0..6 {
+        let proto = i.to_u8()
+        let plain = LazyObject.wrap(WrappedBaseBaz {})
+        let child = LazyObject.wrap(WrappedBaz { base: WrappedBaseBaz {},bar: 1 })
+        let proxy = LazyObject.wrap(WrappedBazProxy { target: WrappedBaz { base: WrappedBaseBaz {},bar: 2 } })
+        assert !plain.ready() && !child.ready() && !proxy.ready()
+        let a = plain.pickle_with("BaseBaz",proto,|mut value: WrappedBaseBaz,_protocol: u8| {
+            reduce_base(mut value)
+        })?
+        let b = child.pickle_with("Baz",proto,|mut value: WrappedBaz,protocol: u8| {
+            reduce_baz(mut value,protocol)
+        })?
+        let c = proxy.pickle_with("BazProxy",proto,|mut value: WrappedBazProxy,protocol: u8| {
+            reduce_baz(mut value.target,protocol)
+        })?
+        let base = lazy_unpickle<WrappedBaseBaz>(a,"BaseBaz")?
+        let item = lazy_unpickle<WrappedBaz>(b,"Baz")?
+        let wrapped = lazy_unpickle<WrappedBazProxy>(c,"BazProxy")?
+        assert plain.get() == .Some(base.clone()) && base.baz == "right"
+        assert child.get() == .Some(item.clone()) && item.base.baz == "right"
+        assert proxy.get() == .Some(wrapped.clone()) && wrapped.target.base.baz == "right"
+        assert item.bar == 1 && wrapped.target.bar == 2
+        assert item.quux == .Some("quux") && wrapped.target.quux == item.quux
+        assert item.protocol == .Some(proto) && wrapped.target.protocol == .Some(proto)
+    }
+}
+
+@derive(DBRecord,std.Eq,std.Json)
+@DBRecord(table: "categories")
+priv struct LazyCategory { pub name: str }
+
+@derive(Copy,DBRecord,std.Eq,std.Json)
+priv struct LazyCategoryInfo {
+    @DBRecord(unique: true,references: "categories")
+    pub category: i64,
+}
+
+@derive(std.Eq,std.Json)
+priv struct LazyCategoryRow {
+    pub pk: i64,
+    pub category: LazyCategory,
+    pub info: Option<LazyCategoryInfo> = .None,
+}
+
+priv fn load_lazy_categoryinfo(mut db: bsqlite.Database,mut obj: LazyObject<LazyCategoryRow,LazyCategoryRow>)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let row = obj.get() ?? fail bsqlite.Error.Usage
+    let query = LazyCategoryInfo.model().objects()
+    let pk = row.pk
+    query.filter("category",.Eq,"$pk")
+    let info = query.first(mut db)? ?? fail bsqlite.Error.NotFound
+    row.info = .Some(LazyCategoryInfo.decode_record(info)?)
+    obj.set(row)
+}
+
+test "django utils_tests.test_lazyobject.SimpleLazyObjectPickleTestCase.test_pickle_model" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        LazyCategory.model().create(mut db)?
+        LazyCategoryInfo.model().create(mut db)?
+        let pk = insert_record(mut db,LazyCategory { name: "thing1" })?
+        let _ = insert_record(mut db,LazyCategoryInfo { category: pk })?
+        let target = find_record<LazyCategory>(mut db,pk)? ?? fail bsqlite.Error.NotFound
+        let source = LazyCategoryRow { pk,category: target.clone() }
+        for i in 0..6 {
+            for access in [true,false] {
+                let obj = LazyObject.wrap(source)
+                if access { load_lazy_categoryinfo(mut db,mut obj)? }
+                assert obj.ready() == access
+                let encoded = obj.pickle("utils.Category",i.to_u8())?
+                let restored = lazy_unpickle<LazyCategoryRow>(encoded,"utils.Category")?
+                assert restored.category == target && restored.pk == pk
+                assert restored.info.is_some() == access
+                if restored.info is .Some(info) { assert info.category == pk }
+            }
+        }
+    }
+}
+
+@derive(std.Eq,std.Json)
+priv struct UserIdentitySnapshot { pub id: str,pub username: str,pub email: str }
+
+test "django utils_tests.test_simplelazyobject.TestUtilsSimpleLazyObjectDjangoTestCase.test_pickle" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        user_model().create(mut db)?
+        auth_user_profile_model().create(mut db)?
+        let manager = UserManager { minimum_password_bytes: 4,rules: [] }
+        let user = manager.create_user(mut db,"johndoe",.Some("john@example.com"),.Some("pass"))?
+        let obj = LazyObject.wrap(user)
+        for protocol in [4u8,0,1,2] {
+            let raw = obj.pickle_projection("auth.User",protocol,|u: ManagedUser| {
+                UserIdentitySnapshot { id: u.user.id.clone(),username: u.user.username.clone(),email: u.email.clone() }
+            })?
+            let actual = lazy_unpickle<UserIdentitySnapshot>(raw,"auth.User")?
+            assert actual.id == user.user.id && actual.username == "johndoe" && actual.email == "john@example.com"
+        }
+    }
+}
