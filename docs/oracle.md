@@ -29,6 +29,8 @@ The [runner](../compatibility/oracle_ports.py) verifies the exact [selection](..
 
 The [original aggregation test](https://github.com/django/django/blob/5.2.20/tests/gis_tests/geoapp/tests.py#L895) inserts Forney and expects a 32,000-metre tolerance to retain Houston and Forney, in that order. On XE 21.3 the Django assertion failed. The [native probe](../oracle/probes/union_tests.blood) observed Houston and Dallas. Both Dallas and Forney are inside Texas and close enough to merge. The probe also requires all three distinct points at default tolerance. The exact upstream expectation stays unchanged.
 
+A diagnostic run on Oracle Free 23.9.0.25.07 (image `gvenzl/oracle-free@sha256:d0ccda114c18bf788cd4b2d29d83b04e29c6dca85a3385f558a90453989f4e6a`, FREEPDB1, standard strings) exercised the same five GIS methods with the Free service name. Django and both uncached native builds passed four and failed the same fifth. Blood measured a coordinate difference of 0.334389 against a limit of 0.00001. This second profile is exploratory. The pinned comparison still runs on XE, and the inventory awards no credit for the failed method.
+
 ```sh
 uv run --project compatibility --locked --with oracledb==26.2.0 --with Pillow==13.0.0 \
   python -B scripts/check_oracle_union.py --reports /tmp/briar-xe-union

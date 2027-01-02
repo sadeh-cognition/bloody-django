@@ -17,7 +17,7 @@ Use `python3 scripts/check_remaining.py --archive /path/to/django.tar.gz` for so
 
 ## Spatial cases
 
-The [main GIS suite](gis.md), [MySQL profile](database-versions.md), [PostGIS suite](postgis.md) and [GDAL 3.10 profile](../gdal39/README.md) cover different methods. Four spatial cases have paired [Oracle results](oracle.md). The fifth expects Houston and Forney. The original failed on XE 21.3, where the [Blood probe](../oracle/probes/union_tests.blood) retained Houston and Dallas. Keep this disagreement separate from infrastructure failures such as ORA-13199 during large polygon reads.
+The [main GIS suite](gis.md), [MySQL profile](database-versions.md), [PostGIS suite](postgis.md) and [GDAL 3.10 profile](../gdal39/README.md) cover different methods. Four spatial cases have paired [Oracle results](oracle.md). The fifth expects Houston and Forney. The original failed on XE 21.3, where the [Blood probe](../oracle/probes/union_tests.blood) retained Houston and Dallas. On Oracle Free 23.9 the same method failed again in Django, release and ASan. Keep this disagreement separate from infrastructure failures such as ORA-13199 during large polygon reads.
 
 The [GIS runtime suite](gis-runtime.md) covers seven definitions across 13 original executions. One separate entry is a decorator factory. Its five consumers already have their own results.
 
