@@ -10,6 +10,14 @@ Set the desired work factor with `with_rounds()`. It defaults to one million ite
 
 `DjangoPasswords { accept_sha1: true }` enables reading historical PBKDF2-SHA1 records. `DjangoPasswords.ordered()` accepts an ordered list of supported hashers with SHA256 first. Use `verify_password()` to obtain validity and upgrade flags, or `check_with_setter()` to trigger an upgrade only on a valid password. Avoid logging plaintext, stored hashes, salts or callbacks' inputs. The dummy derivation and iteration gap handling reduce timing differences but do not guarantee uniform endpoint timing. Rate-limit authentication attempts and bound concurrent workers.
 
+## One-time migration of older records
+
+`DjangoPasswords.migrate_legacy()` is a separate, interactive import step for trusted source data. It accepts a plaintext supplied by the account owner, a historical salted MD5 or scrypt record, or an explicitly enabled PBKDF2-SHA1 record, and a replacement callback. On success the callback receives the original input. Use it to validate the current password policy and commit a fresh credential atomically. A callback error fails the operation. Reject the account if the write fails. The application must enforce account identity, attempt limits and transaction boundaries.
+
+Keep this API out of public login handlers. In particular MD5 is unsuitable for password storage. Neither the default login service nor `DjangoPasswords.make_password()` issues MD5 passwords. The low-level scrypt compatibility API uses OpenSSL 3 with Django's 16384, 8, 5 defaults. It accepts a bounded subset of historical parameters and limits provider memory to 48 MiB per derivation. `DjangoScrypt.decode()` exposes metadata for the stored profile. Use `safe_summary()` for masked fields.
+
+See also [UUID accounts, profile tokens and provisioning input](auth-bindings.md). Those reset tokens use Briar's own signing format.
+
 ## Database operations
 
 * Install `auth_models()` and `auth_user_profile_model()` before constructing a `DjangoUserStore` from a file-backed `SessionDatabase`. The store validates new accounts using a `UserManager`. It rechecks active status and credentials on verification and uses a conditional update for work-factor upgrades. An upgrade leaves the password unchanged and does not fire the password-changed hook. Async variants open a separate connection in a scoped task. The store handles credentials, without issuing sessions or applying account authorization.
