@@ -29,10 +29,10 @@ CASES = [
     ("test_add_action.test_action", "", "run: portal_test_action", "run: |_selection: AdminSelection| -> AdminEffect { .Delete }", "found.run"),
     ("test_lazy_model_operation.test_func", "", '("apps","lazyc"),("apps","lazya")',
      '("apps","lazyc"),("apps","lazyb")', "actual == [a.clone()"),
-    ("test_other_create_with_suggested_username", "", """'operator'): ",""),("Email address: ","")""",
-     """'operator'): ",""),("Email address: ","first@example.com")""", "@auth_superuser_command_tests.blood:55"),
-    ("test_other_no_suggestion", "", '("Username: ","other"),("Email address: ","")',
-     '("Username: ","other"),("Email address: ","second@example.com")', "@auth_superuser_command_tests.blood:55"),
+    ("test_other_create_with_suggested_username", "", """'operator'): ","")""",
+     """'operator'): ","replacement")""", "control_has_username(other,original)"),
+    ("test_other_no_suggestion", "", '("Username: ","other")',
+     '("Username: ","replacement")', 'control_has_username(other,"other")'),
     ("AlwaysFalseMixin.test_func", "test_default", "access_test_never", "access_test_always", "@auth_access_tests.blood:47"),
     ("AlwaysTrueMixin.test_func", "", "access_test_always", "access_test_never", "status == 200"),
     ("BaseTests.test_get", "test_session.SessionTests.test_get", 'session.set_json("_messages",', 'session.set_json("_other",', "messages_match"),
@@ -45,13 +45,54 @@ CASES = [
     ("User.test_property", "", 'Object("user",sort_user)', 'Object("user",alternate_property)', 'a.b2.test_property'),
     ("test_response.test_processor", "test_render", "let _ = response.render()", "response.processors = []; let _ = response.render()", "response.content()"),
     ("test_assert_num_queries.test_func", "", 'TestingIssue.Value("ValueError")', 'TestingIssue.Value("different")', "result is .Err"),
-    ("test_assert_num_queries_with_client.test_func", "", 'person.insert(mut db,[("name","test")])',
-     'person.insert(mut db,[("name","other")])', "client.get(path)"),
+    ("test_assert_num_queries_with_client.test_func", "", "assert_num_queries(2,|| {",
+     "assert_num_queries(2,|| { let _ = client.get(url)?", "assert !message.starts_with("),
     ("test_sensitive_post_parameters_not_called.test_func", "", ".View(view13_index)", '.Field("name")', "sensitive_post_parameters"),
     ("test_sensitive_variables_not_called.test_func", "", ".Function(view13_private_function)", '.Field("name")', "sensitive_variables"),
     ("test_reporting_frames_for_cyclic_reference.test_func", "", "try test_func(mut graph,site)",
      "try alternate_cycle(mut graph,site)", "warning.message"),
 ]
+
+
+# The original auth checks look up the supplied username before inspecting
+# the account. Capture that lookup directly so a missing user cannot count
+# as a generic database error. Both copies execute the same added assertion.
+USERNAME = {
+    "test_other_create_with_suggested_username": "original",
+    "test_other_no_suggestion": '"other"',
+}
+QUERY_CALLBACK = "test_assert_num_queries_with_client.test_func"
+LOOKUP = """priv fn control_has_username(file: str, username: str) -> bool
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_database(file)?
+    defer bsqlite.Database.close(move db)
+    managed_user(mut db,username)?.is_some()
+}
+"""
+
+
+def instrument(test, suffix):
+    if suffix in USERNAME:
+        name = USERNAME[suffix]
+        lookup = f'check_provisioned(other,{name},"",true)?'
+        if test.count(lookup) != 1:
+            raise ValueError(f"Check secondary database lookup for {suffix}")
+        return test.replace(lookup, f"assert control_has_username(other,{name})?\n        " + lookup)
+    if suffix == QUERY_CALLBACK:
+        # Keep the two single-request checks and both original response
+        # assertions. Only the exact three-vs-two count can hit this site.
+        call = 'assert_num_queries(2,|| {'
+        closing = '            })?'
+        if test.count(call) != 1 or test.count(closing) != 1 or test.index(call) >= test.index(closing):
+            raise ValueError("Check nested query-count scope")
+        return test.replace(closing, """            }) catch {
+                TestingIssue.Assertion(message) => {
+                    assert !message.starts_with("3 != 2 : 3 queries executed, 2 expected\\nCaptured queries were:")
+                    fail TestingIssue.Assertion(message.clone())
+                },
+                err => fail err
+            }""")
+    return test
 
 
 def helper_source(file, name, alternate, before, after):
@@ -67,7 +108,7 @@ def build():
     with (ROOT / "compatibility/audits/helper-observations.csv").open(newline="") as stream:
         links = [row for row in csv.DictReader(stream)
                  if not row["helper"].startswith(("test_runner", "test_utils.tests.Skipping", "gis_tests."))]
-    chunks = ["namespace briar\n"]
+    chunks = ["namespace briar\n", LOOKUP]
     for name, old, new in (("alternate_method", "invoke:sort_user_method", "invoke:sort_user_method,required:1"),
                            ("alternate_property", 'text:"cde"', 'text:"xyz"')):
         chunks.append(helper_source("template_sort_property_tests.blood", "sort_user", name, old, new))
@@ -89,6 +130,7 @@ def build():
         start = source.index(title)
         line = source.count("\n", 0, start) + 1
         test = source[start:source.index("\n}", start) + 2]
+        test = instrument(test, suffix)
         if test.count(old) != 1:
             raise ValueError(f"Review mutation for {helper}")
         for phase in ("preserve", "alter"):
@@ -105,7 +147,8 @@ def build():
                 original = site
             else:
                 index = next(i for i, text in enumerate(body.splitlines()) if marker in text and "assert " in text)
-                site, original = f"{OUTPUT}:{first + index}", f"{filename}:{line + index}"
+                site = f"{OUTPUT}:{first + index}"
+                original = site if suffix in USERNAME or suffix == QUERY_CALLBACK else f"{filename}:{line + index}"
             expected["briar." + label] = (helper, parent, filename, line, old, new, original, site, phase)
             chunks.append(body)
     if {r["helper"] for r in links} != seen or len(seen) != 24:
@@ -116,7 +159,8 @@ def build():
 def verify(data, status, expected):
     actual = data["choices"]
     if (len(actual) != 48 or len(expected) != 48 or data["requested_engine"] != "release"
-            or data["sanitizer"] != "none" or not data["release"]
+            or data["sanitizer"] != "none" or not data["release"] or data["scope"] != "Reaching"
+            or data["head"] != data["evaluated"] or data["listing"] or data["exclusions"] or data["refusals"]
             or status != 1 or data["exit_code"] != 1 or data["ok"]
             or (data["picked"], data["executed"], data["passed"], data["failed"]) != (48, 48, 24, 24)
             or any(data[k] for k in ("refused", "skipped", "cached", "omitted"))):
@@ -129,6 +173,7 @@ def verify(data, status, expected):
         *record, site, phase = expected[label]
         obs = item["observation"]
         if (item["cached"] or item["path"] != OUTPUT or item["reason"] != "Direct"
+                or item["engine"] != "release" or item["refusal"] or obs["budget_reached"]
                 or obs["ran"] != 1 or obs["engine"] != "release"):
             raise ValueError(label)
         if phase == "preserve":
@@ -136,12 +181,38 @@ def verify(data, status, expected):
                 raise ValueError(f"Original test failed for {label}")
             continue
         detail = obs.get("detail", "").partition("\n")[0]
-        direct = detail.startswith("blood failure: assert failed in ") and detail.endswith(f"({site})")
-        helper = detail.startswith("blood trap: assertion_failed in ") and detail.endswith(" at " + site)
-        if obs["stop"] != "Failed" or not (direct or helper):
+        wanted = f"blood failure: assert failed in briar:{label} ({site})"
+        if site == "auth_access_tests.blood:47":
+            wanted = f"blood trap: assertion_failed in briar:briar.access_test_redirect at {site}"
+        if obs["stop"] != "Failed" or detail != wanted:
             raise ValueError(f"{label} should have failed at {site}, got {detail}")
         rows.append(record)
     return sorted(rows)
+
+
+COLUMNS = ("helper", "parent", "file", "line", "original", "altered", "detected_at")
+
+
+def inputs():
+    return sorted([*FRAMEWORK.glob("*.blood"), FRAMEWORK / "package.lock",
+                   FRAMEWORK / "native/libsodium.so", FRAMEWORK / "native/libbriar_crypto.so"])
+
+
+def verify_reports(folder):
+    """Check a saved control directory without invoking the compiler."""
+    code, expected = build()
+    if (folder / OUTPUT).read_text(encoding="utf-8") != code:
+        raise ValueError("Changed generated consumer controls")
+    sums = "".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(ROOT)}\n"
+                   for path in inputs())
+    if (folder / "inputs.sha256").read_text(encoding="utf-8") != sums:
+        raise ValueError("Stale consumer control sources")
+    records = verify(json.loads((folder / "verdict.json").read_bytes()), 1, expected)
+    with (folder / "helper-controls.csv").open(newline="", encoding="utf-8") as stream:
+        actual = list(csv.reader(stream))
+    if actual != [list(COLUMNS), *[list(map(str, row)) for row in records]]:
+        raise ValueError("Consumer control matrix disagrees with native observations")
+    print("Verified 24 preserved and 24 altered controls against their raw report and current sources.")
 
 
 def run(folder):
@@ -152,8 +223,7 @@ def run(folder):
     with tempfile.TemporaryDirectory(prefix="briar-callbacks-") as work:
         root = Path(work)
         sums = []
-        for source in sorted([*FRAMEWORK.glob("*.blood"), FRAMEWORK / "package.lock",
-                              FRAMEWORK / "native/libsodium.so", FRAMEWORK / "native/libbriar_crypto.so"]):
+        for source in inputs():
             target = root / source.relative_to(FRAMEWORK)
             target.parent.mkdir(exist_ok=True)
             shutil.copyfile(source, target)
@@ -167,7 +237,7 @@ def run(folder):
     rows = verify(json.loads((folder / "verdict.json").read_bytes()), result.returncode, expected)
     with (folder / "helper-controls.csv").open("x", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream, lineterminator="\n")
-        writer.writerow(("helper", "parent", "file", "line", "original", "altered", "detected_at"))
+        writer.writerow(COLUMNS)
         writer.writerows(rows)
     print("All 24 original controls passed and all 24 changes failed at the expected assertions.")
 
@@ -175,7 +245,12 @@ def run(folder):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reports", type=Path)
-    target = parser.parse_args().reports.resolve()
+    parser.add_argument("--verify", action="store_true", help="Check saved raw reports without running tests")
+    args = parser.parse_args()
+    target = args.reports.resolve()
     if target.is_relative_to(FRAMEWORK):
         parser.error("Choose a new directory outside the framework")
-    run(target)
+    if args.verify:
+        verify_reports(target)
+    else:
+        run(target)

@@ -20,6 +20,24 @@ The [observer](../compatibility/consumer_reference.py) uses CPython function ent
 
 The [replay](../scripts/replay_consumers.py) checks every parent identity, result, observation and corresponding native source location. It rejects missing and unregistered pairs. The Blood locations refer to the regular core and GIS evidence. The replay runs three additional native comparisons against [eight observations](../runnerchecks/reference.py) from a separate Django process. It checks all native names in uncached release and AddressSanitizer builds.
 
+## Checks for 24 callbacks and overrides
+
+[The control matrix](../compatibility/audits/helper-controls.csv) lists the
+original and altered inputs for each consumer. Run the tests in a new
+directory and validate the captured report with the current source.
+
+~~~sh
+python3 scripts/helper_controls.py /tmp/briar-helper-checks
+python3 scripts/helper_controls.py --verify /tmp/briar-helper-checks
+~~~
+
+Each original must pass, and each modified case must fail at the
+predicted assertion. The two superuser controls change the username
+response and check the stored account on the secondary database.
+The query-count control adds one request inside the callback and
+requires a count of three where two were expected. A failure during
+the preceding standalone request cannot satisfy this check.
+
 ## Runner fixture checks
 
 The [runner matrix](../compatibility/audits/runner-fixtures.csv) lists 31 Django fixtures and the Blood assertions that detect their removal. The 18 Django parent tests exercised 53 links. They constructed all 31 fixtures and entered eight bodies, including the two duration cases. The registered catalog uses the real nested sample package and a load hook for the factorial example. The example computes factorials from decimal digits and checks invalid, fractional and overflowing inputs. It does not interpret arbitrary Python docstrings.
