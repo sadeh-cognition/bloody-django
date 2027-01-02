@@ -1,0 +1,57 @@
+"""Pair Django's original changelist browser tests with native Blood cases."""
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+import platform_ports as platform
+import changelist_replay as browser
+
+
+def plan():
+    allowed = set(browser.names())
+    entries, summary = platform.identify("changelist", allowed, [
+        Path(__file__).resolve(), Path(browser.__file__).resolve(), browser.BASELINE,
+        platform.ROOT / "changelist/selenium_driver.py",
+    ])
+    if set(entries) != allowed:
+        raise ValueError("Changelist browser coverage differs from Selenium replay")
+    summary.update(selenium=browser.SELENIUM, browser=browser.BROWSER, python_passed=len(entries))
+    return entries, summary
+
+
+def audit():
+    return platform.audit("changelist", plan)
+
+
+def run(archive, zip_dir, work, reports):
+    entries, expected = plan()
+    env = browser.environment(work / "browser", zip_dir)
+    env["BLOOD_NO_VERDICT_CACHE"] = "1"
+    reference = work / "reference"
+    browser.run(archive, reference, sorted(entries), env)
+    reports.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(reference / "results.csv", reports / "django.csv")
+    native = platform.prepare("changelist", work)
+    platform.check(native, env)
+    for mode in platform.ports.PRIMARY:
+        with (reports / (mode + ".json")).open("wb") as stream:
+            subprocess.run(["blood", "test", "--engine", "native", "--frozen", "--" + mode, "--json"],
+                           cwd=native, env=env, stdout=stream, check=True)
+    platform.finish(plan, "changelist", expected, reports)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive", type=Path)
+    parser.add_argument("--zip-dir", type=Path)
+    parser.add_argument("--reports", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="briar-browser-") as tmp:
+        directory = Path(tmp)
+        run(args.archive, args.zip_dir, directory, args.reports or directory / "reports")
+
+
+if __name__ == "__main__":
+    main()

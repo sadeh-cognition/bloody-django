@@ -1,0 +1,209 @@
+namespace briar
+
+// The native HTTP reactor owns the listener. Only Selenium runs out of
+// process. Stop accepting requests as soon as the command exits, including
+// on driver errors. The test owns the browser profile and database.
+priv fn cl_live(actions: Vec<Vec<str>>) -> Vec<Vec<str>>
+    needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Env,
+        std.sys.Stdio, PasswordEngine, Site, std.tasks.Tasks }
+    fails { std.sys.IoError,std.json.Bad } {
+    let path = std.sys.Env.var("BRIAR_SELENIUM_PYTHON") ?? ""
+    assert path.starts_with("/")
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let cmd = std.sys.command(path)
+    cmd.args = ["-I","selenium_driver.py","$port",std.json.encode(actions)]
+    cmd.timeout_ns = 60000000000
+    let done = std.sync.Atomic.new<bool>(false)
+    defer { let _ = std.sync.Atomic.into_inner(move done) }
+    let outcome = scope {
+        let session = fork {
+            let response = try std.sys.Process.run_status(cmd)
+            done.store(true,.Release)
+            move response
+        }
+        let options = http.ServeOptions { tick_ms: .Some(50), drain_ms: 100, max_conns: 16 }
+        let served = provide { Gateway(Settings { allowed_hosts: ["127.0.0.1"] }) } {
+            let running = try { http.serve_on(listener,options,|_now: u64| -> http.TickAction {
+                if done.load(.Acquire) { .Stop } else { .Continue }
+            })?; true } catch {
+                _ => { std.sys.Stdio.eprintln("Selenium loopback server failed."); false }
+            }
+            move running
+        }
+        let browser = session.join_ok()
+        assert served
+        move browser
+    }
+    let result = outcome?
+    assert !result.timed_out
+    if !(result.status is .Code { code } && code == 0) {
+        std.sys.Stdio.eprintln(std.text.from_utf8_lossy(result.stderr))
+        assert false
+    }
+    std.json.decode<Vec<Vec<str>>>(std.text.from_utf8_lossy(result.stdout))?
+}
+
+// Fixtures adapted from tests/admin_changelist/{admin,models,tests}.py,
+// Django 5.2.20. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django.
+
+priv fn cl_parent() -> Model {
+    Model { table: "parent",fields: [Field { name: "name",kind: .Text,max_length: 128 }] }
+}
+
+priv fn cl_child() -> Model {
+    Model { table: "child",fields: [Field { name: "parent",kind: .Foreign("parent"),nullable: true },
+        Field { name: "name",kind: .Text,max_length: 30 },Field { name: "age",kind: .Integer,nullable: true }] }
+}
+
+priv fn cl_grand() -> Model {
+    Model { table: "grandchild",fields: [Field { name: "parent",kind: .Foreign("child"),nullable: true },
+        Field { name: "name",kind: .Text,max_length: 30 }] }
+}
+
+priv fn cl_band() -> Model {
+    Model { table: "band",fields: [Field { name: "name",kind: .Text,max_length: 20 },
+        Field { name: "nr_of_members",kind: .Integer }] }
+}
+
+priv fn cl_routes() -> Vec<Route> {
+    let paths: Vec<Route> = [route("admin:index","/admin/",[.Get]),route("admin:login","/admin/login/",[.Get,.Post]),
+        route("admin:auth_user_changelist","/admin/auth/user/",[.Get,.Post]),
+        route("script","/static/admin/changelist.js",[.Get])]
+    for model in ["parent","grandchild","band","proxyuser"] {
+        paths.push(route("admin:admin_changelist_${model}_changelist","/admin/admin_changelist/$model/",[.Get,.Post]))
+    }
+    move paths
+}
+
+priv fn cl_path(model: str) -> str {
+    let app = if model == "user" { "auth" } else { "admin_changelist" }
+    reverse(cl_routes(),"admin:${app}_${model}_changelist",[]) ?? ""
+}
+
+priv fn cl_list(req: WebRequest,mut db: bsqlite.Database) -> http.Response
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,PasswordEngine } fails { bsqlite.Error,AdminError } {
+    let portal = AdminPortal.new()?
+    if req.path == "/admin/login/" {
+        let response = portal.account(req,mut db) ?? return http.Response.status(500)
+        if response.response.body is .Text(content) {
+            let input = "<input type=\"submit\" value=\"Log in\">"
+            response.response.body = .Text(content.replace("<button type=\"submit\">Log in</button>",input))
+        }
+        return move response.response
+    }
+    if portal.guard(req,mut db)? is .Some(redirect) { return redirect.clone() }
+    if req.path == "/admin/" { return portal.read(req,mut db)?.response.clone() }
+    let site = AdminSite.new("admin_changelist")
+    site.enable_actions()
+    let view = InteractiveList { model: user_model() }
+    if req.path == cl_path("parent") {
+        view.model = cl_parent()
+        view.actions_on_bottom = true
+        site.register(view.model,ModelAdmin { list_display: ["name"],list_display_links: .None,list_editable: ["name"] })?
+    } else if req.path == cl_path("grandchild") {
+        site.register(cl_parent())?
+        site.register(cl_child())?
+        view.model = cl_grand()
+        site.register(view.model,ModelAdmin { list_display: ["name"],object_label: "name" })?
+        view.extra_columns = ["parent__name","parent__parent__name"]
+    } else if req.path == cl_path("band") {
+        view.model = cl_band()
+        site.register(view.model,ModelAdmin { list_display: ["name"],list_filter: ["nr_of_members"] })?
+        view.filters = [InteractiveFilter { title: "number of members",field: "nr_of_members",
+            parameter: "nr_of_members_partition",choices: [("5","0 - 5","lte","5"),("more","more than 5","gt","5")] }]
+    } else if req.path == cl_path("proxyuser") {
+        site.register(view.model,ModelAdmin { list_display: ["username"],list_filter: ["is_active"] })?
+        view.filters = [InteractiveFilter { title: "It's OK",field: "is_active",parameter: "is_active",
+            choices: [("yes","yes","exact","1"),("no","no","exact","0")],default_value: "no" }]
+    } else if req.path == cl_path("user") {
+        site.register(view.model,ModelAdmin { list_display: ["username","is_staff"],
+            list_filter: ["is_staff","is_superuser","is_active"] })?
+        view.filters = [InteractiveFilter.boolean("is_staff","staff status"),
+            InteractiveFilter.boolean("is_superuser","superuser status"),InteractiveFilter.boolean("is_active","active")]
+    } else { return http.Response.status(404) }
+    view.serve(site,req,mut db)?
+}
+
+priv layer ChangelistSite(move filename: str): Site needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } {
+    fn patterns() -> Vec<Route> { cl_routes() }
+    fn respond(req: WebRequest) -> http.Response {
+        if req.path == "/static/admin/changelist.js" { return InteractiveList.script() }
+        let db = open_database(filename) ?? return http.Response.status(500)
+        defer bsqlite.Database.close(move db)
+        let answer = cl_list(req,mut db) ?? return http.Response.status(500)
+        answer.with_header("Content-Security-Policy","default-src 'self'")
+    }
+}
+
+priv enum ChangelistData { Empty,Single(str),Many(u64),Related,Bands }
+
+priv fn cl_prepare(mut db: bsqlite.Database,data: ChangelistData)
+    needs { std.sys.Fs, PasswordEngine } fails { bsqlite.Error,UserManagerError } {
+    let models = auth_models()
+    models.push(auth_user_profile_model())
+    models.push(cl_parent())
+    models.push(cl_child())
+    models.push(cl_grand())
+    models.push(cl_band())
+    db_migrate(mut db,[Migration { version: 1,models }],1)?
+    install_admin_log(mut db)?
+    let manager = UserManager { minimum_password_bytes: 6,rules: [] }
+    let _ = manager.create_superuser(mut db,"super",.None,.Some("secret"))?
+    match data {
+        .Empty => {},
+        .Single(value) => { let _ = cl_parent().insert(mut db,[("name",value.clone())])? },
+        .Many(count) => {
+            let batch: Vec<Vec<(str,str)>> = []
+            for i in 0..count { batch.push([("name","parent$i")]) }
+            let _ = cl_parent().bulk_insert(mut db,batch)?
+        },
+        .Related => {
+            let a = cl_parent().insert(mut db,[("name","Parent A")])?
+            let l = cl_child().insert(mut db,[("name","Child L")])?
+            let m = cl_child().insert(mut db,[("name","Child M"),("parent","$a")])?
+            let _ = cl_grand().insert(mut db,[("name","Grandchild X"),("parent","$m")])?
+            let _ = cl_grand().insert(mut db,[("name","Grandchild Y"),("parent","$l")])?
+            let _ = cl_grand().insert(mut db,[("name","Grandchild Z")])?
+        },
+        .Bands => {
+            let _ = cl_band().insert(mut db,[("name","Trio"),("nr_of_members","3")])?
+            let _ = cl_band().insert(mut db,[("name","Orchestra"),("nr_of_members","12")])?
+        },
+    }
+}
+
+priv fn cl_browser(filename: str,model: str,steps: [Vec<str>]) -> Vec<Vec<str>>
+    needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Env,
+        std.sys.Fs, std.sys.Stdio, PasswordEngine, std.tasks.Tasks }
+    fails { std.sys.IoError,std.json.Bad } {
+    let path = cl_path(model)
+    assert !path.is_empty()
+    let actions: Vec<Vec<str>> = [
+        ["get","/admin/"],["type","[name=username]","super"],["type","[name=password]","secret"],
+        ["click","input[value='Log in']"],["path"],["get",path.clone()],["path"],
+    ]
+    for step in steps { actions.push(step.clone()) }
+    provide { ChangelistSite(filename.clone()) } {
+        let values = cl_live(actions)?
+        assert values.len() >= 2 && values[0] == ["/admin/"] && values[1] == [path.clone()]
+        let _ = values.remove(0) ?? []
+        let _ = values.remove(0) ?? []
+        move values
+    }
+}
+
+priv fn cl_visit(model: str,data: ChangelistData,steps: [Vec<str>]) -> Vec<Vec<str>>
+    needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Env,
+        std.sys.Fs, std.sys.Stdio, PasswordEngine, std.tasks.Tasks }
+    fails { std.sys.IoError,std.json.Bad,bsqlite.Error,UserManagerError } {
+    let dir = std.r#test.TempDir.with_prefix("changelist")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let filename = dir.join("site.db")?
+    let db = open_database(filename)?
+    defer bsqlite.Database.close(move db)
+    cl_prepare(mut db,data)?
+    cl_browser(filename,model,steps)?
+}
