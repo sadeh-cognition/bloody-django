@@ -52,6 +52,7 @@ PATTERNS = (
     "compatibility/reports/oracle-ports.json",
     "georuntime/*.blood", "georuntime/support/trace_entry.blood", "georuntime/typed_pointer.c",
     "compatibility/reports/georuntime-ports.json",
+    "applicability/*.blood",
     "runnerchecks/*.blood", "runnerchecks/reference.py",
     "controls/*.blood", "tracing/*.blood", "tracing/support/trace_entry.blood", "tracing/trace.py",
     "compatibility/reports/tracing-ports.json",
