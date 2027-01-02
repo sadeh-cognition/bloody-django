@@ -1,0 +1,435 @@
+namespace briar
+
+// Adapted from tests/asgi/tests.py and urls.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn connection_listener(mut seen: Vec<(str,str)>,sender: str,event: AsgiLifecycle) -> Result<str,str> {
+    let thread = std.perf.thread_id()
+    if event is .Started(_) {
+        seen.push(("started","$thread"))
+    } else {
+        seen.push(("finished","$thread"))
+    }
+    .Ok(sender.clone())
+}
+
+priv layer ConnectionContext(include_started: bool,reject: bool): AsgiContext {
+    fn signals() -> AsgiSignals {
+        let signal = AsgiSignals {}
+        if include_started { assert signal.started.connect("request",connection_listener) }
+        assert signal.finished.connect("finished",connection_listener)
+        signal
+    }
+    fn middleware() -> Vec<MiddlewareHook> { [] }
+    fn release(_status: u16) {}
+    fn validate(_request: WebRequest) -> Result<(),RequestBodyError> {
+        if reject { .Err(.BodyTooLarge) } else { .Ok(()) }
+    }
+}
+
+priv struct ConnectionTrace {
+    priv cancelled: bool = false,
+    priv post: Vec<Vec<u8>> = [],
+    priv threads: Vec<u64> = [],
+}
+
+priv shareable service ConnectionProbe {
+    fn started()
+    fn wait_started() -> bool
+    fn cancelled()
+    fn received(data: [u8])
+    fn wait_received() -> bool
+    fn rendezvous() -> bool
+    fn inspect() -> ConnectionTrace
+}
+
+priv fn connection_traces() -> std.sync.Mutex<ConnectionTrace> {
+    std.sync.Mutex.new<ConnectionTrace>(ConnectionTrace {})
+}
+
+priv layer ConnectionRecorder: ConnectionProbe {
+    let state: std.sync.Mutex<ConnectionTrace> = connection_traces()
+    let entered: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let finished: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let barrier: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    fn started() { entered.notify_all() }
+    fn wait_started() -> bool { entered.wait_timeout(1000000000) }
+    fn cancelled() { state.with(|mut event: ConnectionTrace| { event.cancelled = true }) }
+    fn received(data: [u8]) {
+        state.with(|mut event: ConnectionTrace| { event.post.push(data.to_vec()) })
+        finished.notify_all()
+    }
+    fn wait_received() -> bool { finished.wait_timeout(1000000000) }
+    fn rendezvous() -> bool {
+        let thread = std.perf.thread_id()
+        let n = state.with(|mut event: ConnectionTrace| -> u64 {
+            if !event.threads.contains(thread) { event.threads.push(thread) }
+            event.threads.len()
+        })
+        if n == 2 { barrier.notify_all() }
+        barrier.wait_timeout(500000000)
+    }
+    fn inspect() -> ConnectionTrace {
+        state.with(|mut event: ConnectionTrace| -> ConnectionTrace { event.clone() })
+    }
+}
+
+priv fn connection_pause(delay: u64) {
+    // A synchronous wait isn't interrupted by task cancellation.
+    let gate = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move gate)
+    let _ = gate.wait_timeout(delay)
+}
+
+priv layer ConnectionViews: GatewayApplication needs { ConnectionProbe,std.tasks.Tasks } {
+    fn invoke(name: str,request: WebRequest) -> GatewayReply {
+        if name == "wait" && !ConnectionProbe.rendezvous() { return .Response(HttpResponse { status: 500 }) }
+        if name == "post" {
+            ConnectionProbe.started()
+            connection_pause(100000000)
+            ConnectionProbe.received(request.body)
+            return .Response(HttpResponse { data: std.bytes.of_str("ok") })
+        }
+        if name == "delayed" { connection_pause(1000000000) }
+        if name == "stream" { return .Stream(HttpResponse {},request.query.get("sleep") ?? "0") }
+        if name == "async_stream" { return .Stream(HttpResponse {},"cancel") }
+        if name == "async" {
+            ConnectionProbe.started()
+            if (try std.tasks.sleep(std.time.millis(100))).is_err() {
+                ConnectionProbe.cancelled()
+                return .Error(.BadRequest)
+            }
+        }
+        let who = request.query.get("name") ?? "World"
+        .Response(HttpResponse { data: std.bytes.of_str("Hello $who!") })
+    }
+    fn chunk(handle: str,index: u64) -> Option<Vec<u8>> {
+        if handle == "cancel" {
+            if index != 0 { return .None }
+            ConnectionProbe.started()
+            if (try std.tasks.sleep(std.time.millis(200))).is_err() {
+                ConnectionProbe.cancelled()
+                return .None
+            }
+            return .Some(std.bytes.of_str("Hello World!"))
+        }
+        if index == 0 { return .Some(std.bytes.of_str("first\n")) }
+        if index > 1 { return .None }
+        let seconds = std.num.parse_f64(handle) ?? return .None
+        if seconds < 0.0 || seconds > 1.0 { return .None }
+        ConnectionProbe.started()
+        if (try std.tasks.sleep(std.time.millis((seconds*1000.0).to_i64()))).is_err() {
+            ConnectionProbe.cancelled()
+            return .None
+        }
+        .Some(std.bytes.of_str("last\n"))
+    }
+}
+
+priv fn connection_start(wire: AsgiSocket,path: str = "/",view: str = "hello",
+    query: str = "",method: http.Method = .Get) -> AsgiRun
+    needs { AsgiContext,GatewayApplication,std.tasks.Tasks } {
+    let app = AsgiServer { routes: [GatewayRoute { path: path.clone(),name: view.clone(),
+        task: view == "async" || view == "async_stream" || view == "stream" }],sender: "TestASGIHandler" }
+    app.serve(AsgiScope { path: path.clone(),query: .Bytes(std.bytes.of_str(query)),method },wire)
+}
+
+priv fn connection_head(wire: AsgiSocket,status: u16 = 200) {
+    assert wire.receive_output() is .Ok(event) && event.kind == "http.response.start" && event.status == status
+}
+
+priv fn connection_body(wire: AsgiSocket,body: str,more: bool = false) {
+    assert wire.receive_output() is .Ok(event) && event.kind == "http.response.body" &&
+        event.body == std.bytes.of_str(body) && event.more_body == more
+}
+
+priv fn connection_no_output(wire: AsgiSocket,timeout: u64 = 1000000000) {
+    assert wire.receive_output(timeout) is .Err(.Timeout)
+}
+
+priv fn connection_finished(result: AsgiRun,caller: u64) {
+    assert result.observer.len() == 1
+    assert result.observer[0].0 == "finished" && result.observer[0].1 != "$caller"
+    assert result.replies.len() == 1 && result.replies[0].result == .Ok("TestASGIHandler")
+}
+
+test "django asgi.tests.ASGITest.test_request_too_big_request_error" {
+    provide { std.tasks.PoolTasks,ConnectionRecorder,ConnectionViews,ConnectionContext(false,true) } {
+        let socket = AsgiSocket.new()
+        defer AsgiSocket.release(move socket)
+        let thread = std.perf.thread_id()
+        socket.send_input("http.request")?
+        let result = scope {
+            let job = fork { connection_start(socket,"/not-important/") }
+            connection_head(socket,413)
+            connection_body(socket,"")
+            job.join_ok()
+        }
+        connection_finished(result,thread)
+    }
+}
+
+test "django asgi.tests.ASGITest.test_request_lifecycle_signals_dispatched_with_thread_sensitive" {
+    provide { std.tasks.PoolTasks,ConnectionRecorder,ConnectionViews,ConnectionContext(true,false) } {
+        let socket = AsgiSocket.new()
+        defer AsgiSocket.release(move socket)
+        socket.send_input("http.request")?
+        let result = scope {
+            let job = fork { connection_start(socket) }
+            connection_head(socket)
+            connection_body(socket,"Hello World!")
+            job.join_ok()
+        }
+        assert result.outcome == .Sent && result.observer.len() == 2
+        assert result.observer[0].0 == "started" && result.observer[1].0 == "finished"
+        assert result.observer[0].1 == result.observer[1].1
+    }
+}
+
+test "django asgi.tests.ASGITest.test_concurrent_async_uses_multiple_thread_pools" {
+    provide { std.tasks.PoolTasks,ConnectionRecorder,ConnectionViews,AsgiDefaults } {
+        let left = AsgiSocket.new()
+        defer AsgiSocket.release(move left)
+        let right = AsgiSocket.new()
+        defer AsgiSocket.release(move right)
+        left.send_input("http.request")?
+        right.send_input("http.request")?
+        scope {
+            let a = fork { connection_start(left,"/wait/","wait") }
+            let b = fork { connection_start(right,"/wait/","wait") }
+            connection_head(left)
+            connection_body(left,"Hello World!")
+            connection_head(right)
+            connection_body(right,"Hello World!")
+            let one = a.join_ok()
+            let two = b.join_ok()
+            assert one.outcome == .Sent && two.outcome == .Sent
+        }
+        assert ConnectionProbe.inspect().threads.len() == 2
+    }
+}
+
+test "django asgi.tests.ASGITest.test_cancel_post_request_with_sync_processing" {
+    provide { std.tasks.PoolTasks,ConnectionRecorder,ConnectionViews,AsgiDefaults } {
+        let wire = AsgiSocket.new()
+        defer AsgiSocket.release(move wire)
+        let data = std.bytes.of_str("Body data!")
+        wire.send_input("http.request",data)?
+        let result = scope {
+            let job = fork { connection_start(wire,"/post/","post","",.Post) }
+            assert ConnectionProbe.wait_started()
+            wire.disconnect()
+            assert ConnectionProbe.wait_received()
+            connection_no_output(wire)
+            job.join_ok()
+        }
+        assert result.outcome == .Disconnected
+        assert ConnectionProbe.inspect().post == [data.clone()]
+    }
+}
+
+priv shareable service ConnectionBarrier {
+    fn block()
+    fn closing() -> bool
+    fn resume()
+}
+
+priv layer ClosingResponse: ConnectionBarrier {
+    let entered: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let released: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    fn block() { entered.notify_all(); assert released.wait_timeout(1000000000) }
+    fn closing() -> bool { entered.wait_timeout(1000000000) }
+    fn resume() { released.notify_all() }
+}
+
+priv layer SlowAsgiCleanup: AsgiContext needs { ConnectionBarrier } {
+    fn signals() -> AsgiSignals {
+        let signal = AsgiSignals {}
+        assert signal.finished.connect("finished",connection_listener)
+        signal
+    }
+    fn middleware() -> Vec<MiddlewareHook> { [] }
+    fn validate(_request: WebRequest) -> Result<(),RequestBodyError> { .Ok(()) }
+    fn release(_status: u16) {
+        ConnectionBarrier.block()
+    }
+}
+
+test "django asgi.tests.ASGITest.test_disconnect_both_return" {
+    provide { std.tasks.PoolTasks,ConnectionRecorder,ConnectionViews,ClosingResponse,SlowAsgiCleanup } {
+        let wire = AsgiSocket.new()
+        defer AsgiSocket.release(move wire)
+        let thread = std.perf.thread_id()
+        wire.send_input("http.request",std.bytes.of_str("some body"))?
+        let result = scope {
+            let job = fork { connection_start(wire) }
+            connection_head(wire)
+            connection_body(wire,"Hello World!")
+            // The final frame is already sent but response cleanup is
+            // still in progress when the disconnect listener wakes.
+            assert ConnectionBarrier.closing()
+            assert (try wire.send_input("http.disconnect")).is_ok()
+            ConnectionBarrier.resume()
+            job.join_ok()
+        }
+        assert result.outcome == .Sent
+        connection_finished(result,thread)
+    }
+}
+
+test "django asgi.tests.ASGITest.test_delayed_disconnect_with_body" {
+    provide { std.tasks.PoolTasks,ConnectionRecorder,ConnectionViews,AsgiDefaults } {
+        let wire = AsgiSocket.new()
+        defer AsgiSocket.release(move wire)
+        wire.send_input("http.request",std.bytes.of_str("some body"))?
+        let result = scope {
+            let job = fork { connection_start(wire,"/delayed_hello/","delayed") }
+            assert (try wire.send_input("http.disconnect")).is_ok()
+            connection_no_output(wire)
+            job.join_ok()
+        }
+        assert result.outcome == .Disconnected
+    }
+}
+
+priv fn check_asgi_cancellation(view: str,disconnect: bool)
+    needs { std.tasks.Tasks,ConnectionProbe,GatewayApplication,AsgiContext } fails { Batch15Error } {
+    let wire = AsgiSocket.new()
+    defer AsgiSocket.release(move wire)
+    let caller = std.perf.thread_id()
+    let streaming = view == "async_stream"
+    wire.send_input("http.request")?
+    let result = scope {
+        let job = fork { connection_start(wire,"/cancel/",view) }
+        if streaming { connection_head(wire) }
+        if disconnect {
+            assert ConnectionProbe.wait_started()
+            if streaming { let _ = try std.tasks.sleep(std.time.millis(100)) }
+            wire.disconnect()
+            connection_no_output(wire)
+        } else {
+            if !streaming { connection_head(wire) }
+            connection_body(wire,"Hello World!",streaming)
+            if streaming { connection_body(wire,"") }
+        }
+        job.join_ok()
+    }
+    assert ConnectionProbe.inspect().cancelled == disconnect
+    assert result.outcome == (if disconnect { AsgiOutcome.Disconnected } else { .Sent })
+    connection_finished(result,caller)
+}
+
+test "django asgi.tests.ASGITest.test_asyncio_cancel_error" {
+    for disconnect in [false,true] {
+        provide { std.tasks.PoolTasks,ConnectionRecorder,ConnectionViews,ConnectionContext(false,false) } {
+            check_asgi_cancellation("async",disconnect)?
+        }
+    }
+}
+
+test "django asgi.tests.ASGITest.test_asyncio_streaming_cancel_error" {
+    for disconnect in [false,true] {
+        provide { std.tasks.PoolTasks,ConnectionRecorder,ConnectionViews,ConnectionContext(false,false) } {
+            check_asgi_cancellation("async_stream",disconnect)?
+        }
+    }
+}
+
+test "django asgi.tests.ASGITest.test_streaming" {
+    provide { std.tasks.PoolTasks,ConnectionRecorder,ConnectionViews,AsgiDefaults } {
+        let wire = AsgiSocket.new()
+        defer AsgiSocket.release(move wire)
+        wire.send_input("http.request")?
+        let result = scope {
+            let job = fork { connection_start(wire,"/streaming/","stream","sleep=0.001") }
+            connection_head(wire)
+            connection_body(wire,"first\n",true)
+            connection_body(wire,"last\n",true)
+            connection_body(wire,"")
+            connection_no_output(wire)
+            job.join_ok()
+        }
+        assert !ConnectionProbe.inspect().cancelled && result.outcome == .Sent
+    }
+}
+
+test "django asgi.tests.ASGITest.test_streaming_disconnect" {
+    provide { std.tasks.PoolTasks,ConnectionRecorder,ConnectionViews,AsgiDefaults } {
+        let wire = AsgiSocket.new()
+        defer AsgiSocket.release(move wire)
+        wire.send_input("http.request")?
+        let result = scope {
+            let job = fork { connection_start(wire,"/streaming/","stream","sleep=0.1") }
+            connection_head(wire)
+            connection_body(wire,"first\n",true)
+            assert ConnectionProbe.wait_started()
+            assert (try wire.send_input("http.disconnect")).is_ok()
+            connection_no_output(wire,200000000)
+            job.join_ok()
+        }
+        assert ConnectionProbe.inspect().cancelled && result.outcome == .Disconnected
+    }
+}
+
+test "ASGI transport bounds request frames and enforces a single consumer" {
+    provide { std.tasks.PoolTasks,ConnectionRecorder,ConnectionViews,AsgiDefaults } {
+        let wire = AsgiSocket.new(3)
+        defer AsgiSocket.release(move wire)
+        assert (try wire.send_input("http.request",std.bytes.of_str("1234"))) is .Err(.RequestDataTooBig(_))
+        assert wire.disconnected()
+        assert connection_start(wire).outcome == .Disconnected
+        assert connection_start(wire).outcome is .Protocol(_)
+    }
+}
+
+test "ASGI request assembly waits for every fragment before dispatch" {
+    provide { std.tasks.PoolTasks,ConnectionRecorder,ConnectionViews,AsgiDefaults } {
+        let socket = AsgiSocket.new()
+        defer AsgiSocket.release(move socket)
+        socket.send_input("http.request",std.bytes.of_str("part "),true)?
+        let result = scope {
+            let job = fork { connection_start(socket,"/post/","post","",.Post) }
+            connection_no_output(socket,20000000)
+            assert (try socket.send_input("http.request",std.bytes.of_str("two"))).is_ok()
+            connection_head(socket)
+            connection_body(socket,"ok")
+            job.join_ok()
+        }
+        assert result.outcome == .Sent
+        assert ConnectionProbe.inspect().post == [std.bytes.of_str("part two")]
+    }
+}
+
+test "disconnect cancels a producer blocked on a full ASGI output queue" {
+    provide { std.tasks.PoolTasks,ConnectionRecorder,ConnectionViews,ConnectionContext(false,false) } {
+        let wire = AsgiSocket.new()
+        defer AsgiSocket.release(move wire)
+        let parent = std.perf.thread_id()
+        wire.send_input("http.request")?
+        let result = scope {
+            let job = fork { connection_start(wire,"/streaming/","stream","sleep=0.001") }
+            // Only the start and first body frame can fit in the channel.
+            // Leave them unread while the producer tries to send the next.
+            assert ConnectionProbe.wait_started()
+            assert wire.wait_backpressure(1000000000)
+            wire.disconnect()
+            job.join_ok()
+        }
+        assert result.outcome == .Disconnected
+        connection_finished(result,parent)
+        connection_head(wire)
+        connection_body(wire,"first\n",true)
+        connection_no_output(wire,10000000)
+    }
+}
+
+test "a buffered message after the ASGI request body is a protocol error" {
+    provide { std.tasks.PoolTasks,ConnectionRecorder,ConnectionViews,AsgiDefaults } {
+        let wire = AsgiSocket.new()
+        defer AsgiSocket.release(move wire)
+        wire.send_input("http.request")?
+        wire.send_input("http.not_a_real_message")?
+        assert connection_start(wire).outcome == .Protocol("Invalid ASGI message after request body: http.not_a_real_message")
+        connection_no_output(wire,10000000)
+    }
+}

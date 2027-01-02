@@ -1,0 +1,209 @@
+namespace briar
+
+// Adapted from django/core/handlers/asgi.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// One connection. The transport submits input and drains outgoing frames
+/// concurrently with AsgiServer.serve(). Both queues are bounded.
+pub struct AsgiSocket {
+    priv input: std.sync.Channel<AsgiMessage>,
+    priv output: std.sync.Channel<AsgiEvent>,
+    priv gone: std.sync.Atomic<bool>,
+    priv delivered: std.sync.Atomic<bool>,
+    priv serving: std.sync.Atomic<bool>,
+    priv pressure: std.sync.WaitFlag,
+    priv max_frame: u64,
+}
+
+priv struct AsgiMessage {
+    priv kind: str,
+    priv data: Vec<u8>,
+    priv more: bool,
+}
+
+pub fn AsgiSocket.new(max_frame: u64 = 1048576) -> AsgiSocket {
+    AsgiSocket { input: std.sync.Channel.new<AsgiMessage>(4),output: std.sync.Channel.new<AsgiEvent>(2),
+        gone: std.sync.Atomic.new<bool>(false),delivered: std.sync.Atomic.new<bool>(false),
+        serving: std.sync.Atomic.new<bool>(false),pressure: std.sync.WaitFlag.new(),max_frame }
+}
+
+pub fn AsgiSocket.release(move socket: AsgiSocket) {
+    let AsgiSocket { input,output,gone,delivered,serving,pressure,max_frame: _ } = move socket
+    std.sync.Channel.release(move input)
+    std.sync.Channel.release(move output)
+    std.sync.WaitFlag.close(move pressure)
+    let _ = std.sync.Atomic.into_inner(move gone)
+    let _ = std.sync.Atomic.into_inner(move delivered)
+    let _ = std.sync.Atomic.into_inner(move serving)
+}
+
+/// Closing the input wakes a blocked receiver even if output is backpressured.
+/// A response frame already accepted by the queue may still be read.
+pub fn AsgiSocket.disconnect(socket: AsgiSocket) {
+    socket.gone.store(true,.Release)
+    socket.input.close()
+}
+
+pub fn AsgiSocket.disconnected(socket: AsgiSocket) -> bool { socket.gone.load(.Acquire) }
+
+pub fn AsgiSocket.send_input(socket: AsgiSocket,kind: str,body: [u8] = [],more_body: bool = false)
+    fails { Batch15Error } {
+    if kind == "http.disconnect" { socket.disconnect(); return }
+    if body.len > socket.max_frame {
+        socket.disconnect()
+        fail Batch15Error.RequestDataTooBig("Request frame exceeds the transport limit.")
+    }
+    let frame = AsgiMessage { kind: kind.clone(),data: body.to_vec(),more: more_body }
+    if socket.input.send(move frame).is_err() { fail Batch15Error.ValueError("The ASGI connection is closed.") }
+}
+
+pub fn AsgiSocket.receive_output(socket: AsgiSocket,timeout_ns: u64 = 1000000000)
+    -> Result<AsgiEvent,std.sync.RecvTimeoutError> {
+    socket.output.recv_timeout(timeout_ns)
+}
+
+/// Sticky signal for transport monitoring. True once a frame has ever
+/// encountered a full outbound queue, even if the reader later catches up.
+pub fn AsgiSocket.wait_backpressure(socket: AsgiSocket,timeout_ns: u64) -> bool {
+    socket.pressure.wait_timeout(timeout_ns)
+}
+
+priv fn AsgiSocket.offer(socket: AsgiSocket,move event: AsgiEvent) -> bool {
+    let outcome = socket.output.try_send(move event)
+    match move outcome {
+        .Ok(()) => true,
+        .Err(.Closed { .. }) => false,
+        .Err(.Full { item }) => {
+            socket.pressure.notify_all()
+            socket.output.send(move item).is_ok()
+        },
+    }
+}
+
+pub enum AsgiLifecycle { Started(AsgiScope), Finished }
+
+pub struct AsgiSignals {
+    pub started: Signal<AsgiLifecycle,Vec<(str,str)>> = Signal.new<AsgiLifecycle,Vec<(str,str)>>(),
+    pub finished: Signal<AsgiLifecycle,Vec<(str,str)>> = Signal.new<AsgiLifecycle,Vec<(str,str)>>(),
+}
+
+/// The host may install lifecycle listeners, middleware, and a request
+/// validation step. The worker constructs its own callback tables.
+pub shareable service AsgiContext {
+    fn signals() -> AsgiSignals
+    fn middleware() -> Vec<MiddlewareHook>
+    fn release(status: u16)
+    fn validate(request: WebRequest) -> Result<(),RequestBodyError>
+}
+
+pub layer AsgiDefaults: AsgiContext {
+    fn signals() -> AsgiSignals { AsgiSignals {} }
+    fn middleware() -> Vec<MiddlewareHook> { [] }
+    fn release(_status: u16) {}
+    fn validate(_request: WebRequest) -> Result<(),RequestBodyError> { .Ok(()) }
+}
+
+pub struct AsgiServer {
+    pub routes: Vec<GatewayRoute>,
+    pub sender: str = "ASGIHandler",
+    pub limits: RequestLimits = RequestLimits {},
+    pub max_bytes: u64 = 1048576,
+    pub max_fields: u64 = 1000,
+}
+
+@derive(std.Eq,std.Show)
+pub enum AsgiOutcome { Sent, Disconnected, Protocol(str), Application(str) }
+
+pub struct AsgiRun {
+    pub outcome: AsgiOutcome,
+    pub observer: Vec<(str,str)> = [],
+    pub replies: Vec<SignalReply> = [],
+}
+
+priv fn asgi_listener(socket: AsgiSocket) -> AsgiOutcome {
+    let frame = socket.input.recv() ?? return .Disconnected
+    let name = frame.kind
+    .Protocol("Invalid ASGI message after request body: $name")
+}
+
+priv fn asgi_error_response(status: u16,path: str) -> AsgiResponse fails { MiddlewareError } {
+    let blank = GatewayRequest.get("/") ?? fail MiddlewareError.Configuration("Cannot build error response.")
+    AsgiResponse { result: GatewayResult {
+        response: HttpResponse { status },request: move blank.request,request_path: path.clone(),
+    } }
+}
+
+priv fn AsgiServer.respond(server: AsgiServer,spec: AsgiScope,input: AsgiInput)
+    -> AsgiResponse needs { AsgiContext,GatewayApplication,std.tasks.Tasks } fails { MiddlewareError } {
+    let request = asgi_web_request(spec,input) catch {
+        reason => { return asgi_error_response(reason.status(),spec.path)? },
+    }
+    if AsgiContext.validate(request) is .Err(reason) { return asgi_error_response(reason.status(),spec.path)? }
+    let handler = RequestHandler.new(server.routes,AsgiContext.middleware())?
+    AsgiResponse { result: handler.dispatch(request)? }
+}
+
+priv fn AsgiServer.transmit(server: AsgiServer,spec: AsgiScope,input: AsgiInput,socket: AsgiSocket)
+    -> AsgiOutcome needs { AsgiContext,GatewayApplication,std.tasks.Tasks } {
+    if socket.disconnected() { return .Disconnected }
+    let response = server.respond(spec,input) catch {
+        MiddlewareError.MissingResponse(message) | MiddlewareError.Configuration(message) |
+        MiddlewareError.NotUsed(message) => { return .Application(message.clone()) },
+    }
+    defer { response.close(); AsgiContext.release(response.result.response.status_code()) }
+    while !socket.disconnected() {
+        let event = response.next(input) ?? return .Application("Response closed without a terminal frame.")
+        if socket.disconnected() { return .Disconnected }
+        let terminal = event.kind == "http.response.body" && !event.more_body
+        if !socket.offer(move event) { return .Disconnected }
+        if terminal {
+            socket.delivered.store(true,.Release)
+            return .Sent
+        }
+    }
+    .Disconnected
+}
+
+priv fn AsgiServer.exchange(server: AsgiServer,spec: AsgiScope,input: AsgiInput,socket: AsgiSocket)
+    -> AsgiOutcome needs { AsgiContext,GatewayApplication,std.tasks.Tasks } {
+    race { asgi_listener(socket),server.transmit(spec,input,socket) }
+}
+
+/// The coordinator emits the two signals on one worker. Race the listener
+/// against response generation, cancelling and joining the other branch.
+/// The request body outlives both branches, including synchronous handlers
+/// which read it after their client disconnects.
+pub fn AsgiServer.serve(server: AsgiServer,spec: AsgiScope,socket: AsgiSocket)
+    -> AsgiRun needs { AsgiContext,GatewayApplication,std.tasks.Tasks } {
+    let (_,fresh) = socket.serving.compare_exchange(false,true,.AcqRel,.Acquire)
+    if !fresh { return AsgiRun { outcome: .Protocol("A socket can only be served once.") } }
+    defer { socket.input.close() }
+    if (try validate_asgi_scope_type(spec.kind)) is .Err(.ValueError(msg)) {
+        return AsgiRun { outcome: .Protocol(msg.clone()) }
+    }
+    let input = AsgiInput { max_bytes: server.max_bytes,max_fields: server.max_fields,limits: server.limits }
+    while !input.complete() {
+        let frame = socket.input.recv() ?? return AsgiRun { outcome: .Disconnected }
+        match try input.receive(frame.kind,frame.data,frame.more) {
+            .Ok(()) => {},
+            .Err(.ValueError(msg)) | .Err(.RequestDataTooBig(msg)) => {
+                return AsgiRun { outcome: .Protocol(msg.clone()) }
+            },
+            _ => { return AsgiRun { outcome: .Protocol("Invalid ASGI request message.") } },
+        }
+    }
+    // A buffered protocol violation must not lose a race to a fast view.
+    if socket.input.try_recv() is .Ok(unexpected) {
+        let kind = unexpected.kind
+        return AsgiRun { outcome: .Protocol("Invalid ASGI message after request body: $kind") }
+    }
+    let listeners = AsgiContext.signals()
+    let state: Vec<(str,str)> = []
+    let notices = listeners.started.send_robust(server.sender,.Started(spec.clone()),mut state)
+    let outcome = server.exchange(spec,input,socket)
+    let sent = listeners.finished.send_robust(server.sender,.Finished,mut state)
+    notices.append_move(move sent)
+    let delivered = socket.delivered.load(.Acquire)
+    AsgiRun { outcome: if delivered && outcome is .Disconnected { .Sent } else { outcome.clone() },
+        observer: move state,replies: move notices }
+}

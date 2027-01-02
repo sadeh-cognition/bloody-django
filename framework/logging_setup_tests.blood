@@ -1,0 +1,150 @@
+namespace briar
+
+// Adapted from tests/logging_tests/tests.py and logconfig.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn logging_project() -> ManagementWorkspace fails { CommandError } {
+    let project = ManagementWorkspace { project: "logging_tests",core: CommandRegistry.new("5.2.20") }
+    project.add_module("logging_tests.settings",ProjectCommandSettings { installed_apps: [] })?
+    move project
+}
+
+priv fn logging_check_output(result: CommandResult) {
+    assert result.code == 0 && result.stderr.is_empty()
+    assert result.stdout.contains("System check identified no issues (0 silenced).")
+}
+
+priv fn logging_handler(settings: LazySettings,_options: DataValue,mut state: Record)
+    -> Result<Logger,SettingsError> {
+    // Read LOGGING from the settings object while the handler factory is
+    // running. Starting factories before settings initialization must fail.
+    let config = settings.logging_options() ?? return .Err(.Runtime("Cannot read LOGGING."))
+    state.set("config",config.repr())
+    .Ok(Logger { name: "custom" })
+}
+
+test "django logging_tests.tests.SettingsConfigTest.test_circular_dependency" {
+    provide { std.sys.Host } {
+        let options = DataValue.Mapping([("level",.Text("INFO")),("class",.Text("logging_tests.logconfig.MyHandler"))])
+        let config = DataValue.Mapping([("version",.Integer(1)),("handlers",.Mapping([("custom_handler",options)]))])
+        let settings = LazySettings.from_module(SettingsSource {
+            name: "logging_tests.settings",values: [("LOGGING",config.clone())],
+        })
+        let logging = LoggingSetup {}
+        logging.factories.register("logging_tests.logconfig.MyHandler",LogFactory { create: logging_handler })?
+        let project = logging_project()?
+        assert !settings.configured()
+        let result = project.invoke_logged(.Project,["manage","check"],mut logging,mut settings)?
+        logging_check_output(result)
+        assert settings.configured() && logging.state.get("config") == config.repr()
+        assert logging.handlers.len() == 1 && logging.handlers[0].name == "custom_handler"
+        assert logging.handlers[0].logger.minimum == .Info
+        logging.handlers[0].logger.log(.Info,"ready")?
+        assert logging.handlers[0].logger.output() == "ready\n"
+    }
+}
+
+priv fn logging_callback(_config: DataValue,mut state: Record)
+    -> Result<Vec<ConfiguredLog>,SettingsError> {
+    state.set("called","true")
+    .Ok([ConfiguredLog { name: "custom",logger: Logger.django() }])
+}
+
+test "django logging_tests.tests.SetupConfigureLogging.test_configure_initializes_logging" {
+    provide { std.sys.Host } {
+        let settings = LazySettings.from_module(SettingsSource { name: "logging_tests.settings" })
+        let logging = LoggingSetup {}
+        logging.configurators.register("logging_tests.tests.dictConfig",
+            LoggingConfigurator { configure: logging_callback })?
+        let token = settings.enable(SettingsOverride {
+            values: [("LOGGING_CONFIG",.Text("logging_tests.tests.dictConfig"))],
+        })?
+        let configured = try logging.setup(mut settings)
+        settings.disable(token)?
+        assert configured.is_ok() && logging.handlers.len() == 1
+        logging.setup(mut settings)?
+        assert logging.state.get("called") == "true" && logging.handlers.is_empty()
+    }
+}
+
+priv fn logging_ini() -> str {
+    r#"
+[loggers]
+keys=root
+[handlers]
+keys=stream
+[formatters]
+keys=simple
+[logger_root]
+handlers=stream
+[handler_stream]
+class=StreamHandler
+formatter=simple
+args=(sys.stdout,)
+[formatter_simple]
+format=%(message)s
+"#
+}
+
+test "django logging_tests.tests.SettingsCustomLoggingTest.test_custom_logging" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("logging.conf")?
+        std.sys.Fs.write(path,std.bytes.of_str(logging_ini()))?
+        let settings = LazySettings.from_module(SettingsSource {
+            name: "logging_tests.settings",values: [
+                ("LOGGING_CONFIG",.Text("logging.config.fileConfig")),("LOGGING",.Text(path.clone())),
+            ],
+        })
+        let logging = LoggingSetup {}
+        let project = logging_project()?
+        let result = project.invoke_logged(.Project,["manage","check"],mut logging,mut settings)?
+        logging_check_output(result)
+        assert logging.handlers.len() == 1 && logging.handlers[0].destination == .Stdout
+        logging.handlers[0].logger.log(.Info,"filtered at the default root level")?
+        logging.handlers[0].logger.log(.Warning,"from the configured root")?
+        logging.drain(mut result)
+        assert !result.stdout.contains("filtered at the default root level")
+        assert result.stdout.ends_with("from the configured root\n") && result.stderr.is_empty()
+    }
+}
+
+test "a logging file cannot instantiate arbitrary handlers or evaluate argument expressions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("logging.conf")?
+        let settings = LazySettings.from_module(SettingsSource {
+            name: "logging_tests.settings",values: [
+                ("LOGGING_CONFIG",.Text("logging.config.fileConfig")),("LOGGING",.Text(path.clone())),
+            ],
+        })
+        let config = LoggingSetup {}
+        let base = logging_ini().replace("sys.stdout","sys.stderr")
+        std.sys.Fs.write(path,std.bytes.of_str(base))?
+        config.setup(mut settings)?
+        assert config.handlers[0].destination == .Stderr
+        for invalid in [base.replace("StreamHandler","OtherHandler"),base.replace("sys.stderr","get_stream()"),
+            base.replace("[formatter_simple]","[missing]"),base.replace("keys=root","keys=root\nkeys=root")] {
+            std.sys.Fs.write(path,std.bytes.of_str(invalid))?
+            assert (try config.setup(mut settings)) is .Err(.ImproperlyConfigured(_))
+            assert config.handlers.len() == 1 && config.handlers[0].destination == .Stderr
+        }
+    }
+}
+
+test "logging setup rejects an unknown factory without committing earlier factory effects" {
+    provide { std.sys.Host } {
+        let handlers = DataValue.Mapping([
+            ("one",.Mapping([("class",.Text("local.handler"))])),
+            ("two",.Mapping([("class",.Text("unknown.handler"))])),
+        ])
+        let settings = LazySettings.from_module(SettingsSource { name: "logging_tests.settings",
+            values: [("LOGGING",.Mapping([("version",.Integer(1)),("handlers",handlers)]))] })
+        let config = LoggingSetup {}
+        config.factories.register("local.handler",LogFactory { create: logging_handler })?
+        assert (try config.setup(mut settings)) is .Err(.ImproperlyConfigured(_))
+        assert config.state.get("config").is_empty() && config.handlers.is_empty()
+    }
+}

@@ -1,0 +1,200 @@
+namespace briar
+
+// Adapted from django/utils/log.py and django/__init__.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(Copy,std.Eq)
+pub enum LogDestination { Capture, Stdout, Stderr }
+
+pub struct ConfiguredLog {
+    pub name: str,
+    pub logger: Logger,
+    pub destination: LogDestination = .Capture,
+}
+
+/// A trusted factory sees the fully resolved settings and its own options.
+/// The caller controls the dotted names available during startup.
+@derive(Copy)
+pub struct LogFactory {
+    pub create: fn(LazySettings,DataValue,mut Record) -> Result<Logger,SettingsError>,
+}
+
+@derive(Copy)
+pub struct LoggingConfigurator {
+    pub configure: fn(DataValue,mut Record) -> Result<Vec<ConfiguredLog>,SettingsError>,
+}
+
+pub struct LoggingSetup {
+    pub factories: ModuleSymbols<LogFactory> = ModuleSymbols<LogFactory> {},
+    pub configurators: ModuleSymbols<LoggingConfigurator> = ModuleSymbols<LoggingConfigurator> {},
+    pub handlers: Vec<ConfiguredLog> = [],
+    pub state: Record = Record.new(),
+}
+
+/// A pure factory can read values only after settings have finished loading.
+pub fn LazySettings.logging_options(settings: LazySettings) -> DataValue fails { SettingsError } {
+    if !settings.configured() { fail SettingsError.Runtime("Settings are not configured.") }
+    settings.current.values.get_cloned("LOGGING") ?? .Mapping([])
+}
+
+priv fn logging_option(items: [(str,DataValue)],name: str) -> Option<DataValue> {
+    for (key,value) in items { if key == name { return .Some(value.clone()) } }
+    .None
+}
+
+priv fn log_setup_error(reason: str) -> SettingsError { SettingsError.ImproperlyConfigured(reason.clone()) }
+
+priv fn log_setup_level(value: str) -> LogLevel fails { SettingsError } {
+    match value {
+        "DEBUG" => .Debug,
+        "INFO" => .Info,
+        "WARNING" => .Warning,
+        "ERROR" => .Error,
+        _ => fail log_setup_error("Unsupported log level."),
+    }
+}
+
+priv fn LoggingSetup.dictionary(config: LoggingSetup,settings: LazySettings,options: DataValue,mut state: Record)
+    -> Vec<ConfiguredLog> fails { SettingsError } {
+    let .Mapping(items) = options else { fail log_setup_error("LOGGING must be a mapping.") }
+    if items.is_empty() { return [] }
+    if logging_option(items,"version") != .Some(.Integer(1)) {
+        fail log_setup_error("LOGGING requires dictionary version 1.")
+    }
+    for (name,_) in items {
+        if name != "handlers" && name != "version" { fail log_setup_error("Unsupported logging directive.") }
+    }
+    let definitions = logging_option(items,"handlers") ?? DataValue.Mapping([])
+    let .Mapping(handlers) = definitions else { fail log_setup_error("Invalid logging handlers.") }
+    let created: Vec<ConfiguredLog> = []
+    let names: Vec<str> = []
+    for (name,value) in handlers {
+        if name.is_empty() || names.contains(name) { fail log_setup_error("Invalid or duplicate logging handler.") }
+        names.push(name.clone())
+        let .Mapping(attrs) = value else { fail log_setup_error("Expected a mapping of handler options.") }
+        let .Some(.Text(path)) = logging_option(attrs,"class") else { fail log_setup_error("Missing handler class.") }
+        let factory = config.factories.import_string(path) ?? fail log_setup_error("Unknown logging handler.")
+        let create = factory.create
+        let logger = create(settings,value,mut state).clone()?
+        if logging_option(attrs,"level") is .Some(level) {
+            let .Text(text) = level else { fail log_setup_error("Invalid handler level.") }
+            logger.minimum = log_setup_level(text)?
+        }
+        created.push(ConfiguredLog { name: name.clone(),logger: move logger })
+    }
+    move created
+}
+
+/// Parse a single root stream in a trusted, bounded INI file. Neither class
+/// names nor argument values are ever passed to an evaluator or shell.
+priv fn log_setup_file(path: str) -> ConfiguredLog needs { std.sys.Fs } fails { SettingsError } {
+    let error = log_setup_error("Unsupported logging file configuration.")
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,65536) ?? fail log_setup_error("Cannot read logging file.")
+    let raw = std.text.from_utf8_slice(data) ?? fail error.clone()
+    let values = Map.new<str,str>()
+    let sections: Vec<str> = []
+    let section = ""
+    for entry in raw.split("\n") {
+        let line = entry.trim()
+        if line.is_empty() || line.starts_with(";") || line.starts_with("#") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            if line.len() < 3 { fail error.clone() }
+            section = line[1..line.len()-1].clone()
+            if !command_identifier(section) || sections.contains(section) || sections.len() >= 6 { fail error.clone() }
+            sections.push(section.clone())
+            continue
+        }
+        let equals = line.find("=") ?? fail error.clone()
+        let key = line[0..equals].trim()
+        if section.is_empty() || !command_identifier(key) || values.len() >= 16 { fail error.clone() }
+        let id = "$section.$key"
+        if values.contains(id) { fail error.clone() }
+        values.insert(id.clone(),line[equals+1..].trim().clone())
+    }
+    let target = values.get("handlers.keys") ?? fail error.clone()
+    let style = values.get("formatters.keys") ?? fail error.clone()
+    if !command_identifier(target) || !command_identifier(style) { fail error.clone() }
+    let handler = "handler_$target"
+    let formatter = "formatter_$style"
+    let expected: Vec<(str,str)> = [
+        ("loggers.keys","root"),("handlers.keys",target.clone()),("formatters.keys",style.clone()),
+        ("logger_root.handlers",target.clone()),("$handler.class","StreamHandler"),
+        ("$handler.formatter",style.clone()),("$formatter.format","%(message)s"),
+    ]
+    for (key,required) in expected {
+        if (values.get(key) ?? "") != required { fail error.clone() }
+    }
+    let destination = match values.get("$handler.args") ?? "" {
+        "(sys.stdout,)" => LogDestination.Stdout,
+        "(sys.stderr,)" => LogDestination.Stderr,
+        _ => fail error.clone(),
+    }
+    let recognized = 8u64
+    let level = LogLevel.Warning
+    if values.get_view("logger_root.level") is .Some(root_level) {
+        level = log_setup_level(root_level)?
+        recognized += 1
+    }
+    if values.get_view("$handler.level") is .Some(raw_level) {
+        let minimum = log_setup_level(raw_level)?
+        if minimum.number() > level.number() { level = minimum }
+        recognized += 1
+    }
+    if recognized != values.len() { fail error.clone() }
+    ConfiguredLog { name: target.clone(),logger: Logger { name: "root",minimum: level },destination }
+}
+
+/// Initialize settings before resolving any handler. Replace active handlers
+/// and caller-owned factory state only after the entire setup succeeds.
+pub fn LoggingSetup.setup(mut config: LoggingSetup,mut settings: LazySettings)
+    needs { std.sys.Fs } fails { SettingsError } {
+    settings.setup()?
+    let selector = settings.current.values.get_cloned("LOGGING_CONFIG") ?? .Text("logging.config.dictConfig")
+    if selector is .Null { return }
+    let .Text(name) = selector else { fail log_setup_error("LOGGING_CONFIG must be a name or null.") }
+    let options = settings.current.values.get_cloned("LOGGING") ?? .Mapping([])
+    let next = config.state.clone()
+    let handlers: Vec<ConfiguredLog> = match name {
+        "logging.config.dictConfig" => config.dictionary(settings,options,mut next)?,
+        "logging.config.fileConfig" => {
+            let .Text(path) = options else { fail log_setup_error("Expected a logging file path.") }
+            [log_setup_file(path)?]
+        },
+        _ => {
+            let factory = config.configurators.import_string(name) ?? fail log_setup_error("Unknown LOGGING_CONFIG.")
+            let configure = factory.configure
+            configure(options,mut next).clone()?
+        },
+    }
+    config.handlers = move handlers
+    config.state = move next
+}
+
+/// Drain configured streams to the respective command output, leaving
+/// capture-only handlers for inspection by their owner.
+pub fn LoggingSetup.drain(mut config: LoggingSetup,mut output: CommandResult) {
+    for i in 0..config.handlers.len() {
+        let destination = config.handlers[i].destination
+        if destination == .Capture { continue }
+        let log = config.handlers[i].logger.output()
+        if destination == .Stdout { output.stdout.push(log) } else { output.stderr.push(log) }
+        config.handlers[i].logger.clear()
+    }
+}
+
+/// A project command explicitly binds logging to its selected settings
+/// module before app setup and system checks.
+pub fn ManagementWorkspace.invoke_logged(workspace: ManagementWorkspace,entry: ManagementEntry,argv: [str],
+    mut logging: LoggingSetup,mut settings: LazySettings,environment: str = "") -> CommandResult
+    needs { std.sys.Fs } fails { CommandError,SettingsError } {
+    let chosen = management_select(entry,workspace.project,argv,environment)?
+    let _ = management_modules(workspace,entry,chosen.name)?
+    settings.setup()?
+    if settings.get("SETTINGS_MODULE")? != .Text(chosen.name.clone()) {
+        fail log_setup_error("Logging settings do not match the selected module.")
+    }
+    logging.setup(mut settings)?
+    let result = workspace.invoke(entry,argv,environment)
+    logging.drain(mut result)
+    move result
+}
