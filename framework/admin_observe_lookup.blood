@@ -1,0 +1,127 @@
+namespace briar
+
+/// Static limit_choices_to for raw FK editors. Support exact matches on
+/// local columns, a single forward relation and __isnull. The same rules
+/// drive the popup query and the selection check before committing an edit.
+priv struct AdminRawRule {
+    target: str,
+    field: str,
+    params: Vec<(str,str)>,
+}
+
+pub fn AdminSite.limit_raw_choices(mut site: AdminSite,model: Model,field: str,filters: [(str,AdminLookupValue)])
+    fails { AdminError } {
+    let source = model.field(field) ?? fail AdminError.Configuration("Unknown field: $field")
+    let .Foreign(table) = source.kind else { fail AdminError.Configuration("Expected a foreign key.") }
+    let entry = admin_lookup(site,table) ?? fail AdminError.NotRegistered(table.clone())
+    if filters.len == 0 || filters.len > 32 { fail AdminError.Configuration("Provide one to 32 limits.") }
+    let pairs: Vec<(str,str)> = []
+    for (name,item) in filters {
+        if item is .Dynamic(_) || item is .Items(_) { fail AdminError.Configuration("Expected a fixed lookup value.") }
+        if name.starts_with("_") || name == "q" || name == "p" || name == "o" || name == "all" || name == "page" {
+            fail AdminError.Configuration("Reserved lookup parameter: $name")
+        }
+        let raw = admin_lookup_params([(name.clone(),item.clone())]).get(name) ?? fail AdminError.Configuration("Missing value.")
+        for (key,_) in pairs { if key == name { fail AdminError.Configuration("Duplicate choice parameter.") } }
+        let _ = admin_raw_operand(site,entry,name,raw) ?? fail AdminError.Configuration("Invalid lookup '$name'.")
+        pairs.push((name.clone(),raw.clone()))
+    }
+    for i in 0..site.registrations.len() {
+        let reg = site.registrations[i]
+        if reg.model != model { continue }
+        if !reg.options.raw_id_fields.contains(field) { fail AdminError.Configuration("Expected a raw ID field.") }
+        if reg.options.list_editable.contains(field) {
+            fail AdminError.Configuration("Use the full editor for a constrained raw ID.")
+        }
+        for rule in reg.raw_rules { if rule.field == field { fail AdminError.Configuration("Duplicate raw limit.") } }
+        site.registrations[i].raw_rules.push(AdminRawRule { target: table.clone(),field: field.clone(),params: move pairs })
+        return
+    }
+    fail AdminError.NotRegistered(model.table.clone())
+}
+
+priv fn admin_raw_operand(site: AdminSite,entry: AdminRegistration,name: str,raw: str)
+    -> (str,Model,Q) fails { bsqlite.Error } {
+    let nulls = name.ends_with("__isnull")
+    let key = if nulls { name[0..name.len()-8].clone() } else { name.clone() }
+    let path = key.split("__")
+    if path.len() > 2 { fail bsqlite.Error.Usage }
+    let column = path[path.len()-1].clone()
+    let fk = if path.len() == 2 { path[0].clone() } else { "" }
+    let scoped = entry.clone()
+    if !fk.is_empty() {
+        if entry.options.exclude.contains(fk) { fail bsqlite.Error.Usage }
+        let link = entry.model.field(fk) ?? fail bsqlite.Error.Usage
+        let .Foreign(table) = link.kind else { fail bsqlite.Error.Usage }
+        scoped = admin_lookup(site,table) ?? fail bsqlite.Error.Usage
+    }
+    if scoped.options.exclude.contains(column) || column == "password" { fail bsqlite.Error.Usage }
+    let field = scoped.model.field(column) ?? fail bsqlite.Error.Usage
+    let condition = if nulls {
+        if raw != "1" && raw != "0" { fail bsqlite.Error.Usage }
+        Q.compare(column,.IsNull,raw)
+    } else {
+        let _ = db_bound(field.kind,raw)?
+        Q.compare(column,.Eq,raw)
+    }
+    (fk,scoped.model.clone(),condition)
+}
+
+priv fn admin_raw_scope(site: AdminSite,mut db: bsqlite.Database,user: User,rule: AdminRawRule)
+    -> QuerySet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let entry = admin_lookup(site,rule.target) ?? fail bsqlite.Error.Usage
+    if !admin_allowed(mut db,user,entry.model,.View)? { fail bsqlite.Error.Mismatch }
+    let base = entry.model.objects()
+    for (name,raw) in rule.params {
+        let (fk,target,predicate) = admin_raw_operand(site,entry,name,raw)?
+        if fk.is_empty() { base.where_q(predicate) }
+        else {
+            if !admin_allowed(mut db,user,target,.View)? { fail bsqlite.Error.Mismatch }
+            let sub = target.objects()
+            sub.where_q(predicate)
+            base.filter_query(fk,.In,sub,"id")?
+        }
+    }
+    base
+}
+
+priv fn admin_raw_popup(site: AdminSite,mut db: bsqlite.Database,user: User,target: Model,params: QueryDict)
+    -> QuerySet needs { std.sys.Fs } fails { bsqlite.Error } {
+    if params.get("_to_field") != .Some("id") { return target.objects() }
+    let supplied: Vec<(str,str)> = []
+    let controls: Vec<str> = ["_to_field","_popup","q","o","all","p","page"]
+    for (key,val) in params.entries() {
+        if controls.contains(key) { continue }
+        supplied.push((key.clone(),val.clone()))
+    }
+    if supplied.is_empty() { return target.objects() }
+    let attempted = false
+    for registration in site.registrations {
+        for rule in registration.raw_rules {
+            if rule.target != target.table { continue }
+            let same = supplied.len() == rule.params.len()
+            for (name,value) in rule.params {
+                if params.contains(name) { attempted = true }
+                if params.getlist(name) != [value.clone()] { same = false }
+            }
+            if same { return admin_raw_scope(site,mut db,user,rule)? }
+        }
+    }
+    if attempted { fail bsqlite.Error.Mismatch }
+    target.objects()
+}
+
+priv fn admin_raw_key_valid(site: AdminSite,mut db: bsqlite.Database,user: User,entry: AdminRegistration,
+    name: str,raw: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if raw.is_empty() { return true }
+    for rule in entry.raw_rules {
+        if rule.field != name { continue }
+        let q = admin_raw_scope(site,mut db,user,rule) catch {
+            bsqlite.Error.Mismatch => return false,
+            other => fail other,
+        }
+        q.filter("id",.Eq,raw)
+        return q.first(mut db)?.is_some()
+    }
+    true
+}

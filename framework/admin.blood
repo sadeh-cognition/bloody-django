@@ -127,8 +127,15 @@ priv fn admin_commit_observed(req: WebRequest, mut db: bsqlite.Database, actor: 
             if !plan.allowed() || (req.post.contains("_deletion_stamp") &&
                 req.post.getlist("_deletion_stamp") != [plan.stamp.clone()]) { return .Some(-1) }
         }
+        if required != .Delete && !entry.raw_rules.is_empty() {
+            for (field,raw) in fields {
+                if !entry.options.raw_id_fields.contains(field) { continue }
+                let registry = site ?? return .None
+                if !admin_raw_key_valid(registry,mut tx,current,entry,field,raw)? { return .Some(-1) }
+            }
+        }
         let inline: Option<(AdminSite,WebRequest)> = .None
-        if required != .Delete && site is .Some(registry) && !registry.inlines.is_empty() {
+        if required != .Delete && site is .Some(registry) && (!registry.inlines.is_empty() || !entry.options.form_flags.is_empty()) {
             inline = .Some((registry.clone(),req.clone()))
         }
         let owner = admin_mutate_observed(mut tx,current,entry,operation,fields,mut observer,inline)?
@@ -148,7 +155,7 @@ priv fn admin_editor(req: WebRequest, mut db: bsqlite.Database, user: User, site
     let copy_requested = req.method == .Post && req.post.contains("_saveasnew")
     if copy_requested && !copy_allowed { return http.Response.status(403) }
     if copy_requested && req.post.getlist("_saveasnew").len() != 1 { return http.Response.status(400) }
-    let form = config.form(model)
+    let form = admin_editor_form(config,model)
     if entry.shared_key is .Some(link) && (action == "add" || copy_requested) {
         let base_model = admin_lookup(site,link.parent.table) ?? return http.Response.status(403)
         if base_model.model != link.parent || !admin_shared_allowed(mut db,user,link)? {
@@ -209,9 +216,13 @@ priv fn admin_editor(req: WebRequest, mut db: bsqlite.Database, user: User, site
     let inlines = admin_inline_sections(site,req,mut db,user,model,owner,adding,copy_requested,false,false,original)?
     if req.method == .Post {
         bind_admin_fields(config,mut form,req.post)
+        admin_edit_clean(entry,mut form)
         admin_check_raw_ids(site,mut db,user,entry,mut form)?
         if form.is_valid() && inlines.valid {
-            let fields = form.values()
+            let fields: Vec<(str,str)> = []
+            for (name,value) in form.values() {
+                if !config.form_flags.contains(name) { fields.push((name.clone(),value.clone())) }
+            }
             let operation: AdminWrite = if action == "add" || copy_requested { .Add } else { .Change(id) }
             let saved = admin_commit_observed(req,mut db,user,entry,operation,fields,.Some(site.clone()),mut observer) catch {
                 bsqlite.Error.Constraint | bsqlite.Error.Mismatch => .Some(-1),
@@ -222,6 +233,12 @@ priv fn admin_editor(req: WebRequest, mut db: bsqlite.Database, user: User, site
             if created > 0 {
                 if copy_requested && config.save_as_continue && admin_allowed(mut db,user,model,.Change)? {
                     return redirect_to("$base$created/change/")
+                }
+                if config.save_as && !copy_requested {
+                    if req.post.contains("_continue") && admin_allowed(mut db,user,model,.Change)? {
+                        return redirect_to("$base$created/change/")
+                    }
+                    if action == "add" && req.post.contains("_addanother") { return redirect_to("${base}add/") }
                 }
                 return redirect_to(destination)
             }
@@ -237,13 +254,34 @@ priv fn admin_editor(req: WebRequest, mut db: bsqlite.Database, user: User, site
             if field.name == link.input { rendered.push(field.render(form.raw.get(field.name),form.errors(field.name))) }
         }
     }
+    for flag in config.form_flags {
+        for field in form.fields {
+            if field.name == flag { rendered.push(field.render(form.raw.get(flag),form.errors(flag))) }
+        }
+    }
+    // When the submitted copy is invalid the user must retry that
+    // operation. A regular save could overwrite the existing object.
+    let navigation = config.save_as && !copy_requested
+    let feedback = AdminEditFeedback { issues: inlines.issues.clone(),show_save_as_new: copy_allowed,show_save: !copy_requested,
+        show_save_and_add_another: navigation && action == "add" && admin_allowed(mut db,user,model,.Add)?,
+        show_save_and_continue: navigation && admin_allowed(mut db,user,model,.Change)? }
+    if feedback.show_save_and_add_another {
+        rendered.push(r#"<button type="submit" name="_addanother">Save and add another</button>"#)
+    }
+    if feedback.show_save_and_continue {
+        rendered.push(r#"<button type="submit" name="_continue">Save and continue editing</button>"#)
+    }
+    admin_edit_issues(mut feedback.issues,form)
+    observer.feedback = .Some(feedback.clone())
     rendered.push(inlines.body)
     let link = if action == "change" { "<p><a href=\"$base$id/history/\">History</a></p>" } else { "" }
-    let body = if copy_allowed {
+    let body = if feedback.show_save_as_new {
         let path = html_escape(req.path)
         let token = html_escape(req.csrf_token)
-        let warning = if copy_requested { "<p>Please correct the errors below.</p>" } else { "" }
-        let save = if copy_requested { "" } else { "<button type=\"submit\">Save</button>" }
+        let warning = if !copy_requested { "" } else if feedback.issues.len() == 1 {
+            "<p>Please correct the error below.</p>"
+        } else { "<p>Please correct the errors below.</p>" }
+        let save = if !feedback.show_save { "" } else { "<button type=\"submit\">Save</button>" }
         let clone = "<button type=\"submit\" name=\"_saveasnew\" value=\"1\">Save as new</button>"
         "<form method=\"post\" action=\"$path\"><input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"$token\">$warning$rendered$save$clone</form>"
     } else { post_form(req, rendered, "Save") }
@@ -272,6 +310,7 @@ pub fn AdminSite.view(site: AdminSite, req: WebRequest, mut db: bsqlite.Database
 
 pub fn AdminSite.view_observed(site: AdminSite,req: WebRequest,mut db: bsqlite.Database,mut observer: AdminLogObserver)
     -> http.Response needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    observer.feedback = .None
     let response = admin_dispatch(site, req, mut db,mut observer)?
     response.with_header("Cache-Control", "max-age=0, no-cache, no-store, must-revalidate, private")
 }

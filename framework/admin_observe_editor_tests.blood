@@ -1,0 +1,234 @@
+namespace briar
+
+// Adapted from tests/admin_views/{tests,test_history_view,admin,models}.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Submit the requested values plus the optimistic concurrency stamp from
+/// the actual edit form. Adds and save-as-new do not depend on existing rows.
+priv fn observe_edit(site: AdminSite,mut db: bsqlite.Database,token: str,url: str,
+    prefix: str,pairs: [(str,str)],mut observer: AdminLogObserver)
+    -> http.Response needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error } {
+    let get = inline_edit_request(token,url)?
+    let post = QueryDict.from_pairs(pairs).mutable_copy()
+    if !url.ends_with("/add/") && !post.contains("_saveasnew") && !prefix.is_empty() {
+        let response = site.view(get,mut db)?
+        assert response.status == 200
+        let stamp = press_stamp(action_html(response),"$prefix-SNAPSHOT")
+        assert !stamp.is_empty()
+        post.set("$prefix-SNAPSHOT",stamp) ?? fail bsqlite.Error.Usage
+    }
+    let req = inline_edit_request(token,url,post.urlencode())?
+    site.view_observed(req,mut db,mut observer)?
+}
+
+test "django admin_views.test_history_view.AdminHistoryViewTests.test_changed_message_uses_form_labels" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let token = display_force_login(mut db)?
+        let state = admin_person("state")
+        let city = Model { table: "city",fields: [Field { name: "state",kind: .Foreign("state") },Field { name: "name",kind: .Text }] }
+        state.create(mut db)?
+        city.create(mut db)?
+        let _ = state.insert(mut db,[("name","My State Name")])?
+        let id = city.insert(mut db,[("state","1"),("name","My City Name")])?
+        let site = AdminSite.new()
+        site.register(state,ModelAdmin { include_inline_history: true,form_flags: ["nolabel_form_field"],
+            history_labels: [("name","State name (from form’s Meta.labels)")],extra_changed_labels: ["not_a_form_field"] })?
+        site.register(city,ModelAdmin { history_object_name: "City",history_labels: [("name","City verbose_name")] })?
+        site.add_inline(state,city,InlineAdmin.from_json(r#"{"fields":["name"],"extra":2}"#)?)?
+        let tracker = AdminLogObserver {}
+        let res = observe_edit(site,mut db,token,"/admin/state/1/change/","city_set",[
+            ("name","My State Name 2"),("nolabel_form_field","True"),("city_set-0-name","My City name 2"),
+            ("city_set-0-id","$id"),("city_set-TOTAL_FORMS","3"),("city_set-INITIAL_FORMS","1"),
+            ("city_set-MAX_NUM_FORMS","0")],mut tracker)?
+        assert res.status == 302
+        let query = admin_log_model().objects()
+        query.filter("content_type",.Eq,"state")
+        query.order_by("id",true)
+        let entry = admin_log_decode(query.all(mut db)?[0])?
+        assert entry.get_change_message() == "Changed State name (from form’s Meta.labels), nolabel_form_field and not_a_form_field. Changed City verbose_name for city “City object ($id)”."
+    }
+}
+
+priv fn observe_articles(copy: bool,remove: bool) needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AdminError,AdminCheck } {
+    let db = display_fixture_db()?
+    defer bsqlite.Database.close(move db)
+    let token = display_force_login(mut db)?
+    let section = admin_person("section")
+    let article = Model { table: "article",fields: [Field { name: "title",kind: .Text },
+        Field { name: "content",kind: .Text },Field { name: "date",kind: .Text },Field { name: "section",kind: .Foreign("section") }] }
+    section.create(mut db)?
+    article.create(mut db)?
+    let _ = section.insert(mut db,[("name","Test section")])?
+    let body: Vec<(str,str)> = [("name","Test section"),("article_set-TOTAL_FORMS","6"),("article_set-INITIAL_FORMS","3"),
+        ("article_set-MAX_NUM_FORMS","0"),("article_set-0-section","1")]
+    let seeds: Vec<(str,str)> = [("Middle","2008-03-18"),("Oldest","2000-03-18"),("Newest","2009-03-18")]
+    for i in 0..6 {
+        let prefix = "article_set-$i"
+        if i < seeds.len() {
+            let (kind,day) = seeds[i]
+            let id = article.insert(mut db,[("title",""),("content","<p>$kind content</p>"),("date","$day 11:54:58"),("section","1")])?
+            body.push(("$prefix-id","$id"))
+            body.push(("$prefix-title",if i == 0 { "Norske bostaver æøå skaper problemer" } else { "Need a title." }))
+            body.push(("$prefix-content","&lt;p&gt;$kind content&lt;/p&gt;"))
+            body.push(("$prefix-date_0",day.clone()))
+            body.push(("$prefix-date_1","11:54:58"))
+        } else {
+            for field in ["id","title","content","date_0","date_1"] { body.push(("$prefix-$field","")) }
+        }
+        if copy && i > 0 && (!remove || i <= 3) { body.push(("$prefix-section","1")) }
+    }
+    if copy { body.push(("_saveasnew","Save+as+new")) }
+    if remove { body.push(("article_set-2-DELETE","1")) }
+    let site = AdminSite.new()
+    site.register(section,ModelAdmin { save_as: true })?
+    site.register(article,ModelAdmin { split_dates: [("date",["%Y-%m-%d"])] })?
+    site.add_inline(section,article,InlineAdmin.from_json(r#"{"fields":["title","content","date"],"extra":3}"#)?)?
+    let tracker = AdminLogObserver {}
+    let res = observe_edit(site,mut db,token,"/admin/section/1/change/","article_set",body,mut tracker)?
+    assert res.status == 302
+    let rows = db_rows(mut db,"SELECT title,date FROM article WHERE section=(SELECT MAX(id) FROM section) ORDER BY id",[])?
+    assert rows.len() == (if remove { 2 } else { 3 })
+    assert rows[0][0] == "Norske bostaver æøå skaper problemer"
+    assert rows[0][1].starts_with("2008-03-18 11:54:58")
+    if copy {
+        assert db_rows(mut db,"SELECT id FROM section ORDER BY id",[])? == [["1"],["2"]]
+        assert db_rows(mut db,"SELECT title FROM article WHERE section=1",[])? == [[""],[""],[""]]
+    }
+}
+
+test "django admin_views.tests.AdminViewBasicTest.test_basic_edit_POST" {
+    provide { std.sys.Host,PasswordEngine } { observe_articles(false,false)? }
+}
+
+test "django admin_views.tests.AdminViewBasicTest.test_edit_save_as" {
+    provide { std.sys.Host,PasswordEngine } { observe_articles(true,false)? }
+}
+
+test "django admin_views.tests.AdminViewBasicTest.test_edit_save_as_delete_inline" {
+    provide { std.sys.Host,PasswordEngine } { observe_articles(true,true)? }
+}
+
+priv fn observe_family(row: Record,owner: Option<Record>) -> Vec<(str,str)> {
+    if owner is .Some(parent) && row.get("family_name") != parent.get("family_name") {
+        return [("","Children must share a family name with their parents in this contrived test case")]
+    }
+    []
+}
+
+priv fn observe_invalid_parent(adding: bool) needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AdminError,AdminCheck } {
+    let db = display_fixture_db()?
+    defer bsqlite.Database.close(move db)
+    let token = display_force_login(mut db)?
+    let name = "parentwithdependentchildren"
+    let parent = Model { table: name.clone(),fields: [Field { name: "some_required_info",kind: .Integer },
+        Field { name: "family_name",kind: .Text }] }
+    let child = Model { table: "dependentchild",fields: [Field { name: "parent",kind: .Foreign(name.clone()) },
+        Field { name: "family_name",kind: .Text }] }
+    parent.create(mut db)?
+    child.create(mut db)?
+    if !adding { let _ = parent.insert(mut db,[("some_required_info","6"),("family_name","Test1")])? }
+    let site = AdminSite.new()
+    site.register(parent)?
+    site.register(child)?
+    site.validate_editor(child,observe_family)?
+    site.add_inline(parent,child,InlineAdmin.from_json(r#"{"fields":["family_name"],"extra":1}"#)?)?
+    let path = if adding { "/admin/$name/add/" } else { "/admin/$name/1/change/" }
+    let tracker = AdminLogObserver {}
+    let res = observe_edit(site,mut db,token,path,"dependentchild_set",[
+        ("family_name",if adding { "Test1" } else { "Test2" }),
+        ("dependentchild_set-TOTAL_FORMS","1"),("dependentchild_set-INITIAL_FORMS","0"),("dependentchild_set-MAX_NUM_FORMS","1"),
+        ("dependentchild_set-0-id",""),("dependentchild_set-0-parent",if adding { "" } else { "1" }),
+        ("dependentchild_set-0-family_name",if adding { "Test2" } else { "Test1" })],mut tracker)?
+    assert res.status == 200
+    let form = tracker.feedback ?? fail bsqlite.Error.Usage
+    assert form.errors("some_required_info") == ["This field is required."]
+    assert form.errors().is_empty()
+    assert form.errors("","dependentchild_set",.Some(0)) == ["Children must share a family name with their parents in this contrived test case"]
+    assert form.errors("","dependentchild_set").is_empty()
+    assert child.objects().all(mut db)?.is_empty()
+    if !adding { assert parent.get(mut db,1)? == .Some(["1","6","Test1"]) }
+}
+
+test "django admin_views.tests.AdminViewOnSiteTests.test_add_view_form_and_formsets_run_validation" {
+    provide { std.sys.Host,PasswordEngine } { observe_invalid_parent(true)? }
+}
+
+test "django admin_views.tests.AdminViewOnSiteTests.test_change_view_form_and_formsets_run_validation" {
+    provide { std.sys.Host,PasswordEngine } { observe_invalid_parent(false)? }
+}
+
+priv fn observe_name(row: Record,_owner: Option<Record>) -> Vec<(str,str)> {
+    if row.get("name") == "_invalid" { return [("","invalid")] }
+    []
+}
+
+priv fn observe_invalid_copy(bad_child: bool) needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,AdminError,AdminCheck } {
+    let db = display_fixture_db()?
+    defer bsqlite.Database.close(move db)
+    let token = display_force_login(mut db)?
+    let parent = admin_person("parent")
+    let child = Model { table: "child",fields: [Field { name: "parent",kind: .Foreign("parent") },Field { name: "name",kind: .Text,nullable: true }] }
+    parent.create(mut db)?
+    child.create(mut db)?
+    let _ = parent.insert(mut db,[("name","Father")])?
+    let _ = child.insert(mut db,[("parent","1"),("name","Child")])?
+    let site = AdminSite.new()
+    site.register(parent,ModelAdmin { save_as: true })?
+    site.register(child)?
+    site.validate_editor(parent,observe_name)?
+    site.validate_editor(child,observe_name)?
+    site.add_inline(parent,child,InlineAdmin.from_json(r#"{"fields":["name"],"extra":3}"#)?)?
+    let tracker = AdminLogObserver {}
+    let res = observe_edit(site,mut db,token,"/admin/parent/1/change/","child_set",[
+        ("_saveasnew","Save as new"),("child_set-0-parent","1"),("child_set-0-id","1"),
+        ("child_set-0-name",if bad_child { "_invalid" } else { "Child" }),("child_set-INITIAL_FORMS","1"),
+        ("child_set-MAX_NUM_FORMS","1000"),("child_set-MIN_NUM_FORMS","0"),("child_set-TOTAL_FORMS","4"),
+        ("name",if bad_child { "Father" } else { "_invalid" })],mut tracker)?
+    let html = action_html(res)
+    assert res.status == 200 && html.contains("Please correct the error below.")
+    let ctx = tracker.feedback ?? fail bsqlite.Error.Usage
+    assert !ctx.show_save_and_add_another && !ctx.show_save_and_continue && ctx.show_save_as_new
+    assert !html.contains("_addanother") && !html.contains("_continue") && html.contains("_saveasnew")
+    if bad_child { assert ctx.errors("","child_set",.Some(0)) == ["invalid"] }
+    else { assert ctx.errors() == ["invalid"] }
+    assert parent.objects().all(mut db)? == [["1","Father"]]
+    assert child.objects().all(mut db)? == [["1","1","Child"]]
+}
+
+test "django admin_views.tests.SaveAsTests.test_save_as_new_with_inlines_with_validation_errors" {
+    provide { std.sys.Host,PasswordEngine } { observe_invalid_copy(true)? }
+}
+
+test "django admin_views.tests.SaveAsTests.test_save_as_new_with_validation_errors_with_inlines" {
+    provide { std.sys.Host,PasswordEngine } { observe_invalid_copy(false)? }
+}
+
+test "save-as editor exposes the active navigation choices and handles them on ordinary adds" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = display_fixture_db()?
+        defer bsqlite.Database.close(move db)
+        let token = display_force_login(mut db)?
+        let parent = admin_person("parent")
+        parent.create(mut db)?
+        let site = AdminSite.new()
+        site.register(parent,ModelAdmin { save_as: true })?
+        let tracker = AdminLogObserver {}
+        let url = "/admin/parent/add/"
+        let get = inline_edit_request(token,url)?
+        let html = action_html(site.view_observed(get,mut db,mut tracker)?)
+        let feedback = tracker.feedback ?? fail bsqlite.Error.Usage
+        assert feedback.show_save && !feedback.show_save_as_new
+        assert feedback.show_save_and_add_another && feedback.show_save_and_continue
+        assert html.contains("_addanother") && html.contains("_continue") && !html.contains("_saveasnew")
+        let first = site.view_observed(inline_edit_request(token,url,"name=One&_addanother=1")?,mut db,mut tracker)?
+        assert tracker.feedback.is_none()
+        assert first.status == 302 && first.header("Location") == .Some(url.clone())
+        let second = site.view(inline_edit_request(token,url,"name=Two&_continue=1")?,mut db)?
+        assert second.status == 302 && second.header("Location") == .Some("/admin/parent/2/change/")
+    }
+}
