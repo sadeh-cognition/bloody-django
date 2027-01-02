@@ -125,7 +125,8 @@ python3 scripts/check_binary_rollback.py "$previous" --previous-sha256 "$pin" --
   python3 ../scripts/check_comparisons.py
   python3 ../scripts/check_load.py --seconds 120 --report reports/load.json
 )
-python3 scripts/qualify_local.py . "$work/results" --previous-sha256 "$pin" --patched "$work/build"
+python3 scripts/check_concurrent_writers.py --report "$work/results/two.json"
+python3 scripts/qualify_local.py . "$work/results" --previous-sha256 "$pin" --patched "$work/build" --writers
 ```
 
 Set `work` to an absolute path and create the empty `app` subdirectory
@@ -138,7 +139,27 @@ and rollback records to their respective executable hashes. The patched
 profile also checks the runtime receipt and the contents of the private
 sysroot. The build directory must still be present for that step.
 
+For a longer stock run, add the following checks after the two-minute
+workload. Keep the two reports separate so the verifier can check
+the client counts, timing and persistence for both.
+
+~~~sh
+python3 scripts/check_load.py --seconds 900 --clients 10 --report "$work/results/soak.json"
+python3 scripts/qualify_local.py . "$work/results" --previous-sha256 "$pin" --writers --soak
+~~~
+
 These exercises cover the local Linux and SQLite sample application.
 They grant no approval for deployment. An upstream runtime fix, an
 independent operational review and target-specific service objectives
 remain separate from the local results.
+
+## Check saved results
+
+From the same source revision, run
+`python3 scripts/check_local_results.py /path/to/evidence/local`
+on the extracted verification bundle. This compares the recorded executable
+and source identities, runtime patch receipt, HTTP responses, recovery
+events and workload totals for the two profiles. The stock profile includes
+the longer ten-client run. This offline check detects inconsistent reports.
+Verifying the actual binary and private runtime store requires the live
+build directories used by `qualify_local.py`.

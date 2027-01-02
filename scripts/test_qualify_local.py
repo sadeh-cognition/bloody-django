@@ -1,7 +1,8 @@
 """Verify separation of previous and candidate binaries, worker modes and transitions."""
 import unittest
 
-from qualify_local import check_operations
+from qualify_local import check_operations, check_soak, check_writers
+from unittest.mock import patch
 
 
 class LocalResults(unittest.TestCase):
@@ -24,6 +25,25 @@ class LocalResults(unittest.TestCase):
 
     def verify(self):
         check_operations(self.health, self.supervisor, self.rollback, self.binary, self.previous)
+
+    def test_writes_across_processes(self):
+        report = dict(binary_sha256=self.binary, processes=2, workers_per_process=4, clients=8,
+                      concurrent_votes=[176, 176], original_after_peer_exit=[179, 176],
+                      restored_after_write=[179, 177], denied=10, integrity="passed", external_approval="pending")
+        check_writers(report, self.binary)
+        for changes in (dict(restored_after_write=[179, 176]), dict(binary_sha256=self.previous),
+                        dict(processes=1), dict(denied=9), dict(external_approval="approved")):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                check_writers(report | changes, self.binary)
+
+    @patch("qualify_local.package.check_workload")
+    def test_sustained_load_requires_duration_and_clients(self, validate):
+        scenario = dict(requested_seconds=900, clients=10)
+        check_soak(scenario, self.binary)
+        validate.assert_called_once_with(scenario, self.binary)
+        for changes in (dict(requested_seconds=120), dict(clients=9)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                check_soak(scenario | changes, self.binary)
 
     def test_complete(self):
         self.verify()

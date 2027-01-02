@@ -12,6 +12,8 @@ Briar is an experimental web framework written in Blood. It comes with a local P
 
 The [test depth review](docs/test-depth.md) tracks 41 replacements outside the historical shared pairs and a separate list of 905 cases selected for review. The [static asset guide](docs/static-postprocessing.md) describes the optional Django-compatible content naming mode.
 
+The [companion tests](depthchecks/README.md) exercise real SQLite and PostgreSQL queries, reversible schema changes and migration operations. A separate [typed migration writer](migrationwriter/README.md) generates Django expressions and migration modules from explicit signatures.
+
 The [verification checkpoint](docs/verification-checkpoint.md) separates test results and local deployment exercises from release approval. The [application review](docs/application-surface.md) links twelve feature areas to Blood APIs and outstanding limits. The [Oracle project helper](docs/oracle.md#use-the-public-driver-in-a-generated-project) and [spatial consumer](docs/spatial-project.md) are optional.
 
 The [open list](compatibility/reports/combined-outstanding.csv) and
