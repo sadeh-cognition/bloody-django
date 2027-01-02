@@ -1,0 +1,291 @@
+namespace briar
+
+/// Content names follow Django's cache-busting convention. They are never
+/// used as an authenticity check. The default collector keeps its old naming.
+pub struct StaticProcessing {
+    pub base: str = "/static/",
+    pub modules: bool = false,
+    pub extra_css: Vec<str> = [],
+    pub hash_files: bool = true,
+    pub fixed_hash: str = "",
+    pub js_url: bool = false,
+    pub keep_intermediate: bool = false,
+    pub previous: Option<StaticManifest> = .None,
+    pub max_passes: u64 = 5,
+    pub max_bytes: u64 = 67108864,
+}
+
+pub struct StaticProcessed {
+    pub manifest: StaticManifest,
+    pub files: Map<str,Vec<u8>>,
+    pub unmodified: Vec<str> = [],
+    pub intermediate: Vec<str> = [],
+    pub post_processed: Vec<str> = [],
+}
+
+pub struct StaticProcessLog {
+    pub stdout: str = "",
+    pub stderr: str = "",
+}
+
+priv fn static_parts(url: str) -> (str,str) {
+    for i in 0..url.len() {
+        if url.byte(i) == '?' || url.byte(i) == '#' {
+            return (url[0..i].clone(), url[i..url.len()].clone())
+        }
+    }
+    (url.clone(), "")
+}
+
+priv fn content_tag(name: str, data: [u8], options: StaticProcessing) -> str fails { StaticProblem } {
+    let path = static_key(name)?
+    if !options.hash_files { return path }
+    let tag = if options.fixed_hash.is_empty() {
+        db_hash_md5_bytes(data)[0..12].clone()
+    } else {
+        if options.fixed_hash.contains("/") || options.fixed_hash.contains("\\") { fail StaticProblem.UnsafePath }
+        options.fixed_hash.clone()
+    }
+    let (parent,leaf) = storage_tail(path)
+    let dot = leaf.len()
+    for i in 1..leaf.len() { if leaf.byte(i) == '.' { dot = i } }
+    static_key("$parent${leaf[0..dot]}.$tag${leaf[dot..leaf.len()]}")?
+}
+
+pub fn static_content_name(name: str, data: [u8]) -> str fails { StaticProblem } {
+    content_tag(name,data,StaticProcessing {})?
+}
+
+pub fn StaticUrls.stored_url(urls: StaticUrls, name: str, root: str)
+        -> str needs { std.sys.Fs } fails { StaticProblem } {
+    let (source,suffix) = static_parts(name)
+    if urls.strict || urls.custom.is_some() || source.ends_with("/") { return urls.url(name)? }
+    let manifest = urls.manifest ?? return urls.url(name)?
+    let key = static_key(source)?
+    if manifest.lookup(key).is_some() { return urls.url(name)? }
+    let path = static_local_path(root,key)?
+    let bytes = static_read(path,16777216) catch {
+        StaticProblem.Missing(_) => fail StaticProblem.Missing(key.clone())
+        err => fail err
+    }
+    let target = static_content_name(key,bytes)?
+    let result = file_url(urls.base,.Some(move target)) ?? fail StaticProblem.Config("Invalid STATIC_URL.")
+    "$result$suffix"
+}
+
+priv fn asset_relative_key(name: str) -> str fails { StaticProblem } {
+    let parts: Vec<str> = []
+    for component in name.split("/") {
+        if component == ".." {
+            let _ = parts.pop() ?? fail StaticProblem.UnsafePath
+        } else if component != "." && !component.is_empty() {
+            parts.push(component.clone())
+        }
+    }
+    static_key(std.text.join(parts,"/"))?
+}
+
+/// Resolve only local names, retaining the relative spelling in the file
+/// itself. Ignore data URIs, protocol-relative URLs and fragment references.
+priv fn asset_destination(source: str, raw: str, base: str, names: Map<str,str>) -> Option<str> fails { StaticProblem } {
+    let (path,suffix) = static_parts(raw)
+    if path.is_empty() || path.starts_with("//") || path.contains(":") { return .None }
+    let (origin,_) = storage_tail(source)
+    let target = if path.starts_with("/") {
+        if base.is_empty() || !path.starts_with(base) { return .None }
+        path[base.len()..path.len()].clone()
+    } else { "$origin$path" }
+    let key = asset_relative_key(target)?
+    let updated = names.lookup(key) ?? fail StaticProblem.Missing(key.clone())
+    let (prefix,_) = storage_tail(path)
+    let (_,leaf) = storage_tail(updated)
+    .Some("$prefix$leaf$suffix")
+}
+
+priv fn asset_spaces(text: str, pos: u64) -> u64 {
+    let i = pos
+    while i < text.len() && std.text.is_ascii_space(text.byte(i)) { i += 1 }
+    i
+}
+
+priv struct AssetLink {
+    priv raw: str,
+    priv left: str,
+    priv right: str,
+    priv end: u64,
+}
+
+priv fn asset_quoted(text: str, at: u64, prefix: str, close: str) -> Option<AssetLink> {
+    let start = asset_spaces(text,at)
+    if start == text.len() { return .None }
+    let quote = text.byte(start)
+    if quote != '"' && quote != '\'' { return .None }
+    let stop = start+1
+    while stop < text.len() && text.byte(stop) != quote && text.byte(stop) != '\n' { stop += 1 }
+    if stop == text.len() || text.byte(stop) != quote { return .None }
+    let end = stop+1
+    if !close.is_empty() {
+        let next = asset_spaces(text,end)
+        if !text[next..text.len()].starts_with(close) { return .None }
+        end = next+close.len()
+    }
+    .Some(AssetLink { raw: text[start+1..stop].trim().clone(), left: "$prefix\"", right: "\"$close", end: end })
+}
+
+priv fn asset_module(text: str, start: u64, keyword: str) -> Option<AssetLink> {
+    let at = start+keyword.len()
+    if keyword == "import" {
+        if at < text.len() && text.byte(at) == '(' { return asset_quoted(text,at+1,"import(",")") }
+        if asset_quoted(text,at,"import",";") is .Some(link) { return .Some(link.clone()) }
+    }
+    let pos = at
+    while pos < text.len() && text.byte(pos) != ';' {
+        if text.byte(pos) == 'f' && text[pos..text.len()].starts_with("from") {
+            let leading = text[start..pos].trim().clone()
+            let link = asset_quoted(text,pos+4,"$leading from ",";") ?? return .None
+            if !link.raw.starts_with(".") && !link.raw.starts_with("/") { return .None }
+            return .Some(move link)
+        }
+        pos += 1
+    }
+    .None
+}
+
+priv fn asset_match(text: str, lower: str, at: u64, css: bool, options: StaticProcessing) -> Option<AssetLink> {
+    let c = lower.byte(at)
+    if (css || options.js_url) && c == 'u' && lower[at..lower.len()].starts_with("url(") {
+        let label = if css { "url(" } else { "JS_URL(" }
+        if asset_quoted(text,at+4,label,")") is .Some(link) { return .Some(link.clone()) }
+        let start = at+4
+        let end = start
+        while end < text.len() && text.byte(end) != ')' && text.byte(end) != '\n' { end += 1 }
+        if end == text.len() || text.byte(end) != ')' { return .None }
+        return .Some(AssetLink { raw: text[start..end].trim().clone(), left: "$label\"", right: "\")", end: end+1 })
+    }
+    if css && c == '@' && lower[at..lower.len()].starts_with("@import") {
+        return asset_quoted(text,at+7,"@import url(","")
+    }
+    if !css && options.modules && (c == 'i' || c == 'e') {
+        if lower[at..lower.len()].starts_with("import") { return asset_module(text,at,"import") }
+        if lower[at..lower.len()].starts_with("export") { return asset_module(text,at,"export") }
+    }
+    if c != '/' || (at > 0 && text.byte(at-1) != '\n') { return .None }
+    let marker = if css { "/*# sourceMappingURL=" } else { "//# sourceMappingURL=" }
+    if !text[at..text.len()].starts_with(marker) && !(css && text[at..text.len()].starts_with("/*#\tsourceMappingURL=")) {
+        return .None
+    }
+    let start = at+marker.len()
+    let end = start
+    while end < text.len() && text.byte(end) != '\n' { end += 1 }
+    let tail = text[start..end].trim().clone()
+    if css {
+        if !tail.ends_with("*/") { return .None }
+        tail = tail[0..tail.len()-2].trim().clone()
+    }
+    .Some(AssetLink { raw: move tail, left: marker, right: if css { " */" } else { "" }, end: end })
+}
+
+priv fn asset_rewrite(source: str, bytes: [u8], names: Map<str,str>, options: StaticProcessing)
+        -> Vec<u8> fails { StaticProblem } {
+    let text = std.text.from_utf8_slice(bytes) ?? fail StaticProblem.Config("Invalid UTF-8 in $source")
+    let lower = std.text.ascii_lower_str(text)
+    let css = !source.ends_with(".js")
+    let pos: u64 = 0
+    let start: u64 = 0
+    let result = ""
+    while pos < text.len() {
+        if asset_match(text,lower,pos,css,options) is .Some(link) {
+            if asset_destination(source,link.raw,options.base,names)? is .Some(url) {
+                result.push(text[start..pos])
+                result.push(link.left)
+                result.push(url)
+                result.push(link.right)
+                if link.left == "@import url(\"" { result.push(")") }
+                if result.len() > options.max_bytes { fail StaticProblem.Limit }
+                start = link.end
+            }
+            pos = link.end
+        } else { pos += 1 }
+    }
+    result.push(text[start..text.len()])
+    std.bytes.of_str(result)
+}
+
+priv fn static_adjustable(name: str, options: StaticProcessing) -> bool {
+    if name.ends_with(".css") || name.ends_with(".js") { return true }
+    for extension in options.extra_css {
+        if !extension.is_empty() && name.ends_with(extension) { return true }
+    }
+    false
+}
+
+priv fn static_rewrite_pass(mut log: StaticProcessLog, files: [(str,Vec<u8>)], options: StaticProcessing,
+        mut result: StaticProcessed) -> Vec<str> fails { StaticProblem } {
+    let names = result.manifest.paths()
+    let changed: Vec<str> = []
+    let budget = options.max_bytes
+    for (name,data) in files {
+        if !static_adjustable(name,options) { continue }
+        let bytes = asset_rewrite(name,data,names,options) catch {
+            err => {
+                log.stderr = "Post-processing '$name' failed!\n\n"
+                fail err
+            }
+        }
+        if bytes.len() > budget { fail StaticProblem.Limit }
+        budget -= bytes.len()
+        let previous = names.lookup(name) ?? fail StaticProblem.Manifest
+        let target = content_tag(name,bytes,options)?
+        if previous != target {
+            if result.files.contains(target) { fail StaticProblem.Collision }
+            if options.keep_intermediate { result.intermediate.push(previous.clone()) }
+            else { let _ = result.files.remove(previous) }
+            changed.push(name.clone())
+        }
+        result.files.insert(target.clone(),move bytes)
+        result.manifest.files.insert(name.clone(),move target)
+    }
+    changed
+}
+
+/// Each pass starts from the original bytes. Only the name mapping carries
+/// over so intermediate names are never substituted twice.
+pub fn StaticProcessLog.process(mut log: StaticProcessLog, files: [(str,Vec<u8>)],
+        options: StaticProcessing = StaticProcessing {}) -> StaticProcessed fails { StaticProblem } {
+    log.stdout = ""
+    log.stderr = ""
+    if options.max_passes > 64 { fail StaticProblem.Limit }
+    let result = StaticProcessed { manifest: StaticManifest.new(), files: Map.new() }
+    let budget = options.max_bytes
+    for (name,bytes) in files {
+        if bytes.len() > budget { fail StaticProblem.Limit }
+        budget -= bytes.len()
+        let target = content_tag(name,bytes,options)?
+        if result.manifest.files.contains(name) || result.files.contains(target) { fail StaticProblem.Collision }
+        result.manifest.files.insert(name.clone(),target.clone())
+        result.files.insert(move target,bytes.clone())
+        if options.previous is .Some(prior) && !static_adjustable(name,options)
+                && prior.lookup(name) == result.manifest.lookup(name) {
+            result.unmodified.push(name.clone())
+        } else { result.post_processed.push(name.clone()) }
+    }
+    for round in 0..options.max_passes+1 {
+        let changed = static_rewrite_pass(mut log,files,options,mut result)?
+        if changed.is_empty() || options.max_passes == 0 { break }
+        if round == options.max_passes {
+            changed.sort()
+            let names = std.text.join(changed,", ")
+            log.stderr = "Post-processing '$names' failed!\n\n"
+            fail StaticProblem.Config("Max post-process passes exceeded.")
+        }
+    }
+    result.manifest.fingerprint = static_django_fingerprint(result.manifest.files)
+    log.stdout = "${result.post_processed.len()} post-processed.\n"
+    result
+}
+
+pub fn post_process_static(files: [(str,Vec<u8>)], options: StaticProcessing = StaticProcessing {})
+        -> StaticProcessed fails { StaticProblem } {
+    let log = StaticProcessLog {}
+    log.process(files,options)?
+}
