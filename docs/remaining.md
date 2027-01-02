@@ -1,5 +1,7 @@
 # Remaining Django comparisons
 
+The [ordered parity plan](parity-plan.md) maps the 3,386 original gaps to 12 feature areas. It separates checks for the 3,245 named adaptations, the 141 open definitions and production readiness.
+
 [Review every open definition](../compatibility/audits/remaining-review.csv). The table joins the pinned Django 5.2.20 source to the observed baseline results, the relevant condition or behavior, and any consuming test methods. [The combined report](../compatibility/reports/combined-outstanding.csv) also gives the current Blood marker. Run `python3 scripts/check_remaining.py` to verify the two lists agree and all named parents have verified core tests. A parent link grants no additional credit.
 
 | Open group | Definitions | Evidence and missing work |
