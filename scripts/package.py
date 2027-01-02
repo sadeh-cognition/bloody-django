@@ -32,6 +32,8 @@ PATTERNS = (
     "docviews/*.blood", "compatibility/reports/docviews-ports.json",
     "hashers/*.blood", "compatibility/reports/hashers-ports.json",
     "annotations/*.blood", "compatibility/reports/annotations-ports.json",
+    "watchman/*.blood", "watchman/replay.py", "compatibility/reports/watchman-ports.json",
+    "zoned/*.blood", "zoned/labels", "compatibility/reports/zoned-ports.json",
     "changelist/*.blood", "changelist/selenium_driver.py", "compatibility/reports/changelist-ports.json",
     "memcached/*.blood", "memcached/README.md", "memcached/replay.py", "compatibility/reports/memcached-ports.json",
     "redis/*.blood", "redis/README.md", "redis/replay.py", "compatibility/reports/redis-ports.json",

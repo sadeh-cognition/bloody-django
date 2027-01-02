@@ -84,6 +84,7 @@ Visit [Notebook](http://127.0.0.1:8000/). The generator requires a new directory
 | GNU gettext | [Catalog compilation and translation verification](docs/gettext.md) |
 | Admin views | [Documentation](docs/admin-docs.md) · [Staff access and user editing](docs/admin-handlers.md) · [Keyed inlines](docs/admin-keyed-inlines.md) · [Query tracing and routing](docs/admin-query-views.md) · [Autocomplete](docs/admin-inline-choices.md#autocomplete) |
 | Optional GIS utilities | [Measurements, envelopes, coordinate lists, geometry validation and GDAL driver lookup](docs/gis.md) |
+| Time zones and reloading | [Date rendering and decorated forms](docs/zone-rendering.md) · [Watchman](docs/watchman.md) |
 | Optional local services | [MariaDB queries and schema plans](docs/mariadb.md) · [Redis](redis/README.md) · [Memcached](memcached/README.md) · [Browser comparisons](docs/changelist.md) |
 | PostgreSQL adapter and verification | [Feature guides, known limits and replay instructions](docs/postgres-ports.md) |
 | Native Django test ports | [Test mapping and remaining work](docs/porting.md) · [Source-by-source results](compatibility/reports/port-status.csv) · [SQLite executions by area](compatibility/reports/runtime-areas.csv) · [Replacement audit](docs/placeholder-audit.md) |

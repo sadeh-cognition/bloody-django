@@ -93,6 +93,9 @@ if [[ " $* " == *"--postgres"* || " $* " == *"--gettext"* ]]; then
   python3 ../scripts/check_browser_fixtures.py
   uv run --locked --with selenium==4.55.0 python -B changelist_ports.py
   uv run --locked python -B mariadb_ports.py
+  python3 -B watchman_ports.py
+  uv run --locked python -B zoned_ports.py
+  uv run --locked python -B ../scripts/check_zoned_templates.py
   python3 -B redis_ports.py
   python3 -B memcached_ports.py
   uv run --no-project --python 3.13.11 --with Django==5.2.20 --with redis==5.2.1 python3 -B ../scripts/check_redis_interop.py

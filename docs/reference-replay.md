@@ -31,15 +31,18 @@ The [GNU gettext](gettext.md), [admin documentation](admin-docs.md),
 88, 49, 34 and 7 of those 372 definitions with executable Blood tests.
 The [optional extensions](optional-ports.md) pair another 106 definitions
 covering image fields, Jinja templates, YAML fixtures, typed arrays, deferred
-annotations, documentation indexes and password encodings. The [browser suite](changelist.md) pairs 24 more, leaving
-64 browser definitions from that replay open.
+annotations, documentation indexes and password encodings. The [browser suite](changelist.md) pairs 37 more, leaving
+51 browser definitions from that replay open.
 
 Separate local services confirmed another 56 of the originally skipped
-methods on [MariaDB](mariadb.md), eight on [Redis](../redis/README.md)
-and 11 on [Memcached](../memcached/README.md). These 75 paired methods
-leave 71 of the 518 without a passing result in these runs. MariaDB also
+methods on [MariaDB](mariadb.md), eight on [Redis](../redis/README.md),
+11 on [Memcached](../memcached/README.md) and 13 with [Watchman](watchman.md).
+These 88 paired methods leave 58 of the 518 without a passing result in these runs. MariaDB also
 exercised two time zone methods that were absent from both earlier
-database runs and therefore outside the original 518.
+database runs and therefore outside the original 518. The
+[decorated class replay](zone-rendering.md) explicitly ran another 31
+methods that ordinary discovery missed. All 31 passed with the same
+class-level translation settings. They are outside the 518 as well.
 
 For the original placeholder findings that still need a port,
 choose **Original placeholders** under audit history or download

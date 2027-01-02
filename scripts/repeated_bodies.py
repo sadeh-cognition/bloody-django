@@ -9,7 +9,7 @@ import hashlib
 import io
 import re
 
-DECLARATION = re.compile(r'^test "(django|postgres|related|images|jinja|yaml|memcached|redis|mariadb|changelist|arrays|docviews|hashers|annotations) ([\w.]+)"\s*\{', re.MULTILINE)
+DECLARATION = re.compile(r'^test "(django|postgres|related|images|jinja|yaml|watchman|zoned|memcached|redis|mariadb|changelist|arrays|docviews|hashers|annotations) ([\w.]+)"\s*\{', re.MULTILINE)
 END = re.compile(r'^\}[ \t]*$', re.MULTILINE)
 HEADER = ("body_sha256", "group_size", "method", "source", "line", "upstream")
 
@@ -122,7 +122,7 @@ def verify(files, postgres, gis, write=False, translations=None, docs=None, smtp
             retired = {row["method"]: row["retired_body_sha256"] for row in csv.DictReader(stream)
                        if row["retired_body_sha256"]}
     output, count = inventory(sources, {key: row["upstream"] for key, row in index.items()},
-                              expected, reviewed, retired, set(docs or {}) | set(cli or {}))
+                              expected, reviewed, retired, set(docs or {}) | set(cli or {}) | set(extensions.get("zoned", {})))
     dest = files / "repeated-bodies.csv"
     if write:
         dest.write_text(output, newline="", encoding="utf-8")

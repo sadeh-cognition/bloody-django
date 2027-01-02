@@ -54,6 +54,39 @@ class Services(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reports.combine(header + row.replace(name, "other"), {}, extensions={"mariadb": {"other": 1}})
 
+    def test_decorated_suite(self):
+        zoned = reports.zoned_ports
+        names = sorted(zoned.labels())
+        rows = [outcome(n) for n in names]
+        zoned.validate_reference(rows, [])
+        self.assertEqual(len(names), 31)
+        for actual in (rows[:-1], [rows[0], *rows], [outcome(names[0], "expected failure"), *rows[1:]]):
+            with self.assertRaises(ValueError):
+                zoned.validate_reference(actual, [])
+        table = "method,status,django_sqlite,django_postgres\n"
+        source = table + f"{names[0]},partial,unobserved,unobserved\n"
+        entry = {names[0]: (zoned.FORM_FILE, 1)}
+        self.assertEqual(reports.combine(source, {}, extensions={"zoned": entry})[0], table)
+        with self.assertRaises(ValueError):
+            reports.combine(source, {}, extensions={"mariadb": entry})
+        with self.assertRaises(ValueError):
+            reports.combine(source.replace("unobserved", "skipped"), {}, extensions={"zoned": entry})
+
+    def test_decorated_forms_require_both_results(self):
+        zoned = reports.zoned_ports
+        method = "forms.tests.test_time"
+        for mode in ("release", "asan"):
+            entry = dict(native_file=zoned.FORM_FILE, line="11", release="pass", asan="pass", status="partial")
+            entry[mode] = ""
+            with self.assertRaisesRegex(ValueError, "No paired native result"):
+                zoned.form_entries({method: ("related", zoned.FORM_FILE, 11)}, {method: entry}, {method})
+
+    def test_watchman_scope(self):
+        labels = reports.watchman_ports.labels()
+        self.assertEqual(len(labels), 13)
+        self.assertTrue(all(label.startswith("utils_tests.test_autoreload.WatchmanReloaderTests.test_")
+                            for label in labels))
+
     def test_manifest_changes(self):
         with patch.object(maria.platform.opt, "report") as path:
             path.return_value.read_bytes.return_value = b'{"methods":["old"]}'

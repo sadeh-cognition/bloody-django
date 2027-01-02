@@ -53,6 +53,8 @@ def render(reviews, current, postgres, outstanding, gis=None, translations=None,
                     continue
                 if status == "ported":
                     raise ValueError(f"Duplicate credit for {name}")
+                if kind == "zoned" and methods[name][0] == "forms_input_formats_tests.blood":
+                    folder = "framework"
                 path = folder + "/" + methods[name][0]
                 line = methods[name][1]
                 status = "ported"

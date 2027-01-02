@@ -12,6 +12,8 @@ import changelist_ports
 import mariadb_ports
 import redis_ports
 import memcached_ports
+import watchman_ports
+import zoned_ports
 import doc_ports
 import gettext_ports
 import gis_ports
@@ -22,7 +24,7 @@ import repeated_bodies
 
 
 SERVICES = {"changelist": changelist_ports, "mariadb": mariadb_ports, "redis": redis_ports,
-            "memcached": memcached_ports}
+            "memcached": memcached_ports, "watchman": watchman_ports, "zoned": zoned_ports}
 TIMEZONE_CASES = {"timezones.tests.ForcedTimeZoneDatabaseTests.test_" + action + "_datetime"
                   for action in ("read", "write")}
 
@@ -42,6 +44,9 @@ def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=No
         raise ValueError("Unknown optional extension")
     groups = (postgres, gis, translations, docs, smtp, cli, *extensions.values())
     optional_names = set().union(*extensions.values())
+    decorated = zoned_ports.labels()
+    if not set(extensions.get("zoned", {})) <= decorated:
+        raise ValueError("Unexpected decorated case")
     all_labels = set().union(*groups)
     if len(all_labels) != sum(map(len, groups)):
         raise ValueError("Duplicate method across adapters")
@@ -66,6 +71,10 @@ def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=No
             continue
         if name in optional_names:
             expected = "skipped"
+            if name in decorated:
+                if name not in extensions.get("zoned", {}):
+                    raise ValueError(f"Incorrect class factory adapter: {name}")
+                expected = "unobserved"
             if name in TIMEZONE_CASES:
                 if name not in extensions.get("mariadb", {}):
                     raise ValueError(f"Incorrect time zone adapter: {name}")
