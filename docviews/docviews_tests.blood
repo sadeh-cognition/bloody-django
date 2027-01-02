@@ -1,0 +1,134 @@
+namespace briar
+
+// Adapted from tests/admin_views/tests.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+priv fn docviews_fixture() -> IndexedAdminDocs {
+    let index = IndexedAdminDocs { docs: AdminDocs { base: "/test_admin/admin/doc/" },flatpages: true }
+    let engine = Templates.new()
+    engine.register("admin_list",IndexedAdminDocs.admin_list())
+    index.docs.pages.engines.register("default",move engine)
+    move index
+}
+
+priv layer DocViewsTestSite(move filename: str): Site needs { std.sys.Fs,std.sys.Random,std.sys.Clock } {
+    fn patterns() -> Vec<Route> { doc_routes("/test_admin/admin/doc/") }
+    fn respond(req: WebRequest) -> http.Response {
+        let db = open_database(filename) ?? return http.Response.status(500)
+        defer bsqlite.Database.close(move db)
+        docviews_fixture().serve(req,mut db) ?? return http.Response.status(500)
+    }
+}
+
+priv fn docviews_superuser(mut db: bsqlite.Database) -> User needs { std.sys.Fs,PasswordEngine }
+    fails { bsqlite.Error,UserManagerError } {
+    let models = auth_models()
+    models.push(backend_session_model())
+    models.push(auth_user_profile_model())
+    db_migrate(mut db,[Migration { version: 1,models }],1)?
+    // Allow the short upstream fixture password in this test helper only.
+    let manager = UserManager { minimum_password_bytes: 6,rules: [] }
+    let user = manager.create_superuser(mut db,"super",.Some("super@example.com"),.Some("secret"))?
+    user.user.clone()
+}
+
+priv fn docviews_get(name: str) -> ClientResponse needs { std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine }
+    fails { bsqlite.Error,BackendError,UserManagerError,TestClientError,ClientIssue,std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("docviews")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let filename = dir.join("accounts.db")?
+    let db = open_database(filename)?
+    defer bsqlite.Database.close(move db)
+    let user = docviews_superuser(mut db)?
+    let path = reverse(doc_routes("/test_admin/admin/doc/"),"django-admindocs-$name",[]) ?? fail bsqlite.Error.NotFound
+    provide { DocViewsTestSite(filename.clone()) } {
+        let client = TestClient.new()?
+        let chain = AuthBackends.new([AuthBackend.database("django.contrib.auth.backends.ModelBackend")])?
+        let _ = client.force_login(mut db,chain,user)?
+        client.send(.Get,path)?
+    }
+}
+
+test "docviews admin_views.tests.AdminDocsTest.test_tags" {
+    provide { std.sys.Host,PasswordEngine } {
+        let response = docviews_get("tags")?
+        response.assert_html("<h2>Built-in tags</h2>",.Some(2))?
+        response.assert_html("<h2>admin_list</h2>",.Some(2))?
+        for (label,name) in [("built_in","autoescape"),("flatpages","get_flatpages"),("admin_list","admin_actions")] {
+            response.assert_html("<h3 id=\"$label-$name\">$name</h3>")?
+            response.assert_html("<li><a href=\"#$label-$name\">$name</a></li>")?
+        }
+    }
+}
+
+test "docviews admin_views.tests.AdminDocsTest.test_filters" {
+    provide { std.sys.Host,PasswordEngine } {
+        let response = docviews_get("filters")?
+        response.assert_html("<h2>Built-in filters</h2>",.Some(2))?
+        response.assert_html("<h3 id=\"built_in-add\">add</h3>")?
+        response.assert_html("<li><a href=\"#built_in-add\">add</a></li>")?
+    }
+}
+
+test "docviews admin_views.tests.AdminDocsTest.test_index_headers" {
+    provide { std.sys.Host,PasswordEngine } {
+        let response = docviews_get("docroot")?
+        response.assert_contains("<h1>Documentation</h1>")?
+        for (name,title) in [("tags","Tags"),("filters","Filters"),("models","Models"),("views","Views"),("bookmarklets","Bookmarklets")] {
+            response.assert_contains("<h2><a href=\"$name/\">$title</a></h2>")?
+        }
+    }
+}
+
+test "Indexed documentation observes the current staff gate and installed libraries" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let actor = docviews_superuser(mut db)?
+        let index = docviews_fixture()
+        let path = "/test_admin/admin/doc/tags/"
+        let factory = RequestFactory.new()
+        let anon = factory.get(path)?
+        let redirect = index.serve(anon.web,mut db)?
+        assert redirect.status == 302
+        let key = start_session(mut db,actor,"")?
+        factory.load_cookies("sessionid=$key")?
+        let req = factory.get(path)?
+        let response = index.serve(req.web,mut db)?
+        assert response.status == 200
+        assert response.header("Cache-Control") == .Some("private, no-store, max-age=0")
+        index.flatpages = false
+        let disabled = index.serve(req.web,mut db)?
+        assert disabled.status == 200
+        assert !std.text.from_utf8_lossy(disabled.body.as_bytes()).contains("flatpages-get_flatpages")
+        let _ = db.exec("UPDATE auth_user SET is_staff=0")?
+        let denied = index.serve(req.web,mut db)?
+        assert denied.status == 302
+    }
+}
+
+test "Documented app tags render real rows and permission-checked action menus" {
+    provide { std.sys.Host,PasswordEngine } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let actor = docviews_superuser(mut db)?
+        let index = docviews_fixture()
+        for model in publication_models() { model.create(mut db)? }
+        let article = FlatPage { url: "/sample/",title: "Example" }
+        let _ = article.save(mut db,1)?
+        let rendered = index.render_flatpages(mut db,1,"{% load flatpages %}{% get_flatpages as pages %}{% for p in pages %}{{ p.title }}{% endfor %}",Context.new())?
+        assert rendered == "Example"
+        let site = AdminSite.new("admin_views")
+        let model = Model { table: "article",fields: [Field { name: "title",kind: .Text }] }
+        site.register(model)?
+        site.enable_actions()
+        let engine = index.docs.pages.engines.get_default()?
+        engine.add("actions","{% load admin_list %}{% admin_actions %}")
+        let context = Context.new()
+        IndexedAdminDocs.bind_actions(mut context,site,mut db,actor,model,3)?
+        let html = engine.render("actions",context)?
+        assert html.contains("<select name=\"action\"") && html.contains("delete_selected") && html.contains("0 of 3 selected")
+        context.set("admin_action_menu","<script>unsafe</script>")
+        assert engine.render("actions",context)? == "&lt;script&gt;unsafe&lt;/script&gt;"
+    }
+}
