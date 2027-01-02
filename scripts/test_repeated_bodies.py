@@ -64,11 +64,22 @@ class BodyReview(unittest.TestCase):
         self.assertFalse(review.literal_only('assert upload().ends_with(".txt")'))
         self.assertFalse(review.literal_only('let f = field()\nassert f.len() == 1'))
 
+    def test_rejects_both_an_early_and_a_later_retired_assertion(self):
+        import hashlib
+        old = [hashlib.sha256(code.encode()).hexdigest() for code in ("assert a()", "assert b()")]
+        for body in ("assert a()", "assert b()"):
+            src = 'test "django a" { ' + body + ' }'
+            with self.assertRaisesRegex(ValueError, "retired"):
+                review.inventory([("source", src)], {"a": "url"}, {"a"}, retired={"a": old})
+
     def test_refresh_and_stale_detection(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             folder = root / "compatibility/reports"
             folder.mkdir(parents=True)
+            baseline = Path("compatibility/audits/shared-5083def.csv")
+            (root / baseline).parent.mkdir()
+            (root / baseline).write_bytes((Path(__file__).resolve().parents[1] / baseline).read_bytes())
             (folder / "port-status.csv").write_text("source_name,status,upstream\na,ported,u1\nb,ported,u2\n")
             path = root / "framework/example_tests.blood"
             path.parent.mkdir()

@@ -74,7 +74,10 @@ def inventory(sources, upstream, expected, reviewed=(), retired=None, additional
         for name, line, body in bodies(path, source, additional):
             if name in seen or name not in upstream:
                 raise ValueError(f"{path}:{line} unknown or duplicate method {name}")
-            if retired and retired.get(name) == hashlib.sha256(body.encode()).hexdigest():
+            previous = (retired or {}).get(name, ())
+            if isinstance(previous, str):
+                previous = (previous,)
+            if previous and hashlib.sha256(body.encode()).hexdigest() in previous:
                 raise ValueError(f"{path}:{line} retired assertion restored for {name}")
             if literal_only(body):
                 raise ValueError(f"{path}:{line} literal-only check for {name}")
@@ -96,6 +99,15 @@ def inventory(sources, upstream, expected, reviewed=(), retired=None, additional
         for row in sorted(rows):
             writer.writerow((key, len(rows), *row))
     return out.getvalue(), count
+
+
+def shared_baseline(files):
+    """The seven pairs reviewed at 5083def must stay retired even if only one member regresses."""
+    path = files.parent / "audits" / "shared-5083def.csv"
+    raw = path.read_bytes().replace(b"\r\n", b"\n")
+    if hashlib.sha256(raw).hexdigest() != "1438ff3ff08141d09f4e4bdf584eb289912e815f06bdc73464ef41456c2e4e65":
+        raise ValueError("The original review of seven shared pairs changed")
+    return list(csv.DictReader(io.StringIO(raw.decode("utf-8"))))
 
 
 def verify(files, postgres, gis, write=False, translations=None, docs=None, smtp=None, cli=None, extensions=None):
@@ -121,6 +133,9 @@ def verify(files, postgres, gis, write=False, translations=None, docs=None, smtp
         with audit.open(encoding="utf-8", newline="") as stream:
             retired = {row["method"]: row["retired_body_sha256"] for row in csv.DictReader(stream)
                        if row["retired_body_sha256"]}
+    for row in shared_baseline(files):
+        name = row["method"]
+        retired[name] = (retired.get(name), row["body_sha256"])
     output, count = inventory(sources, {key: row["upstream"] for key, row in index.items()},
                               expected, reviewed, retired, set(docs or {}) | set(cli or {}) | set(extensions.get("zoned", {})))
     dest = files / "repeated-bodies.csv"

@@ -32,6 +32,18 @@ class PairTests(unittest.TestCase):
     def check(self, rows=None):
         return review.check_pairs(self.rows if rows is None else rows, self.inventory, self.sources, self.blood)
 
+    def test_all_replacements_must_be_distinct_and_new(self):
+        changed = {name: (source, line + 3, hashlib.sha256(name.encode()).hexdigest())
+                   for name, (source, line, _) in self.blood.items()}
+        def verify(current):
+            return review.check_replacements(self.rows, current, self.inventory, self.sources)
+        self.assertEqual(len(verify(changed)), 7)
+        a, b = review.PAIRS["renderer"]
+        for invalid in [self.blood, {k: v for k, v in changed.items() if k != a},
+                        {**changed, a: self.blood[a]}, {**changed, a: changed[b]}]:
+            with self.assertRaises(ValueError):
+                verify(invalid)
+
     def test_exact_pairs(self):
         controls = self.check()
         self.assertEqual(len(controls), 7)

@@ -56,6 +56,55 @@ def formats_for(kind):
     return "InputFormats { " + f"{kind.lower()}s: {q(defaults)}" + " }"
 
 
+# The six simple tests in Django 5.2.20 construct the default field, even
+# in the methods named "localized". Keep every original operation and add
+# one separate Django comparison for each default or localized contract.
+TEMPORAL_CASES = {
+    "SimpleTimeFormatTests": (forms.TimeField, "timeField", "nl", "13.30:05", "25.30:05",
+                              "23:59:59.123456", "24:00:00"),
+    "SimpleDateFormatTests": (forms.DateField, "dateField", "de", "29.02.2024", "29.02.2023",
+                              "02/29/2024", "02/29/2023"),
+    "SimpleDateTimeFormatTests": (forms.DateTimeField, "dateTimeField", "de", "29.02.2024 13:30",
+                                  "29.02.2023 13:30", "02/29/2024 23:59", "02/29/2024 24:00"),
+}
+
+
+def temporal_control(test):
+    case = TEMPORAL_CASES.get(type(test).__name__)
+    if not case:
+        return
+    cls, method, language, local, bad_local, plain, bad_plain = case
+    if test._testMethodName not in ("test_" + method, "test_localized_" + method):
+        return
+    localized = test._testMethodName == "test_localized_" + method
+    raw, bad = (local, bad_local) if localized else (plain, bad_plain)
+    base = cls()
+    with override(language if localized else "en-us"):
+        field = cls(localize=localized)
+        with test.assertRaises(ValidationError):
+            field.clean(bad)
+        parsed = field.clean(raw)
+        display = field.widget.format_value(parsed)
+    target = "bound"
+    if localized:
+        with test.assertRaises(ValidationError):
+            base.clean(raw)
+        kind = cls.__name__.removesuffix("Field")
+        yield "// Compare the same value inside and outside its locale."
+        yield f"assert bound.field.validate({q(raw)}).is_err()"
+        yield f'let local = FormField {{ name: "value", kind: .{kind}, localized: true }}'
+        yield f'let .Some(regional) = InputFormats.for_language({q(language)}).bind(local) else {{ assert false; return }}'
+        target = "regional"
+    else:
+        yield "// Exercise the boundary of the default parser and widget."
+    yield f"assert {target}.field.validate({q(bad)}).is_err()"
+    yield f"let .Ok(control) = {target}.field.validate({q(raw)}) else {{ assert false; return }}"
+    yield f"assert control == {typed(parsed)}"
+    yield f"assert {target}.widget.format_value(control) == .Some({q(display)})"
+    if localized:
+        yield f"assert bound.widget.format_value(control) == .Some({q(base.widget.format_value(parsed))})"
+
+
 def generate(test, label):
     lines, values = [], {}
     clean = forms.Field.clean
@@ -95,6 +144,7 @@ def generate(test, label):
     if not values:
         raise ValueError(test.id())
     print(f'\ntest "{label} {test.id()}" {{')
+    lines.extend(temporal_control(test))
     for line in lines:
         print("    " + line)
     print("}")

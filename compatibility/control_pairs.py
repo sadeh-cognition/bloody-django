@@ -108,8 +108,28 @@ def check_pairs(rows, original_index, sources, blood_index):
     return details
 
 
+def check_replacements(rows, blood, inventory, sources):
+    baseline = {r["method"]: (r["source"], int(r["line"]), r["body_sha256"]) for r in rows}
+    details = check_pairs(rows, inventory, sources, baseline)
+    retired = {row["body_sha256"] for row in rows}
+    current = set()
+    for control, pair in PAIRS.items():
+        changes = {}
+        for method in pair:
+            actual = blood.get(method)
+            if actual is None or actual[0] != baseline[method][0] or actual[1] < 1:
+                raise ValueError(f"Missing replacement for {method}")
+            source, line, digest = actual
+            if digest in retired or digest in current:
+                raise ValueError(f"Retired or shared test body for {method}")
+            changes[method] = dict(source=source, line=line, body_sha256=digest)
+            current.add(digest)
+        details[control]["replacements"] = changes
+    return details
+
+
 def audit_sources(archive):
-    rows = read_csv(ports.FILES / "repeated-bodies.csv")
+    rows = repeated_bodies.shared_baseline(ports.FILES)
     originals = {r["source_name"]: r for r in read_csv(ports.FILES / "django-tests.csv")}
     paths = {originals[row["method"]]["file"] for row in rows}
     sources = review_matches.load_sources(archive, paths, inspect=class_signatures)
@@ -123,7 +143,7 @@ def audit_sources(archive):
             if method in blood:
                 raise ValueError(f"Duplicate Blood claim {method}")
             blood[method] = (name, line, hashlib.sha256(body.encode()).hexdigest())
-    return check_pairs(rows, originals, sources, blood)
+    return check_replacements(rows, blood, originals, sources)
 
 
 def fingerprint():
@@ -133,7 +153,7 @@ def fingerprint():
     paths = [
         *files.values(), Path(__file__).resolve(), ports.HOME / "optional_ports.py",
         ports.HOME / "port_status.py", ports.HOME / "runtime_sqlite.py", ports.HOME / "uv.lock",
-        ports.HOME / "pyproject.toml", ports.FILES / "django-tests.csv", ports.FILES / "repeated-bodies.csv",
+        ports.HOME / "pyproject.toml", ports.FILES / "django-tests.csv", ports.FILES.parent / "audits/shared-5083def.csv",
         ROOT / "scripts/repeated_bodies.py", ROOT / "scripts/review_matches.py",
         ROOT / "scripts/replay_skips.py", ROOT / "scripts/replay_settings.py",
     ]

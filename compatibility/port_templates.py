@@ -1889,6 +1889,29 @@ def generate(source):
                     continue
                 module = ".".join(path.relative_to(source).with_suffix("").parts)
                 name = f"template_tests.{module}.{cls.name}.{method.name}"
+                if i18n and method.name == "test_i18n38_2":
+                    # Django uses the same decorated template twice. Keep both
+                    # renders and probe the contract of each declaring module.
+                    if path.stem == "test_filters":
+                        pos = code.index('engine.register("custom", django_custom_library())')
+                        code[pos:pos + 1] = [
+                            "let custom = TemplateLibrary.new()",
+                            'custom.filter("noop", django_quoted_noop, FilterArguments { required: 1, maximum: 1 })',
+                            'engine.register("custom", custom)',
+                        ]
+                    elif path.stem == "test_get_language_info_list":
+                        # Check order, duplicates and both writing directions.
+                        rtl = "fa: Persian/فارسی/persky bidi=True; "
+                        ltr = "fr: French/français/francouzsky bidi=False; "
+                        expected = quote(rtl + ltr + rtl)
+                        pos = code.index("check_django_render(move engine, move steps)?")
+                        code[pos:pos] = [
+                            "{", "    let ctx = Context.new()", '    django_test_locale(mut ctx, "cs")',
+                            *bind_value("langcodes", ["fa", "fr", "fa"]),
+                            '    steps.push(DjangoRender { key: "i18n38_2", ctx: move ctx, '
+                            f'expected: {expected}, invalid: {expected}, check: true, error: "" }})',
+                            "}",
+                        ]
                 yield name, code
 
 
@@ -1960,6 +1983,12 @@ priv fn django_fixture_object(owner: str, member: str, step: TemplateAccess) -> 
         "type_error_attribute" => .Raised(.Type),
         _ => .Missing,
     }
+}
+
+// Verify that the quoted argument arrives as one unquoted string.
+priv fn django_quoted_noop(value: TemplateItem, args: [TemplateItem]) -> Option<TemplateItem> {
+    assert args.len() == 1 && args[0].text == "x y"
+    .Some(value.clone())
 }
 
 priv fn django_noop(value: TemplateItem, args: [TemplateItem]) -> Option<TemplateItem> {

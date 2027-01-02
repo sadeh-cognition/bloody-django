@@ -1,10 +1,6 @@
 # Review of shared Blood test bodies
 
-Seven identical pairs of Blood test bodies cover 14 Django names in
-`compatibility/reports/repeated-bodies.csv`. The independent checks below
-leave the report and every parity counter unchanged. A passing run supplies
-evidence for the behaviors in the table. The framework still needs review
-for other inputs, fixture differences and production risks.
+The [original seven pairs](../compatibility/audits/shared-5083def.csv) covered 14 names with seven shared bodies at `5083def`. All 14 revised tests keep their original assertions and add behavior that distinguishes them. The [pair checker](../compatibility/control_pairs.py) verifies the locked upstream ASTs, the historical file and all current replacement bodies. Reusing an old body on just one member fails the [ordinary duplicate review](../scripts/repeated_bodies.py). The [current report](../compatibility/reports/repeated-bodies.csv) tracks newly detected repeats independently. No extra Django definition is counted.
 
 Use the same pinned Blood toolchain, native dependencies and Python environment
 as the core and optional suites. From the repository root, run
@@ -45,8 +41,8 @@ execute the original Blood ports.
 Inspect `django.csv`, `release.json`, `asan.json` and `controls.json`. Both
 native modes must execute exactly seven controls with verdict caching
 disabled. The summary records the input fingerprint, observed Django values
-and zero additional credit. Any missing test, reference skip, stale source
-location or unmatched result fails the run.
+and zero additional credit. Any missing test, reference skip, retired body
+or unmatched result fails the run.
 
 For a separate diagnostic add `--probe-slice` with a fresh report directory.
 This substitutes a slice of a five-element list for the two upstream
@@ -57,3 +53,18 @@ now cover language lists, tuples, records, reverse steps and escaping. All
 four failed before the change. The extended control selected the same
 three items as Django in uncached release and ASan after the fix. Run both
 control profiles when checking a new template build.
+
+## Distinct sensitivity of the 14 Blood tests
+
+Run `BLOOD_JOBS=2 nice -n 8 python3 -B scripts/check_pair_mutations.py --reports /tmp/briar-pair-mutations` with a new report directory. The [negative controls](../scripts/check_pair_mutations.py) take the 14 original names from the [5083def audit](../compatibility/audits/shared-5083def.csv). They preserve the selected native tests and helpers, exclude unrelated tests and alter implementation code only in temporary copies. Each group of changes runs against all 14 tests.
+
+| Pair | First group of changes | Second group of changes |
+| --- | --- | --- |
+| Renderer | A factory takes precedence over a supplied renderer. | The instance's template is lost in the absence of a factory. |
+| Language metadata | All languages are treated as left-to-right. | Spaces disappear from a quoted filter argument. |
+| Date and datetime | The German format list is disabled. | The US parser rejects valid leap days. |
+| Time | The Dutch format list is disabled. | The clock parser rejects fractional seconds. |
+| Signal | The sender filter is bypassed. | A receiver error stops robust delivery. |
+| Manual primary key | A matching row is returned without applying update defaults. | A newly inserted row is reported as an update. |
+
+The expected outcome is 14 passes in each unmodified build, then seven specific assertion failures in each altered release build. The two failure sets are disjoint. The script checks the exact test, file and expected assertion statement. A generic exception, timeout, skipped test or compiler refusal fails verification. `summary.json` records input and raw report digests with zero additional parity credit. These grouped changes test whether the two members respond differently. They do not prove that each change in isolation has the same effect.
