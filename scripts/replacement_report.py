@@ -25,7 +25,7 @@ def history(directory):
         yield review, rows
 
 
-def render(reviews, current, postgres, outstanding, gis=None, translations=None, docs=None, smtp=None):
+def render(reviews, current, postgres, outstanding, gis=None, translations=None, docs=None, smtp=None, cli=None):
     """Call only after all paired reports have passed validation."""
     output = io.StringIO(newline="")
     writer = csv.writer(output, lineterminator="\n")
@@ -45,7 +45,7 @@ def render(reviews, current, postgres, outstanding, gis=None, translations=None,
             line = source["line"]
             results = [source["python"], source["release"], source["asan"]]
             implementation = "core" if status == "ported" else ""
-            for methods, folder, kind in ((smtp, "smtp", "SMTP"), (docs, "framework", "Admin documentation"),
+            for methods, folder, kind in ((cli, "framework", "CLI"), (smtp, "smtp", "SMTP"), (docs, "framework", "Admin documentation"),
                                           (gis, "gis", "GIS"), (translations, "gettext", "GNU gettext"),
                                           (postgres, "postgres", "PostgreSQL 16 and 17")):
                 if not methods or name not in methods:
@@ -69,11 +69,11 @@ def render(reviews, current, postgres, outstanding, gis=None, translations=None,
     return output.getvalue(), counts
 
 
-def verify(directory, postgres, combined, write, gis=None, translations=None, docs=None, smtp=None):
+def verify(directory, postgres, combined, write, gis=None, translations=None, docs=None, smtp=None, cli=None):
     with (directory / "port-status.csv").open(newline="", encoding="utf-8") as file:
         core = {r["source_name"]: r for r in csv.DictReader(file)}
     outstanding = {row["method"] for row in csv.DictReader(io.StringIO(combined))}
-    report, counts = render(history(directory.parent / "audits"), core, postgres, outstanding, gis, translations, docs, smtp)
+    report, counts = render(history(directory.parent / "audits"), core, postgres, outstanding, gis, translations, docs, smtp, cli)
     path = directory / "replacement-status.csv"
     if write:
         path.write_text(report, encoding="utf-8", newline="")

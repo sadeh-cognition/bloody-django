@@ -6,6 +6,7 @@ import io
 
 import outstanding
 from port_report import ports, audit as audit_primary
+import cli_ports
 import doc_ports
 import gettext_ports
 import gis_ports
@@ -15,12 +16,13 @@ import replacement_report
 import repeated_bodies
 
 
-def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=None):
+def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=None, cli=None):
     gis = gis or {}
     translations = translations or {}
     docs = docs or {}
     smtp = smtp or {}
-    groups = (postgres, gis, translations, docs, smtp)
+    cli = cli or {}
+    groups = (postgres, gis, translations, docs, smtp, cli)
     all_labels = set().union(*groups)
     if len(all_labels) != sum(map(len, groups)):
         raise ValueError("Duplicate method across adapters")
@@ -41,6 +43,12 @@ def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=No
         if name in postgres:
             if row["django_sqlite"] == "passed" or row["django_postgres"] != "passed":
                 raise ValueError(f"Not a PostgreSQL-only passing original: {name}")
+            covered.add(name)
+            continue
+        if name in cli:
+            if (name not in cli_ports.FILES or row["django_sqlite"] != "skipped"
+                    or row["django_postgres"] != "skipped" or row["status"] != "partial"):
+                raise ValueError(f"Not a paired CLI method: {name}")
             covered.add(name)
             continue
         if name in docs:
@@ -84,20 +92,21 @@ def verify(write=False):
     translations = gettext_ports.audit()
     docs = doc_ports.audit()
     smtp = smtp_ports.audit()
-    combined, counts = combine(baseline, labels, gis, translations, docs, smtp)
+    cli = cli_ports.audit()
+    combined, counts = combine(baseline, labels, gis, translations, docs, smtp, cli)
     dest = ports.FILES / "combined-outstanding.csv"
     if write:
         dest.write_text(combined, encoding="utf-8", newline="")
     elif dest.read_text(encoding="utf-8") != combined:
         raise ValueError("Stale combined list. Run python3 scripts/postgres_report.py --write")
-    replacement_report.verify(ports.FILES, labels, combined, write, gis, translations, docs, smtp)
+    replacement_report.verify(ports.FILES, labels, combined, write, gis, translations, docs, smtp, cli)
     totals = sum(primary.values(), Counter())
-    direct = totals["ported"] + len(labels) + len(gis) + len(translations) + len(docs) + len(smtp)
+    direct = totals["ported"] + len(labels) + len(gis) + len(translations) + len(docs) + len(smtp) + len(cli)
     if direct + counts["open"] != sum(totals.values()):
         raise ValueError("Combined port accounting mismatch")
-    print(f"{direct:,} named adaptations, including {len(labels):,} PostgreSQL-only, {len(gis):,} GIS, {len(translations):,} gettext, {len(docs):,} admin documentation and {len(smtp):,} SMTP cases. "
+    print(f"{direct:,} named adaptations, including {len(labels):,} PostgreSQL-only, {len(gis):,} GIS, {len(translations):,} gettext, {len(docs):,} admin documentation, {len(smtp):,} SMTP and {len(cli):,} CLI cases. "
           f"{counts['open']:,} unresolved, of which {counts['applicable']:,} passed in the original SQLite or PostgreSQL inventories.")
-    repeated = repeated_bodies.verify(ports.FILES, labels, gis, write, translations, docs, smtp)
+    repeated = repeated_bodies.verify(ports.FILES, labels, gis, write, translations, docs, smtp, cli)
     print(f"{repeated:,} named methods share test bodies. Review compatibility/reports/repeated-bodies.csv")
     return counts["open"] + repeated
 
