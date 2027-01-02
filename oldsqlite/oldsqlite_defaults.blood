@@ -1,0 +1,176 @@
+namespace briar
+
+// Closed expressions generate DDL. SQL parameters cannot be used in SQLite
+// DEFAULT clauses, so literal values are validated and quoted here.
+@derive(Copy,std.Eq)
+priv enum OldDefaultType { Text(u64), Integer, Real, DateTime, Decimal(u64,u64) }
+
+pub struct OldDefault {
+    priv kind: OldDefaultType,
+    priv sql: str,
+}
+
+pub fn OldDefault.integer(n: i64) -> OldDefault { OldDefault { kind: .Integer, sql: "$n" } }
+pub fn OldDefault.real(n: f64) -> OldDefault fails { OldSQLiteError } {
+    if !n.is_finite() { fail OldSQLiteError.Invalid }
+    OldDefault { kind: .Real, sql: "$n" }
+}
+
+pub fn OldDefault.text(value: str, max_length: u64) -> OldDefault fails { OldSQLiteError } {
+    if max_length == 0 || value.len() > 65536 || value.contains("\0") { fail OldSQLiteError.Invalid }
+    let quoted = value.replace("'","''")
+    OldDefault { kind: .Text(max_length), sql: "'$quoted'" }
+}
+
+pub fn OldDefault.decimal(raw: str, digits: u64, places: u64) -> OldDefault fails { OldSQLiteError } {
+    // SQLite NUMERIC storage gives at most 15 significant decimal digits.
+    if digits > 15 { fail OldSQLiteError.Limit }
+    let value = DecimalField.new(digits,places).clean(raw) ?? fail OldSQLiteError.Invalid
+    OldDefault { kind: .Decimal(digits,places), sql: value.text() }
+}
+
+pub fn OldDefault.now() -> OldDefault {
+    OldDefault { kind: .DateTime, sql: "STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW')" }
+}
+
+pub fn OldDefault.extract_year(value: OldDefault) -> OldDefault fails { OldSQLiteError } {
+    if value.kind != .DateTime { fail OldSQLiteError.Invalid }
+    OldDefault { kind: .Integer, sql: "CAST(STRFTIME('%Y', ${value.sql}) AS INTEGER)" }
+}
+
+pub fn OldDefault.add(a: OldDefault, b: OldDefault) -> OldDefault fails { OldSQLiteError } {
+    if a.kind != b.kind || (a.kind != .Real && a.kind != .Integer) { fail OldSQLiteError.Invalid }
+    OldDefault { kind: a.kind, sql: "(${a.sql} + ${b.sql})" }
+}
+
+pub fn OldDefault.coalesce(a: OldDefault, b: OldDefault) -> OldDefault fails { OldSQLiteError } {
+    if a.kind != b.kind { fail OldSQLiteError.Invalid }
+    OldDefault { kind: a.kind, sql: "COALESCE(${a.sql}, ${b.sql})" }
+}
+
+pub fn OldDefault.when_greater(a: OldDefault, b: OldDefault, yes: OldDefault, no: OldDefault)
+    -> OldDefault fails { OldSQLiteError } {
+    if a.kind != b.kind || yes.kind != no.kind { fail OldSQLiteError.Invalid }
+    let sql = "CASE WHEN ${a.sql} > ${b.sql} THEN ${yes.sql} ELSE ${no.sql} END"
+    OldDefault { kind: yes.kind, sql: move sql }
+}
+
+/// Calls return owned values independent of the statement lifetime.
+@derive(std.Eq)
+pub enum OldColumn { Integer(i64), DateTime(FormMoment), Text(str), Decimal(DbDecimal), Real(f64) }
+
+priv fn oldsqlite_decode(field: OldDefault, raw: str) -> OldColumn fails { OldSQLiteError } {
+    match field.kind {
+        .Integer => .Integer(std.num.parse_i64(raw) ?? fail OldSQLiteError.Invalid),
+        .Real => .Real(std.num.parse_f64(raw) ?? fail OldSQLiteError.Invalid),
+        .Text(_) => .Text(raw.clone()),
+        .Decimal(digits,places) => {
+            let value = DecimalField.new(digits,places).clean(raw) ?? fail OldSQLiteError.Invalid
+            .Decimal(value.quantize(places) ?? fail OldSQLiteError.Invalid)
+        }
+        .DateTime => {
+            let parsed = parse_datetime(raw) ?? fail OldSQLiteError.Invalid
+            .DateTime(parsed ?? fail OldSQLiteError.Invalid)
+        }
+    }
+}
+
+/// A table with an automatic integer key and database-generated defaults
+/// for all remaining columns. One DB connection can host multiple tables.
+pub struct OldDefaultModel {
+    pub table: str,
+    pub fields: Vec<(str,OldDefault)>,
+}
+
+pub fn OldDefaultModel.create_table(model: OldDefaultModel, mut db: OldSQLite)
+    needs { OldSQLiteApi } fails { OldSQLiteError } {
+    if model.fields.len() > 255 { fail OldSQLiteError.Limit }
+    let table = db_name(model.table) ?? fail OldSQLiteError.Invalid
+    let definitions: Vec<str> = ["id INTEGER PRIMARY KEY AUTOINCREMENT"]
+    for (name,expr) in model.fields {
+        let quoted = db_name(name) ?? fail OldSQLiteError.Invalid
+        let kind = match expr.kind {
+            .Text(n) => "varchar($n)",
+            .Integer => "integer",
+            .Real => "real",
+            .DateTime => "datetime",
+            .Decimal(d,p) => "decimal($d,$p)",
+        }
+        definitions.push("$quoted $kind NOT NULL DEFAULT (${expr.sql})")
+    }
+    let sql = "CREATE TABLE $table (${std.text.join(definitions,", ")})"
+    let _ = oldsqlite_run(mut db,sql)?
+}
+
+pub struct OldDefaultRecord {
+    priv model: OldDefaultModel,
+    priv pk: Option<i64> = .None,
+    priv loaded: Vec<OldColumn> = [],
+}
+
+pub fn OldDefaultModel.instance(model: OldDefaultModel) -> OldDefaultRecord {
+    OldDefaultRecord { model: model.clone() }
+}
+
+pub fn OldDefaultRecord.id(record: OldDefaultRecord) -> Option<i64> { record.pk }
+pub fn OldDefaultRecord.get(record: OldDefaultRecord, name: str) -> Option<OldColumn> {
+    for i in 0..record.loaded.len() {
+        if record.model.fields[i].0 == name { return .Some(record.loaded[i].clone()) }
+    }
+    .None
+}
+
+priv fn oldsqlite_projection(model: OldDefaultModel) -> str fails { OldSQLiteError } {
+    let names: Vec<str> = ["id"]
+    for (name,_) in model.fields { names.push(db_name(name) ?? fail OldSQLiteError.Invalid) }
+    std.text.join(names,", ")
+}
+
+priv fn oldsqlite_load(mut record: OldDefaultRecord, cells: [Option<str>]) fails { OldSQLiteError } {
+    if cells.len != record.model.fields.len()+1 { fail OldSQLiteError.Invalid }
+    let key = cells[0] ?? fail OldSQLiteError.Invalid
+    let pk = std.num.parse_i64(key) ?? fail OldSQLiteError.Invalid
+    let values: Vec<OldColumn> = []
+    for i in 0..record.model.fields.len() {
+        let value = cells[i+1] ?? fail OldSQLiteError.Invalid
+        values.push(oldsqlite_decode(record.model.fields[i].1,value)?)
+    }
+    record.pk = .Some(pk)
+    record.loaded = move values
+}
+
+/// New rows only. Older SQLite versions assign a rowid but defer generated
+/// columns until refresh_from_db(). An insert must never be retried based
+/// on an arbitrary SQL error after a possible successful write.
+pub fn OldDefaultRecord.save(mut record: OldDefaultRecord, mut db: OldSQLite)
+    needs { OldSQLiteApi } fails { OldSQLiteError } {
+    if record.pk.is_some() { fail OldSQLiteError.Invalid }
+    let table = db_name(record.model.table) ?? fail OldSQLiteError.Invalid
+    let sql = "INSERT INTO $table DEFAULT VALUES"
+    if db.can_return_columns_from_insert() {
+        let cols = oldsqlite_projection(record.model)?
+        let rows = oldsqlite_run(mut db,"$sql RETURNING $cols")?
+        if rows.len() != 1 { fail OldSQLiteError.Invalid }
+        oldsqlite_load(mut record,rows[0])?
+    } else {
+        let _ = oldsqlite_run(mut db,sql)?
+        record.pk = .Some(OldSQLiteApi.last_id(db.handle))
+    }
+}
+
+pub fn OldDefaultModel.create(model: OldDefaultModel, mut db: OldSQLite) -> OldDefaultRecord
+    needs { OldSQLiteApi } fails { OldSQLiteError } {
+    let record = model.instance()
+    record.save(mut db)?
+    record
+}
+
+pub fn OldDefaultRecord.refresh_from_db(mut record: OldDefaultRecord, mut db: OldSQLite)
+    needs { OldSQLiteApi } fails { OldSQLiteError } {
+    let table = db_name(record.model.table) ?? fail OldSQLiteError.Invalid
+    let columns = oldsqlite_projection(record.model)?
+    let pk = record.pk ?? fail OldSQLiteError.Invalid
+    let rows = oldsqlite_run(mut db,"SELECT $columns FROM $table WHERE id = ?1",[.Int(pk)])?
+    if rows.len() != 1 { fail OldSQLiteError.Missing }
+    oldsqlite_load(mut record,rows[0])?
+}

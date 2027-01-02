@@ -1,0 +1,147 @@
+namespace briar
+
+// Optional Linux x86_64 adapter for an isolated, private in-memory SQLite
+// connection. No native handle, SQL text or DB filename is caller-supplied.
+pub shareable extern service OldSQLiteApi {
+    priv fn version() -> i32 = "sqlite3_libversion_number"
+    priv fn open(@ptr name: [u8], @ptr mut out: [u64]) -> i32 = "sqlite3_open"
+    priv fn close(db: u64) -> i32 = "sqlite3_close_v2"
+    priv fn prepare(db: u64, @ptr sql: [u8], n: i32, @ptr mut out: [u64], tail: u64) -> i32 = "sqlite3_prepare_v2"
+    priv fn bind_text(stmt: u64, col: i32, @ptr data: [u8], n: i32, release: i64) -> i32 = "sqlite3_bind_text"
+    priv fn bind_integer(stmt: u64, col: i32, value: i64) -> i32 = "sqlite3_bind_int64"
+    priv fn bind_real(stmt: u64, col: i32, value: f64) -> i32 = "sqlite3_bind_double"
+    priv fn bind_null(stmt: u64, col: i32) -> i32 = "sqlite3_bind_null"
+    priv fn step(stmt: u64) -> i32 = "sqlite3_step"
+    priv fn finalize(stmt: u64) -> i32 = "sqlite3_finalize"
+    priv fn last_id(db: u64) -> i64 = "sqlite3_last_insert_rowid"
+    priv fn count(stmt: u64) -> i32 = "sqlite3_column_count"
+    priv fn column_type(stmt: u64, col: i32) -> i32 = "sqlite3_column_type"
+    priv fn column_text(stmt: u64, col: i32) -> u64 = "sqlite3_column_text"
+    priv fn column_bytes(stmt: u64, col: i32) -> i32 = "sqlite3_column_bytes"
+    priv fn copy_bytes(@ptr mut out: [u8], src: u64, size: u64) -> u64 = "memmove"
+}
+
+@derive(std.Eq,std.Show)
+pub enum OldSQLiteError {
+    Sql(i32), Invalid, Limit, Missing, Multiple,
+    NotSupported(str),
+}
+
+pub linear struct OldSQLite {
+    priv handle: u64,
+    priv json: bool = false,
+    priv returning: bool = false,
+}
+
+priv fn oldsqlite_bind(stmt: u64, index: i32, data: bsqlite.OwnedVal)
+    needs { OldSQLiteApi } fails { OldSQLiteError } {
+    let code = match data {
+        .Null => OldSQLiteApi.bind_null(stmt,index),
+        .Int(n) => OldSQLiteApi.bind_integer(stmt,index,n),
+        .Real(n) => OldSQLiteApi.bind_real(stmt,index,n),
+        .Text(bytes) => {
+            if bytes.len() > 1048576 { fail OldSQLiteError.Limit }
+            // SQLITE_TRANSIENT makes a copy before our borrowed bytes expire.
+            if bytes.is_empty() { OldSQLiteApi.bind_text(stmt,index,[0],0,-1) }
+            else { OldSQLiteApi.bind_text(stmt,index,bytes,bytes.len().to_i32(),-1) }
+        }
+        .Blob(_) => fail OldSQLiteError.Invalid,
+    }
+    if code != 0 { fail OldSQLiteError.Sql(code) }
+}
+
+priv fn oldsqlite_cell(stmt: u64, col: i32, mut budget: u64) -> Option<str>
+    needs { OldSQLiteApi } fails { OldSQLiteError } {
+    if OldSQLiteApi.column_type(stmt,col) == 5 { return .None }
+    // Request UTF-8 before asking its length. SQLite owns this pointer up
+    // through the next step/finalize. Copy exactly the reported bytes here.
+    let ptr = OldSQLiteApi.column_text(stmt,col)
+    if ptr == 0 { fail OldSQLiteError.Invalid }
+    let len = OldSQLiteApi.column_bytes(stmt,col)
+    if len < 0 || len.to_u64() > budget { fail OldSQLiteError.Limit }
+    if len == 0 { return .Some("") }
+    let size = len.to_u64()
+    budget -= size
+    let bytes: Vec<u8> = Vec.filled(size,0)
+    let _ = OldSQLiteApi.copy_bytes(mut bytes.items.slice_mut(0,size),ptr,size)
+    .Some(std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail OldSQLiteError.Invalid })
+}
+
+// All statements below are generated from typed model fields and expressions.
+// SELECTs request at most two rows, enough to distinguish absent and multiple.
+priv fn oldsqlite_run(mut db: OldSQLite, sql: str, args: [bsqlite.OwnedVal] = []) -> Vec<Vec<Option<str>>>
+    needs { OldSQLiteApi } fails { OldSQLiteError } {
+    if sql.is_empty() || sql.contains("\0") || sql.len() > 1048576 || args.len > 4096 {
+        fail OldSQLiteError.Invalid
+    }
+    let stmt: Vec<u64> = [0]
+    let text = std.bytes.of_str("$sql\0")
+    let code = OldSQLiteApi.prepare(db.handle,text,text.len().to_i32(),mut stmt.items.slice_mut(0,1),0)
+    if code != 0 { fail OldSQLiteError.Sql(code) }
+    if stmt[0] == 0 { fail OldSQLiteError.Invalid }
+    defer { let _ = OldSQLiteApi.finalize(stmt[0]) }
+    for i in 0..args.len { oldsqlite_bind(stmt[0],(i+1).to_i32(),args[i])? }
+    let count = OldSQLiteApi.count(stmt[0])
+    if count < 0 || count > 256 { fail OldSQLiteError.Limit }
+    let rows: Vec<Vec<Option<str>>> = []
+    let budget = 1048576u64
+    while true {
+        let status = OldSQLiteApi.step(stmt[0])
+        if status == 101 { break }
+        if status != 100 { fail OldSQLiteError.Sql(status) }
+        if rows.len() == 2 { fail OldSQLiteError.Limit }
+        let row: Vec<Option<str>> = []
+        for i in 0..count.to_u64() {
+            row.push(oldsqlite_cell(stmt[0],i.to_i32(),mut budget)?)
+        }
+        rows.push(move row)
+    }
+    rows
+}
+
+pub fn OldSQLite.close(move db: OldSQLite) needs { OldSQLiteApi } {
+    let OldSQLite { handle,.. } = move db
+    let _ = OldSQLiteApi.close(handle)
+}
+
+pub fn OldSQLite.version() -> i32 needs { OldSQLiteApi } { OldSQLiteApi.version() }
+pub fn OldSQLite.supports_json_field(db: OldSQLite) -> bool { db.json }
+pub fn OldSQLite.has_json_object_function(db: OldSQLite) -> bool { db.json }
+pub fn OldSQLite.can_return_columns_from_insert(db: OldSQLite) -> bool { db.returning }
+
+priv fn oldsqlite_probe(mut db: OldSQLite, sql: str) -> bool
+    needs { OldSQLiteApi } fails { OldSQLiteError } {
+    let _ = oldsqlite_run(mut db,sql) catch {
+        OldSQLiteError.Sql(1) => return false,
+        err => fail err,
+    }
+    true
+}
+
+pub fn OldSQLite.memory() -> OldSQLite needs { OldSQLiteApi } fails { OldSQLiteError } {
+    let handle: Vec<u64> = [0]
+    let status = OldSQLiteApi.open(std.bytes.of_str(":memory:\0"),mut handle.items.slice_mut(0,1))
+    if status != 0 {
+        if handle[0] != 0 { let _ = OldSQLiteApi.close(handle[0]) }
+        fail OldSQLiteError.Sql(status)
+    }
+    let db = OldSQLite { handle: handle[0] }
+    errdefer OldSQLite.close(move db)
+    let json = oldsqlite_probe(mut db,"SELECT JSON('{\"a\": \"b\"}')")?
+    db.json = json
+    // Probe the actual parser and execute the expression default on a
+    // temporary table. A failed INSERT ... RETURNING must not fabricate a row.
+    let _ = oldsqlite_run(mut db,"CREATE TEMP TABLE briar_probe (id INTEGER PRIMARY KEY, n INTEGER DEFAULT (1+1))")?
+    let returning = oldsqlite_probe(mut db,"INSERT INTO briar_probe DEFAULT VALUES RETURNING id")?
+    if !returning { let _ = oldsqlite_run(mut db,"INSERT INTO briar_probe DEFAULT VALUES")? }
+    let rows = oldsqlite_run(mut db,"SELECT n FROM briar_probe")?
+    if rows.len() != 1 || rows[0][0] != .Some("2") { fail OldSQLiteError.Invalid }
+    let _ = oldsqlite_run(mut db,"DROP TABLE briar_probe")?
+    db.returning = returning
+    move db
+}
+
+pub fn OldSQLite.create_model(mut db: OldSQLite, model: Model)
+    needs { OldSQLiteApi } fails { OldSQLiteError,bsqlite.Error } {
+    let _ = oldsqlite_run(mut db,model.create_sql()?)?
+}
