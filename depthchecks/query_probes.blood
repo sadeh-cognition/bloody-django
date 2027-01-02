@@ -1,0 +1,199 @@
+namespace briar
+
+// Consumer checks for queries.tests in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+// Keep these independent of the framework's inventory of named Django tests.
+
+priv fn probe_number() -> Model {
+    Model { table: "probe_number", fields: [Field { name: "num", kind: .Integer }] }
+}
+
+priv fn probe_placeholders(sql: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..sql.len() { if sql.byte(i) == '?' { count += 1 } }
+    count
+}
+
+// ConditionalTests.test_in_list_limit. Never special-case a parameter error
+// as success. The backend must actually accept all 2,050 bound integers.
+test "query depth bulk IN across both thousand row boundaries" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let model = probe_number()
+        model.create(mut db)?
+        let numbers: Vec<str> = []
+        let inputs: Vec<BulkRow> = []
+        for n in 0..2050 {
+            numbers.push("$n")
+            inputs.push(BulkRow.new([("num","$n")]))
+        }
+        let written = model.bulk_create(mut db,inputs)?
+        assert written.affected == 2050 && written.ids.len() == 2050
+        assert model.objects().count(mut db)? == 2050
+
+        for size in [1000u64,1001u64,2000u64,2050u64] {
+            let query = model.objects()
+            query.where_q(Q.one_of("num",numbers[0..size]))
+            assert query.count(mut db)? == size.to_i64()
+            assert probe_placeholders(query.select_sql()?) == size
+            assert probe_placeholders(query.select_sql(.PostgreSQL)?) == size
+            query.order_by("num",false)
+            let rows = query.values(mut db,["num"])?
+            assert rows.len() == size
+            for i in 0..size { assert rows[i][0] == numbers[i] }
+
+            // Same number of parameters, one value absent from the table.
+            // A count inferred from the list length would incorrectly pass above.
+            let substituted = numbers[0..size].to_vec()
+            substituted[size-1] = "-1"
+            let control = model.objects()
+            control.where_q(Q.one_of("num",substituted))
+            assert control.count(mut db)? == size.to_i64()-1
+            let excluded = model.objects()
+            excluded.exclude(Q.one_of("num",numbers[0..size]))
+            assert excluded.count(mut db)? == 2050-size.to_i64()
+        }
+    }
+}
+
+// ComparisonTests.test_ticket8597. The decoys match only when '_' and '%'
+// leak into the SQL LIKE pattern as wildcards.
+test "query depth case insensitive comparisons escape wildcard characters" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let item = Model { table: "probe_item", fields: [Field { name: "name",kind: .Text }] }
+        item.create(mut db)?
+        for name in ["a_b","x%y","aZb","xZZy","aZb suffix","prefix aZb"] {
+            let _ = item.insert(mut db,[("name",name.clone())])?
+        }
+        for (op,pattern,want) in [(Lookup.IExact,"A_b","a_b"),(Lookup.IExact,"x%Y","x%y"),
+            (Lookup.IStartsWith,"A_b","a_b"),(Lookup.IEndsWith,"A_b","a_b")] {
+            let query = item.objects()
+            query.filter("name",op,pattern)
+            let rows = query.values(mut db,["name"])?
+            assert rows.len() == 1 && rows[0][0] == want
+        }
+    }
+}
+
+// DefaultValuesInsertTest.test_no_extra_params.
+test "query depth create a model with only an automatic primary key" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let category = Model { table: "probe_category", fields: [] }
+        category.create(mut db)?
+        let first = category.create_instance(mut db)?
+        let second = category.create_instance(mut db)?
+        assert first.pk() == .Some(1) && second.pk() == .Some(2)
+        assert category.objects().count(mut db)? == 2
+    }
+}
+
+// DoubleInSubqueryTests.test_double_subquery_in.
+test "query depth nested IN projects the related key through a join table" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let leaf_a = Model { table: "probe_a",fields: [Field { name: "data",kind: .Text }] }
+        let leaf_b = Model { table: "probe_b",fields: [Field { name: "data",kind: .Text }] }
+        let links = Model { table: "probe_join",fields: [
+            Field { name: "a_id",kind: .Foreign("probe_a") },
+            Field { name: "b_id",kind: .Foreign("probe_b") }
+        ] }
+        leaf_a.create(mut db)?
+        leaf_b.create(mut db)?
+        links.create(mut db)?
+        let a1 = leaf_a.insert(mut db,[("data","foo")])?
+        let a2 = leaf_a.insert(mut db,[("data","bar")])?
+        // Different key order catches accidental projection of the link's id.
+        let b2 = leaf_b.insert(mut db,[("data","lfb2")])?
+        let b1 = leaf_b.insert(mut db,[("data","lfb1")])?
+        let _ = links.insert(mut db,[("a_id","$a1"),("b_id","$b1")])?
+        let _ = links.insert(mut db,[("a_id","$a2"),("b_id","$b2")])?
+        for (term,expected) in [("foo","lfb1"),("bar","lfb2")] {
+            let inner = leaf_a.objects()
+            inner.filter("data",.Eq,term)
+            let middle = links.objects()
+            middle.filter_query("a_id",.In,inner,"id")?
+            let outer = leaf_b.objects()
+            outer.filter_query("id",.In,middle,"b_id")?
+            let rows = outer.values(mut db,["data"])?
+            assert rows.len() == 1 && rows[0][0] == expected
+        }
+    }
+}
+
+// EmptyQuerySetTests.test_emptyqueryset_values and test_values_subquery.
+test "query depth ordered empty projections and nested empty selections" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let number = probe_number()
+        number.create(mut db)?
+        let _ = number.insert(mut db,[("num","9")])?
+        let source = number.objects()
+        let projected = source.none().project(["num"])?
+        projected.order_by("num",false)?
+        assert projected.values(mut db)?.is_empty()
+        let inner = source.none().project(["id"])?
+        let lookup = number.objects()
+        lookup.filter_selection("id",inner)?
+        assert lookup.all(mut db)?.is_empty()
+        let subquery = number.objects()
+        subquery.filter_query("id",.In,source.none(),"id")?
+        assert subquery.count(mut db)? == 0
+        assert source.count(mut db)? == 1
+    }
+}
+
+// WeirdQuerysetSlicingTests.test_empty_sliced_subquery and its exclude case.
+test "query depth slicing a membership subquery to zero inverts exclusion" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let food = Model { table: "probe_food", fields: [Field { name: "name",kind: .Text }] }
+        let eaten = Model { table: "probe_eaten", fields: [
+            Field { name: "meal",kind: .Text },Field { name: "food_id",kind: .Integer }
+        ] }
+        food.create(mut db)?
+        eaten.create(mut db)?
+        let spam = food.insert(mut db,[("name","spam")])?
+        let _ = eaten.insert(mut db,[("meal","spam with eggs"),("food_id","$spam")])?
+        for size in [0u64,1u64] {
+            let inner = food.objects().project(["id"])?.slice(0,.Some(size))?
+            let matching = eaten.objects()
+            matching.filter_selection("food_id",inner)?
+            let other = eaten.objects()
+            other.filter_selection("food_id",inner,true)?
+            assert matching.count(mut db)? == size.to_i64()
+            assert other.count(mut db)? == 1-size.to_i64()
+        }
+    }
+}
+
+// NullInExcludeTest.test_double_exclude.
+test "query depth double negation on nullable names preserves rows" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let names = Model { table: "probe_names",fields: [Field { name: "name",kind: .Text,nullable: true }] }
+        names.create(mut db)?
+        let _ = names.insert(mut db,[("name","i1")])?
+        let _ = names.insert(mut db,[("name","i3")])?
+        let _ = names.insert(mut db,[])?
+        let predicate = Q.equals([("name","i1")])
+        let plain = names.objects()
+        plain.where_q(predicate)
+        let doubled = names.objects()
+        doubled.where_q(predicate.negate().negate())
+        assert doubled.all(mut db)? == plain.all(mut db)?
+        assert doubled.count(mut db)? == 1
+        assert !doubled.select_sql()?.contains("IS NOT NULL")
+        let excluded = names.objects()
+        excluded.exclude(predicate)
+        assert excluded.count(mut db)? == 2
+    }
+}

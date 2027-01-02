@@ -1,0 +1,557 @@
+namespace briar
+
+// Companion probes for Django 5.2.20 tests/migrations. No Django inventory
+// labels or parity credit. Copyright Django Software Foundation and contributors.
+// See compatibility/LICENSE.Django. The script records each probe's limits.
+
+priv fn migration_depth_number(name: str) -> MigrationField {
+    MigrationField { field_type: "IntegerField", column: Field { name: name.clone(), kind: .Integer } }
+}
+
+priv fn migration_depth_fk(name: str, to: str, many: bool = false) -> MigrationField {
+    MigrationField { field_type: if many { "ManyToManyField" } else { "ForeignKey" },
+        column: Field { name: name.clone(), kind: .Foreign(to.clone()) } }
+}
+
+priv fn migration_depth_model(name: str, fields: [MigrationField] = []) -> SchemaChange {
+    let model = SchemaChange { kind: .CreateModel, model: name.clone(), fields: [
+        MigrationField { field_type: "AutoField", primary_key: true, column: Field { name: "id", kind: .Integer } },
+    ] }
+    for field in fields { model.fields.push(field.clone()) }
+    model
+}
+
+priv fn migration_depth_history(model: SchemaChange, app: str = "testapp", proxy: bool = false) -> HistoricalModel {
+    HistoricalModel { app: app.clone(), definition: model.clone(), proxy }
+}
+
+test "migration depth managed state transitions" {
+    let author = migration_depth_history(migration_depth_model("Author"))
+    let left = migration_depth_history(migration_depth_model("AuthorUnmanaged"))
+    let right = left.clone()
+    right.definition.options.metadata = [("managed", "False")]
+    let before = ProjectState.from_models([author.clone(), left.clone()])?
+    let after = ProjectState.from_models([author.clone(), right.clone()])?
+    for backwards in [false, true] {
+        let changes = if backwards { after.detect_project(before)? } else { before.detect_project(after)? }
+        assert changes.len() == 1 && changes[0].operations.len() == 1
+        let op = changes[0].operations[0]
+        assert op.kind == .AlterModelOptions && op.model == "authorunmanaged"
+        if backwards { assert op.options.metadata.is_empty() }
+        else { assert op.options.metadata == [("managed", "False")] }
+    }
+    let dropped = after.detect_project(ProjectState.from_models([author])?)?
+    assert dropped.len() == 1 && dropped[0].operations.len() == 1
+    assert dropped[0].operations[0].kind == .DeleteModel && dropped[0].operations[0].model == "AuthorUnmanaged"
+}
+
+test "migration depth unmanaged target keys" {
+    for custom in [false, true] {
+        let author = migration_depth_model("Author")
+        author.options.metadata = [("managed", "False")]
+        if custom { author.fields[0].column.name = "author_id" }
+        let book = migration_depth_model("Book", [migration_depth_number("pages"), migration_depth_fk("author", "testapp.Author")])
+        let target = ProjectState.from_models([migration_depth_history(author), migration_depth_history(book, "otherapp")])?
+        let changes = ProjectState {}.detect_project(target)?
+        let found = false
+        for program in changes {
+            if program.key.app == "otherapp" {
+                assert program.operations.len() == 1 && program.operations[0].kind == .CreateModel
+                let field = program.operations[0].fields[2]
+                assert field.column.name == "author" && field.column.kind == .Foreign("testapp.Author")
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "migration depth proxy lifecycle" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let pony = ProjectState {}.operation("testapp", migration_depth_model("Pony"))?
+        pony.execute(mut db)?
+        let proxy = SchemaChange { kind: .CreateModel, model: "ProxyPony",
+            options: MigrationOptions { bases: ["testapp.pony"], metadata: [("proxy", "True")] } }
+        let add = pony.after.operation("testapp", proxy)?
+        let .Some(child) = add.after.get("testapp.proxypony") else { assert false; return }
+        assert child.proxy && child.definition.describe() == "Create proxy model ProxyPony"
+        assert add.after.concrete_key("testapp.proxypony")? == "testapp.pony"
+        let detected = pony.after.detect_project(add.after)?
+        assert detected.len() == 1 && detected[0].operations.len() == 1
+        assert detected[0].operations[0].kind == .CreateModel
+        assert detected[0].operations[0].options.metadata.contains(("proxy", "True"))
+        let remove = add.after.operation("testapp", SchemaChange { kind: .DeleteModel, model: "ProxyPony" })?
+        assert remove.after.get("testapp.proxypony").is_none()
+        assert add.sql().is_empty() && remove.sql().is_empty()
+        for backwards in [false, true] {
+            add.execute(mut db, backwards)?
+            assert db_rows(mut db, "SELECT name FROM sqlite_master WHERE name LIKE 'testapp_%'", [])? == [["testapp_pony"]]
+            remove.execute(mut db, backwards)?
+            assert db_rows(mut db, "SELECT name FROM sqlite_master WHERE name LIKE 'testapp_%'", [])? == [["testapp_pony"]]
+        }
+    }
+}
+
+test "migration depth composite key replacement" {
+    let old = migration_depth_model("foo")
+    old.fields = [MigrationField { field_type: "CompositePrimaryKey", primary_key: true,
+        column: Field { name: "pk", kind: .Integer }, from_fields: ["foo_id", "bar_id"] }, migration_depth_number("id")]
+    let changes = detect_changes([old], [migration_depth_model("foo")], Detection { app: "app" })?
+    assert changes.len() == 2
+    assert changes[0].kind == .RemoveField && changes[0].name == "pk"
+    assert changes[1].kind == .AlterField && changes[1].name == "id" && changes[1].preserve_default
+    assert changes[1].fields[0].field_type == "AutoField" && changes[1].fields[0].primary_key
+}
+
+test "migration depth foreign target rename" {
+    let key = migration_depth_number("field")
+    key.column.unique = true
+    let to = migration_depth_fk("foo", "testapp.Foo")
+    to.to_fields = ["field"]
+    let before = ProjectState.from_models([migration_depth_history(migration_depth_model("Foo", [key.clone()])),
+        migration_depth_history(migration_depth_model("Bar", [to.clone()]))])?
+    key.column.name = "renamed_field"
+    to.to_fields = ["renamed_field"]
+    let after = ProjectState.from_models([migration_depth_history(migration_depth_model("Foo", [key])), migration_depth_history(migration_depth_model("Bar", [to]))])?
+    let changes = before.detect_project(after, [], true)?
+    assert changes.len() == 1 && changes[0].operations.len() == 1
+    let rename = changes[0].operations[0]
+    assert rename.kind == .RenameField && rename.name == "field" && rename.target == "renamed_field"
+    let applied = before.project("testapp", changes[0].operations)?
+    let .Some(bar) = applied.get("testapp.bar") else { assert false; return }
+    let .Some(link) = bar.get_field("foo") else { assert false; return }
+    assert link.to_fields == ["renamed_field"]
+}
+
+test "migration depth reordered foreign key model" {
+    let parent = migration_depth_model("EntityA")
+    let field = migration_depth_fk("entity_a", "testapp.EntityA")
+    let title = MigrationField { field_type: "CharField", column: Field { name: "some_label", kind: .Text, max_length: 255 } }
+    let before = migration_depth_model("EntityB", [title.clone(), field.clone()])
+    let after = migration_depth_model("RenamedEntityB", [field, title])
+    let changes = detect_changes([parent.clone(), before], [parent, after], Detection { app: "testapp", rename_models: true })?
+    assert changes.len() == 1 && changes[0].kind == .RenameModel
+    assert changes[0].model == "EntityB" && changes[0].target == "RenamedEntityB"
+}
+
+test "migration depth model rename and emitted module" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move temp) }
+        let directory = temp.join("generated")?
+        let flag = MigrationField { field_type: "BooleanField",
+            column: Field { name: "silly_field", kind: .Boolean, default_value: .Some("0") } }
+        let original = migration_depth_model("SillyModel", [flag.clone()])
+        let desired = migration_depth_model("RenamedModel", [flag])
+        let first = MigrationProgram { key: migration_key("migrations", "0001_initial"), initial: true,
+            operations: [original.clone()] }
+        let initial_path = first.publish(directory)?
+        assert std.sys.Fs.read_text(initial_path)? == first.render()?
+        let changes = detect_changes([original], [desired], Detection { app: "migrations", rename_models: true })?
+        assert changes.len() == 1 && changes[0].kind == .RenameModel
+        assert changes[0].describe() == "Rename model SillyModel to RenamedModel"
+        let second = MigrationProgram { key: migration_key("migrations", "0002_rename"), dependencies: [first.key.clone()],
+            operations: changes.clone() }
+        let path = second.publish(directory)?
+        let source = std.sys.Fs.read_text(path)?
+        assert source == second.render()? && source.contains("migrations.RenameModel(")
+        assert source.contains("old_name='SillyModel'") && source.contains("new_name='RenamedModel'")
+        assert source.contains("0001_initial") && !source.contains("DeleteModel")
+        let applied = ProjectState {}.project("migrations", first.operations)?.project("migrations", changes)?
+        assert applied.get("migrations.sillymodel").is_none()
+        let .Some(model) = applied.get("migrations.renamedmodel") else { assert false; return }
+        assert model.get_field("silly_field").is_some()
+    }
+}
+
+test "migration depth explicit intermediary rename" {
+    let contract = migration_depth_model("Contract", [migration_depth_fk("author", "testapp.Author"), migration_depth_fk("publisher", "testapp.Publisher")])
+    let publisher = migration_depth_model("Publisher")
+    let publishers = migration_depth_fk("publishers", "testapp.Publisher", true)
+    publishers.through = "testapp.Contract"
+    let before = ProjectState.from_models([migration_depth_history(migration_depth_model("Author", [publishers.clone()])),
+        migration_depth_history(publisher.clone()), migration_depth_history(contract.clone())])?
+    contract.model = "Deal"
+    publishers.through = "testapp.Deal"
+    let after = ProjectState.from_models([migration_depth_history(migration_depth_model("Author", [publishers])),
+        migration_depth_history(publisher), migration_depth_history(contract)])?
+    let changes = before.detect_project(after, [], true)?
+    assert changes.len() == 1 && changes[0].operations.len() == 1
+    let rename = changes[0].operations[0]
+    assert rename.kind == .RenameModel && rename.model == "Contract" && rename.target == "Deal"
+    let applied = before.project("testapp", changes[0].operations)?
+    let .Some(model) = applied.get("testapp.author") else { assert false; return }
+    let .Some(link) = model.get_field("publishers") else { assert false; return }
+    assert std.text.lower(link.through) == "testapp.deal"
+}
+
+test "migration depth cross app reverse reference" {
+    let author = migration_depth_model("Author", [migration_depth_fk("book", "otherapp.Book")])
+    let book = migration_depth_model("Book", [migration_depth_fk("author", "testapp.Author")])
+    let before = ProjectState.from_models([migration_depth_history(author.clone()), migration_depth_history(book.clone(), "otherapp")])?
+    author.model = "Writer"
+    book.fields[1].column.kind = .Foreign("testapp.Writer")
+    let after = ProjectState.from_models([migration_depth_history(author), migration_depth_history(book, "otherapp")])?
+    let changes = before.detect_project(after, [], true)?
+    assert changes.len() == 1 && changes[0].key.app == "testapp"
+    assert changes[0].operations.len() == 1 && changes[0].operations[0].kind == .RenameModel
+    let rename = changes[0].operations[0]
+    assert rename.model == "Author" && rename.target == "Writer"
+    let applied = before.project("testapp", changes[0].operations)?
+    let .Some(related) = applied.get("otherapp.book") else { assert false; return }
+    let .Some(fk) = related.get_field("author") else { assert false; return }
+    let .Foreign(to) = fk.column.kind else { assert false; return }
+    assert std.text.lower(to) == "testapp.writer"
+}
+
+test "migration depth preserved relation column" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let foo = ProjectState {}.operation("app", migration_depth_model("Foo"))?
+        foo.execute(mut db)?
+        let fk = migration_depth_fk("foo", "app.Foo")
+        fk.db_column = "foo_id"
+        let bar = foo.after.operation("app", migration_depth_model("Bar", [fk]))?
+        bar.execute(mut db)?
+        let _ = db.exec("INSERT INTO app_foo DEFAULT VALUES")?
+        let _ = db.exec("INSERT INTO app_bar(foo_id) VALUES (1)")?
+        let rename = SchemaChange { kind: .RenameField, model: "Bar", name: "foo", target: "renamed_foo" }
+        let result = bar.after.computed_operation("app", rename)?
+        let .Some(next) = result.after.get("app.bar") else { assert false; return }
+        let .Some(link) = next.get_field("renamed_foo") else { assert false; return }
+        assert next.get_field("foo").is_none() && link.db_column == "foo_id"
+        for backwards in [false, true] {
+            assert result.sql(backwards).is_empty()
+            result.execute(mut db, backwards)?
+            assert db_rows(mut db, "SELECT foo_id FROM app_bar", [])? == [["1"]]
+        }
+    }
+}
+
+test "migration depth model options merge" {
+    let pony = migration_depth_model("Pony")
+    pony.options.table = "custom_pony"
+    pony.options.together = [["id"]]
+    let before = ProjectState.from_models([migration_depth_history(pony)])?
+    let change = SchemaChange { kind: .AlterModelOptions, model: "Pony",
+        options: MigrationOptions { metadata: [("verbose_name", "Little Pony"), ("ordering", "id")] } }
+    let updated = before.project("testapp", [change.clone()])?
+    let .Some(model) = updated.get("testapp.pony") else { assert false; return }
+    assert model.definition.options.metadata == change.options.metadata
+    assert model.definition.options.table == "custom_pony" && model.definition.options.together == [["id"]]
+    change.options.metadata = []
+    let empty = updated.project("testapp", [change])?
+    let .Some(reset) = empty.get("testapp.pony") else { assert false; return }
+    assert reset.definition.options.metadata.is_empty()
+    assert reset.definition.options.table == "custom_pony" && reset.definition.options.together == [["id"]]
+}
+priv fn migration_depth_column(mut db: bsqlite.Database, table: str, column: str) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    for row in db_rows(mut db, "PRAGMA table_xinfo($table)", [])? {
+        if row[1] == column { return true }
+    }
+    false
+}
+
+test "migration depth remove scalar and restore default" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let pink = migration_depth_number("pink")
+        pink.column.default_value = .Some("3")
+        let create = ProjectState {}.operation("app", migration_depth_model("Pony", [pink, migration_depth_number("weight")]))?
+        create.execute(mut db)?
+        let _ = db.exec("INSERT INTO app_pony(pink, weight) VALUES (9, 47)")?
+        let operation = SchemaChange { kind: .RemoveField, model: "Pony", name: "pink" }
+        assert operation.describe() == "Remove field pink from Pony"
+        assert operation.name_fragment() == "remove_pony_pink"
+        let shape = operation.deconstruct()?
+        assert shape.name == "RemoveField" && shape.args.is_empty() && shape.keywords == ["model_name", "name"]
+        let plan = create.after.operation("app", operation)?
+        let .Some(model) = plan.after.get("app.pony") else { assert false; return }
+        assert model.get_field("pink").is_none() && model.get_field("weight").is_some()
+        assert migration_depth_column(mut db, "app_pony", "pink")?
+        plan.execute(mut db)?
+        assert !migration_depth_column(mut db, "app_pony", "pink")?
+        assert db_rows(mut db, "SELECT id, weight FROM app_pony", [])? == [["1", "47"]]
+        plan.execute(mut db, true)?
+        assert db_rows(mut db, "SELECT id, pink, weight FROM app_pony", [])? == [["1", "3", "47"]]
+    }
+}
+
+test "migration depth remove foreign key" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let parent = ProjectState {}.operation("app", migration_depth_model("Pony"))?
+        parent.execute(mut db)?
+        let child = parent.after.operation("app", migration_depth_model("Rider", [migration_depth_fk("pony", "app.Pony")]))?
+        child.execute(mut db)?
+        let remove = child.after.operation("app", SchemaChange { kind: .RemoveField, model: "Rider", name: "pony" })?
+        assert migration_depth_column(mut db, "app_rider", "pony_id")?
+        remove.execute(mut db)?
+        assert !migration_depth_column(mut db, "app_rider", "pony_id")?
+        assert db_rows(mut db, "PRAGMA foreign_key_list(app_rider)", [])?.is_empty()
+        remove.execute(mut db, true)?
+        assert migration_depth_column(mut db, "app_rider", "pony_id")?
+        let links = db_rows(mut db, "PRAGMA foreign_key_list(app_rider)", [])?
+        assert links.len() == 1 && links[0][2] == "app_pony" && links[0][3] == "pony_id"
+        assert (try db.exec("INSERT INTO app_rider(pony_id) VALUES (99)")) is .Err(_)
+    }
+}
+
+test "migration depth remove independent check constraints" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let pony = migration_depth_model("Pony", [migration_depth_number("pink")])
+        pony.options.constraints = [
+            MigrationKeySpec.rule(DbConstraint.check("pink_gt_2", Q.compare("pink", .Gt, "2")))?,
+            MigrationKeySpec.rule(DbConstraint.check("pink_lt_100", Q.compare("pink", .Lt, "100")))?,
+        ]
+        let create = ProjectState {}.operation("app", pony)?
+        create.execute(mut db)?
+        assert (try db.exec("INSERT INTO app_pony(pink) VALUES (1)")) is .Err(_)
+        let drop = SchemaChange { kind: .RemoveConstraint, model: "Pony", name: "pink_gt_2" }
+        let shape = drop.deconstruct()?
+        assert shape.name == "RemoveConstraint" && shape.keywords == ["model_name", "name"]
+        let lower = create.after.operation("app", drop)?
+        let .Some(one) = lower.after.get("app.pony") else { assert false; return }
+        assert one.definition.options.constraints.len() == 1 && one.definition.options.constraints[0].name == "pink_lt_100"
+        lower.execute(mut db)?
+        let _ = db.exec("INSERT INTO app_pony(pink) VALUES (1)")?
+        assert (try db.exec("INSERT INTO app_pony(pink) VALUES (100)")) is .Err(_)
+        let upper = lower.after.operation("app", SchemaChange { kind: .RemoveConstraint, model: "Pony", name: "pink_lt_100" })?
+        upper.execute(mut db)?
+        let .Some(none) = upper.after.get("app.pony") else { assert false; return }
+        assert none.definition.options.constraints.is_empty()
+        let _ = db.exec("INSERT INTO app_pony(pink) VALUES (100)")?
+        assert db_rows(mut db, "SELECT pink FROM app_pony ORDER BY pink", [])? == [["1"], ["100"]]
+        let _ = db.exec("DELETE FROM app_pony")?
+        upper.execute(mut db, true)?
+        lower.execute(mut db, true)?
+        assert (try db.exec("INSERT INTO app_pony(pink) VALUES (2)")) is .Err(_)
+        assert (try db.exec("INSERT INTO app_pony(pink) VALUES (100)")) is .Err(_)
+    }
+}
+
+test "migration depth SQLite deferred and covering constraints" {
+    provide { std.sys.Host } {
+        for deferred in [false, true] {
+            let db = open_database(":memory:")?
+            defer bsqlite.Database.close(move db)
+            let key = MigrationKeySpec { name: "pink_rule", unique: true, fields: ["pink"], deferred }
+            if !deferred { key.include = ["weight"] }
+            let pony = migration_depth_model("Pony", [migration_depth_number("pink"), migration_depth_number("weight")])
+            pony.options.constraints = [key]
+            let create = ProjectState {}.operation("app", pony)?
+            create.execute(mut db)?
+            let remove = create.after.operation("app", SchemaChange { kind: .RemoveConstraint, model: "Pony", name: "pink_rule" })?
+            let .Some(before) = remove.before.get("app.pony") else { assert false; return }
+            let .Some(after) = remove.after.get("app.pony") else { assert false; return }
+            assert before.definition.options.constraints.len() == 1 && after.definition.options.constraints.is_empty()
+            for backwards in [false, true] {
+                assert remove.sql(backwards).is_empty()
+                remove.execute(mut db, backwards)?
+                assert db_rows(mut db, "PRAGMA index_list(app_pony)", [])?.is_empty()
+            }
+        }
+    }
+}
+
+test "migration depth remove partial uniqueness" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let rule = DbConstraint.unique("partial_unique", ["pink"], .Some(Q.compare("weight", .Gt, "5")))
+        let pony = migration_depth_model("Pony", [migration_depth_number("pink"), migration_depth_number("weight")])
+        pony.options.constraints = [MigrationKeySpec.rule(rule)?]
+        let create = ProjectState {}.operation("app", pony)?
+        create.execute(mut db)?
+        let _ = db.exec("INSERT INTO app_pony(pink,weight) VALUES (7,2), (7,6)")?
+        assert (try db.exec("INSERT INTO app_pony(pink,weight) VALUES (7,9)")) is .Err(_)
+        let remove = create.after.operation("app", SchemaChange { kind: .RemoveConstraint, model: "Pony", name: "partial_unique" })?
+        remove.execute(mut db)?
+        let _ = db.exec("INSERT INTO app_pony(pink,weight) VALUES (7,9)")?
+        assert db_rows(mut db, "SELECT count(*) FROM app_pony WHERE pink = 7", [])? == [["3"]]
+        let _ = db.exec("DELETE FROM app_pony WHERE weight = 9")?
+        remove.execute(mut db, true)?
+        assert (try db.exec("INSERT INTO app_pony(pink,weight) VALUES (7,9)")) is .Err(_)
+    }
+}
+
+test "migration depth unique together preserves single keys" {
+    provide { std.sys.Host } {
+        for primary in [false, true] {
+            let db = open_database(":memory:")?
+            defer bsqlite.Database.close(move db)
+            let number = migration_depth_number("number")
+            number.column.unique = !primary
+            let pony = migration_depth_model("Pony", [number])
+            let name = if primary { "id" } else { "number" }
+            pony.options.together = [[name.clone()]]
+            let create = ProjectState {}.operation("app", pony)?
+            create.execute(mut db)?
+            let remove = create.after.operation("app", SchemaChange { kind: .AlterUniqueTogether, model: "Pony" })?
+            assert !remove.sql().is_empty()
+            remove.execute(mut db)?
+            let _ = db.exec("INSERT INTO app_pony(id,number) VALUES (1,9)")?
+            if primary { assert (try db.exec("INSERT INTO app_pony(id,number) VALUES (1,10)")) is .Err(_) }
+            else { assert (try db.exec("INSERT INTO app_pony(id,number) VALUES (2,9)")) is .Err(_) }
+            remove.execute(mut db, true)?
+            assert db_rows(mut db, "SELECT id,number FROM app_pony", [])? == [["1", "9"]]
+        }
+    }
+}
+test "migration depth generated columns remove and restore" {
+    provide { std.sys.Host } {
+        for stored in [false, true] {
+            let db = open_database(":memory:")?
+            defer bsqlite.Database.close(move db)
+            let create = ProjectState {}.operation("app", migration_depth_model("Pony", [migration_depth_number("pink"), migration_depth_number("weight")]))?
+            create.execute(mut db)?
+            let field = MigrationField.computed("total", .Sum(["pink", "weight"]), stored)
+            let add = create.after.computed_operation("app", SchemaChange {
+                kind: .AddField, model: "Pony", name: "total", fields: [field],
+            })?
+            let remove = SchemaChange { kind: .RemoveField, model: "Pony", name: "total" }
+            let after = add.after.project("app", [remove])?
+            let .Some(pony) = after.get("app.pony") else { assert false; return }
+            assert pony.get_field("total").is_none()
+            assert add.sql(true).len() == 1 && add.sql(true)[0].contains("DROP COLUMN")
+            for i in 0..2 {
+                add.execute(mut db)?
+                let _ = db.exec("INSERT INTO app_pony(pink,weight) VALUES (2,7)")?
+                assert db_rows(mut db, "SELECT total FROM app_pony", [])? == [["9"]]
+                let _ = db.exec("DELETE FROM app_pony")?
+                add.execute(mut db, true)?
+                assert !migration_depth_column(mut db, "app_pony", "total")?
+            }
+        }
+    }
+}
+
+test "migration depth automatic intermediary removal" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let stable = ProjectState {}.operation("app", migration_depth_model("Stable"))?
+        stable.execute(mut db)?
+        let pony = stable.after.operation("app", migration_depth_model("Pony"))?
+        pony.execute(mut db)?
+        let field = migration_depth_fk("stables", "app.Stable", true)
+        let add = pony.after.join_operation("app", SchemaChange { kind: .AddField,
+            model: "Pony", name: "stables", fields: [field] })?
+        add.execute(mut db)?
+        let link = add.after.auto_through("app.pony", "stables")?
+        assert link.table == "app_pony_stables" && link.target_name == "stable"
+        let remove = SchemaChange { kind: .RemoveField, model: "Pony", name: "stables" }
+        let removed = add.after.project("app", [remove])?
+        let .Some(model) = removed.get("app.pony") else { assert false; return }
+        assert model.get_field("stables").is_none()
+        assert migration_depth_column(mut db, "app_pony_stables", "stable_id")?
+        add.execute(mut db, true)?
+        assert db_rows(mut db, "SELECT name FROM sqlite_master WHERE name='app_pony_stables'", [])?.is_empty()
+        add.execute(mut db)?
+        assert migration_depth_column(mut db, "app_pony_stables", "stable_id")?
+        assert migration_depth_column(mut db, "app_pony_stables", "pony_id")?
+    }
+}
+
+test "migration depth explicit intermediary ownership" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let stable = ProjectState {}.operation("app", migration_depth_model("Stable"))?
+        stable.execute(mut db)?
+        let pony = stable.after.operation("app", migration_depth_model("Pony"))?
+        pony.execute(mut db)?
+        let bridge = migration_depth_model("PonyStables", [migration_depth_fk("pony", "app.Pony"), migration_depth_fk("stable", "app.Stable")])
+        let create = pony.after.operation("app", bridge)?
+        create.execute(mut db)?
+        let link = migration_depth_fk("stables", "app.Stable", true)
+        link.through = "app.PonyStables"
+        let with_link = create.after.project("app", [SchemaChange { kind: .AddField,
+            model: "Pony", name: "stables", fields: [link] }])?
+        let without_link = with_link.project("app", [SchemaChange { kind: .RemoveField,
+            model: "Pony", name: "stables" }])?
+        assert without_link.get("app.ponystables").is_some()
+        let remove = without_link.operation("app", SchemaChange { kind: .DeleteModel, model: "PonyStables" })?
+        remove.execute(mut db)?
+        assert db_rows(mut db, "SELECT name FROM sqlite_master WHERE name='app_ponystables'", [])?.is_empty()
+        remove.execute(mut db, true)?
+        assert migration_depth_column(mut db, "app_ponystables", "pony_id")? && migration_depth_column(mut db, "app_ponystables", "stable_id")?
+    }
+}
+
+test "migration depth many to many repoint" {
+    let owner = migration_depth_model("Pony", [migration_depth_fk("stables", "app.Stable", true)])
+    let before = ProjectState.from_models([migration_depth_history(migration_depth_model("Stable"), "app"),
+        migration_depth_history(migration_depth_model("Van"), "app"), migration_depth_history(owner, "app")])?
+    let after = before.project("app", [SchemaChange { kind: .AlterField, model: "Pony", name: "stables",
+        fields: [migration_depth_fk("stables", "app.Van", true)] }])?
+    let old = before.auto_through("app.pony", "stables")?
+    let new = after.auto_through("app.pony", "stables")?
+    assert old.table == "app_pony_stables" && new.table == old.table
+    assert old.target.key() == "app.stable" && new.target.key() == "app.van"
+    assert old.target_name == "stable" && new.target_name == "van"
+}
+
+test "migration depth duplicate references survive model rename" {
+    provide { std.sys.Host } {
+        let db = open_database(":memory:")?
+        defer bsqlite.Database.close(move db)
+        let person = migration_depth_model("Person", [migration_depth_fk("friends", "self", true), migration_depth_fk("children", "self", true)])
+        let create = ProjectState {}.join_operation("app", person)?
+        create.execute(mut db)?
+        let _ = db.exec("INSERT INTO app_person(id) VALUES (1),(2)")?
+        let _ = db.exec("INSERT INTO app_person_friends(from_person_id,to_person_id) VALUES (1,2)")?
+        let _ = db.exec("INSERT INTO app_person_children(from_person_id,to_person_id) VALUES (2,1)")?
+        let rename = create.after.join_operation("app", SchemaChange { kind: .RenameModel, model: "Person", target: "Other" })?
+        rename.execute(mut db)?
+        assert db_rows(mut db, "SELECT from_other_id,to_other_id FROM app_other_friends", [])? == [["1", "2"]]
+        assert db_rows(mut db, "SELECT from_other_id,to_other_id FROM app_other_children", [])? == [["2", "1"]]
+        rename.execute(mut db, true)?
+        assert db_rows(mut db, "SELECT from_person_id,to_person_id FROM app_person_friends", [])? == [["1", "2"]]
+        assert db_rows(mut db, "SELECT from_person_id,to_person_id FROM app_person_children", [])? == [["2", "1"]]
+    }
+}
+
+test "migration depth named expression metadata removal" {
+    let pony = migration_depth_model("Pony", [migration_depth_number("weight")])
+    let normal = MigrationKeySpec { name: "plain_weight", fields: ["weight"] }
+    pony.options.indexes = [normal.clone(), MigrationKeySpec { name: "abs_weight", expression: "Abs(weight)" }]
+    pony.options.constraints = [MigrationKeySpec { name: "unique_abs_weight", expression: "Abs(weight)", unique: true }]
+    let target = pony.clone()
+    target.options.indexes = [normal.clone()]
+    target.options.constraints = []
+    let changes = detect_changes([pony.clone()], [target], Detection { app: "app" })?
+    assert changes.len() == 2
+    let index = false
+    let unique = false
+    for op in changes {
+        if op.kind == .RemoveIndex && op.name == "abs_weight" { index = true }
+        if op.kind == .RemoveConstraint && op.name == "unique_abs_weight" { unique = true }
+    }
+    assert index && unique
+    let prior = ProjectState.from_models([migration_depth_history(pony, "app")])?
+    let applied = prior.project("app", changes)?
+    let .Some(model) = applied.get("app.pony") else { assert false; return }
+    assert model.definition.options.indexes == [normal] && model.definition.options.constraints.is_empty()
+}
+
+test "migration depth renamed m2m target canonical case" {
+    let book = migration_depth_model("Book", [migration_depth_fk("authors", "testapp.author", true)])
+    let before = ProjectState.from_models([migration_depth_history(migration_depth_model("Author")), migration_depth_history(book.clone(), "otherapp")])?
+    book.fields[1].column.kind = .Foreign("testapp.writer")
+    let after = ProjectState.from_models([migration_depth_history(migration_depth_model("Writer")), migration_depth_history(book, "otherapp")])?
+    let changes = before.detect_project(after, [], true)?
+    assert changes.len() == 1 && changes[0].operations.len() == 1 && changes[0].key.app == "testapp"
+    let rename = changes[0].operations[0]
+    assert rename.kind == .RenameModel && rename.model == "Author" && rename.target == "Writer"
+    let applied = before.project("testapp", changes[0].operations)?
+    assert applied.auto_through("otherapp.book", "authors")?.target.key() == "testapp.writer"
+}

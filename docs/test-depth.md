@@ -45,3 +45,11 @@ negative control is a plausible implementation change that should cause
 just the target assertion to fail. Rerun the unaltered code after each
 experiment. The 905 review candidates are separate from the 84 definitions
 with no standalone pass and from the historical shared-body audit.
+
+## Additional runtime checks
+
+[Companion checks](../depthchecks/README.md) supplement this screening.
+They exercise SQLite query results, membership on PostgreSQL 16 and 17,
+SQLite catalog and schema transitions, and migration operation generation.
+Each probe runs in its own suite outside the named Django inventory. These
+observations add no independent pass and leave the screening list intact.
