@@ -6,7 +6,7 @@ and verification outcomes. The audit lists describe different reviews.
 Use the [combined open list](../compatibility/reports/combined-outstanding.csv)
 for the number of unresolved methods across the whole project. The [remaining work guide](remaining.md) explains the evidence and conditions for each group.
 
-The verified checkpoint has **16,715 named adaptations out of 16,802**.
+The verified checkpoint has **16,718 named adaptations out of 16,802**.
 That includes 14,671 core, 859 PostgreSQL, 571 GIS, 88 GNU gettext,
 49 admin documentation, 34 SMTP, eight command-line and 106 [optional extension](optional-ports.md) methods.
 The local service workspaces add 58 [MariaDB](mariadb.md), 88 [browser](changelist.md),
@@ -16,27 +16,28 @@ pairs 31 time zone and custom form input format cases. Additional profiles cover
 The [tracing suite](runtime-tracing.md) pairs three methods.
 The [GIS runtime suite](gis-runtime.md) adds seven.
 The [Oracle suite](oracle.md) adds 44, including four spatial methods.
-**87 definitions remain open.** The strict gate fails while any definition is unresolved or a repeated body awaits review.
+The [third-party database suite](../thirdparty/README.md) adds three.
+**84 definitions remain open.** The strict gate fails while any definition is unresolved or a repeated body awaits review.
 
 | Review | Adapted | Open |
 | --- | ---: | ---: |
 | 1,929 original placeholders | 1,929 | 0 |
-| 1,843 repeated checks | 1,832 | 11 |
+| 1,843 repeated checks | 1,835 | 8 |
 | 176 literal-only checks | 176 | 0 |
 | 129 fixture checks | 129 | 0 |
 | 387 rechecked methods | 387 | 0 |
 
-The 11 open audit findings already contribute to the combined list.
+The eight open audit findings already contribute to the combined list.
 A replacement means the framework has a named test and paired results.
 Review the source and linked Django assertions before inferring behavioral
 equivalence.
 
 ## Which cases have a reference result?
 
-The 87 open definitions all carry pending markers.
+The 84 open definitions all carry pending markers.
 The three previously outstanding placeholders now have [paired Linux tracing checks](runtime-tracing.md).
 The [supplemental replay](reference-replay.md) now pairs all 88 browser methods, including both executions of the time zone shortcut test.
-Eight definitions skipped on both databases lack a pass in those runs.
+Five empty methods are unconditionally skipped on both databases.
 
 The [discovery review](../compatibility/reports/discovery.csv) covers the other 79 definitions.
 It separates seven expected failures from 72 entries with no ordinary result.
@@ -47,9 +48,9 @@ These categories describe the source. They do not determine applicability.
 | Open findings | Passed on an original database | Passed only in a supplemental run | No passing run | Total |
 | --- | ---: | ---: | ---: | ---: |
 | Original placeholders | 0 | 0 | 0 | 0 |
-| Repeated checks | 0 | 0 | 11 | 11 |
+| Repeated checks | 0 | 0 | 8 | 8 |
 | Outside these five reviews | 0 | 0 | 76 | 76 |
-| **Distinct open definitions** | **0** | **0** | **87** | **87** |
+| **Distinct open definitions** | **0** | **0** | **84** | **84** |
 
 For a breakdown by Django test area, run
 `python3 scripts/review_dashboard.py /tmp/briar-review` in a clean checkout
@@ -66,7 +67,7 @@ Open audit findings include open placeholders. The `repeated_bodies` column coun
 ## New coverage and withdrawn credit
 
 Compared with [e977d0a](https://github.com/sadeh-cognition/bloody-django/commit/e977d0a),
-3,299 of the original 3,386 open methods acquired named adaptations. Every method credited at that checkpoint
+3,302 of the original 3,386 open methods acquired named adaptations. Every method credited at that checkpoint
 has a named adaptation again after the intervening withdrawals and replacements.
 The largest groups of newly linked cases were GIS (641), admin views (358), authentication (264),
 utilities (188) and admin commands (149).

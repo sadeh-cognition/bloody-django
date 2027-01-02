@@ -1,0 +1,147 @@
+namespace briar
+
+// Adapted from django/db/backends/base/operations.py and django/db/models/
+// fields/related_descriptors.py in Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+@derive(std.Eq,std.Show)
+pub enum AdapterError { Invalid, Database, NotSupported(str), Missing, Multiple }
+
+@derive(Copy,std.Eq,std.Show)
+pub enum DatabaseProfile { Firebird(u64), ClickHouse }
+
+pub fn DatabaseProfile.has_windows(profile: DatabaseProfile) -> bool {
+    match profile { .Firebird(major) => major >= 4, .ClickHouse => true }
+}
+
+pub fn DatabaseProfile.has_row_locks(profile: DatabaseProfile) -> bool {
+    profile is .Firebird(_)
+}
+
+pub fn DatabaseProfile.has_nowait(profile: DatabaseProfile) -> bool {
+    match profile { .Firebird(_) => false, .ClickHouse => false }
+}
+
+pub fn DatabaseProfile.has_temporal_subtraction(profile: DatabaseProfile) -> bool {
+    profile is .Firebird(_)
+}
+
+@derive(Copy)
+pub enum TemporalField { Date, Time, DateTime, Duration }
+
+pub fn TemporalField.internal_type(field: TemporalField) -> str {
+    match field {
+        .Date => "DateField",
+        .Time => "TimeField",
+        .DateTime => "DateTimeField",
+        .Duration => "DurationField",
+    }
+}
+
+@derive(std.Eq,std.Show)
+pub struct SqlOperand {
+    pub sql: str,
+    pub params: Vec<str> = [],
+}
+
+/// Base operation for backends that use subtraction directly. Check
+/// support before touching operands, including absent query expressions.
+pub fn DatabaseProfile.subtract_temporals(profile: DatabaseProfile,field: TemporalField,
+    left: Option<SqlOperand>,right: Option<SqlOperand>) -> SqlOperand fails { AdapterError } {
+    if !profile.has_temporal_subtraction() {
+        let kind = field.internal_type()
+        fail AdapterError.NotSupported("This backend does not support $kind subtraction.")
+    }
+    let lhs = left ?? fail AdapterError.Invalid
+    let rhs = right ?? fail AdapterError.Invalid
+    let params = lhs.params.clone()
+    for arg in rhs.params { params.push(arg.clone()) }
+    SqlOperand { sql: "(${lhs.sql} - ${rhs.sql})",params: move params }
+}
+
+pub fn FirebirdSession.profile(db: FirebirdSession) -> DatabaseProfile needs { std.sys.Process } fails { AdapterError } {
+    let rows = db.query("SELECT RDB$$GET_CONTEXT('SYSTEM','ENGINE_VERSION'), CURRENT_TRANSACTION AS TX FROM RDB$$DATABASE")?
+    if rows.len() != 1 || rows[0].len() != 2 || rows[0][1].is_none() { fail AdapterError.Invalid }
+    let version = rows[0][0].clone() ?? fail AdapterError.Invalid
+    let parts = version.split(".")
+    if parts.len() != 3 { fail AdapterError.Invalid }
+    let major = std.num.parse_u64(parts[0]) ?? fail AdapterError.Invalid
+    if major < 3 || major > 5 { fail AdapterError.Invalid }
+    .Firebird(major)
+}
+
+priv fn firebird_name(raw: str) -> str fails { AdapterError } {
+    if raw.is_empty() || raw.len() > 31 || !std.text.is_ascii_alpha(raw.byte(0)) { fail AdapterError.Invalid }
+    for i in 1..raw.len() {
+        let c = raw.byte(i)
+        if !(std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_') { fail AdapterError.Invalid }
+    }
+    raw.clone()
+}
+
+/// The lock remains held through the fetch. Unsupported NOWAIT must fail
+/// before dispatch, never degrading to a blocking query.
+pub fn FirebirdSession.get_for_update(db: FirebirdSession,table: str,fields: [str],nowait: bool = false)
+    -> Vec<Option<str>> needs { std.sys.Process } fails { AdapterError } {
+    let source = firebird_name(table)?
+    let columns: Vec<str> = []
+    for field in fields { columns.push(firebird_name(field)?) }
+    if columns.is_empty() { fail AdapterError.Invalid }
+    let profile = db.profile()?
+    if !profile.has_row_locks() { fail AdapterError.NotSupported("FOR UPDATE is not supported on this database backend.") }
+    if nowait && !profile.has_nowait() { fail AdapterError.NotSupported("NOWAIT is not supported on this database backend.") }
+    let projection = std.text.join(columns,", ")
+    let rows = db.query("SELECT FIRST 2 $projection FROM $source FOR UPDATE WITH LOCK")?
+    if rows.is_empty() { fail AdapterError.Missing }
+    if rows.len() != 1 { fail AdapterError.Multiple }
+    rows[0].clone()
+}
+
+pub struct FirebirdRelation {
+    pub parents: str,
+    pub through: str,
+    pub children: str,
+    pub parent_fk: str,
+    pub child_fk: str,
+}
+
+@derive(std.Eq,std.Show)
+pub struct PrefetchedIds { pub parent: u64,pub related: Vec<u64> }
+
+/// Prefetch related primary keys in ID order. A nonzero start applies
+/// separately within each parent's partition, as in QuerySet[start:].
+pub fn FirebirdSession.prefetch(db: FirebirdSession,relation: FirebirdRelation,start: u64 = 0)
+    -> Vec<PrefetchedIds> needs { std.sys.Process } fails { AdapterError } {
+    let source = firebird_name(relation.parents)?
+    let links = firebird_name(relation.through)?
+    let target = firebird_name(relation.children)?
+    let parent = firebird_name(relation.parent_fk)?
+    let child = firebird_name(relation.child_fk)?
+    let rows = db.query("SELECT id FROM $source ORDER BY id")?
+    if rows.is_empty() { return [] }
+    let profile = db.profile()?
+    if start > 0 && !profile.has_windows() {
+        fail AdapterError.NotSupported("Prefetching from a limited queryset is only supported on backends that support window functions.")
+    }
+    let join = "FROM $links t JOIN $target c ON t.$child = c.id"
+    let statement = if start == 0 {
+        "SELECT t.$parent, c.id $join ORDER BY t.$parent, c.id"
+    } else {
+        "SELECT p, k FROM (SELECT t.$parent AS p, c.id AS k, ROW_NUMBER() OVER (PARTITION BY t.$parent ORDER BY c.id) AS rn $join) q WHERE rn > $start ORDER BY p, k"
+    }
+    let pairs = db.query(statement)?
+    let result: Vec<PrefetchedIds> = []
+    for row in rows {
+        let key = row[0].clone() ?? fail AdapterError.Invalid
+        let parent_id = std.num.parse_u64(key) ?? fail AdapterError.Invalid
+        let matched: Vec<u64> = []
+        for pair in pairs {
+            if pair[0] == row[0] {
+                let value = pair[1].clone() ?? fail AdapterError.Invalid
+                matched.push(std.num.parse_u64(value) ?? fail AdapterError.Invalid)
+            }
+        }
+        result.push(PrefetchedIds { parent: parent_id,related: move matched })
+    }
+    result
+}

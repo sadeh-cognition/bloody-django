@@ -120,6 +120,7 @@ if (( postgres || gettext )); then
     uv run --locked python -B geomysql_ports.py
     uv run --locked --extra postgres python -B postgis_ports.py
     uv run --locked python -B maria105_ports.py
+    python3 -B thirdparty_ports.py
     uv run --locked --with oracledb==26.2.0 --with Pillow==13.0.0 python -B oracle_ports.py
   fi
   uv run --locked python -B zoned_ports.py

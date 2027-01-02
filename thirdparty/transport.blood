@@ -1,0 +1,98 @@
+namespace briar
+
+// Integration transport for ephemeral test services only. Pass credentials
+// through the environment and trusted SQL over a pipe, never a shell or argv.
+pub struct FirebirdSession {
+    pub container: str,
+}
+
+priv fn thirdparty_id(container: str) -> str fails { AdapterError } {
+    if container.len() != 64 { fail AdapterError.Invalid }
+    for i in 0..container.len() {
+        let c = container.byte(i)
+        if !(std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f')) { fail AdapterError.Invalid }
+    }
+    container.clone()
+}
+
+priv fn firebird_capture(mut child: std.sys.IoChild,input: str)
+    -> str needs { std.sys.Process } fails { AdapterError } {
+    child.write_all(input) catch { _ => fail AdapterError.Invalid }
+    child.close_stdin()
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_some(mut bytes) ?? fail AdapterError.Invalid
+        if n == 0 { break }
+        if bytes.view_of().len > 1048576 { fail AdapterError.Invalid }
+    }
+    std.text.from_utf8_slice(bytes.view_of()) ?? fail AdapterError.Invalid
+}
+
+priv fn firebird_output(container: str,input: str)
+    -> str needs { std.sys.Process } fails { AdapterError } {
+    let cmd = std.sys.command("docker")
+    cmd.timeout_ns = 30_000_000_000
+    cmd.args = ["exec","-i","-e","ISC_USER","-e","ISC_PASSWORD",thirdparty_id(container)?,
+        "/opt/firebird/bin/isql","-q","-b","-n","-ch","UTF8","localhost:/var/lib/firebird/data/main.fdb"]
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe,stdout: .Capture,stderr: .Capture,own_group: true,reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd,options) ?? fail AdapterError.Invalid
+    let response = try firebird_capture(mut child,input)
+    let .Ok(text) = response else { child.abort(); fail AdapterError.Invalid }
+    let status = child.wait() ?? fail AdapterError.Invalid
+    if status != (.Code { code: 0 }) { fail AdapterError.Database }
+    text
+}
+
+// Firebird 3 isql in LIST mode pads column labels to 32 bytes. This
+// bounded adapter accepts single-line columns with ordinary labels.
+priv fn firebird_rows(text: str) -> Vec<Vec<Option<str>>> fails { AdapterError } {
+    let rows: Vec<Vec<Option<str>>> = []
+    let row: Vec<Option<str>> = []
+    for line in text.split("\n") {
+        if line.is_empty() {
+            if !row.is_empty() {
+                if !rows.is_empty() && row.len() != rows[0].len() { fail AdapterError.Invalid }
+                rows.push(std.mem.take(mut row))
+            }
+        } else {
+            if line.len() < 32 || line.byte(31) != ' ' { fail AdapterError.Invalid }
+            let cell = line[32..line.len()]
+            if cell == "<null>" { row.push(.None) } else { row.push(.Some(cell.clone())) }
+        }
+    }
+    if !row.is_empty() { fail AdapterError.Invalid }
+    rows
+}
+
+/// Execute trusted test statements in one transaction on a fresh attachment.
+pub fn FirebirdSession.batch(db: FirebirdSession,commands: [str],query: str = "")
+    -> Vec<Vec<Option<str>>> needs { std.sys.Process } fails { AdapterError } {
+    let script = "SET LIST ON;\n"
+    for command in commands {
+        if command.contains(";") || command.contains("\0") { fail AdapterError.Invalid }
+        script.push("$command;\n")
+    }
+    if !query.is_empty() {
+        if query.contains(";") || query.contains("\0") { fail AdapterError.Invalid }
+        script.push("$query;\n")
+    }
+    script.push("COMMIT;\nQUIT;\n")
+    let text = firebird_output(db.container,script)?
+    firebird_rows(text)?
+}
+
+pub fn FirebirdSession.query(db: FirebirdSession,statement: str)
+    -> Vec<Vec<Option<str>>> needs { std.sys.Process } fails { AdapterError } {
+    db.batch([],statement)?
+}
+
+priv fn clickhouse_version(container: str) -> str needs { std.sys.Process } fails { AdapterError } {
+    let cmd = std.sys.command("docker")
+    cmd.timeout_ns = 30_000_000_000
+    cmd.args = ["exec","-e","CLICKHOUSE_PASSWORD",thirdparty_id(container)?,
+        "clickhouse-client","--query","SELECT version()"]
+    let output = std.sys.Process.run(cmd) ?? fail AdapterError.Database
+    output.stdout.trim()
+}

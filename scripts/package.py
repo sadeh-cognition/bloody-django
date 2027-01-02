@@ -43,6 +43,8 @@ PATTERNS = (
     "geomysql/*.blood", "compatibility/reports/geomysql-ports.json",
     "postgis/*.blood", "postgis/reference.py", "postgis/labels", "postgis/fixtures/geo3_geogapp.json",
     "compatibility/reports/postgis-ports.json",
+    "thirdparty/*.blood", "thirdparty/manifest/package.*", "thirdparty/README.md", "thirdparty/reference.py", "thirdparty/requirements.lock",
+    "compatibility/reports/thirdparty-ports.json",
     "oracle/*.blood", "oracle/probes/*.blood", "oracle/package.lock", "oracle/labels", "oracle/*.py", "oracle/native/*.c",
     "compatibility/reports/oracle-ports.json",
     "georuntime/*.blood", "georuntime/support/trace_entry.blood", "georuntime/typed_pointer.c",

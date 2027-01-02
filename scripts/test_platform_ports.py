@@ -84,6 +84,30 @@ class Services(unittest.TestCase):
         with self.assertRaises(ValueError):
             reports.combine(source, {}, extensions={"images": entry})
 
+    def test_third_party_server_and_method_identity(self):
+        suite = reports.thirdparty_ports
+        self.assertEqual(len(suite.labels()), 3)
+        kind = "clickhouse"
+        name, = suite.CASES[kind]
+        file = name.rsplit(".", 2)[0].replace(".", "/") + ".py"
+        columns = "method,backend,version,driver_version,source,outcome\n"
+        row = f"{name},{kind},{suite.VERSIONS[kind]},{suite.DRIVERS[kind]},{file},passed\n"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "reference.csv"
+            path.write_text(columns + row)
+            suite.validate_reference(kind, path)
+            for bad in ("", row * 2, row.replace(kind, "firebird"), row.replace("passed", "skipped"),
+                        row.replace(file, "other.py"), row.replace(suite.VERSIONS[kind], "1.0")):
+                path.write_text(columns + bad)
+                with self.assertRaises(ValueError):
+                    suite.validate_reference(kind, path)
+        source = "method,status,django_sqlite,django_postgres\n"
+        source += f"{name},unreviewed,skipped,skipped\n"
+        entry = {name: ("database_tests.blood", 1)}
+        reports.combine(source, {}, extensions={"thirdparty": entry})
+        with self.assertRaises(ValueError):
+            reports.combine(source, {}, extensions={"images": entry})
+
     def test_browser_scope(self):
         names = browser.names()
         rows = [dict(runtime_name=case, defining_method=name, python="passed")

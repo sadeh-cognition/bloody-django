@@ -1,6 +1,6 @@
 # Remaining Django comparisons
 
-The [ordered parity plan](parity-plan.md) maps the 3,386 original gaps to 12 feature areas. The [tracing](runtime-tracing.md), [GIS runtime](gis-runtime.md) and [Oracle](oracle.md) comparisons bring that cohort to 3,299 named adaptations and 87 open definitions. Production readiness has separate requirements.
+The [ordered parity plan](parity-plan.md) maps the 3,386 original gaps to 12 feature areas. The [tracing](runtime-tracing.md), [GIS runtime](gis-runtime.md), [Oracle](oracle.md) and [Firebird and ClickHouse](../thirdparty/README.md) comparisons bring that cohort to 3,302 named adaptations and 84 open definitions. Production readiness has separate requirements.
 
 [Review every open definition](../compatibility/audits/remaining-review.csv). The table joins the pinned Django 5.2.20 source to the observed baseline results, the relevant condition or behavior, and any consuming test methods. [The combined report](../compatibility/reports/combined-outstanding.csv) also gives the current Blood marker. Run `python3 scripts/check_remaining.py` to verify the two lists agree and named parents have verified core or GIS tests. A parent link grants no additional credit.
 
@@ -11,9 +11,9 @@ Use `python3 scripts/check_remaining.py --archive /path/to/django.tar.gz` for so
 | Open group | Definitions | Evidence and missing work |
 | --- | ---: | --- |
 | GIS | 2 | One Oracle union tolerance disagreement and a decorator factory remain open. |
-| Database and unconditional skips | 8 | Both original inventories skipped these. Each entry gives the SQLite skip reason and an interpretation of the backend or decorator requirement. |
+| Unconditional skips | 5 | The original test methods are empty and always skipped by Django. |
 | Discovery and expected failures | 77 | Seventy definitions participate in other tests. Seven are expected failures in Django. |
-| **Total** | **87** | These groups are disjoint. |
+| **Total** | **84** | These groups are disjoint. |
 
 ## Spatial cases
 
@@ -23,7 +23,7 @@ The [GIS runtime suite](gis-runtime.md) covers seven definitions across 13 origi
 
 ## Skipped methods
 
-* Three methods need feature combinations absent from the bundled backend profiles examined. These are a lack of temporal subtraction, a lack of window functions, and row locking without NOWAIT.
+* [Firebird and ClickHouse](../thirdparty/README.md) supply three capability combinations absent from the bundled backend profiles. Their passing originals and native comparisons are tracked separately from the five unconditional skips.
 * Five unconditional skips include four cookie session overrides and a sentinel. Preserve the skip until the upstream behavior or an agreed equivalent is specified.
 
 The constraint column in the source review describes the condition inferred from the pinned test and backend code. The baseline PostgreSQL records preserve outcomes without reason text. Do not infer a live PostgreSQL error message from the recorded SQLite reason.
