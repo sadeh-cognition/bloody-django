@@ -12,6 +12,7 @@ import shutil
 import subprocess
 
 import check_remaining
+import plan_progress
 import postgres_report as reports
 import replay_skips
 
@@ -105,7 +106,7 @@ def export_areas(out):
             writer.writerow((area, *(counts[k] for k in keys)))
 
 
-def render(out, revision, remaining, historical, repeated, named, probes=None, notes=None):
+def render(out, revision, remaining, historical, repeated, named, probes=None, notes=None, plan=""):
     if not re.fullmatch(r"[a-f0-9]{7,40}", revision):
         raise ValueError("Use a hexadecimal Git revision")
     probes = probes or {}
@@ -143,7 +144,7 @@ def render(out, revision, remaining, historical, repeated, named, probes=None, n
               f"A separate review flags {len(repeated):,} credited methods with repeated test bodies.")
     strict = "The strict gate fails." if remaining or repeated else "No open cases in the current inventory."
     payload = json.dumps(rows, separators=(",", ":")).replace("<", r"\u003c")
-    html = (TEMPLATE.replace("REV", revision).replace("COUNTS", counts)
+    html = (TEMPLATE.replace("PLANPANEL", plan).replace("REV", revision).replace("COUNTS", counts)
             .replace("OPENDETAILS", detail).replace("STRICTSTATUS", strict).replace("DATA", payload))
     (out / "index.html").write_text(html, encoding="utf-8")
     with (out / "named-adaptations.csv").open("w", newline="", encoding="utf-8") as stream:
@@ -203,7 +204,8 @@ def main():
             probes[name] = ("passed", reason, detail)
     check_remaining.verify()
     notes = check_remaining.keyed(audits / "remaining-review.csv")
-    render(out, rev, remaining, historical, repeated, names, probes, notes)
+    plan = plan_progress.export(out, names, notes)
+    render(out, rev, remaining, historical, repeated, names, probes, notes, plan)
     shutil.copyfile(audits / "remaining-review.csv", out / "remaining-review.csv")
     for name in (baseline, extended, selenium, py314):
         shutil.copyfile(audits / (name + ".csv"), out / (name + ".csv"))
@@ -222,6 +224,9 @@ TEMPLATE = r"""<!doctype html>
 *{box-sizing:border-box}body{margin:0 auto;padding:30px 4vw 55px;max-width:1450px;background:#f8f8f5;color:#182b28;font:15px/1.5 system-ui,sans-serif}
 header,footer,.line,nav{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
 h1{font-size:clamp(26px,4vw,48px);letter-spacing:-.05em;margin:.4em 0 .1em;line-height:1.15}p{margin:.5em 0 1em;color:#435652;max-width:84ch}a{color:#006458;text-underline-offset:3px;overflow-wrap:anywhere}
+.plan{padding:10px 14px;border:1px solid #becac6;border-radius:6px;margin:14px 0;background:#fff}
+.plan summary{font-weight:650;color:#005a4c;cursor:pointer}
+.plan table{table-layout:auto}.plan td,.plan th{width:auto;padding:6px 8px}
 nav{justify-content:flex-start;gap:3px;border-bottom:1px solid #becac6;margin-top:22px}
 button,input,select{font:inherit;background:white;padding:8px 11px;border:1px solid #bbc9c1;border-radius:6px;color:inherit;max-width:100%}button{cursor:pointer}button:disabled{color:#718582;cursor:default}
 nav button{background:transparent;font-weight:600;border:0;border-bottom:3px solid transparent;border-radius:0}nav [aria-pressed=true]{color:#005a4c;border-color:#067365}
@@ -233,6 +238,7 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:10px 
 <h1>Remaining Django work</h1>
 <p>COUNTS. A named adaptation links a passing Blood test to a Django method. It does not establish full behavior or production readiness.</p>
 <p>OPENDETAILS <b>STRICTSTATUS</b></p>
+PLANPANEL
 <p><a href="open-methods.csv">Download open methods and evidence</a> · <a href="remaining-review.csv">Reasons and parent tests</a> · <a href="open-placeholders.csv">Open original placeholders</a> · <a href="area-summary.csv">Summary by area</a> · <a href="discovery.csv">Discovery review</a> · <a href="native.json">Core results</a> · <a href="gis-ports.json">GIS</a> · <a href="gettext-ports.json">GNU gettext</a> · <a href="docutils-ports.json">Admin docs</a> · <a href="smtp-ports.json">SMTP</a> · <a href="cli-ports.json">CLI</a> · <a href="images-ports.json">Images</a> · <a href="jinja-ports.json">Jinja</a> · <a href="yaml-ports.json">YAML</a> · <a href="watchman-ports.json">watchman</a> · <a href="oldsqlite-ports.json">SQLite 3.34</a> · <a href="mysql80-ports.json">MySQL 8.0.28</a> · <a href="geomysql-ports.json">Spatial MySQL</a> · <a href="tracing-ports.json">Blood traces</a> · <a href="georuntime-ports.json">GIS runtime</a> · <a href="oracle-ports.json">Oracle</a> · <a href="thirdparty-ports.json">Firebird and ClickHouse</a> · <a href="postgis-ports.json">PostGIS</a> · <a href="maria105-ports.json">MariaDB 10.5</a> · <a href="gdal39-ports.json">GDAL 3.10</a> · <a href="winpaths-ports.json">Windows paths</a> · <a href="zoned-ports.json">zoned</a> · <a href="memcached-ports.json">memcached</a> · <a href="redis-ports.json">redis</a> · <a href="mariadb-ports.json">mariadb</a> · <a href="changelist-ports.json">changelist</a> · <a href="arrays-ports.json">arrays</a> · <a href="docviews-ports.json">docviews</a> · <a href="hashers-ports.json">hashers</a> · <a href="annotations-ports.json">annotations</a> · <a href="postgres-ports-16.json">PostgreSQL 16</a> · <a href="postgres-ports-17.json">PostgreSQL 17</a> · <a href="skips-42e6c3b.csv">Original skips</a> · <a href="expanded-42e6c3b.csv">Expanded replay</a> · <a href="selenium-42e6c3b.csv">Selenium</a> · <a href="py314-42e6c3b.csv">Python 3.14</a> · <a href="strict.log">Strict check</a> · <a href="https://github.com/sadeh-cognition/bloody-django/blob/REV/docs/verification-scope.md">Limits</a></p>
 <nav aria-label="Report"><button>Open methods</button><button>Original placeholders</button><button>Repeated helpers</button><button>Current body review</button><button>Named adaptations</button><button>Literal checks</button><button>Fixture checks</button><button>Rechecked methods</button></nav>
 <p id="info"></p>

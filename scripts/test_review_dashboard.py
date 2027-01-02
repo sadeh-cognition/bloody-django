@@ -110,6 +110,29 @@ class TestReview(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(dashboard.named_rows([entry("x")], {"x": ("test", 2)}, {}, [], []))
 
+    def test_original_plan_reconciles_every_method(self):
+        plan = dashboard.plan_progress
+        baseline, groups = plan.cohort()
+        self.assertEqual(len(baseline), 3386)
+        self.assertEqual(len(groups), 12)
+        names = [(row["method"], "core", "framework/example.blood", 1, "url", "")
+                 for row in baseline]
+        with self.assertRaises(ValueError):
+            plan.reconcile(names[:-1], {})
+        with self.assertRaises(ValueError):
+            plan.reconcile(names + names[:1], {})
+        reason = {"classification": "consumed definition", "upstream": "url", "reviewer": "pending"}
+        notes = {names[-1][0]: reason}
+        with self.assertRaises(ValueError):
+            plan.reconcile(names, notes)
+        cases, totals = plan.reconcile(names[:-1], notes)
+        self.assertEqual(sum(r["named"] for r in totals), 3385)
+        self.assertEqual(sum(r["open"] for r in totals), 1)
+        self.assertEqual(cases[-1]["review"], "pending")
+        self.assertEqual(cases[-1]["source"], "")
+        self.assertEqual(cases[-1]["status"], "consumed definition")
+        self.assertNotIn("<tag>", plan.panel([dict(totals[0], feature="<tag>")]))
+
     def test_html_data_is_inert_and_bad_revisions_fail(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
