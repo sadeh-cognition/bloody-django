@@ -1,0 +1,92 @@
+namespace briar
+
+// Adapted from tests/backends/postgresql/tests.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+test "postgres backends.postgresql.tests.Tests.test_connect_pool_setting_ignored_for_psycopg2" {
+    provide { std.sys.Host } {
+        let config = PgSessionSettings {}
+        assert config.pool.is_none()
+        config.pool = .Some(PgPoolSettings {})
+        let attempt = try PgDriverProfile.Psycopg2.connect(pg_session_url(),config)
+        match move attempt {
+            .Ok(connection) => { PgConnection.close(move connection); assert false },
+            .Err(error) => {
+                assert error == .Configuration("Database pooling requires psycopg >= 3")
+            },
+        }
+    }
+}
+
+test "postgres backends.postgresql.tests.Tests.test_copy_to_expert_cursors" {
+    provide { std.sys.Host } {
+        let active = PgDriverProfile.Psycopg2.connect(pg_session_url(),PgSessionSettings { log_queries: true })?
+        let PgConnection { backend,session } = move active
+        defer PgBackend.close(move backend)
+        defer backend.finish(move session)
+        // The Django test runs against the migrated, empty sessions table.
+        // Keep this table private to the checked-out PostgreSQL connection.
+        let _ = backend.query(mut session,
+            "CREATE TEMPORARY TABLE django_session(session_key varchar(40) PRIMARY KEY, session_data text NOT NULL, expire_date timestamptz NOT NULL)")?
+        session.reset_queries()
+        let output = PgCopyBuffer {}
+        let statement = "COPY django_session TO STDOUT (FORMAT CSV, HEADER)"
+        let cursor = backend.cursor(mut session)?
+        defer { cursor.close() }
+        assert backend.copy_expert(mut session,cursor,statement,mut output)? == 0
+        assert backend.copy_to(mut session,cursor,mut output,"django_session")? == 0
+        assert session.query_log().statements == [statement.clone(),"COPY django_session TO STDOUT"]
+        assert output.text()? == "session_key,session_data,expire_date\n"
+    }
+}
+
+test "PostgreSQL profile keeps current pooling available and selects client binding for the legacy driver" {
+    provide { std.sys.Host } {
+        let url = pg_session_url()
+        let config = PgSessionSettings { pool: .Some(PgPoolSettings { max_size: 1 }),server_side_binding: true }
+        let modern = PgDriverProfile.Psycopg3.connect(url,config)?
+        defer PgConnection.close(move modern)
+        assert modern.backend.pooled()
+        let cursor = modern.backend.cursor(mut modern.session)?
+        assert cursor.factory == "ServerBindingCursor"
+        cursor.close()
+        config.pool = .None
+        let legacy = PgDriverProfile.Psycopg2.connect(url,config)?
+        defer PgConnection.close(move legacy)
+        assert !legacy.backend.pooled()
+        let ordinary = legacy.backend.cursor(mut legacy.session)?
+        assert ordinary.factory == "Cursor"
+        assert legacy.backend.execute(mut legacy.session,ordinary,"SELECT 1")?.scalar()? == "1"
+        ordinary.close()
+    }
+}
+
+test "PostgreSQL legacy COPY appends both formats, quotes a table identifier and drains after overflow" {
+    provide { std.sys.Host } {
+        let live = PgDriverProfile.Psycopg2.connect(pg_session_url(),PgSessionSettings { log_queries: true })?
+        let PgConnection { backend,session } = move live
+        defer PgBackend.close(move backend)
+        defer backend.finish(move session)
+        let _ = backend.query(mut session,"CREATE TEMPORARY TABLE \"Mixed \"\" table\"(label text, note text)")?
+        let _ = backend.query(mut session,"INSERT INTO \"Mixed \"\" table\" VALUES ($1,NULL)",["café, lake"])?
+        let cursor = backend.cursor(mut session)?
+        let table = "Mixed \" table"
+        let statement = "COPY \"Mixed \"\" table\" TO STDOUT (FORMAT CSV, HEADER)"
+        let output = PgCopyBuffer {}
+        assert backend.copy_expert(mut session,cursor,statement,mut output)? == 1
+        let csv = "label,note\n\"café, lake\",\n"
+        assert output.text()? == csv
+        output.limit = output.len() + 1
+        assert (try backend.copy_to(mut session,cursor,mut output,table)) == .Err(.Programming("COPY output exceeds buffer limit."))
+        assert output.text()? == csv && !session.errors_occurred
+        assert backend.execute(mut session,cursor,"SELECT 41+1")?.scalar()? == "42"
+        output.limit = 1024
+        assert backend.copy_to(mut session,cursor,mut output,table)? == 1
+        assert output.text()? == "${csv}café, lake\t\\N\n"
+        let bytes = output.take()
+        assert !bytes.is_empty() && output.len() == 0
+        cursor.close()
+        assert (try backend.copy_to(mut session,cursor,mut output,table)) == .Err(.Closed)
+        assert output.len() == 0
+    }
+}

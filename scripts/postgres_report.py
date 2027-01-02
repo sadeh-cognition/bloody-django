@@ -65,7 +65,10 @@ def combine(open_text, postgres, gis=None, translations=None, docs=None, smtp=No
             raise ValueError(f"Duplicate unresolved method {name}")
         seen.add(name)
         if name in postgres:
-            if row["django_sqlite"] == "passed" or row["django_postgres"] != "passed":
+            if name in postgres_ports.LEGACY_CASES:
+                if row["django_sqlite"] != "skipped" or row["django_postgres"] != "skipped":
+                    raise ValueError(f"Unexpected psycopg2 baseline: {name}")
+            elif row["django_sqlite"] == "passed" or row["django_postgres"] != "passed":
                 raise ValueError(f"Not a PostgreSQL-only passing original: {name}")
             covered.add(name)
             continue

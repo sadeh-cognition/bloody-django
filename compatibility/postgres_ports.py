@@ -12,6 +12,11 @@ import port_status as ports
 ROOT = Path(__file__).resolve().parents[1]
 PG = ROOT / "postgres"
 VERSIONS = ("16", "17")
+LEGACY_VERSION = "2.9.11"
+LEGACY_CASES = frozenset({
+    "backends.postgresql.tests.Tests.test_connect_pool_setting_ignored_for_psycopg2",
+    "backends.postgresql.tests.Tests.test_copy_to_expert_cursors",
+})
 TITLE = re.compile(r'^test "postgres ([\w.]+)"\s*\{', re.MULTILINE)
 RESERVED = re.compile(r'^[ \t]*test\s*"postgres(?:\s|"|$)', re.MULTILINE)
 
@@ -60,7 +65,14 @@ def selection():
     index = ports.port_index()
     runtime = postgres_baseline(read_runtime(ports.FILES / "django-runtime.csv"))
     passed = {row["defining_method"] for row in runtime if row["python"] == "passed"}
-    labels = read_labels({p: p.read_text(encoding="utf-8") for p in PG.glob("*.blood")}, index, passed)
+    legacy = {row["defining_method"] for row in runtime
+              if row["python"] == "skipped" and row["runtime_name"] == row["defining_method"]
+              and row["defining_method"] in LEGACY_CASES}
+    if legacy != LEGACY_CASES or passed & legacy:
+        raise ValueError("Check legacy driver selection against the original PostgreSQL inventory")
+    labels = read_labels({p: p.read_text(encoding="utf-8") for p in PG.glob("*.blood")}, index, passed | legacy)
+    if not legacy <= labels.keys():
+        raise ValueError("Missing psycopg2 native tests")
     # Keep the existing 189 Django PostgreSQL checks even if no exact port exists.
     excluded = {
         "queries.test_qs_combinators.QuerySetSetOperationTests.test_unsupported_intersection_raises_db_error",
@@ -70,7 +82,12 @@ def selection():
         "queries.test_qs_combinators.", "aggregation.tests.AggregateTestCase.",
         "model_fields.test_decimalfield.DecimalFieldTests."
     )) and name not in excluded}
-    return labels, select_originals(reference, labels, runtime)
+    current = {name: origin for name, origin in labels.items() if name not in legacy}
+    return labels, select_originals(reference, current, runtime)
+
+
+def legacy_selection(labels):
+    return {name: name for name in sorted(LEGACY_CASES.intersection(labels))}
 
 
 def select_originals(reference, labels, runtime):
@@ -142,7 +159,8 @@ def summary(version, digest, labels, selected, executed):
         raise ValueError("Unexpected PostgreSQL version")
     return {
         "django": "5.2.20", "postgres": version, "source_sha256": digest,
-        "python_passed": len(selected), "release_passed": len(executed), "asan_passed": len(executed),
+        "psycopg2_binary": LEGACY_VERSION, "psycopg2_methods": legacy_selection(labels),
+        "python_passed": len(selected) + len(legacy_selection(labels)), "release_passed": len(executed), "asan_passed": len(executed),
         "native_tests": executed, "methods": sorted(labels),
         "python_methods": dict(sorted(selected.items())),
     }
@@ -155,6 +173,7 @@ def report_path(version):
 def record(directory, version, digest):
     labels, selected = selection()
     check_originals(directory / "originals.csv", selected)
+    check_originals(directory / "legacy.csv", legacy_selection(labels))
     executed = check_blood(directory, labels)
     if source_hash() != digest:
         raise ValueError("PostgreSQL sources changed during verification")
@@ -163,7 +182,7 @@ def record(directory, version, digest):
     temporary = dest.with_suffix(".tmp")
     temporary.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     temporary.replace(dest)
-    print(f"PostgreSQL {version} passed {len(selected)} Django originals, {len(executed)} native "
+    print(f"PostgreSQL {version} passed {len(selected)} psycopg 3 and {len(legacy_selection(labels))} psycopg2 Django executions, {len(executed)} native "
           f"tests in each mode and {len(labels)} matched adaptations")
 
 

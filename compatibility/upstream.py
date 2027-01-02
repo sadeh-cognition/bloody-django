@@ -28,6 +28,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--postgres-inventory", type=Path, help="Full PostgreSQL inventory inside postgres/test_pg.py")
     parser.add_argument("--postgres-queries", action="store_true", help="Run the PostgreSQL query references inside postgres/test_pg.py")
+    parser.add_argument("--psycopg2", action="store_true", help="Run the separate legacy PostgreSQL driver cases")
     parser.add_argument("--runtime-inventory", type=Path, help="Record every original case in a full SQLite test run")
     parser.add_argument("--ports", action="store_true", help="Audit and run the original tests linked to native ports")
     parser.add_argument("--inventory", type=Path, help="Index Python test definitions in a CSV and exit")
@@ -37,6 +38,8 @@ def main():
     )
     parser.add_argument("labels", nargs="*", help="Django test labels instead of the default sample")
     options = parser.parse_args()
+    if options.psycopg2 and not options.postgres_queries:
+        parser.error("--psycopg2 requires --postgres-queries")
     if options.postgres_inventory and options.runtime_inventory:
         parser.error("Choose one database for the inventory")
     if (options.runtime_inventory or options.postgres_inventory) and (options.ports or options.labels or options.full or options.inventory or options.postgres_queries):
@@ -90,9 +93,17 @@ def main():
             import os
             import re
 
-            from postgres_ports import check_originals, selection
+            from importlib.metadata import version
+            from importlib.util import find_spec
+            from postgres_ports import check_originals, legacy_selection, selection, LEGACY_VERSION
 
-            _, selection_map = selection()
+            ports, selection_map = selection()
+            if options.psycopg2:
+                if find_spec("psycopg") is not None or version("psycopg2-binary") != LEGACY_VERSION:
+                    parser.error("Use an isolated environment with only the pinned legacy driver")
+                selection_map = legacy_selection(ports)
+            elif find_spec("psycopg") is None:
+                parser.error("Default PostgreSQL replay requires psycopg 3")
             names = sorted(selection_map)
             if not names or not os.environ.get("BRIAR_REFERENCE_PORT"):
                 parser.error("Use postgres/test_pg.py --upstream with a disposable test instance")

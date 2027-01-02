@@ -91,6 +91,25 @@ class PostgresEvidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pg.check_originals(csv_path, SELECTION)
 
+    def test_legacy_replay_is_additive_and_bound_to_the_driver(self):
+        both = {**LABELS, **{name: ("pg_legacy_tests.blood", 9) for name in pg.LEGACY_CASES}}
+        selected = pg.legacy_selection(both)
+        self.assertEqual(len(selected), 2)
+        self.assertEqual(selected, {label: label for label in pg.LEGACY_CASES})
+        self.assertEqual(pg.legacy_selection(LABELS), {})
+        summary = pg.summary("16", "digest", both, SELECTION, NAMES)
+        self.assertEqual(summary["python_passed"], 3)
+        self.assertEqual(summary["python_methods"], SELECTION)
+        self.assertEqual(summary["psycopg2_methods"], selected)
+        self.assertEqual(summary["psycopg2_binary"], "2.9.11")
+        header = "method,status,django_sqlite,django_postgres\n"
+        rows = "".join(f"{key},unreviewed,skipped,skipped\n" for key in selected)
+        self.assertEqual(report.combine(header + rows, selected)[0], header)
+        with self.assertRaises(ValueError):
+            report.combine(header + rows.replace("skipped,skipped", "skipped,passed"), selected)
+        with self.assertRaises(ValueError):
+            report.combine(header + f"{METHOD},unreviewed,skipped,skipped\n", LABELS)
+
     def test_release_and_asan_exact_test_sets(self):
         for release, sanitized in ((NAMES[:1], NAMES[:1]), (NAMES[1:], NAMES[1:]), (NAMES, NAMES[:1]), (NAMES, NAMES[1:])):
             with mock.patch.object(pg.ports, "validate_report", side_effect=[set(release), set(sanitized)]), \

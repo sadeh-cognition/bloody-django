@@ -51,22 +51,24 @@ def test_db(work: Path, image: str, upstream: bool, archive: Path | None, digest
             raise RuntimeError("Unexpected PostgreSQL server version")
         modes = []
         if upstream:
-            modes.append(["--postgres-queries"])
+            modes.extend([["--postgres-queries"], ["--postgres-queries", "--psycopg2"]])
         if inventory:
             inventory = inventory.resolve()
             if inventory == (HERE.parent / "compatibility/reports/django-runtime.csv").resolve():
                 raise ValueError("Choose a separate output file for PostgreSQL")
             modes.append(["--postgres-inventory", str(work / "runtime.csv")])
         for mode in modes:
-            cmd = ["uv", "run", "--locked", "--extra", "postgres", "python",
-                   "upstream.py", *mode]
+            legacy = "--psycopg2" in mode
+            driver = (["--with", "psycopg2-binary==" + postgres_ports.LEGACY_VERSION] if legacy
+                      else ["--extra", "postgres"])
+            cmd = ["uv", "run", "--locked", *driver, "python", "upstream.py", *mode]
             if archive:
                 cmd.extend(["--archive", str(archive.resolve())])
             subprocess.run(cmd, check=True, cwd=HERE.parent / "compatibility", env={
                 **os.environ,
-                "UV_PROJECT_ENVIRONMENT": str(Path.home() / ".cache/briar/pg-reference"),
+                "UV_PROJECT_ENVIRONMENT": str(Path.home() / ".cache/briar" / ("pg-legacy" if legacy else "pg-reference")),
                 "BRIAR_REFERENCE_PORT": address.split(":")[1],
-                "BRIAR_PG_ORIGINALS": str(work / "originals.csv"),
+                "BRIAR_PG_ORIGINALS": str(work / ("legacy.csv" if legacy else "originals.csv")),
                 "BRIAR_REFERENCE_PASSWORD": password,
             })
         url = f"postgres://postgres:{password}@{address}/postgres?sslmode=disable"

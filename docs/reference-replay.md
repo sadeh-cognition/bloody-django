@@ -36,7 +36,7 @@ annotations, documentation indexes and password encodings. The [browser suite](c
 Separate local services confirmed another 56 of the originally skipped
 methods on [MariaDB](mariadb.md), eight on [Redis](../redis/README.md),
 11 on [Memcached](../memcached/README.md) and 13 with [Watchman](watchman.md).
-These 88 paired methods leave 58 of the 518 without a passing result in these runs. MariaDB also
+Two more passed with the [legacy PostgreSQL driver](postgres-lifecycle.md) on PostgreSQL 16 and 17. These runs leave 56 of the 518 without a passing result. MariaDB also
 exercised two time zone methods that were absent from both earlier
 database runs and therefore outside the original 518. The
 [decorated class replay](zone-rendering.md) explicitly ran another 31

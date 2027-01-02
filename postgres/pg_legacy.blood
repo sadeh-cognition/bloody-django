@@ -1,0 +1,116 @@
+namespace briar
+
+// Adapted from django/db/backends/postgresql/base.py, Django 5.2.20.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+
+/// Select the Django driver contract explicitly. Both profiles use Blood's
+/// native PostgreSQL transport. Existing PgBackend.open callers are unchanged.
+@derive(Copy,std.Eq)
+pub enum PgDriverProfile { Psycopg2, Psycopg3 }
+
+/// One connected, owned session. Closing the owner also closes the underlying
+/// backend. Use PgBackend directly for long-lived shared connection pools.
+pub linear struct PgConnection {
+    pub backend: PgBackend,
+    pub session: PgSession,
+}
+
+pub fn PgDriverProfile.connect(profile: PgDriverProfile,url: str,settings: PgSessionSettings = PgSessionSettings {})
+    -> PgConnection needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots }
+    fails { PgSessionFailure } {
+    if profile == .Psycopg2 && settings.pool.is_some() {
+        fail PgSessionFailure.Configuration("Database pooling requires psycopg >= 3")
+    }
+    let config = settings.clone()
+    // Django uses the ordinary client-side binding cursor with the older
+    // driver even when the optional server-side binding flag was specified.
+    if profile == .Psycopg2 { config.server_side_binding = false }
+    let backend = PgBackend.open(url,config)?
+    errdefer PgBackend.close(move backend)
+    let session = backend.session()
+    errdefer backend.finish(move session)
+    backend.connect(mut session)?
+    PgConnection { backend: move backend, session: move session }
+}
+
+pub fn PgConnection.close(move connection: PgConnection) needs { std.sys.Net,std.sys.Poll,std.sys.Clock } {
+    let PgConnection { backend,session } = move connection
+    backend.finish(move session)
+    PgBackend.close(move backend)
+}
+
+/// In-memory output stream for COPY TO STDOUT. Each operation appends the
+/// complete export or leaves the previous contents untouched. The byte limit
+/// applies across calls, including any previous CSV header.
+pub struct PgCopyBuffer {
+    pub limit: u64 = 8388608,
+    priv data: Vec<u8> = [],
+}
+
+pub fn PgCopyBuffer.len(output: PgCopyBuffer) -> u64 { output.data.len() }
+
+pub fn PgCopyBuffer.text(output: PgCopyBuffer) -> str fails { PgSessionFailure } {
+    std.text.from_utf8_slice(output.data) ?? fail PgSessionFailure.Decode
+}
+
+pub fn PgCopyBuffer.take(mut output: PgCopyBuffer) -> Vec<u8> {
+    std.mem.replace<Vec<u8>>(mut output.data,[])
+}
+
+priv fn pg_copy_write(backend: PgBackend,mut session: PgSession,cursor: PgSessionCursor,
+    mut output: PgCopyBuffer,display: str,wire: str)
+    -> u64 needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { PgSessionFailure } {
+    if output.len() > output.limit { fail PgSessionFailure.Programming("COPY output exceeds buffer limit.") }
+    let command = pg_cursor_begin(backend,mut session,cursor,display)?
+    let statement = if command == display { wire.clone() } else { command.clone() }
+    let old = std.mem.replace<Option<sql.pg.Lease>>(mut session.lease,.None)
+    let .Some(handle) = move old else { fail PgSessionFailure.Closed }
+    defer { pg_session_keep(backend,mut session,move handle) }
+
+    // Consume every server frame even after hitting the limit, returning
+    // the connection to ReadyForQuery before reporting the local failure.
+    let available = output.limit - output.len()
+    let overflow = false
+    let staged: Vec<u8> = []
+    let count = handle.conn.copy_out(statement,|chunk: [u8]| -> () {
+        if chunk.len > available - staged.len() { overflow = true }
+        if !overflow { staged.push_bytes(chunk) }
+    }) catch {
+        error => {
+            session.errors_occurred = true
+            if error is .Server(info) { fail PgSessionFailure.Server(info.code.clone(),info.message.clone()) }
+            fail PgSessionFailure.Database(.Connection)
+        },
+    }
+    if overflow { fail PgSessionFailure.Programming("COPY output exceeds buffer limit.") }
+    output.data.append_move(move staged)
+    count
+}
+
+/// A single trusted application-authored COPY ... TO STDOUT statement.
+/// As with execute(), never compose this SQL from request values. Use
+/// copy_to() when the caller provides only a table name.
+pub fn PgBackend.copy_expert(backend: PgBackend,mut session: PgSession,cursor: PgSessionCursor,
+    statement: str,mut output: PgCopyBuffer)
+    -> u64 needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { PgSessionFailure } {
+    let command = std.text.upper(std.text.trim(statement))
+    if !command.starts_with("COPY ") || !command.contains(" TO STDOUT") ||
+        command.contains("\0") || command.contains(";") {
+        fail PgSessionFailure.Programming("Expected a single COPY TO STDOUT statement.")
+    }
+    pg_copy_write(backend,mut session,cursor,mut output,statement,statement)?
+}
+
+/// Export one table in PostgreSQL text format, quoting the single identifier
+/// on the wire. Django records the bare table name for simple identifiers.
+pub fn PgBackend.copy_to(backend: PgBackend,mut session: PgSession,cursor: PgSessionCursor,
+    mut output: PgCopyBuffer,table: str)
+    -> u64 needs { std.sys.Net,std.sys.Poll,std.sys.Clock } fails { PgSessionFailure } {
+    let quoted = pg_more_ident(table)?
+    let simple = for i in 0..table.len() {
+        let c = table.byte(i)
+        if !(std.text.is_ascii_alpha(c) || c == '_' || (i > 0 && std.text.is_ascii_digit(c))) { break false }
+    } else { true }
+    let label = if simple { table.clone() } else { quoted.clone() }
+    pg_copy_write(backend,mut session,cursor,mut output,"COPY $label TO STDOUT","COPY $quoted TO STDOUT")?
+}
