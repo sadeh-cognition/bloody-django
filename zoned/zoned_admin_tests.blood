@@ -1,0 +1,259 @@
+namespace briar
+
+// From Django 5.2.20 tests/timezones/{tests,models,admin,urls}.py.
+// Copyright Django Software Foundation and contributors. See compatibility/LICENSE.Django.
+// A real in-process Site, session cookie and SQLite database exercise each
+// view. The default zone is Africa/Nairobi. An explicit override is +07:00.
+
+priv fn zoned_admin_event() -> Model {
+    Model { table: "timezones_event",fields: [Field { name: "dt",kind: .Text }] }
+}
+
+priv fn zoned_admin_timestamp() -> Model {
+    Model { table: "timezones_timestamp",fields: [
+        Field { name: "created",kind: .Text },Field { name: "updated",kind: .Text },
+    ] }
+}
+
+priv fn zoned_admin_registry() -> ZonedAdmin fails { AdminError } {
+    let site = ZonedAdmin.new("/admin/","admin_tz")?
+    site.register(AdminPortalModel { app_label: "timezones",object_name: "Event",
+        model: zoned_admin_event(),options: ModelAdmin { list_display: ["dt"] } })?
+    site.register(AdminPortalModel { app_label: "timezones",object_name: "Timestamp",
+        model: zoned_admin_timestamp(),options: ModelAdmin { readonly_fields: ["created","updated"] } },"updated")?
+    move site
+}
+
+priv layer ZonedAdminTestSite(move file: str, move scope: ZoneContext): Site
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } {
+    fn patterns() -> Vec<Route> {
+        let site = zoned_admin_registry() ?? return []
+        site.patterns()
+    }
+    fn respond(req: WebRequest) -> http.Response {
+        let db = open_database(file) ?? return http.Response.status(500)
+        defer bsqlite.Database.close(move db)
+        let site = zoned_admin_registry() ?? return http.Response.status(500)
+        site.dispatch(req,mut db,scope) ?? http.Response.status(500)
+    }
+}
+
+priv fn zoned_admin_login(file: str,mut client: TestClient) -> bsqlite.Database
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,PasswordEngine } fails { bsqlite.Error,BackendError,ClientIssue } {
+    let db = open_database(file)?
+    errdefer bsqlite.Database.close(move db)
+    let models = auth_models()
+    models.push(backend_session_model())
+    models.push(zoned_admin_event())
+    models.push(zoned_admin_timestamp())
+    db_migrate(mut db,[Migration { version: 1,models }],1)?
+    install_admin_log(mut db)?
+    for name in ["first_name","last_name","email","last_login","date_joined"] {
+        let _ = db.exec("ALTER TABLE auth_user ADD COLUMN $name TEXT NOT NULL DEFAULT ''")?
+    }
+    let id = auth_create_with_minimum(mut db,"super","secret",.Superuser,6)?
+    let date = "2007-05-30 13:20:10"
+    let _ = db_exec(mut db,"UPDATE auth_user SET first_name=?,last_name=?,email=?,last_login=?,date_joined=? WHERE id=?",
+        ["Super","User","super@example.com",date.clone(),date.clone(),"$id"])?
+    let user = find_user(mut db,"super")? ?? fail bsqlite.Error.NotFound
+    let chain = AuthBackends.new([AuthBackend.database()])?
+    let _ = client.force_login(mut db,chain,user)?
+    move db
+}
+
+priv fn zoned_admin_new_event(mut db: bsqlite.Database,scope: ZoneContext,iso: str = "2011-09-01T10:20:30+00:00") -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error,SQLiteTimeError,ZoneError } {
+    let adapter = SQLiteDateTimes { scope: scope.clone() }
+    let value = ZonedDateTime.parse(iso)?
+    zoned_admin_event().insert(mut db,[("dt",adapter.value(value)?)])?
+}
+
+priv fn zoned_admin_new_timestamp(mut db: bsqlite.Database,scope: ZoneContext) -> (i64,ZonedDateTime)
+    needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error,SQLiteTimeError,ZoneError } {
+    let adapter = SQLiteDateTimes { scope: scope.clone() }
+    let values = adapter.stamps("updated","created")?
+    let id = zoned_admin_timestamp().insert(mut db,values)?
+    (id,adapter.read(values[0].1)?)
+}
+
+priv fn zoned_admin_url(name: str,id: i64 = 0) -> str fails { AdminError } {
+    let patterns = zoned_admin_registry()?.patterns()
+    let args: Vec<str> = []
+    if id > 0 { args.push("$id") }
+    reverse(patterns,"admin_tz:timezones_$name",[],args) ?? fail AdminError.Configuration("Cannot reverse $name.")
+}
+
+// Calculate the independent fixed-offset expectation from the inserted
+// instant, retaining all six fractional digits when present.
+priv fn zoned_admin_expected(created: ZonedDateTime,hours: i64) -> str fails { ZoneError } {
+    let clock = TimeZone.utc().from_unix(created.unix_seconds()?+hours*3600,created.civil.time.nano)?
+    let day = std.time.format_date(clock.civil.date)
+    let time = std.time.format_time(clock.civil.time)
+    let micro = clock.civil.time.nano.to_u64()/1000
+    let stamp = "${day}T$time"
+    if micro > 0 { stamp.push(".${zone_digits(micro,6)}") }
+    "$stamp+0$hours:00"
+}
+
+test "zoned timezones.tests.AdminTests.test_changelist" {
+    provide { std.sys.Host,PasswordEngine } {
+        let temp = std.r#test.TempDir.with_prefix("zoned-admin")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("site.sqlite")?
+        let client = TestClient.new()?
+        let db = zoned_admin_login(file,mut client)?
+        defer bsqlite.Database.close(move db)
+        let scope = ZoneContext.new(zoneinfo("Africa/Nairobi")?)
+        let _ = zoned_admin_new_event(mut db,scope)?
+        provide { ZonedAdminTestSite(move file,move scope) } {
+            let response = client.send(.Get,zoned_admin_url("event_changelist")?)?
+            response.assert_contains("2011-09-01T13:20:30+03:00")?
+        }
+    }
+}
+
+test "zoned timezones.tests.AdminTests.test_changelist_in_other_timezone" {
+    provide { std.sys.Host,PasswordEngine } {
+        let temp = std.r#test.TempDir.with_prefix("zoned-admin")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("site.sqlite")?
+        let client = TestClient.new()?
+        let db = zoned_admin_login(file,mut client)?
+        defer bsqlite.Database.close(move db)
+        let scope = ZoneContext.new(zoneinfo("Africa/Nairobi")?)
+        let _ = zoned_admin_new_event(mut db,scope)?
+        let other = scope.override(.Some(get_fixed_timezone(420)?))
+        provide { ZonedAdminTestSite(move file,move other) } {
+            let response = client.send(.Get,zoned_admin_url("event_changelist")?)?
+            response.assert_contains("2011-09-01T17:20:30+07:00")?
+        }
+    }
+}
+
+test "zoned timezones.tests.AdminTests.test_change_editable" {
+    provide { std.sys.Host,PasswordEngine } {
+        let temp = std.r#test.TempDir.with_prefix("zoned-admin")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("site.sqlite")?
+        let client = TestClient.new()?
+        let db = zoned_admin_login(file,mut client)?
+        defer bsqlite.Database.close(move db)
+        let scope = ZoneContext.new(zoneinfo("Africa/Nairobi")?)
+        let id = zoned_admin_new_event(mut db,scope)?
+        provide { ZonedAdminTestSite(move file,move scope) } {
+            let response = client.send(.Get,zoned_admin_url("event_change",id)?)?
+            response.assert_contains("name=\"dt_0\" value=\"2011-09-01\"")?
+            response.assert_contains("name=\"dt_1\" value=\"13:20:30\"")?
+        }
+    }
+}
+
+test "zoned timezones.tests.AdminTests.test_change_editable_in_other_timezone" {
+    provide { std.sys.Host,PasswordEngine } {
+        let temp = std.r#test.TempDir.with_prefix("zoned-admin")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("site.sqlite")?
+        let client = TestClient.new()?
+        let db = zoned_admin_login(file,mut client)?
+        defer bsqlite.Database.close(move db)
+        let scope = ZoneContext.new(zoneinfo("Africa/Nairobi")?)
+        let id = zoned_admin_new_event(mut db,scope)?
+        let other = scope.override(.Some(get_fixed_timezone(420)?))
+        provide { ZonedAdminTestSite(move file,move other) } {
+            let response = client.send(.Get,zoned_admin_url("event_change",id)?)?
+            response.assert_contains("name=\"dt_0\" value=\"2011-09-01\"")?
+            response.assert_contains("name=\"dt_1\" value=\"17:20:30\"")?
+        }
+    }
+}
+
+test "zoned timezones.tests.AdminTests.test_change_readonly" {
+    provide { std.sys.Host,PasswordEngine } {
+        let temp = std.r#test.TempDir.with_prefix("zoned-admin")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("site.sqlite")?
+        let client = TestClient.new()?
+        let db = zoned_admin_login(file,mut client)?
+        defer bsqlite.Database.close(move db)
+        let scope = ZoneContext.new(zoneinfo("Africa/Nairobi")?)
+        let (id,created) = zoned_admin_new_timestamp(mut db,scope)?
+        provide { ZonedAdminTestSite(move file,move scope) } {
+            let response = client.send(.Get,zoned_admin_url("timestamp_change",id)?)?
+            response.assert_contains(zoned_admin_expected(created,3)?)?
+            response.assert_not_contains("name=\"created_0\"")?
+            response.assert_not_contains("name=\"updated_0\"")?
+        }
+    }
+}
+
+test "zoned timezones.tests.AdminTests.test_change_readonly_in_other_timezone" {
+    provide { std.sys.Host,PasswordEngine } {
+        let temp = std.r#test.TempDir.with_prefix("zoned-admin")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("site.sqlite")?
+        let client = TestClient.new()?
+        let db = zoned_admin_login(file,mut client)?
+        defer bsqlite.Database.close(move db)
+        let scope = ZoneContext.new(zoneinfo("Africa/Nairobi")?)
+        let (id,created) = zoned_admin_new_timestamp(mut db,scope)?
+        let other = scope.override(.Some(get_fixed_timezone(420)?))
+        provide { ZonedAdminTestSite(move file,move other) } {
+            let response = client.send(.Get,zoned_admin_url("timestamp_change",id)?)?
+            response.assert_contains(zoned_admin_expected(created,7)?)?
+            response.assert_not_contains("name=\"created_0\"")?
+            response.assert_not_contains("name=\"updated_0\"")?
+        }
+    }
+}
+
+test "Zoned admin enforces session, staff and model permissions before displaying data" {
+    provide { std.sys.Host,PasswordEngine } {
+        let temp = std.r#test.TempDir.with_prefix("zoned-admin")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("site.sqlite")?
+        let client = TestClient.new()?
+        let db = zoned_admin_login(file,mut client)?
+        defer bsqlite.Database.close(move db)
+        let scope = ZoneContext.new(zoneinfo("Africa/Nairobi")?)
+        let id = zoned_admin_new_event(mut db,scope)?
+        let target = zoned_admin_url("event_change",id)?
+        provide { ZonedAdminTestSite(move file,move scope) } {
+            let anonymous = TestClient.new()?
+            assert anonymous.send(.Get,target)?.raw.status == 302
+            let _ = db.exec("UPDATE auth_user SET is_superuser=0 WHERE username='super'")?
+            assert client.send(.Get,target)?.raw.status == 403
+            let _ = db.exec("UPDATE auth_user SET is_staff=0 WHERE username='super'")?
+            assert client.send(.Get,target)?.raw.status == 302
+        }
+    }
+}
+
+test "Zoned admin rejects ambiguous local time and saves a validated split input in UTC" {
+    provide { std.sys.Host,PasswordEngine } {
+        let temp = std.r#test.TempDir.with_prefix("zoned-admin")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("site.sqlite")?
+        let client = TestClient.new()?
+        let db = zoned_admin_login(file,mut client)?
+        defer bsqlite.Database.close(move db)
+        let scope = ZoneContext.new(zoneinfo("Africa/Nairobi")?)
+        let id = zoned_admin_new_event(mut db,scope)?
+        let other = scope.override_name("America/New_York")?
+        let target = zoned_admin_url("event_change",id)?
+        provide { ZonedAdminTestSite(move file,move other) } {
+            let response = client.send(.Get,target)?
+            response.assert_contains("06:20:30")?
+            let token = TestClient.csrf(response.raw) ?? fail ClientIssue.Invalid("Expected a CSRF token.")
+            let bad = ClientOptions.form([("csrfmiddlewaretoken",token.clone()),("dt_0","2021-11-07"),("dt_1","01:30:00")])
+            assert client.send(.Post,target,bad)?.raw.status == 400
+            let old = zoned_admin_event().get(mut db,id)? ?? fail bsqlite.Error.NotFound
+            assert old[1] == "2011-09-01 10:20:30"
+            let valid = ClientOptions.form([("csrfmiddlewaretoken",token.clone()),("dt_0","2021-11-07"),("dt_1","22:30:00")])
+            assert client.send(.Post,target,valid)?.raw.status == 302
+            let saved = zoned_admin_event().get(mut db,id)? ?? fail bsqlite.Error.NotFound
+            assert saved[1] == "2021-11-08 03:30:00"
+            let listing = client.send(.Get,zoned_admin_url("event_changelist")?)?
+            listing.assert_contains("2021-11-07T22:30:00-05:00")?
+        }
+    }
+}

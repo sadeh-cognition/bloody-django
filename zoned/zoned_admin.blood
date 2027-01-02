@@ -1,0 +1,172 @@
+namespace briar
+
+/// DateTimeField-only administration for SQLiteDateTimes models. Register
+/// non-null, UTC-backed TEXT columns. Requests receive an explicit zone
+/// context, so simultaneous users never share mutable timezone settings.
+pub struct ZonedAdmin {
+    priv portal: AdminPortal,
+    priv updated: Vec<(str,str)> = [],
+}
+
+pub fn ZonedAdmin.new(root: str = "/admin/", name: str = "admin") -> ZonedAdmin fails { AdminError } {
+    ZonedAdmin { portal: AdminPortal.new(root,name)? }
+}
+
+/// Pass the update timestamp field for models using auto_now. Creation
+/// timestamps are readonly; use SQLiteDateTimes.stamps for insertion.
+pub fn ZonedAdmin.register(mut site: ZonedAdmin, entry: AdminPortalModel, auto_now: str = "") fails { AdminError } {
+    let model = entry.model.clone()
+    let opts = entry.options.clone()
+    if model.fields.is_empty() || entry.public_key != "id" || !entry.standard_urls ||
+        !opts.fieldsets.is_empty() || !opts.list_editable.is_empty() || opts.list_per_page == 0 || opts.list_per_page > 1000 {
+        fail AdminError.Configuration("Expected a standard DateTimeField model and a bounded changelist.")
+    }
+    for field in model.fields {
+        if field.kind != .Text || field.nullable {
+            fail AdminError.Configuration("All timezone admin columns must use non-null SQLite datetime text.")
+        }
+    }
+    for key in opts.list_display {
+        if key != "__str__" && key != "id" && (model.field(key).is_none() || opts.exclude.contains(key)) {
+            fail AdminError.Configuration("Unrecognized datetime column $key.")
+        }
+    }
+    if !auto_now.is_empty() && (!opts.readonly_fields.contains(auto_now) || model.field(auto_now).is_none()) {
+        fail AdminError.Configuration("An automatic datetime must be registered as readonly.")
+    }
+    site.portal.register(entry)?
+    if !auto_now.is_empty() { site.updated.push((model.table.clone(),auto_now.clone())) }
+}
+
+pub fn ZonedAdmin.patterns(site: ZonedAdmin) -> Vec<Route> {
+    let paths: Vec<Route> = []
+    for entry in site.portal.models {
+        let prefix = "${site.portal.name}:${entry.app_label}_${std.text.lower(entry.object_name)}"
+        let url = site.portal.model_url(entry)
+        paths.push(route("${prefix}_changelist",url,[.Get]))
+        paths.push(route("${prefix}_change","${url}<int:object_id>/change/",[.Get,.Post]))
+    }
+    move paths
+}
+
+priv fn zoned_admin_visible(options: ModelAdmin, key: str) -> bool {
+    !options.exclude.contains(key) && (options.fields.is_empty() || options.fields.contains(key))
+}
+
+priv fn zoned_admin_list(portal: AdminPortal, entry: AdminPortalModel, req: WebRequest,
+    adapter: SQLiteDateTimes, mut db: bsqlite.Database) -> http.Response
+    needs { std.sys.Fs } fails { bsqlite.Error, ZoneError, SQLiteTimeError } {
+    let query = entry.model.objects()
+    let page_size = entry.options.list_per_page
+    let index = std.num.parse_u64(req.query.get("p") ?? "1") ?? return http.Response.status(400)
+    if index == 0 || index > 1000000 { return http.Response.status(400) }
+    query.order_by("id",true)
+    query.limit(page_size)
+    query.offset((index-1)*page_size)
+    let rows = query.all(mut db)?
+    let html = "<table id=\"result_list\"><thead><tr>"
+    for key in entry.options.list_display { html.push("<th>${html_escape(key)}</th>") }
+    html.push("</tr></thead><tbody>")
+    for row in rows {
+        html.push("<tr>")
+        let target = html_escape("${portal.model_url(entry)}${row[0]}/change/")
+        for i in 0..entry.options.list_display.len() {
+            let key = entry.options.list_display[i].clone()
+            let raw = admin_value(entry.model,row,key)
+            let value = if key == "__str__" || key == "id" { raw.clone() } else {
+                format_datetime(sqlite_display(adapter,raw)?,"c")?
+            }
+            let display = html_escape(value)
+            let link = entry.options.list_display_links is .Some(keys) &&
+                (keys.contains(key) || (keys.is_empty() && i == 0))
+            if link { html.push("<th><a href=\"$target\">$display</a></th>") }
+            else { html.push("<td>$display</td>") }
+        }
+        html.push("</tr>")
+    }
+    html.push("</tbody></table>")
+    admin_page(req,entry.plural,html)
+}
+
+priv fn zoned_admin_form(entry: AdminPortalModel, req: WebRequest, row: [str], can_change: bool,
+    adapter: SQLiteDateTimes) -> http.Response fails { ZoneError,SQLiteTimeError } {
+    let html = ""
+    let editable = false
+    for field in entry.model.fields {
+        let name = field.name.clone()
+        if !zoned_admin_visible(entry.options,name) { continue }
+        let value = sqlite_display(adapter,admin_value(entry.model,row,name))?
+        let key = html_escape(name)
+        html.push("<div class=\"form-row field-$key\"><label>$key</label>")
+        if !can_change || entry.options.readonly_fields.contains(name) {
+            let text = html_escape(format_datetime(value,"c")?)
+            html.push("<div class=\"readonly\">$text</div>")
+        } else {
+            editable = true
+            let date = std.time.format_date(value.civil.date)
+            let time = std.time.format_time(value.civil.time)
+            html.push("<input class=\"vDateField\" name=\"${key}_0\" value=\"$date\" required>")
+            html.push("<input class=\"vTimeField\" name=\"${key}_1\" value=\"$time\" required>")
+        }
+        html.push("</div>")
+    }
+    let body = if editable { post_form(req,html,"Save") } else { html.clone() }
+    admin_page(req,entry.singular,body)
+}
+
+// Combine the two local clock inputs. Ambiguous or nonexistent times
+// must be rejected before permission-checked admin_commit can persist.
+priv fn zoned_admin_update(site: ZonedAdmin,entry: AdminPortalModel,req: WebRequest,user: User,
+    id: i64,mut db: bsqlite.Database,scope: ZoneContext) -> http.Response
+    needs { std.sys.Fs,std.sys.Clock,PasswordEngine } fails { bsqlite.Error,ZoneError,SQLiteTimeError } {
+    let token = admin_once(req.post,"csrfmiddlewaretoken") ?? return http.Response.status(403)
+    if !(csrf_verify(req.csrf_secret,token) ?? false) { return http.Response.status(403) }
+    let values: Vec<(str,str)> = []
+    let adapter = SQLiteDateTimes { scope: scope.clone() }
+    for field in entry.model.fields {
+        let key = field.name.clone()
+        if !zoned_admin_visible(entry.options,key) || entry.options.readonly_fields.contains(key) { continue }
+        let date = admin_once(req.post,"${key}_0") ?? return http.Response.status(400)
+        let time = admin_once(req.post,"${key}_1") ?? return http.Response.status(400)
+        if date.len() != 10 || time.len() < 5 || time.len() > 15 { return http.Response.status(400) }
+        let local = ZonedDateTime.parse("$date $time") ?? return http.Response.status(400)
+        if local.is_aware() || scope.current().ambiguous_or_missing(local.civil)? { return http.Response.status(400) }
+        let utc = adapter.value(scope.make_aware(local)?,key) ?? return http.Response.status(400)
+        values.push((key.clone(),move utc))
+    }
+    if values.is_empty() { return http.Response.status(403) }
+    for (table,name) in site.updated {
+        if entry.model.table == table { values.append_cloned(adapter.stamps(name)?) }
+    }
+    let registration = admin_lookup(site.portal.site,entry.model.table) ?? fail bsqlite.Error.Usage
+    let saved = admin_commit(req,mut db,user,registration,.Change(id),values)? ?? return http.Response.status(403)
+    if saved != id { return http.Response.status(404) }
+    redirect_to(site.portal.model_url(entry))
+}
+
+pub fn ZonedAdmin.dispatch(site: ZonedAdmin, req: WebRequest, mut db: bsqlite.Database, scope: ZoneContext)
+    -> http.Response needs { std.sys.Fs,std.sys.Clock,PasswordEngine } fails { bsqlite.Error,ZoneError,SQLiteTimeError } {
+    if !scope.use_tz { fail SQLiteTimeError.Invalid }
+    let resolved = site.portal.resolve(req.path) ?? return http.Response.status(404)
+    let entry = resolved.entry.clone() ?? return http.Response.status(404)
+    if resolved.view != .List && resolved.view != .Change { return http.Response.status(404) }
+    let ctx = site.portal.each_context(req,mut db)?
+    if !ctx.has_permission { return site.portal.guard(req,mut db)? ?? http.Response.status(403) }
+    let actor = ctx.actor.clone() ?? return http.Response.status(403)
+    let item = portal_item(ctx,entry.model) ?? return http.Response.status(403)
+    if !actor.staff || !item.perms.view { return http.Response.status(403) }
+    let adapter = SQLiteDateTimes { scope: scope.clone() }
+    if resolved.view == .List {
+        if req.method != .Get { return http.Response.status(405) }
+        return zoned_admin_list(site.portal,entry,req,adapter,mut db)?
+    }
+    let id = std.num.parse_i64(resolved.object_id) ?? return http.Response.status(404)
+    if id <= 0 { return http.Response.status(404) }
+    if req.method == .Post {
+        if !item.perms.change { return http.Response.status(403) }
+        return zoned_admin_update(site,entry,req,actor,id,mut db,scope)?
+    }
+    if req.method != .Get { return http.Response.status(405) }
+    let row = entry.model.get(mut db,id)? ?? return http.Response.status(404)
+    zoned_admin_form(entry,req,row,item.perms.change,adapter)?
+}
